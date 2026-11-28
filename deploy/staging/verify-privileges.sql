@@ -555,6 +555,10 @@ BEGIN
  UPDATE deployments SET image_input=true WHERE id=d;
  IF NOT (SELECT image_input FROM deployments WHERE id=d) OR (SELECT revision FROM deployments WHERE id=d)<>2 OR (SELECT count(*) FROM configuration_changes WHERE deployment_id=d)<>2 THEN RAISE EXCEPTION 'image input change touched enablement history'; END IF;
  UPDATE deployments SET image_input=false WHERE id=d;
+ -- #51 (0102): the route's PDF document opt-in, likewise.
+ UPDATE deployments SET document_input=true WHERE id=d;
+ IF NOT (SELECT document_input FROM deployments WHERE id=d) OR (SELECT revision FROM deployments WHERE id=d)<>2 OR (SELECT count(*) FROM configuration_changes WHERE deployment_id=d)<>2 THEN RAISE EXCEPTION 'document input change touched enablement history'; END IF;
+ UPDATE deployments SET document_input=false WHERE id=d;
  UPDATE deployments SET video_seconds='{4,8}',video_sizes='{1280x720}' WHERE id=d;
  BEGIN UPDATE deployments SET video_sizes='{"1x1,2x2"}' WHERE id=d; RAISE EXCEPTION 'joined video sizes allowed'; EXCEPTION WHEN check_violation THEN NULL; END;
  BEGIN UPDATE deployments SET video_seconds='{4,4}' WHERE id=d; RAISE EXCEPTION 'repeated video length allowed'; EXCEPTION WHEN check_violation THEN NULL; END;
@@ -583,11 +587,11 @@ BEGIN
  IF (SELECT revision FROM deployments WHERE id=d)<>2 THEN RAISE EXCEPTION 'a drain changed the deployment revision'; END IF;
  UPDATE deployments SET drain_reason=NULL,drain_until=NULL,drained_by=NULL,drained_at=NULL WHERE id=d;
  UPDATE provider_connections SET drain_reason=NULL,drain_until=NULL,drained_by=NULL,drained_at=NULL WHERE id=pc;
- IF EXISTS(SELECT FROM information_schema.columns c WHERE c.table_schema='public' AND c.table_name='deployments' AND has_column_privilege('gateway_runtime','public.deployments',c.column_name,'UPDATE') AND c.column_name NOT IN ('enabled','image_input','video_seconds','video_sizes','drain_reason','drain_until','drained_by','drained_at'))
+ IF EXISTS(SELECT FROM information_schema.columns c WHERE c.table_schema='public' AND c.table_name='deployments' AND has_column_privilege('gateway_runtime','public.deployments',c.column_name,'UPDATE') AND c.column_name NOT IN ('enabled','image_input','document_input','video_seconds','video_sizes','drain_reason','drain_until','drained_by','drained_at'))
   OR EXISTS(SELECT FROM information_schema.columns c WHERE c.table_schema='public' AND c.table_name='provider_connections' AND has_column_privilege('gateway_runtime','public.provider_connections',c.column_name,'UPDATE') AND c.column_name NOT IN ('enabled','credential_ref','endpoint','drain_reason','drain_until','drained_by','drained_at'))
   OR NOT has_column_privilege('gateway_runtime','public.deployments','drained_by','UPDATE')
   OR NOT has_column_privilege('gateway_runtime','public.provider_connections','drain_until','UPDATE') THEN
-  RAISE EXCEPTION 'deployment or connection columns writable beyond enabled, image input, its references and the drain';
+  RAISE EXCEPTION 'deployment or connection columns writable beyond enabled, image and document input, its references and the drain';
  END IF;
  BEGIN UPDATE provider_connections SET name='renamed' WHERE id=pc; RAISE EXCEPTION 'connection rename allowed'; EXCEPTION WHEN insufficient_privilege THEN NULL; END;
  -- #87: restore links under the runtime role. Revision 1 recorded false,
