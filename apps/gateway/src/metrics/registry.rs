@@ -15,6 +15,7 @@ impl GuardrailMetrics {
             decisions: Family::default(),
             detector: Family::new_with_constructor(phase_buckets),
             unscanned: Family::default(),
+            output_unrecorded: Family::default(),
         }
     }
 }
@@ -476,6 +477,11 @@ impl Metrics {
             "guardrail_unscanned",
             "Requests the guardrail step refused without inspecting them (no decision row is written), by reason (rate_limited: the key's bound of unadmitted recorded requests; no_slot: no scan slot was free in time)",
             self.guardrails.unscanned.clone(),
+        );
+        registry.register(
+            "guardrail_output_unrecorded",
+            "Output checks whose output was not scanned or whose decisions were not recorded, by reason (busy: the replica's bound of pending output checks; no_slot: no output scan slot in time, recorded as skipped; record_failed: the insert failed; no_runtime; late: a stream forwarded an event after its copy was handed off at the deadline, counted once per stream)",
+            self.guardrails.output_unrecorded.clone(),
         );
         registry.register(
             "guardrail_detector_seconds",
