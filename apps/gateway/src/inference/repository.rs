@@ -20,6 +20,10 @@ pub struct ExecutionStart {
     pub upstream_model: Option<String>,
     /// Optional client labels of the root request (see `inference::client`).
     pub client: super::client::ClientMetadata,
+    /// The residency the request's plan was made for
+    /// (`routing::RoutePlan::residency`): admission refuses the attempt when
+    /// its route no longer carries it.
+    pub route_residency: Option<String>,
 }
 
 /// Output bound resolved under the admission transaction's price/catalog lock.

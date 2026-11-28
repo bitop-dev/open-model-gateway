@@ -402,6 +402,7 @@ async fn explicit_failover_creates_distinct_admitted_attempts() {
         allow_ambiguous_failover: false,
         probes: Vec::new(),
         held_probe: None,
+        residency: None,
     });
     let root = Uuid::new_v4();
     engine

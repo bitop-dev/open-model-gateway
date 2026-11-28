@@ -259,6 +259,9 @@ impl Jobs {
                 .map(|(d, _)| d.upstream_model.clone())
                 .filter(|m| (1..=512).contains(&m.chars().count())),
             client: crate::inference::client::current(),
+            // One attempt, never failed over: the model's required
+            // residency is still checked at admission.
+            route_residency: None,
         };
         // The window plus finalization (26 h for the default 24 h window).
         let poll_window =

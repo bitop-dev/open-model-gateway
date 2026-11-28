@@ -595,6 +595,7 @@ async fn explicit_failover_produces_two_upstream_attempt_spans() {
         allow_ambiguous_failover: false,
         probes: Vec::new(),
         held_probe: None,
+        residency: None,
     });
     let mut registry = ProviderRegistry::default();
     registry
@@ -873,6 +874,7 @@ async fn an_empty_route_plan_still_returns_busy_and_exports_nothing() {
         allow_ambiguous_failover: false,
         probes: Vec::new(),
         held_probe: None,
+        residency: None,
     });
     let mut registry = ProviderRegistry::default();
     registry
@@ -919,6 +921,7 @@ async fn an_empty_route_plan_still_records_its_root_span_before_dropping_it_inel
         allow_ambiguous_failover: false,
         probes: Vec::new(),
         held_probe: None,
+        residency: None,
     });
     let mut registry = ProviderRegistry::default();
     registry

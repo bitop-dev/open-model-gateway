@@ -646,6 +646,7 @@ fn failover_fixture(
         allow_ambiguous_failover: ambiguous,
         probes: Vec::new(),
         held_probe: None,
+        residency: None,
     });
     drop(deployments);
     (engine, repo, backup)

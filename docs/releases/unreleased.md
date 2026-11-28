@@ -11,6 +11,7 @@ Notes for changes on `main` after [v0.20.0](v0.20.0.md). They become the next re
 
 ## Gateway behavior
 
+- **Admission re-checks residency** (#893). A required-residency change, or a route's residency label change, committed after a request was planned now refuses the attempt before anything is sent or held (`404 model_not_found`, as for a model with no eligible route), and a failover attempt never leaves the first attempt's residency. Before, admission did not read residency, so a request planned just before such a change, or from a replica's cached route snapshot, could still be sent to a route the policy no longer allowed. [Routing](../routing.md#failover-and-residency)
 - **Finished videos are stored in the gateway** (#52, part 1b). The poller stores each finished video once, encrypted, in the file store:
   - typed `video/mp4`, `video/webm` or `video/quicktime` as received, and any other label as `application/octet-stream`;
   - at most 512 MiB, abandoned after 60 s without data or 25 minutes in all;

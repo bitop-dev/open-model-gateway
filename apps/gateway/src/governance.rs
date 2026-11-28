@@ -296,6 +296,22 @@ pub use video::{
     ReportedSizeRate, VideoCheck, pinned_video_size_rate, video_route_priced,
     video_route_prices_tokens,
 };
+/// Whether the route of an admission `row` (its `required_residency` and
+/// `route_residency` columns, read under the shared catalog lock) still has
+/// the residency the attempt was planned for: the residency the model
+/// requires now, if any, and the one its plan was made for (`planned`,
+/// `ExecutionStart::route_residency`), if any. A failover attempt thus never
+/// leaves the first attempt's residency, whatever changed after the plan.
+pub(crate) fn residency_admits(
+    row: &sqlx::postgres::PgRow,
+    planned: Option<&str>,
+) -> Result<bool, InferenceError> {
+    let required: Option<String> =
+        sqlx::Row::try_get(row, "required_residency").map_err(storage)?;
+    let route: String = sqlx::Row::try_get(row, "route_residency").map_err(storage)?;
+    Ok(required.is_none_or(|r| r == route) && planned.is_none_or(|p| p == route))
+}
+
 #[allow(clippy::too_many_arguments)]
 #[cfg_attr(not(test), expect(clippy::too_many_lines, reason = "#499"))]
 async fn admit_unobserved(
@@ -344,9 +360,11 @@ async fn admit_unobserved(
     // drain change takes exclusively: once a drain commits, no attempt is
     // admitted on it, whatever plan the request carries (`routing::drain`).
     let sql = format!(
-        "SELECT d.id,p.provider,d.upstream_model,p.credential_ref,p.endpoint,p.region,m.supported_protocols,clock_timestamp() AS admission_now,(SELECT x.id FROM deployment_prices x WHERE x.deployment_id=d.id ORDER BY x.created_at DESC,x.id DESC LIMIT 1) AS latest_price_id,{} AS drained,{} AS drain_retry_after FROM deployments d JOIN provider_connections p ON p.id=d.provider_connection_id JOIN models m ON m.id=d.model_id WHERE d.id=$2 AND m.public_name=$3 AND workspace_model_allowed($1,m.id) AND d.enabled AND p.enabled AND (NOT EXISTS(SELECT 1 FROM key_model_restrictions WHERE workspace_id=$1 AND governance_key_id=$4) OR EXISTS(SELECT 1 FROM key_model_selections WHERE workspace_id=$1 AND governance_key_id=$4 AND model_id=m.id))",
+        "SELECT d.id,p.provider,d.upstream_model,p.credential_ref,p.endpoint,p.region,m.supported_protocols,clock_timestamp() AS admission_now,(SELECT x.id FROM deployment_prices x WHERE x.deployment_id=d.id ORDER BY x.created_at DESC,x.id DESC LIMIT 1) AS latest_price_id,{} AS drained,{} AS drain_retry_after,{} AS required_residency,{} AS route_residency FROM deployments d JOIN provider_connections p ON p.id=d.provider_connection_id JOIN models m ON m.id=d.model_id WHERE d.id=$2 AND m.public_name=$3 AND workspace_model_allowed($1,m.id) AND d.enabled AND p.enabled AND (NOT EXISTS(SELECT 1 FROM key_model_restrictions WHERE workspace_id=$1 AND governance_key_id=$4) OR EXISTS(SELECT 1 FROM key_model_selections WHERE workspace_id=$1 AND governance_key_id=$4 AND model_id=m.id))",
         crate::routing::drain::ROUTE_DRAINED,
-        crate::routing::drain::DRAIN_RETRY_AFTER.as_str()
+        crate::routing::drain::DRAIN_RETRY_AFTER.as_str(),
+        crate::routing::REQUIRED_RESIDENCY,
+        crate::routing::ROUTE_RESIDENCY,
     );
     let row = sqlx::query(&sql)
         .bind(workspace)
@@ -357,6 +375,12 @@ async fn admit_unobserved(
         .await
         .map_err(storage)?
         .ok_or(InferenceError::ModelUnavailable)?;
+    // Residency is read again here, under the shared catalog lock its
+    // writers take exclusively, so a change committed after the plan
+    // refuses the attempt before anything is written or sent (#893).
+    if !residency_admits(&row, record.route_residency.as_deref())? {
+        return Err(InferenceError::ModelUnavailable);
+    }
     if sqlx::Row::try_get::<bool, _>(&row, "drained").map_err(storage)? {
         let retry =
             sqlx::Row::try_get::<Option<i32>, _>(&row, "drain_retry_after").map_err(storage)?;
