@@ -1,0 +1,212 @@
+//! Positives come from the secrets corpus (assembled at test time) and the
+//! personal-data kinds' documented test values. Helpers report shapes and
+//! lengths, never the values.
+use super::*;
+use crate::guardrails::detector::Findings;
+use crate::guardrails::policy::{Category, Kind};
+use crate::inference::types::{FinishReason, ToolCall, ToolCallDelta, Usage};
+
+fn personal_positives() -> Vec<(Kind, &'static str)> {
+    vec![
+        (Kind::Email, "alice.smith@acme-corp.io"),
+        (Kind::Phone, "+1 415 555 2671"),
+        (Kind::Card, "4111 1111 1111 1111"),
+        (Kind::Iban, "GB82WEST12345698765432"),
+        (Kind::UsSsn, "512-34-5678"),
+        (Kind::Ip, "8.8.8.8"),
+    ]
+}
+
+/// Secrets and personal-data values the whole text holds.
+fn counts(out: &OutputText) -> (usize, Vec<(Kind, usize)>) {
+    let input = out.inspection();
+    let secrets = crate::guardrails::secrets::builtin(&input).distinct(&input, Category::Secret);
+    let found: Findings = crate::guardrails::personal::findings(&input);
+    let kinds = Kind::ALL
+        .iter()
+        .map(|k| (*k, found.distinct_kind(&input, *k)))
+        .filter(|(_, n)| *n > 0)
+        .collect();
+    (secrets, kinds)
+}
+
+fn text(piece: &str) -> ChatEvent {
+    ChatEvent::Delta {
+        text: Some(piece.to_owned()),
+        tool_calls: Vec::new(),
+    }
+}
+fn arguments(index: u32, piece: &str) -> ChatEvent {
+    ChatEvent::Delta {
+        text: None,
+        tool_calls: vec![ToolCallDelta {
+            index,
+            id: None,
+            name: None,
+            arguments: Some(piece.to_owned()),
+        }],
+    }
+}
+fn thinking(piece: &str) -> ChatEvent {
+    ChatEvent::MessagesBlock(serde_json::json!({
+        "type": "content_block_delta", "index": 0,
+        "delta": {"type": "thinking_delta", "thinking": piece},
+    }))
+}
+
+/// The output of `events` (each made from one piece of `whole`, cut at the
+/// given byte offsets).
+fn streamed(whole: &str, cuts: &[usize], event: impl Fn(&str) -> ChatEvent) -> OutputText {
+    let mut out = OutputText::new(DEFAULT_MAX_OUTPUT_BYTES);
+    let mut from = 0;
+    for &cut in cuts.iter().chain(std::iter::once(&whole.len())) {
+        out.observe(&event(&whole[from..cut]));
+        from = cut;
+    }
+    out.observe(&ChatEvent::Finish(FinishReason::Stop));
+    out.observe(&ChatEvent::Usage(Usage::default()));
+    out.observe(&ChatEvent::Done);
+    out
+}
+
+/// Every char boundary inside `s` (the corpus is ASCII: every byte).
+fn boundaries(s: &str) -> Vec<usize> {
+    (1..s.len()).filter(|i| s.is_char_boundary(*i)).collect()
+}
+
+#[test]
+fn every_secret_is_found_once_wherever_the_stream_cuts_it() {
+    let event_kinds: [(&str, fn(&str) -> ChatEvent); 3] = [
+        ("text", text),
+        ("tool arguments", |p| arguments(0, p)),
+        ("thinking", thinking),
+    ];
+    for (name, secret) in crate::guardrails::secrets::tests::positives() {
+        let whole = format!("Here it is: {secret} (keep it safe).");
+        let start = whole.find(&secret).unwrap();
+        for (where_, event) in event_kinds {
+            for cut in start..=start + secret.len() {
+                // One cut, and the value cut into single characters.
+                let out = streamed(&whole, &[cut], event);
+                assert_eq!(
+                    counts(&out).0,
+                    1,
+                    "{name} in {where_}, cut at +{}",
+                    cut - start
+                );
+            }
+            let every: Vec<usize> = boundaries(&whole);
+            let out = streamed(&whole, &every, event);
+            assert_eq!(counts(&out).0, 1, "{name} in {where_}, one byte per delta");
+        }
+    }
+}
+
+#[test]
+fn every_personal_value_is_found_once_wherever_the_stream_cuts_it() {
+    for (kind, value) in personal_positives() {
+        let whole = format!("Contact: {value}, thanks.");
+        let start = whole.find(value).unwrap();
+        for cut in start..=start + value.len() {
+            let out = streamed(&whole, &[cut], text);
+            assert_eq!(
+                counts(&out).1,
+                vec![(kind, 1)],
+                "{kind:?} cut at +{}",
+                cut - start
+            );
+        }
+        let out = streamed(&whole, &boundaries(&whole), text);
+        assert_eq!(
+            counts(&out).1,
+            vec![(kind, 1)],
+            "{kind:?} one byte per delta"
+        );
+    }
+}
+
+#[test]
+fn each_tool_call_is_joined_on_its_own() {
+    // Two calls' argument deltas interleaved: each call's arguments are read
+    // whole, never glued to the other call's.
+    let secret = format!("{}_{}", "ghp", "aB3dE5gH7jK9mN1pQ2rS4tU6vW8xY0zaB3dE5");
+    let (head, tail) = secret.split_at(10);
+    let mut out = OutputText::new(DEFAULT_MAX_OUTPUT_BYTES);
+    out.observe(&arguments(0, &format!("{{\"token\":\"{head}")));
+    out.observe(&arguments(1, "{\"q\":\""));
+    out.observe(&arguments(0, &format!("{tail}\"}}")));
+    out.observe(&arguments(1, "x\"}"));
+    assert_eq!(counts(&out).0, 1);
+    let input = out.inspection();
+    assert!(input.segments.iter().all(|s| s.part == Part::ToolArguments));
+}
+
+#[test]
+fn native_blocks_add_only_their_thinking() {
+    // A native text delta travels with its canonical delta: read once.
+    let mut out = OutputText::new(DEFAULT_MAX_OUTPUT_BYTES);
+    out.observe(&ChatEvent::MessagesBlock(serde_json::json!({
+        "type": "content_block_delta", "index": 0,
+        "delta": {"type": "text_delta", "text": "hello"},
+    })));
+    out.observe(&text("hello"));
+    out.observe(&ChatEvent::MessagesBlock(serde_json::json!({
+        "type": "content_block_delta", "index": 1,
+        "delta": {"type": "signature_delta", "signature": "c2lnbmF0dXJl"},
+    })));
+    assert_eq!(out.len(), "hello".len());
+}
+
+#[test]
+fn a_complete_response_is_read_like_its_stream() {
+    let secret = format!("{}_{}", "npm", "aB3dE5gH7jK9mN1pQ2rS4tU6vW8xY0zaB3dE");
+    let response = ChatResponse {
+        messages_content: Some(vec![
+            serde_json::json!({"type": "thinking", "thinking": "the user is alice.smith@acme-corp.io", "signature": "c2ln"}),
+            serde_json::json!({"type": "text", "text": "done"}),
+        ]),
+        reasoning: None,
+        content: Some("done".to_owned()),
+        tool_calls: vec![ToolCall {
+            id: "call_1".to_owned(),
+            name: "save".to_owned(),
+            arguments: format!("{{\"k\":\"{secret}\"}}"),
+        }],
+        finish_reason: FinishReason::ToolCalls,
+        usage: Usage::default(),
+    };
+    let out = OutputText::of_response(&response, DEFAULT_MAX_OUTPUT_BYTES);
+    assert_eq!(counts(&out), (1, vec![(Kind::Email, 1)]));
+    assert!(!out.overflowed());
+}
+
+#[test]
+fn output_past_the_cap_is_not_kept() {
+    let cap = MIN_MAX_OUTPUT_BYTES;
+    let mut out = OutputText::new(cap);
+    let chunk = "a".repeat(1000);
+    for _ in 0..cap / 1000 {
+        out.observe(&text(&chunk));
+    }
+    assert!(!out.overflowed());
+    let kept = out.len();
+    // The delta that does not fit whole is not kept, nor anything after it.
+    out.observe(&text(&chunk));
+    out.observe(&text("x"));
+    assert!(out.overflowed());
+    assert_eq!(out.len(), kept);
+    assert!(out.len() <= cap);
+}
+
+#[test]
+fn the_cap_is_read_from_the_environment_within_its_range() {
+    let env = |v: Option<&'static str>| move |_: &str| v.map(str::to_owned);
+    assert_eq!(
+        max_output_bytes(env(None)).unwrap(),
+        DEFAULT_MAX_OUTPUT_BYTES
+    );
+    assert_eq!(max_output_bytes(env(Some(" 65536 "))).unwrap(), 65_536);
+    for bad in ["0", "65535", "67108865", "4MiB", "-1", ""] {
+        assert!(max_output_bytes(env(Some(bad))).is_err(), "{bad}");
+    }
+}

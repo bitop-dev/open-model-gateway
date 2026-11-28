@@ -9,6 +9,7 @@
 pub mod detector;
 pub mod enforce;
 pub mod limits;
+pub mod output;
 pub mod patterns;
 pub mod personal;
 pub mod policy;
