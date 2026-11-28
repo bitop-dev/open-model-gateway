@@ -9,7 +9,7 @@
  */
 import { api, ApiError } from "../lib/api";
 import {
-  actionHelp, actionLabels, inactiveLabels, inspectionSentence, isTightening, kindMatches, kinds, personalKindLabels, looksFor, looksForLabels, onErrorHelp, redactScopeLabels, refusalMessages, refusesWhole, ruleInput, sourceLabels, stricterActions, toInput,
+  actionHelp, actionLabels, inactiveLabels, inspectionSentence, isTightening, kindMatches, kinds, personalKindLabels, looksFor, looksForLabels, onErrorHelp, outputHelp, redactScopeLabels, refusalMessages, refusesWhole, ruleInput, sourceLabels, stricterActions, toInput,
   type EffectiveEntry, type Entry, type InputAction, type RuleSet, type StoredRule, type Tightening, type Workload,
 } from "../lib/guardrails";
 import { parseCheckboxValues, type Field } from "../lib/forms";
@@ -57,8 +57,9 @@ export function EffectiveRules({ entries, caption, tighten }: { entries: Effecti
   if (rules.length === 0) return <EmptyState size="compact" icon={<ShieldCheck />} title="No guardrail rules." description="Requests are not inspected." />;
   return <Table caption={caption} stack columns={["Rule", "Set by", "On input", "Status", ...(tighten ? [""] : [])]}>{rules.map(e => {
     const dangling = e.inactive_reason === "tightened_rule_missing";
-    // An active rule whose input action is off checks nothing: it is shown as off, not active.
-    const status = !e.active ? <Badge size="sm" tone="warning">{e.inactive_reason ? inactiveLabels[e.inactive_reason] : "Off"}</Badge> : e.input?.action === "off" ? <Badge size="sm">Off</Badge> : <Badge size="sm" tone="success">Active</Badge>;
+    // An active rule whose input action and output mode are both off checks nothing: it is shown as off, not active.
+    const checksNothing = e.input?.action === "off" && !checksResponses(e);
+    const status = !e.active ? <Badge size="sm" tone="warning">{e.inactive_reason ? inactiveLabels[e.inactive_reason] : "Off"}</Badge> : checksNothing ? <Badge size="sm">Off</Badge> : <Badge size="sm" tone="success">Active</Badge>;
     return <Tr key={e.id}>
       <Td><span className={s.primary}>{dangling ? "Tightening of a removed rule" : e.name}</span>{!dangling && <span className={s.secondary}>{inspectionSentence(e)}</span>}</Td>
       <Td><Badge size="sm" variant="outline">{sourceLabels[e.source]}</Badge>{e.tightened_by?.length ? <span className={s.secondary}>Tightened by this workspace</span> : null}</Td>
@@ -69,8 +70,11 @@ export function EffectiveRules({ entries, caption, tighten }: { entries: Effecti
   })}</Table>;
 }
 
-/** A platform rule in effect that a local entry can still make stricter: a stricter input action, or refusing what it can't read. */
-const canTighten = (e: EffectiveEntry) => e.source !== "workspace_local" && e.active && (e.input?.action !== "block" || e.uninspectable === "allow");
+/** Whether a rule's output mode runs: Monitor on a rule that covers generation requests. */
+const coversGeneration = (e: Partial<StoredRule>) => (e.workloads ?? ["generation", "embeddings"]).includes("generation");
+const checksResponses = (e: Partial<StoredRule>) => (e.output?.mode ?? "off") !== "off" && coversGeneration(e);
+/** A platform rule in effect that a local entry can still make stricter: a stricter input action, refusing what it can't read, or checking responses. */
+const canTighten = (e: EffectiveEntry) => e.source !== "workspace_local" && e.active && (e.input?.action !== "block" || e.uninspectable === "allow" || (coversGeneration(e) && (e.output?.mode ?? "off") === "off"));
 
 /** The server's `on_error` for a rule that names none: block and redact rules, and output stop or hold, fail closed. */
 const defaultOnError = (rule: StoredRule) => rule.input.action === "block" || rule.input.action === "redact" || !["off", "monitor"].includes(rule.output?.mode ?? "off") ? "fail_closed" : "fail_open";
@@ -99,6 +103,11 @@ const ruleFields = (rule: StoredRule | undefined, others: number, actions: Input
     { name: "kinds", label: "Kinds", type: "checkboxes", value: JSON.stringify(rule?.detector.kinds ?? []), visibleWhen: v => v.protection === "personal", requiredWhen: v => v.protection === "personal", help: "Coding traffic is full of email addresses and IP addresses: start with Monitor and read the decisions before blocking a kind.", validate: (v, all) => all.protection === "personal" && parseCheckboxValues(v).length === 0 ? "Choose at least one kind: the rule looks only for the kinds chosen." : undefined, options: kinds.map(k => ({ value: k, label: `${personalKindLabels[k]}: ${kindMatches[k]}` })) },
     { name: "patterns", label: "Patterns", type: "textarea", value: rule?.detector.patterns?.join("\n") ?? "", visibleWhen: v => v.protection === "custom" || v.protection === "both", requiredWhen: v => v.protection === "custom" || v.protection === "both", help: `Regular expressions, one per line, 512 bytes each: at most ${LAYER_PATTERNS} in this layer, ${left} for this rule. Use ASCII classes like [0-9].`, validate: (v, all) => all.protection !== "custom" && all.protection !== "both" ? undefined : v.split("\n").filter(p => p.trim()).length > left ? `This layer allows ${LAYER_PATTERNS} patterns in all; ${left} are left for this rule.` : undefined },
     { name: "action", label: "On input", type: "select", required: true, value: rule?.input.action ?? "monitor", options: actions.map(a => ({ value: a, label: `${actionLabels[a]}: ${actionHelp[a]}` })) },
+    // Responses are checked on generation requests only (#842); a stored mode this release doesn't run is shown as it is.
+    { name: "output", label: "On responses", type: "select", value: rule?.output?.mode ?? "off", help: outputHelp,
+      validate: (v, all) => { try { return v !== "off" && !parseCheckboxValues(all.workloads ?? "[]").includes("generation") ? "Responses are checked on generation requests only: tick Generation, or turn this off." : undefined; } catch { return undefined; } },
+      options: [{ value: "off", label: "Off: responses are not checked" }, { value: "monitor", label: "Monitor: record what responses contain, never change them" },
+        ...(rule?.output?.mode && !["off", "monitor"].includes(rule.output.mode) ? [{ value: rule.output.mode, label: `${rule.output.mode} (not run in this release)` }] : [])] },
     // A stored value that is its action's default shows as the default, so changing the action changes it too.
     { name: "on_error", label: "If the rule can't run", type: "select", value: rule?.on_error && rule.on_error !== defaultOnError(rule) ? rule.on_error : "", help: onErrorHelp, options: [{ value: "", label: "Default: refused for Block and Redact, goes on for Monitor" }, { value: "fail_closed", label: "Refuse the request" }, { value: "fail_open", label: "Let the request go on and record it" }] },
     // Redaction rewrites the text of generation requests only (#841).
@@ -160,30 +169,39 @@ export function tightenRule(ask: ReturnType<typeof useAction>, rule: EffectiveEn
   const existing = (local?.rules ?? []).find((e): e is Tightening => isTightening(e) && e.tightens === rule.id);
   // Refusing what it can't read is stricter than letting it through: offered when the rule lets it through.
   const unread = rule.uninspectable === "allow";
+  // Checking responses is stricter than not: offered when the rule covers generation and doesn't check them.
+  const outputs = coversGeneration(rule) && (rule.output?.mode ?? "off") === "off";
   // A rule that names a workload this release never reads refuses all of it once it blocks and refuses what it can't read.
   const warning = (v: Record<string, string | undefined>) => refusesWhole({ action: v.action || current, uninspectable: v.uninspectable || rule.uninspectable, workloads: rule.workloads }, "this workspace");
   ask({ title: `Tighten ${rule.name}`, description: "This workspace can make a platform rule stricter, never weaker.", fields: [
     // A rule that does not block has nothing else to tighten: its action is always chosen (only Block refuses what it can't read).
-    ...(options.length ? [{ name: "action", label: "On input", type: "select" as const, required: true, value: options[options.length - 1] ?? "block", helpFor: warning,
-      options: options.map(a => ({ value: a, label: `${actionLabels[a]}: ${actionHelp[a]}` })) }] : []),
+    // With responses to check as well, the input action may be kept.
+    ...(options.length ? [{ name: "action", label: "On input", type: "select" as const, required: !outputs, value: options[options.length - 1] ?? "block", helpFor: warning,
+      options: [...(outputs ? [{ value: "", label: `Keep: ${actionLabels[current]}` }] : []), ...options.map(a => ({ value: a, label: `${actionLabels[a]}: ${actionHelp[a]}` }))] }] : []),
     // Only a Block rule refuses: offered when the rule blocks, or is made to. A rule that already blocks has only this to tighten.
     ...(unread ? [{ name: "uninspectable", label: "What it can't read", type: "select" as const, value: "deny", help: unreadableHelp, helpFor: warning, required: current === "block",
       visibleWhen: (all: Record<string, string | undefined>) => current === "block" || all.action === "block",
       options: [...(current === "block" ? [] : [{ value: "", label: "Keep: let it through unread" }]), { value: "deny", label: "Refuse the request" }] }] : []),
+    ...(outputs ? [{ name: "output", label: "On responses", type: "select" as const, value: options.length || unread ? "" : "monitor", help: outputHelp, required: !options.length && !unread,
+      // A tightening that keeps everything would change nothing: then responses must be chosen.
+      requiredWhen: (all: Record<string, string | undefined>) => !all.action && !all.uninspectable,
+      options: [...(options.length || unread ? [{ value: "", label: "Keep: responses are not checked" }] : []), { value: "monitor", label: "Monitor: record what responses contain, never change them" }] }] : []),
   ],
     submitLabel: "Tighten", successNotice: "Rule tightened.",
     run: (v, signal) => {
-      const { input: _input, uninspectable: _unread, ...kept } = existing ? toInput(existing) : {};
+      const { input: _input, uninspectable: _unread, output: _output, ...kept } = existing ? toInput(existing) : {};
+      const output = v.output ? { output: { mode: v.output } } : existing?.output ? { output: existing.output } : {};
       const action = v.action ? { input: { action: v.action } } : existing?.input?.action ? { input: { action: existing.input.action } } : {};
       const blocks = current === "block" || v.action === "block";
       const deny = (blocks && v.uninspectable === "deny") || existing?.uninspectable === "deny" ? { uninspectable: "deny" } : {};
-      return guardrailWrite(() => save([...others.map(toInput), { ...kept, tightens: rule.id, ...action, ...deny }], signal), names);
+      return guardrailWrite(() => save([...others.map(toInput), { ...kept, tightens: rule.id, ...action, ...deny, ...output }], signal), names);
     } });
 }
 /** What a tightening entry changes, in a few words. */
 const tighteningSentence = (e: Tightening) => [
   ...(e.input?.action ? [`On input: ${actionLabels[e.input.action]}`] : []),
   ...(e.uninspectable === "deny" ? ["Refuses what it can't read"] : []),
+  ...(e.output?.mode === "monitor" ? ["On responses: Monitor"] : []),
   ...(e.on_error === "fail_closed" ? ["Refuses the request if the rule can't run"] : []),
 ].join(" · ") || "Refuses the request if the rule can't run";
 

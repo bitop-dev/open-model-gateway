@@ -98,6 +98,8 @@ function tighteningMarks(g: WorkspaceGuardrails): Map<string, string> {
     const redactGone = e.input?.action === "redact" && rule && (rule.workloads ?? ["generation", "embeddings"]).some(w => w !== "generation");
     if (!rule) marks.set(e.id, "Its platform rule was removed: it no longer applies, and the next save of this layer removes it.");
     else if (redactGone) marks.set(e.id, `“${rule.name}” now covers requests other than generation, which can't be redacted: ${part ? "its redaction no longer applies, and the next save of this layer keeps only the rest" : "it no longer applies, and the next save of this layer removes it"}.`);
+    // A tightening's check of responses applies while its platform rule covers generation (the server keeps it either way).
+    else if (e.output?.mode && e.output.mode !== "off" && !(rule.workloads ?? ["generation", "embeddings"]).includes("generation")) marks.set(e.id, `“${rule.name}” covers no generation requests now: its check of responses doesn't apply while it doesn't. The next save of this layer keeps it.`);
     else if (!part) marks.set(e.id, `“${rule.name}” is now stricter than this: it no longer applies, and the next save of this layer removes it.`);
     else if (Object.keys(part).length < Object.keys(stored).length) marks.set(e.id, `“${rule.name}” is now stricter than part of this: the next save of this layer keeps only the rest.`);
   }

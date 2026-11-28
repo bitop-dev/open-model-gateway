@@ -247,6 +247,71 @@ async fn a_native_batch_under_a_monitor_rule_is_created_and_recorded_skipped(poo
     );
 }
 
+/// #842: a native batch's results are not read by output rules. Each output
+/// rule records one `skipped` with stage `output` once the batch is let
+/// through (with no input rule too); a refused batch records none.
+#[dbtest::test]
+async fn a_native_batch_records_its_output_as_not_read(pool: PgPool) {
+    let w = world_with(pool, true, false, 1, None).await;
+    let f = &w.f;
+    let kind: String = sqlx::query_scalar("SELECT kind FROM workspaces WHERE id=$1")
+        .bind(f.principal.workspace_id)
+        .fetch_one(&f.store.pool)
+        .await
+        .unwrap();
+    // An output-only rule: input off, output monitor.
+    let set = Uuid::now_v7();
+    let mut tx = f.store.pool.begin().await.unwrap();
+    sqlx::query("INSERT INTO guardrail_rule_sets(id,layer,kind,local_only,updated_by) VALUES($1,'type_default',$2,false,$3)")
+        .bind(set).bind(&kind).bind(f.owner).execute(&mut *tx).await.unwrap();
+    sqlx::query("INSERT INTO guardrail_rules(id,rule_set_id,position,name,protection,detector_kind,categories,input_action,redact_scope,output_mode,on_error,workloads,uninspectable) VALUES($1,$2,0,'Replies','secrets','pattern','{secret}','off','user_text','monitor','fail_open','{generation}','deny')")
+        .bind(Uuid::now_v7()).bind(set).execute(&mut *tx).await.unwrap();
+    tx.commit().await.unwrap();
+    let file = w
+        .upload(&f.principal, &[chat_line("a", "company/smart", "hello")])
+        .await;
+    w.create(f.principal, &file, BatchEndpoint::ChatCompletions, None)
+        .await
+        .expect("an output rule never refuses a batch");
+    let recorded: Vec<(String, String, bool, bool)> =
+        sqlx::query_as("SELECT stage,action,refused,refuses FROM guardrail_events")
+            .fetch_all(&f.store.pool)
+            .await
+            .unwrap();
+    assert_eq!(
+        recorded,
+        [("output".into(), "skipped".into(), false, false)]
+    );
+    // A block rule refuses the native batch: nothing is recorded for its
+    // output, which never comes (decision rows are append-only: the rows
+    // are counted per stage).
+    let mut tx = f.store.pool.begin().await.unwrap();
+    sqlx::query("UPDATE guardrail_rule_sets SET revision=revision+1,updated_by=$2 WHERE id=$1")
+        .bind(set)
+        .bind(f.owner)
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    sqlx::query("DELETE FROM guardrail_rules WHERE rule_set_id=$1")
+        .bind(set)
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    sqlx::query("INSERT INTO guardrail_rules(id,rule_set_id,position,name,protection,detector_kind,categories,input_action,redact_scope,output_mode,on_error,workloads,uninspectable) VALUES($1,$2,0,'Replies','secrets','pattern','{secret}','block','user_text','monitor','fail_closed','{generation}','deny')")
+        .bind(Uuid::now_v7()).bind(set).execute(&mut *tx).await.unwrap();
+    tx.commit().await.unwrap();
+    let refused = w
+        .create(f.principal, &file, BatchEndpoint::ChatCompletions, None)
+        .await;
+    assert!(refused.is_err());
+    let stages: Vec<(String, i64)> =
+        sqlx::query_as("SELECT stage,count(*) FROM guardrail_events GROUP BY stage ORDER BY stage")
+            .fetch_all(&f.store.pool)
+            .await
+            .unwrap();
+    assert_eq!(stages, [("input".into(), 1), ("output".into(), 1)]);
+}
+
 /// Blocked lines hold no route capacity: with a route that runs one line at
 /// a time, the clean line after three blocked ones still runs in the same
 /// pass, and nothing is left running or reserved.

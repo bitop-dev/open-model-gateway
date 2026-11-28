@@ -199,14 +199,21 @@ impl Store {
     /// (a native batch: its lines are encoded for the provider's own batch
     /// API): an enforcing rule refuses it, also under `uninspectable: allow`
     /// (its text is readable in a gateway-run batch); a monitor rule records
-    /// `skipped`.
+    /// `skipped`. Its results are not read either: each output rule of a
+    /// generation batch records one `skipped` (stage `output`) once the batch
+    /// is let through, so the totals show that its output went unread.
     pub(crate) async fn guard_unread(
         &self,
         principal: &Principal,
         request: Guarded<'_>,
     ) -> Result<(), InferenceError> {
         let policy = self.guardrail_policy(principal.workspace_id).await?;
+        let output = request.workload == Workload::Generation && policy.watches_output();
         if !policy.applies_to(request.workload) {
+            if output {
+                self.record_unread_output(principal, &request, &policy)
+                    .await?;
+            }
             return Ok(());
         }
         throttled(principal)?;
@@ -226,7 +233,37 @@ impl Store {
             .await?;
             RECORDED.note(principal.key_id, limits::now());
         }
-        verdict(&decision)
+        verdict(&decision)?;
+        if output {
+            self.record_unread_output(principal, &request, &policy)
+                .await?;
+        }
+        Ok(())
+    }
+
+    /// One `skipped` output decision per output rule, for a request whose
+    /// output this release does not read (a native batch's results).
+    async fn record_unread_output(
+        &self,
+        principal: &Principal,
+        request: &Guarded<'_>,
+        policy: &crate::guardrails::enforce::Policy,
+    ) -> Result<(), InferenceError> {
+        let (events, omitted) = rows(&policy.output_skipped(), "output");
+        if events.is_empty() {
+            return Ok(());
+        }
+        self.record_guardrail_events(&GuardrailRecord {
+            root_request_id: request.request_id,
+            principal: *principal,
+            operation: request.operation,
+            model: request.model,
+            streamed: request.streamed,
+            stage: "output",
+            events: &events,
+            omitted,
+        })
+        .await
     }
 
     /// Append one request's decisions (one statement, outside any admission
