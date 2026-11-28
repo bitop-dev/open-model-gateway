@@ -308,8 +308,9 @@ impl Engine {
         }
         // Guardrails, once per root request, before the route plan and any
         // admission: a refused input reserves nothing and reaches no provider.
-        let checked = self.guard_chat(&principal, &request, request_id, protocol, deadline);
-        let unadmitted = checked
+        let op = guardrails::operation(protocol);
+        let checked = self.guard_chat(&principal, request, request_id, op, deadline);
+        let (request, unadmitted) = checked
             .await
             .inspect_err(|&e| telemetry.finish(telemetry::Outcome::Error, Some(e)))?;
         let plan = timeout_at(
@@ -746,6 +747,8 @@ mod guardrail_db_tests;
 mod guardrail_inner_tests;
 #[cfg(all(test, feature = "integration-tests"))]
 mod guardrail_limits_db_tests;
+#[cfg(all(test, feature = "integration-tests"))]
+mod guardrail_redact_db_tests;
 #[cfg(all(test, feature = "integration-tests"))]
 mod guardrail_unread_db_tests;
 mod route_use;

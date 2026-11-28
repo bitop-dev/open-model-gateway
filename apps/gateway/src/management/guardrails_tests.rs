@@ -320,7 +320,9 @@ async fn later_phase_rules_and_egress_are_refused_on_write(pool: PgPool) {
         (StatusCode::BAD_REQUEST, "guardrail_detector_unavailable"),
         "{body}"
     );
+    // Redaction rewrites generation requests only (#841).
     let mut redact = secrets("redact");
+    redact["workloads"] = json!(["generation", "embeddings"]);
     let (status, body) = put(
         &f.s,
         &f.admin,
@@ -330,7 +332,7 @@ async fn later_phase_rules_and_egress_are_refused_on_write(pool: PgPool) {
     .await;
     assert_eq!(
         (status, reason(&body)),
-        (StatusCode::BAD_REQUEST, "guardrail_detector_unavailable")
+        (StatusCode::BAD_REQUEST, "guardrail_redact_generation_only")
     );
     redact["input"]["action"] = json!("block");
     redact["output"] = json!({"mode":"monitor"});
@@ -940,9 +942,9 @@ async fn a_personal_data_rule_is_written_and_read_with_its_kinds(pool: PgPool) {
         .await;
         assert_eq!(status, StatusCode::BAD_REQUEST, "{bad}: {v}");
     }
-    // Redaction is not available in this release, for personal data too.
+    // A personal-data redact rule, its scope and workloads stored (#841).
     let mut redact = personal(json!(["email"]));
-    redact["input"]["action"] = json!("redact");
+    redact["input"] = json!({"action":"redact","redact_scope":"latest_user_turn"});
     let (status, v) = put(
         &f.s,
         &f.admin,
@@ -950,9 +952,14 @@ async fn a_personal_data_rule_is_written_and_read_with_its_kinds(pool: PgPool) {
         json!({"local_only":false,"rules":[redact]}),
     )
     .await;
+    assert_eq!(status, StatusCode::OK, "{v}");
     assert_eq!(
-        (status, reason(&v)),
-        (StatusCode::BAD_REQUEST, "guardrail_detector_unavailable"),
+        v["rule_set"]["rules"][0]["input"],
+        json!({"action":"redact","redact_scope":"latest_user_turn"})
+    );
+    assert_eq!(
+        v["rule_set"]["rules"][0]["workloads"],
+        json!(["generation"]),
         "{v}"
     );
     // A tightening names only what it tightens: never kinds, which would

@@ -147,7 +147,8 @@ impl DetectorKind {
 }
 
 /// What this release can enforce: the pattern detector, on input only, for
-/// secrets, personal data (#841) and custom patterns, with monitor and block.
+/// secrets, personal data (#841) and custom patterns, with monitor, redact
+/// (generation only) and block.
 /// Generation and embeddings are read; images, transcription and realtime are
 /// never read, so a rule naming them decides on content it cannot inspect
 /// (`uninspectable`: refuse it, or let it through recorded as skipped). A
@@ -163,8 +164,12 @@ pub mod available {
     ];
     pub const CATEGORIES: &[Category] =
         &[Category::Secret, Category::PersonalData, Category::Custom];
-    pub const INPUT_ACTIONS: &[InputAction] =
-        &[InputAction::Off, InputAction::Monitor, InputAction::Block];
+    pub const INPUT_ACTIONS: &[InputAction] = &[
+        InputAction::Off,
+        InputAction::Monitor,
+        InputAction::Redact,
+        InputAction::Block,
+    ];
     pub const OUTPUT_MODES: &[OutputMode] = &[OutputMode::Off];
     pub const WORKLOADS: &[Workload] = &[
         Workload::Generation,
@@ -253,6 +258,9 @@ pub enum Refusal {
     LoosenNotAllowed(Uuid),
     /// 400 `guardrail_pattern_invalid`: does not compile within the limits.
     PatternInvalid,
+    /// 400 `guardrail_redact_generation_only`: redaction rewrites the text a
+    /// generation request sends; other workloads cannot be redacted.
+    RedactGenerationOnly,
 }
 
 /// The rule with a tightening entry applied: the stricter value of each field.

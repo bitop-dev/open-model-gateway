@@ -131,7 +131,6 @@ fn rules_that_need_a_later_phase_are_refused_not_stored() {
         json!({"detector":{"kind":"systemone","categories":["moderation"]},"protection":"moderation"}),
         json!({"detector":{"kind":"llm_judge","categories":["moderation"]},"protection":"moderation"}),
         json!({"detector":{"kind":"external","categories":["secret"]}}),
-        json!({"input":{"action":"redact"}}),
         json!({"output":{"mode":"monitor"}}),
         json!({"output":{"mode":"block"}}),
         json!({"workloads":["audio_speech"]}),
@@ -274,7 +273,8 @@ fn a_local_layer_tightens_but_never_loosens_a_platform_rule() {
     );
     assert_eq!(
         tighten(json!({"input":{"action":"redact"}})).unwrap_err(),
-        Refusal::DetectorUnavailable
+        Refusal::RedactGenerationOnly,
+        "the platform rule covers embeddings too"
     );
     assert_eq!(
         tighten(json!({"threshold":0.5})).unwrap_err(),
@@ -775,4 +775,63 @@ fn rules_may_name_the_workloads_this_release_never_reads() {
             "{workload}"
         );
     }
+}
+
+#[test]
+fn a_redact_rule_covers_generation_only() {
+    let write_rule = |r: Value| {
+        write(
+            Layer::TypeDefault,
+            None,
+            None,
+            body(Some(false), json!([r])),
+        )
+    };
+    // Without workloads, a redact rule covers generation (not embeddings).
+    let (_, rules) = write_rule(secrets("redact")).unwrap();
+    let Entry::Rule(rule) = &rules[0].entry else {
+        panic!("a rule")
+    };
+    assert_eq!(rule.input_action, InputAction::Redact);
+    assert_eq!(rule.workloads, BTreeSet::from([Workload::Generation]));
+    assert_eq!(rule.on_error, OnError::FailClosed);
+    for scope in ["user_text", "latest_user_turn", "all"] {
+        let mut r = secrets("redact");
+        r["input"]["redact_scope"] = json!(scope);
+        assert!(write_rule(r).is_ok(), "{scope}");
+    }
+    for workloads in [json!(["generation", "embeddings"]), json!(["images"])] {
+        let mut r = secrets("redact");
+        r["workloads"] = workloads.clone();
+        assert_eq!(
+            write_rule(r).unwrap_err(),
+            Refusal::RedactGenerationOnly,
+            "{workloads}"
+        );
+    }
+    // A tightening to redact: only of a platform rule that covers
+    // generation alone.
+    let tighten = |p: &RuleSet, target: Uuid| {
+        write(
+            Layer::WorkspaceLocal,
+            Some(p),
+            None,
+            body(
+                None,
+                json!([{"tightens": target, "input": {"action": "redact"}}]),
+            ),
+        )
+    };
+    let both = platform_with("monitor", false);
+    let (target, _) = only_rule(&both);
+    assert_eq!(
+        tighten(&both, target).unwrap_err(),
+        Refusal::RedactGenerationOnly
+    );
+    let mut generation = secrets("monitor");
+    generation["workloads"] = json!(["generation"]);
+    let (_, rules) = write_rule(generation).unwrap();
+    let only = set(Layer::TypeDefault, Some(false), rules);
+    let (target, _) = only_rule(&only);
+    assert!(tighten(&only, target).is_ok());
 }

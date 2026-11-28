@@ -1,0 +1,320 @@
+//! #841: the redact action. Values are synthetic (example domains are not
+//! personal data, so the addresses use invented ones).
+use super::*;
+use crate::guardrails::policy::{
+    Detector, Entry, OutputMode, Protection, RedactScope, Rule, RuleSet, StoredRule, compose,
+};
+use crate::inference::types::{ChatRequest, Content, Message, MessagesOptions, ToolCall};
+use serde_json::json;
+
+fn rule(categories: &[Category], kinds: &[Kind], action: InputAction, scope: RedactScope) -> Rule {
+    Rule {
+        name: "R".into(),
+        protection: Protection::PersonalData,
+        detector: Detector {
+            kind: DetectorKind::Pattern,
+            categories: categories.iter().copied().collect(),
+            patterns: Vec::new(),
+            kinds: kinds.iter().copied().collect(),
+            reference: None,
+        },
+        input_action: action,
+        redact_scope: scope,
+        output_mode: OutputMode::Off,
+        threshold: None,
+        on_error: OnError::FailClosed,
+        timeout_ms: None,
+        workloads: [Workload::Generation].into_iter().collect(),
+        uninspectable: Uninspectable::Deny,
+    }
+}
+fn policy(rules: Vec<Rule>) -> Policy {
+    let set = RuleSet {
+        id: Uuid::now_v7(),
+        layer: Layer::TypeDefault,
+        revision: 1,
+        local_only: Some(false),
+        rules: rules
+            .into_iter()
+            .map(|r| StoredRule {
+                id: Uuid::now_v7(),
+                entry: Entry::Rule(Box::new(r)),
+            })
+            .collect(),
+    };
+    Policy::compile(&compose(Some(&set), None))
+}
+fn email(scope: RedactScope) -> Policy {
+    policy(vec![rule(
+        &[Category::PersonalData],
+        &[Kind::Email],
+        InputAction::Redact,
+        scope,
+    )])
+}
+fn said(role: Role, text: &str) -> Message {
+    Message {
+        role,
+        content: Some(Content::Text(text.into())),
+        tool_calls: Vec::new(),
+        tool_call_id: None,
+        tool_result_is_error: false,
+    }
+}
+fn request(messages: Vec<Message>) -> ChatRequest {
+    ChatRequest {
+        messages_options: None,
+        model: "m".into(),
+        messages,
+        tools: std::sync::Arc::new(Vec::new()),
+        tool_choice: None,
+        temperature: None,
+        max_output_tokens: None,
+        stream: false,
+    }
+}
+fn texts(r: &ChatRequest) -> Vec<String> {
+    r.messages
+        .iter()
+        .map(|m| match &m.content {
+            Some(Content::Text(t)) => t.clone(),
+            _ => String::new(),
+        })
+        .collect()
+}
+/// Decide on `r` as the engine does, then rewrite it when a redact rule
+/// found something.
+fn run(p: &Policy, r: &mut ChatRequest) -> Decision {
+    let mut d = p.decide(Workload::Generation, Some(&chat_inspection(r)));
+    if d.refusal.is_none() && d.redact {
+        let redaction = p.redact(r);
+        d.merge(redaction);
+    }
+    d
+}
+fn actions(d: &Decision) -> Vec<(Action, u32)> {
+    d.events.iter().map(|e| (e.action, e.count)).collect()
+}
+
+#[test]
+fn user_text_is_redacted_on_every_turn_and_nothing_else_changes() {
+    let p = email(RedactScope::UserText);
+    let mut r = request(vec![
+        said(Role::System, "system mentions ops@acme-corp.io"),
+        said(Role::User, "mail alice@acme-corp.io and bob@acme-corp.io"),
+        said(Role::Assistant, "I will mail alice@acme-corp.io"),
+        said(Role::Tool, "found carol@acme-corp.io"),
+        said(Role::User, "again bob@acme-corp.io, now dave@acme-corp.io"),
+    ]);
+    r.messages[2].tool_calls.push(ToolCall {
+        id: "c1".into(),
+        name: "send".into(),
+        arguments: r#"{"to":"alice@acme-corp.io"}"#.into(),
+    });
+    let d = run(&p, &mut r);
+    assert!(d.refusal.is_none());
+    assert_eq!(
+        texts(&r),
+        [
+            "system mentions ops@acme-corp.io",
+            "mail [REDACTED:EMAIL_1] and [REDACTED:EMAIL_2]",
+            "I will mail alice@acme-corp.io",
+            "found carol@acme-corp.io",
+            "again [REDACTED:EMAIL_2], now [REDACTED:EMAIL_3]",
+        ]
+    );
+    assert_eq!(
+        r.messages[2].tool_calls[0].arguments,
+        r#"{"to":"alice@acme-corp.io"}"#
+    );
+    // Three distinct values replaced; what its scope leaves (system,
+    // assistant, tool result, tool-call arguments) is sent and monitored.
+    assert_eq!(actions(&d), [(Action::Redacted, 3), (Action::Monitored, 3)]);
+    assert!(d.events.iter().all(|e| !e.refused && !e.refuses));
+}
+
+#[test]
+fn a_resent_conversation_keeps_its_earlier_turns_byte_identical() {
+    let p = email(RedactScope::UserText);
+    let turns = [
+        "first alice@acme-corp.io",
+        "second bob@acme-corp.io and alice@acme-corp.io",
+        "third carol@acme-corp.io",
+    ];
+    let mut earlier: Option<Vec<String>> = None;
+    for n in 1..=turns.len() {
+        let mut messages = Vec::new();
+        for t in &turns[..n] {
+            messages.push(said(Role::User, t));
+            messages.push(said(Role::Assistant, "ok"));
+        }
+        let mut r = request(messages);
+        run(&p, &mut r);
+        let now = texts(&r);
+        if let Some(before) = &earlier {
+            assert_eq!(&now[..before.len()], &before[..], "turn {n}");
+        }
+        earlier = Some(now);
+    }
+    assert_eq!(
+        earlier.unwrap()[4],
+        "third [REDACTED:EMAIL_3]",
+        "numbers follow first appearance"
+    );
+}
+
+#[test]
+fn the_latest_user_turn_and_all_scopes() {
+    let messages = || {
+        vec![
+            said(Role::User, "old alice@acme-corp.io"),
+            said(Role::Tool, "read bob@acme-corp.io"),
+            said(Role::User, "new carol@acme-corp.io"),
+        ]
+    };
+    let mut r = request(messages());
+    run(&email(RedactScope::LatestUserTurn), &mut r);
+    assert_eq!(
+        texts(&r),
+        [
+            "old alice@acme-corp.io",
+            "read bob@acme-corp.io",
+            "new [REDACTED:EMAIL_1]"
+        ]
+    );
+    let mut r = request(messages());
+    let d = run(&email(RedactScope::All), &mut r);
+    assert_eq!(
+        texts(&r),
+        [
+            "old [REDACTED:EMAIL_1]",
+            "read [REDACTED:EMAIL_2]",
+            "new [REDACTED:EMAIL_3]"
+        ]
+    );
+    assert_eq!(actions(&d), [(Action::Redacted, 3)]);
+}
+
+#[test]
+fn native_envelopes_are_redacted_alike_and_only_their_text() {
+    let p = email(RedactScope::UserText);
+    let native = vec![
+        json!({"role":"user","content":[
+            {"type":"text","text":"mail alice@acme-corp.io","cache_control":{"type":"ephemeral"}},
+            {"type":"tool_result","tool_use_id":"t1","content":"saw bob@acme-corp.io"}
+        ]}),
+        json!({"role":"assistant","content":[
+            {"type":"thinking","thinking":"alice@acme-corp.io","signature":"sig"},
+            {"type":"text","text":"to alice@acme-corp.io"}
+        ]}),
+        json!({"role":"user","content":"and alice@acme-corp.io"}),
+    ];
+    let mut r = request(vec![
+        said(Role::User, "mail alice@acme-corp.io"),
+        said(Role::Assistant, "to alice@acme-corp.io"),
+        said(Role::User, "and alice@acme-corp.io"),
+    ]);
+    r.messages_options = Some(std::sync::Arc::new(MessagesOptions {
+        native_messages: native,
+        ..Default::default()
+    }));
+    run(&p, &mut r);
+    let native = &r.messages_options.as_ref().unwrap().native_messages;
+    assert_eq!(
+        native[0],
+        json!({"role":"user","content":[
+            {"type":"text","text":"mail [REDACTED:EMAIL_1]","cache_control":{"type":"ephemeral"}},
+            {"type":"tool_result","tool_use_id":"t1","content":"saw bob@acme-corp.io"}
+        ]}),
+        "the cache marker and the tool result are unchanged"
+    );
+    assert_eq!(
+        native[1]["content"][0],
+        json!({"type":"thinking","thinking":"alice@acme-corp.io","signature":"sig"}),
+        "a signed thinking block is never changed"
+    );
+    assert_eq!(native[2]["content"], "and [REDACTED:EMAIL_1]");
+    assert_eq!(
+        texts(&r)[0],
+        "mail [REDACTED:EMAIL_1]",
+        "the same number in both forms"
+    );
+}
+
+#[test]
+fn a_block_rule_sees_the_value_a_redact_rule_would_replace() {
+    // Block outranks redact: the request is refused, and nothing is
+    // rewritten.
+    let p = policy(vec![
+        rule(
+            &[Category::PersonalData],
+            &[Kind::Email],
+            InputAction::Redact,
+            RedactScope::UserText,
+        ),
+        rule(
+            &[Category::PersonalData],
+            &[Kind::Email],
+            InputAction::Block,
+            RedactScope::UserText,
+        ),
+    ]);
+    let mut r = request(vec![said(Role::User, "mail alice@acme-corp.io")]);
+    let d = run(&p, &mut r);
+    assert_eq!(d.refusal.map(|r| r.kind), Some(RefusalKind::InputBlocked));
+    assert_eq!(texts(&r), ["mail alice@acme-corp.io"]);
+}
+
+#[test]
+fn a_redact_rule_refuses_what_it_cannot_read_under_deny() {
+    let p = email(RedactScope::UserText);
+    let mut input = chat_inspection(&request(vec![said(Role::User, "hello")])).into_owned();
+    input.uninspectable = true;
+    let d = p.decide(Workload::Generation, Some(&input));
+    assert_eq!(d.refusal.map(|r| r.kind), Some(RefusalKind::NotSupported));
+    assert_eq!(
+        p.decide_unread(Workload::Generation)
+            .refusal
+            .map(|r| r.kind),
+        Some(RefusalKind::NotSupported),
+        "a native batch"
+    );
+}
+
+#[test]
+fn secrets_and_several_kinds_take_their_own_labels() {
+    let p = policy(vec![rule(
+        &[Category::PersonalData, Category::Secret],
+        &[Kind::Email, Kind::Ip],
+        InputAction::Redact,
+        RedactScope::UserText,
+    )]);
+    let key = {
+        let hex: String = "0123456789abcdef".chars().cycle().take(96).collect();
+        format!("{}_{}.{}", "omg", &hex[..32], &hex[32..])
+    };
+    let mut r = request(vec![said(
+        Role::User,
+        &format!("from 8.8.8.8 mail alice@acme-corp.io with {key}"),
+    )]);
+    let d = run(&p, &mut r);
+    assert_eq!(
+        texts(&r),
+        ["from [REDACTED:IP_1] mail [REDACTED:EMAIL_1] with [REDACTED:SECRET_1]"]
+    );
+    let mut redacted: Vec<(Category, Option<Kind>)> = d
+        .events
+        .iter()
+        .filter(|e| e.action == Action::Redacted)
+        .map(|e| (e.category, e.kind))
+        .collect();
+    redacted.sort_by_key(|(c, k)| (c.as_str(), k.map(Kind::as_str)));
+    assert_eq!(
+        redacted,
+        [
+            (Category::PersonalData, Some(Kind::Email)),
+            (Category::PersonalData, Some(Kind::Ip)),
+            (Category::Secret, None)
+        ]
+    );
+}

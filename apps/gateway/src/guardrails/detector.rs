@@ -212,4 +212,13 @@ pub trait Detector: Send + Sync {
         ctx: &DetectContext<'_>,
         input: &Inspection<'_>,
     ) -> Result<Inspected, DetectorError>;
+    /// Every match in `input` with its span, for redaction (a detector that
+    /// cannot redact returns an error). `Ok(None)`: the budget ran out first.
+    fn spans(
+        &self,
+        _input: &Inspection<'_>,
+        _budget: &Budget,
+    ) -> Result<Option<Findings>, DetectorError> {
+        Err(DetectorError::Unavailable)
+    }
 }

@@ -367,6 +367,32 @@ impl Detector for PatternDetector {
     /// `secret`, the shared personal-data findings for `personal_data` (one
     /// count per kind the rule names), the rule's custom patterns for
     /// `custom` (incomplete when the budget ran out first).
+    /// Every match of the rule's categories and kinds, with its span.
+    fn spans(
+        &self,
+        input: &Inspection<'_>,
+        budget: &Budget,
+    ) -> Result<Option<Findings>, DetectorError> {
+        let mut found = Vec::new();
+        if self.secrets {
+            found.extend(builtin(input).0);
+        }
+        for &kind in &self.kinds {
+            let (findings, spent) = super::personal::findings_of(input, kind, budget);
+            if spent {
+                return Ok(None);
+            }
+            found.extend(findings.0);
+        }
+        if self.has_custom() {
+            let custom = self.custom_findings(input, budget);
+            if custom.spent {
+                return Ok(None);
+            }
+            found.extend(custom.findings.0);
+        }
+        Ok(Some(Findings(found)))
+    }
     fn inspect(
         &self,
         ctx: &DetectContext<'_>,

@@ -556,3 +556,43 @@ describe("What a rule can't read (#841)", () => {
     expect(refused).not.toContain("Let through unread");
   });
 });
+
+describe("Redaction (#841)", () => {
+  const redacting: StoredRule = { ...secrets, id: "r-red", name: "Mail", protection: "personal_data", detector: { kind: "pattern", categories: ["personal_data"], kinds: ["email"], pattern_count: 0, egress: "local" }, input: { action: "redact", redact_scope: "user_text" }, workloads: ["generation"], on_error: "fail_closed" };
+  it("says what a redact rule replaces, what it leaves as it is, and that only Block keeps a value from leaving", () => {
+    const sentence = inspectionSentence(redacting);
+    expect(sentence).toContain("in the input of generation requests and replaces what it finds with [REDACTED:…] in users' own text on every turn before anything is sent.");
+    expect(sentence).toContain("It does not change assistant turns, tool-call arguments, system text, tool results or thinking: what it finds there is sent and recorded as monitored.");
+    expect(sentence).toContain("Only Block keeps a value from leaving.");
+    expect(inspectionSentence({ ...redacting, input: { action: "redact", redact_scope: "all" } })).toContain("It does not change assistant turns, tool-call arguments, system text or thinking");
+    expect(inspectionSentence({ ...redacting, input: { action: "redact", redact_scope: "latest_user_turn" } })).toContain("Earlier turns are sent as written");
+  });
+  it("adds a redact rule with its scope, for generation only", async () => {
+    const fetch = serve({ [guardrailsPath(team.id)]: () => view() });
+    const user = mount(<WorkspaceGuardrailsTab workspace={team} />);
+    await user.click(await screen.findByRole("button", { name: "Add rule" }));
+    await user.type(screen.getByLabelText("Name"), "Mail");
+    await user.selectOptions(screen.getByLabelText("On input"), "redact");
+    await user.selectOptions(screen.getByLabelText("Replace in"), "latest_user_turn");
+    // Embeddings is ticked by default: a redact rule covers generation only.
+    await user.click(screen.getByRole("button", { name: "Add rule" }));
+    expect(await screen.findByText("A redact rule covers generation requests only: untick the others.")).toBeTruthy();
+    expect(writes(fetch)).toHaveLength(0);
+    await user.click(screen.getByRole("checkbox", { name: "Embeddings" }));
+    await user.click(screen.getByRole("button", { name: "Add rule" }));
+    await waitFor(() => expect(writes(fetch)).toHaveLength(1));
+    expect(writes(fetch)[0]![2].rules[1]).toMatchObject({ name: "Mail", input: { action: "redact", redact_scope: "latest_user_turn" }, workloads: ["generation"] });
+  });
+  it("offers Redact when tightening only a platform rule that covers generation alone", async () => {
+    const both = { ...secrets, id: "r-both", name: "Both kinds" };
+    const generation = { ...secrets, id: "r-gen", name: "Generation", workloads: ["generation"] as Workload[] };
+    serve({ [guardrailsPath(team.id)]: () => view({ platform: { source: "type_default", rule_set: { ...platformSet, rules: [both, generation] } }, local: { ...localSet, rules: [] }, effective: [effective(both, "type_default", "set-p"), effective(generation, "type_default", "set-p")] }) });
+    const user = mount(<WorkspaceGuardrailsTab workspace={team} />);
+    const values = () => [...(screen.getByLabelText("On input") as HTMLSelectElement).options].map(o => o.value).filter(Boolean);
+    await user.click(await screen.findByRole("button", { name: "Tighten Both kinds" }));
+    expect(values()).toEqual(["block"]);
+    await user.click(screen.getByRole("button", { name: "Cancel" }));
+    await user.click(screen.getByRole("button", { name: "Tighten Generation" }));
+    expect(values()).toEqual(["redact", "block"]);
+  });
+});

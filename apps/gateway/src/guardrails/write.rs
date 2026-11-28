@@ -260,6 +260,9 @@ fn parse_rule(e: EntryIn) -> Result<Rule, Refusal> {
         |v| name_of(OnError::parse, v),
     )?;
     let workloads = match e.workloads {
+        // A redact rule covers generation only (the one workload whose text
+        // it can rewrite); others cover generation and embeddings.
+        None if input_action == InputAction::Redact => BTreeSet::from([Workload::Generation]),
         None => BTreeSet::from([Workload::Generation, Workload::Embeddings]),
         Some(list) => {
             let set = list
@@ -375,7 +378,11 @@ pub(crate) fn availability(r: &Rule) -> Result<(), Refusal> {
     for w in &r.workloads {
         needs(available::WORKLOADS, w)?;
     }
-    needs(available::UNINSPECTABLE, &r.uninspectable)
+    needs(available::UNINSPECTABLE, &r.uninspectable)?;
+    if r.input_action == InputAction::Redact && !redacts_only_generation(r) {
+        return Err(Refusal::RedactGenerationOnly);
+    }
+    Ok(())
 }
 
 /// What a write is checked against.
@@ -468,6 +475,9 @@ pub fn validate(
                 {
                     return Err(Refusal::DetectorUnavailable);
                 }
+                if t.input_action == Some(InputAction::Redact) && !redacts_only_generation(base) {
+                    return Err(Refusal::RedactGenerationOnly);
+                }
                 if t.threshold.is_some() && base.threshold.is_none() {
                     // A threshold for a rule whose detector does not score.
                     return Err(Refusal::Invalid);
@@ -496,6 +506,12 @@ pub fn validate(
         out.push(StoredRule { id, entry });
     }
     Ok((local_only, out))
+}
+
+/// Whether a rule names generation and no other workload (the only one a
+/// redact action can rewrite).
+fn redacts_only_generation(r: &Rule) -> bool {
+    r.workloads.iter().all(|w| *w == Workload::Generation)
 }
 
 /// Whether a tightening entry would make its platform rule weaker anywhere.
