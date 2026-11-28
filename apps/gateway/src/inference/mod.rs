@@ -101,6 +101,19 @@ pub struct EngineLimits {
 /// Default of [`EngineLimits::guardrail_concurrency`]
 /// (`GATEWAY_GUARDRAIL_MAX_CONCURRENT`).
 pub const GUARDRAIL_CONCURRENCY: usize = 32;
+/// [`EngineLimits::guardrail_concurrency`] from `GATEWAY_GUARDRAIL_MAX_CONCURRENT`:
+/// an integer from 1 to 10,000, [`GUARDRAIL_CONCURRENCY`] when unset.
+pub fn guardrail_concurrency(get: impl Fn(&str) -> Option<String>) -> anyhow::Result<usize> {
+    const NAME: &str = "GATEWAY_GUARDRAIL_MAX_CONCURRENT";
+    let Some(value) = get(NAME) else {
+        return Ok(GUARDRAIL_CONCURRENCY);
+    };
+    value
+        .parse::<usize>()
+        .ok()
+        .filter(|n| (1..=10_000).contains(n) && value.bytes().all(|b| b.is_ascii_digit()))
+        .ok_or_else(|| anyhow::anyhow!("{NAME} must be an integer from 1 to 10000"))
+}
 impl Default for EngineLimits {
     fn default() -> Self {
         Self {

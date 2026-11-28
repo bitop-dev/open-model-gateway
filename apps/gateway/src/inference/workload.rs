@@ -419,7 +419,12 @@ impl Engine {
         };
         // The whole call, settlement included, ends by the deadline: a
         // dropped attempt is settled in the background as cancelled
-        // (`ExecutionGuard`), its hold kept when its cost is unknown.
+        // (`ExecutionGuard`), its hold kept when its cost is unknown. That
+        // settlement no longer holds the guardrail permit, so a detector
+        // model that always times out can have more settlements in flight
+        // than the pool has permits: they are bounded by the settlement gate
+        // and each one's own deadline (`SETTLEMENT_DEADLINE`), not by the
+        // pool.
         // Through the interactive repository, whichever engine asks (a
         // gateway-run batch line's engine has its own for the line itself).
         let engine = Engine {
