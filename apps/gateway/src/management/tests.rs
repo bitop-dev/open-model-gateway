@@ -50,6 +50,8 @@ mod configuration_matrix_tests;
 mod configuration_tests;
 #[path = "deployment_bulk_tests.rs"]
 mod deployment_bulk_tests;
+#[path = "deployment_document_input_tests.rs"]
+mod deployment_document_input_tests;
 #[path = "deployment_history_atomicity_tests.rs"]
 mod deployment_history_atomicity_tests;
 #[path = "deployment_history_tests.rs"]

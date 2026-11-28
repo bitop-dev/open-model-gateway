@@ -36875,6 +36875,9 @@
             ],
             "type": "object"
           },
+          "document_input": {
+            "type": "boolean"
+          },
           "enabled": {
             "type": "boolean"
           },
@@ -37008,6 +37011,7 @@
           "upstream_model",
           "enabled",
           "image_input",
+          "document_input",
           "video",
           "provider",
           "connection_enabled",
@@ -37027,6 +37031,10 @@
           {
             "additionalProperties": false,
             "properties": {
+              "document_input": {
+                "description": "PDF document input on this route (#51; default false). Enable it only for an upstream model that reads PDF documents and bills them as input tokens. This release stores it and does not read it yet: no request carries a PDF document.",
+                "type": "boolean"
+              },
               "enabled": {
                 "type": "boolean"
               },
@@ -37060,7 +37068,7 @@
           },
           {
             "items": false,
-            "maxItems": 5,
+            "maxItems": 6,
             "minItems": 4,
             "prefixItems": [
               {
@@ -37077,6 +37085,9 @@
                 "minLength": 1,
                 "pattern": "^[^\\u0000-\\u001F\\u007F-\\u009F]*[^\\u0009-\\u000D\\u0020\\u0085\\u00A0\\u1680\\u2000-\\u200A\\u2028\\u2029\\u202F\\u205F\\u3000\\u0000-\\u001F\\u007F-\\u009F][^\\u0000-\\u001F\\u007F-\\u009F]*$",
                 "type": "string"
+              },
+              {
+                "type": "boolean"
               },
               {
                 "type": "boolean"
@@ -37184,6 +37195,9 @@
       "SetupDeploymentRow": {
         "additionalProperties": false,
         "properties": {
+          "document_input": {
+            "type": "boolean"
+          },
           "enabled": {
             "type": "boolean"
           },
@@ -37254,16 +37268,23 @@
           "upstream_model",
           "enabled",
           "image_input",
+          "document_input",
           "video"
         ],
         "type": "object"
       },
       "SetupDeploymentUpdate": {
-        "description": "Closed serde object, or the existing positional struct array `[enabled, image_input]` (the video options are set only in the object form). Handler semantic validation is additional: at least one of `enabled`, `image_input` and `video` must be set; `enabled` changes the route's enablement (with its revision and history), `image_input` its image-input opt-in (#24), `video` its video options (#52).",
+        "description": "Closed serde object, or the existing positional struct array `[enabled, image_input]` (`document_input` and the video options are set only in the object form). Handler semantic validation is additional: at least one of `enabled`, `image_input`, `document_input` and `video` must be set; `enabled` changes the route's enablement (with its revision and history), `image_input` its image-input opt-in (#24), `document_input` its PDF document opt-in (#51), `video` its video options (#52).",
         "oneOf": [
           {
             "additionalProperties": false,
             "properties": {
+              "document_input": {
+                "type": [
+                  "boolean",
+                  "null"
+                ]
+              },
               "enabled": {
                 "type": [
                   "boolean",
@@ -37311,6 +37332,7 @@
             ],
             "type": "array",
             "x-omg-object-only": [
+              "document_input",
               "video"
             ]
           }
