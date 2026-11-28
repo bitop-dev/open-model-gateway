@@ -16,7 +16,9 @@
 //! - **Handed off once.** The check starts at `Done`, at the stream's first
 //!   error, when the client drops the stream (what was received until then
 //!   is scanned), or at the request's deadline, whichever comes first: a
-//!   client that stops reading never keeps the copy past the deadline. A
+//!   client that stops reading never keeps the copy past the deadline (one
+//!   second after it: the deadline watchdog has stopped the stream by then,
+//!   so nothing is forwarded after the copy is taken). A
 //!   complete response is handed off once settled. An empty output that was
 //!   not cut is not checked.
 //! - **Bounded.** At most `OUTPUT_PENDING` checks per replica run or wait at
@@ -25,9 +27,13 @@
 //!   output scan slot (never an input slot; local-layer rules in their own
 //!   pool, as on input), waiting at most `limits::WAIT`; without one every
 //!   output rule records `skipped`. Custom patterns and personal data scan
-//!   within the decision budget (250 ms). At most `OUTPUT_RECORDS` inserts
-//!   run at once (waiting at most `limits::WAIT`), each within
-//!   `RECORD_DEADLINE`, so output rows never take more of the database pool.
+//!   within the decision budget (250 ms). At most one insert per ten
+//!   database connections runs at once (`EngineLimits::guardrail_output_records`,
+//!   at least one; waiting at most `limits::WAIT`), each within
+//!   `RECORD_DEADLINE`, so output rows never take more of the database pool
+//!   that settlement and authentication share. A workspace has at most
+//!   `OUTPUT_PENDING_PER_WORKSPACE` checks in flight, so one workspace's
+//!   traffic never takes every other's.
 //! - **Recorded, never refused.** Monitor never withholds output: the check
 //!   cannot fail or delay the request. An output that was not recorded is a
 //!   fixed-reason log line or a metric. Checks still pending at shutdown or a
@@ -46,13 +52,15 @@ use super::repository::InferenceRepository;
 use super::types::{ApiProtocol, ChatEvent, ChatResponse};
 use crate::auth::Principal;
 use crate::guardrails::enforce::{Decision, Policy};
-use crate::guardrails::limits::{
-    self, LOCAL_OUTPUT_SCANS, OUTPUT_CHECKS, OUTPUT_RECORDS, OUTPUT_SCANS,
-};
+use crate::guardrails::limits::{self, LOCAL_OUTPUT_SCANS, OUTPUT_CHECKS, OUTPUT_SCANS};
 use crate::guardrails::output::OutputText;
 
 /// The longest an output check's insert may take.
 const RECORD_DEADLINE: Duration = Duration::from_secs(3);
+/// How long after the request's deadline a stream's check is handed off if
+/// the stream has not ended: the deadline watchdog (`deadline_stream`) has
+/// taken the upstream by then, so no event is forwarded unread.
+const AFTER_DEADLINE: Duration = Duration::from_secs(1);
 
 /// A request whose workspace has output rules: what its delivered attempt's
 /// check needs.
@@ -70,6 +78,7 @@ struct Facts {
     operation: &'static str,
     model: String,
     streamed: bool,
+    records: Arc<tokio::sync::Semaphore>,
 }
 
 /// What is handed off: the copy and the facts.
@@ -83,8 +92,7 @@ impl Collected {
         if self.text.is_empty() && !self.text.overflowed() {
             return;
         }
-        self.text.shrink();
-        let Ok(pending) = OUTPUT_CHECKS.try_acquire() else {
+        let Some(pending) = OUTPUT_CHECKS.try_enter(self.facts.principal.workspace_id) else {
             crate::metrics::METRICS.guardrail_output_unrecorded("busy");
             return;
         };
@@ -94,6 +102,7 @@ impl Collected {
         };
         runtime.spawn(async move {
             let _pending = pending;
+            self.text.shrink();
             check(self.facts, self.text).await;
         });
     }
@@ -113,7 +122,7 @@ impl OutputCheck {
         let deadline = deadline.map(|at| {
             let weak = Arc::downgrade(&collected);
             tokio::spawn(async move {
-                tokio::time::sleep_until(at).await;
+                tokio::time::sleep_until(at + AFTER_DEADLINE).await;
                 if let Some(slot) = weak.upgrade() {
                     let taken = lock(&slot).take();
                     if let Some(collected) = taken {
@@ -201,8 +210,7 @@ async fn record(facts: &Facts, decision: &Decision) {
     if events.is_empty() {
         return;
     }
-    let Ok(Ok(_writing)) = tokio::time::timeout(limits::WAIT, OUTPUT_RECORDS.acquire()).await
-    else {
+    let Ok(Ok(_writing)) = tokio::time::timeout(limits::WAIT, facts.records.acquire()).await else {
         crate::metrics::METRICS.guardrail_output_unrecorded("busy");
         return;
     };
@@ -257,6 +265,7 @@ impl super::Engine {
                 operation: scope.operation,
                 model: scope.request.model.clone(),
                 streamed: scope.streamed,
+                records: Arc::clone(&self.output_records),
             },
         };
         Some(OutputCheck::new(

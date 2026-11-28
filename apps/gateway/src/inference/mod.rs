@@ -87,6 +87,9 @@ pub struct EngineLimits {
     /// How much of a delivered attempt's output the output rules read
     /// (`GATEWAY_GUARDRAIL_MAX_OUTPUT_BYTES`).
     pub guardrail_max_output_bytes: usize,
+    /// Inserts of output decisions this process runs at once: one in ten of
+    /// the database pool's connections, at least one.
+    pub guardrail_output_records: usize,
 }
 impl Default for EngineLimits {
     fn default() -> Self {
@@ -100,6 +103,7 @@ impl Default for EngineLimits {
             count_concurrency: count::COUNT_CONCURRENCY,
             image_input: image_buffer::ImageInputLimits::default(),
             guardrail_max_output_bytes: crate::guardrails::output::DEFAULT_MAX_OUTPUT_BYTES,
+            guardrail_output_records: 1,
         }
     }
 }
@@ -118,6 +122,8 @@ pub struct Engine {
     recorder: Option<telemetry::Recorder>,
     /// Token-count windows, concurrency and clock of this process (`count`).
     counts: Arc<count::Counts>,
+    /// Inserts of output decisions running at once (`output_check`).
+    output_records: Arc<Semaphore>,
     /// Whether the guardrail step applies its per-key bound (not to
     /// gateway-run batch lines: their batch was accepted with a bounded line
     /// count, and a clean line never fails because others were refused).
@@ -188,7 +194,8 @@ impl Engine {
                 && limits.counts_per_key_per_minute > 0
                 && limits.counts_per_connection_per_minute > 0
                 && limits.count_concurrency > 0
-                && limits.count_concurrency <= Semaphore::MAX_PERMITS,
+                && limits.count_concurrency <= Semaphore::MAX_PERMITS
+                && (1..=Semaphore::MAX_PERMITS).contains(&limits.guardrail_output_records),
             "invalid inference limits"
         );
         Ok(Self {
@@ -199,6 +206,7 @@ impl Engine {
             realtime: realtime::RealtimeLimits::default(),
             recorder: None,
             counts: Arc::new(count::Counts::new(limits.count_concurrency)),
+            output_records: Arc::new(Semaphore::new(limits.guardrail_output_records)),
             per_key_bound: true,
             health_write_bound: HEALTH_WRITE_BOUND,
         })
@@ -240,6 +248,8 @@ impl Engine {
             // same as every other non-interactive admission path.
             recorder: None,
             counts: self.counts.clone(),
+            // Batch lines' output rows share the process's insert bound.
+            output_records: self.output_records.clone(),
             per_key_bound: false,
             health_write_bound: self.health_write_bound,
         }

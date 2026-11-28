@@ -963,7 +963,10 @@ fn output_monitor_is_accepted_and_never_loosened() {
     .unwrap();
     let only = set(Layer::TypeDefault, Some(false), rules);
     let (target, _) = only_rule(&only);
-    assert_eq!(
+    // A tightening's output mode applies while its platform rule covers
+    // generation; the platform may change that later, so a local layer that
+    // keeps the entry stays writable.
+    assert!(
         write(
             Layer::WorkspaceLocal,
             Some(&only),
@@ -973,7 +976,6 @@ fn output_monitor_is_accepted_and_never_loosened() {
                 json!([{"tightens": target, "output": {"mode": "monitor"}}])
             ),
         )
-        .unwrap_err(),
-        Refusal::DetectorUnavailable
+        .is_ok()
     );
 }

@@ -159,16 +159,78 @@ pub static LOCAL_OUTPUT_SCANS: LazyLock<Arc<ScanSlots>> =
     LazyLock::new(|| ScanSlots::new(OUTPUT_SLOTS, SHARE, WAITERS, WAIT));
 /// Output scan slots per replica and pool.
 pub const OUTPUT_SLOTS: usize = 4;
-/// Inserts of output decisions a replica runs at once (each waits at most
-/// `WAIT` for its turn): output rows never take more than this many of the
-/// database pool's connections, which settlement and authentication share.
-pub static OUTPUT_RECORDS: Semaphore = Semaphore::const_new(2);
+
 /// Output checks a replica runs or waits for at once after their responses
-/// ended (each holds its attempt's collected output). Beyond them an output
-/// is neither scanned nor recorded, only counted
+/// ended (each holds its attempt's collected output), and of them at most
+/// `OUTPUT_PENDING_PER_WORKSPACE` of one workspace, so one workspace's
+/// traffic never takes every other workspace's checks. Beyond them an
+/// output is neither scanned nor recorded, only counted
 /// (`gateway_guardrail_output_unrecorded_total{reason="busy"}`).
 pub const OUTPUT_PENDING: usize = 64;
-pub static OUTPUT_CHECKS: Semaphore = Semaphore::const_new(OUTPUT_PENDING);
+pub const OUTPUT_PENDING_PER_WORKSPACE: usize = 8;
+pub static OUTPUT_CHECKS: LazyLock<PendingChecks> = LazyLock::new(|| PendingChecks {
+    total: Semaphore::new(OUTPUT_PENDING),
+    per_workspace: Mutex::new(HashMap::new()),
+    max_per_workspace: OUTPUT_PENDING_PER_WORKSPACE,
+});
+
+/// A bound on checks in flight, per replica and per workspace.
+pub struct PendingChecks {
+    total: Semaphore,
+    per_workspace: Mutex<HashMap<Uuid, usize>>,
+    max_per_workspace: usize,
+}
+/// One check in flight: leaves both bounds when dropped.
+pub struct PendingCheck {
+    _total: tokio::sync::SemaphorePermit<'static>,
+    workspace: Uuid,
+    of: &'static PendingChecks,
+}
+impl PendingChecks {
+    /// A place for a check of `workspace` now, or `None` (never waits).
+    pub fn try_enter(&'static self, workspace: Uuid) -> Option<PendingCheck> {
+        let total = self.total.try_acquire().ok()?;
+        let mut map = self
+            .per_workspace
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let n = map.entry(workspace).or_insert(0);
+        if *n >= self.max_per_workspace {
+            return None;
+        }
+        *n += 1;
+        Some(PendingCheck {
+            _total: total,
+            workspace,
+            of: self,
+        })
+    }
+    /// Checks of `workspace` in flight (tests).
+    #[cfg(test)]
+    pub fn in_flight(&self, workspace: Uuid) -> usize {
+        self.per_workspace
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(&workspace)
+            .copied()
+            .unwrap_or(0)
+    }
+}
+impl Drop for PendingCheck {
+    fn drop(&mut self) {
+        let mut map = self
+            .of
+            .per_workspace
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(n) = map.get_mut(&self.workspace) {
+            *n -= 1;
+            if *n == 0 {
+                map.remove(&self.workspace);
+            }
+        }
+    }
+}
 
 /// Keys tracked at once; a key beyond them is not throttled (memory stays
 /// bounded; the tracked set restarts every minute).

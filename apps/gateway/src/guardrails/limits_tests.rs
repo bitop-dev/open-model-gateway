@@ -106,3 +106,27 @@ fn events_are_counted_per_key_and_minute_within_a_bounded_map() {
     // A new minute starts over.
     assert_eq!(limiter.check(a, now + 45), Ok(()));
 }
+
+#[test]
+fn one_workspace_never_takes_every_pending_output_check() {
+    let (a, b) = (Uuid::now_v7(), Uuid::now_v7());
+    let held: Vec<_> = (0..OUTPUT_PENDING_PER_WORKSPACE)
+        .map(|_| {
+            OUTPUT_CHECKS
+                .try_enter(a)
+                .expect("within the workspace's share")
+        })
+        .collect();
+    assert!(
+        OUTPUT_CHECKS.try_enter(a).is_none(),
+        "the workspace's share is used"
+    );
+    let other = OUTPUT_CHECKS
+        .try_enter(b)
+        .expect("another workspace still gets one");
+    assert_eq!(OUTPUT_CHECKS.in_flight(a), OUTPUT_PENDING_PER_WORKSPACE);
+    drop(held);
+    assert_eq!(OUTPUT_CHECKS.in_flight(a), 0);
+    assert!(OUTPUT_CHECKS.try_enter(a).is_some());
+    drop(other);
+}

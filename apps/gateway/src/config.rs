@@ -665,6 +665,8 @@ fn inference_limits_from_env() -> Result<crate::inference::EngineLimits> {
         guardrail_max_output_bytes: crate::guardrails::output::max_output_bytes(|name| {
             std::env::var(name).ok()
         })?,
+        // One connection in ten of the pool (at least one) for output rows.
+        guardrail_output_records: (database_max_connections_from_env()? / 10).max(1) as usize,
     })
 }
 
