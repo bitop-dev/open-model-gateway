@@ -105,6 +105,8 @@ inference/request_telemetry.rs :: impl RequestTelemetry::finish :: span attribut
 inference/request_telemetry.rs :: impl RequestTelemetry::finish :: span attribute :: span . attribute (telemetry :: Attribute :: Streamed (self . streamed))
 inference/guardrails.rs :: count :: metrics call :: crate :: metrics :: METRICS . guardrail_decision (stage , event . detector . as_str () , event . category . as_str () , event . action . as_str ())
 inference/guardrails.rs :: impl Engine::redacted :: metrics call :: crate :: metrics :: METRICS . guardrail_unscanned ("no_slot")
+inference/guardrails.rs :: impl Store::record_unread_output :: metrics call :: crate :: metrics :: METRICS . guardrail_output_unrecorded ("record_failed")
+inference/guardrails.rs :: impl Store::record_unread_output :: metrics call :: crate :: metrics :: METRICS . guardrail_output_unrecorded ("record_failed")
 inference/guardrails.rs :: no_slot :: metrics call :: crate :: metrics :: METRICS . guardrail_unscanned ("no_slot")
 inference/guardrails.rs :: throttled :: metrics call :: crate :: metrics :: METRICS . guardrail_unscanned ("rate_limited")
 inference/guardrails.rs :: timed :: metrics call :: crate :: metrics :: METRICS . guardrail_detector_seconds ("pattern" , started . elapsed ())

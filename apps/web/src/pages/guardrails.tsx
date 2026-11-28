@@ -30,7 +30,8 @@ const actionNames: Record<string, string> = { monitored: "Monitored", redacted: 
 /** Outcomes that count matched values; the others (could not check, not readable) have no findings. */
 const matching = new Set(["monitored", "redacted", "blocked", "stopped"]);
 /** A total's outcome; a not-readable total says whether its requests were refused or let through. */
-const outcomeName = (t: DecisionTotal) => t.action === "skipped" && t.refuses != null ? (t.refuses ? "Not readable · refused" : "Not readable · let through") : actionNames[t.action] ?? t.action;
+const outcomeName = (t: DecisionTotal) => t.stage === "output" ? `Response · ${t.action === "skipped" ? "Not checked" : actionNames[t.action] ?? t.action}`
+  : t.action === "skipped" && t.refuses != null ? (t.refuses ? "Not readable · refused" : "Not readable · let through") : actionNames[t.action] ?? t.action;
 const categoryNames: Record<string, string> = { secret: "Secrets", custom: "Custom patterns", personal_data: "Personal data", moderation: "Moderation", prompt_injection: "Prompt injection" };
 
 /** Admin › Settings › Guardrails. */
@@ -98,10 +99,10 @@ function tighteningMarks(g: WorkspaceGuardrails): Map<string, string> {
     const redactGone = e.input?.action === "redact" && rule && (rule.workloads ?? ["generation", "embeddings"]).some(w => w !== "generation");
     if (!rule) marks.set(e.id, "Its platform rule was removed: it no longer applies, and the next save of this layer removes it.");
     else if (redactGone) marks.set(e.id, `“${rule.name}” now covers requests other than generation, which can't be redacted: ${part ? "its redaction no longer applies, and the next save of this layer keeps only the rest" : "it no longer applies, and the next save of this layer removes it"}.`);
-    // A tightening's check of responses applies while its platform rule covers generation (the server keeps it either way).
-    else if (e.output?.mode && e.output.mode !== "off" && !(rule.workloads ?? ["generation", "embeddings"]).includes("generation")) marks.set(e.id, `“${rule.name}” covers no generation requests now: its check of responses doesn't apply while it doesn't. The next save of this layer keeps it.`);
     else if (!part) marks.set(e.id, `“${rule.name}” is now stricter than this: it no longer applies, and the next save of this layer removes it.`);
     else if (Object.keys(part).length < Object.keys(stored).length) marks.set(e.id, `“${rule.name}” is now stricter than part of this: the next save of this layer keeps only the rest.`);
+    // A tightening's check of responses applies while its platform rule covers generation (the server keeps it either way).
+    else if (e.output?.mode && e.output.mode !== "off" && !(rule.workloads ?? ["generation", "embeddings"]).includes("generation")) marks.set(e.id, `“${rule.name}” covers no generation requests now: its check of responses doesn't apply while it doesn't. The next save of this layer keeps it.`);
   }
   return marks;
 }
@@ -166,7 +167,7 @@ export function WorkspaceGuardrailsAdmin({ id, writable }: { id: string; writabl
     {g.local_visible && g.local && <LayerEditor title="This workspace's rules" description="Set by its owners and admins." set={g.local} writable={false} save={() => Promise.resolve()} empty="None." />}
     <Card title="Decisions this month" titleAs="h2" description="Counts recorded by the gateway (UTC month). Findings are distinct matched values; no text is kept. Not readable counts the decisions of rules that could not read a request: rules that refuse what they can't read apart from rules that let it through unread. A request refused because no check could run then (the gateway was busy) writes no row and is not counted here." flush={g.decisions_this_month.length > 0}>
       {g.decisions_this_month.length === 0 ? <p className={s.note}>No decisions this month.</p> :
-        <Table caption="Guardrail decisions this month" columns={["Outcome", "Looked for", { label: "Decisions", numeric: true }, { label: "Findings", numeric: true }]}>{g.decisions_this_month.map(t => <Tr key={`${t.action}:${t.category}:${t.kind ?? ""}:${t.refuses ?? ""}`}>
+        <Table caption="Guardrail decisions this month" columns={["Outcome", "Looked for", { label: "Decisions", numeric: true }, { label: "Findings", numeric: true }]}>{g.decisions_this_month.map(t => <Tr key={`${t.stage ?? "input"}:${t.action}:${t.category}:${t.kind ?? ""}:${t.refuses ?? ""}`}>
           <Td>{outcomeName(t)}</Td><Td>{categoryNames[t.category] ?? t.category}{t.kind ? ` · ${kindLabel(t.kind)}` : ""}</Td><Td>{t.decisions}</Td><Td>{matching.has(t.action) ? t.findings : "—"}</Td>
         </Tr>)}</Table>}
     </Card>

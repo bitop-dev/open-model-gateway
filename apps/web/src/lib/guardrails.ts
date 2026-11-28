@@ -42,7 +42,7 @@ export type WorkspaceGuardrails = {
   platform: { source: "type_default" | "workspace_override"; rule_set: RuleSet | null }; egress: { local_only: boolean };
   local: RuleSet | null; effective: EffectiveEntry[];
 };
-export type DecisionTotal = { action: string; category: Category; kind?: Kind | null; /** Not readable (skipped) totals only: whether their rules refuse what they can't read, or let it through unread; null otherwise. */ refuses?: boolean | null; decisions: number; findings: number };
+export type DecisionTotal = { /** #842: input, or output for decisions on delivered responses (totalled apart). */ stage?: "input" | "output"; action: string; category: Category; kind?: Kind | null; /** Not readable (skipped) totals only: whether their rules refuse what they can't read, or let it through unread; null otherwise. */ refuses?: boolean | null; decisions: number; findings: number };
 export type PlatformWorkspaceGuardrails = Omit<WorkspaceGuardrails, "can_edit" | "effective"> & {
   type_default: RuleSet | null; override: RuleSet | null; local_visible: boolean; effective: EffectiveEntry[] | null; decisions_this_month: DecisionTotal[];
 };

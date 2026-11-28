@@ -69,7 +69,7 @@ fn stream(wire: Wire) -> (Vec<Vec<u8>>, Vec<Vec<u8>>) {
     let (head, tail) = halves();
     let first = format!(
         "Mail ana.lima@acme-corp.io. Ref {}. Your key is {head}",
-        &*CANARY
+        *CANARY
     );
     let second = format!("{tail}, keep it.");
     let whole = format!("{first}{second}");
@@ -136,7 +136,7 @@ fn stream(wire: Wire) -> (Vec<Vec<u8>>, Vec<Vec<u8>>) {
 fn complete(wire: Wire) -> Value {
     let whole = format!(
         "Mail ana.lima@acme-corp.io. Ref {}. Your key is {}, keep it.",
-        &*CANARY,
+        *CANARY,
         secret()
     );
     match wire {
@@ -424,6 +424,9 @@ per_wire! {
     a_dropped_chat_stream_is_cancelled_as_before_and_checked: Wire::Chat => dropped;
     a_dropped_responses_stream_is_cancelled_as_before_and_checked: Wire::Responses => dropped;
     a_dropped_messages_stream_is_cancelled_as_before_and_checked: Wire::Messages => dropped;
+    a_canary_in_chat_output_is_stored_logged_and_measured_nowhere: Wire::Chat => canary;
+    a_canary_in_responses_output_is_stored_logged_and_measured_nowhere: Wire::Responses => canary;
+    a_canary_in_messages_output_is_stored_logged_and_measured_nowhere: Wire::Messages => canary;
 }
 
 /// What the client receives with the output rule on is byte for byte what
@@ -598,15 +601,15 @@ async fn a_failed_output_insert_never_fails_the_request(pool: PgPool) {
 }
 
 /// The canary of design §11 through the output path: a custom output rule
-/// finds it in streamed and complete responses on every wire, and no table,
-/// log line or metric holds it.
-#[dbtest::test]
-async fn a_canary_in_the_output_is_stored_logged_and_measured_nowhere(pool: PgPool) {
+/// finds it in streamed and complete responses, on each wire, and no table
+/// (bytea columns read as hex too, the archive schema included), log line or
+/// metric holds it.
+async fn canary(pool: PgPool, wire: Wire) {
     let capture = crate::log_capture_test::Capture::start();
-    let w = world(pool, Wire::Chat).await;
+    let w = world(pool, wire).await;
     w.output_rules(true).await;
     for stream in [true, false] {
-        let (id, body) = w.call(Wire::Chat, stream).await;
+        let (id, body) = w.call(wire, stream).await;
         assert!(
             body.contains(&*CANARY),
             "the client receives its output unchanged"
@@ -614,23 +617,29 @@ async fn a_canary_in_the_output_is_stored_logged_and_measured_nowhere(pool: PgPo
         let rows = w.output_rows(id, 3).await;
         assert!(
             rows.contains(&("monitored".into(), "custom".into(), None, 1, false, false)),
-            "the canary is found (stream={stream})"
+            "the canary is found ({wire:?}, stream={stream})"
         );
     }
-    let tables: Vec<String> = sqlx::query_scalar(
-        "SELECT tablename FROM pg_tables WHERE schemaname='public' ORDER BY tablename",
+    let hex: String = CANARY.bytes().map(|b| format!("{b:02x}")).collect();
+    let tables: Vec<(String, String)> = sqlx::query_as(
+        "SELECT schemaname::text,tablename::text FROM pg_tables WHERE schemaname IN ('public','omg_archive') ORDER BY 1,2",
     )
     .fetch_all(&w.f.store.pool)
     .await
     .unwrap();
-    for table in tables {
+    assert!(tables.iter().any(|(_, t)| t == "guardrail_events"));
+    for (schema, table) in tables {
         let rows: String = sqlx::query_scalar(&format!(
-            "SELECT coalesce(jsonb_agg(to_jsonb(t)),'[]'::jsonb)::text FROM public.\"{table}\" t"
+            "SELECT coalesce(jsonb_agg(to_jsonb(t)),'[]'::jsonb)::text FROM \"{schema}\".\"{table}\" t"
         ))
         .fetch_one(&w.f.store.pool)
         .await
         .unwrap();
-        assert!(!rows.contains(&*CANARY), "found in table {table}");
+        assert!(!rows.contains(&*CANARY), "found in table {schema}.{table}");
+        assert!(
+            !rows.contains(&hex),
+            "found hex-encoded in table {schema}.{table}"
+        );
     }
     let metrics = crate::metrics::METRICS.render(None).await;
     assert!(metrics.contains("gateway_guardrail_decisions_total"));

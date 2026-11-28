@@ -249,7 +249,8 @@ async fn a_native_batch_under_a_monitor_rule_is_created_and_recorded_skipped(poo
 
 /// #842: a native batch's results are not read by output rules. Each output
 /// rule records one `skipped` with stage `output` once the batch is let
-/// through (with no input rule too); a refused batch records none.
+/// through and admitted (with no input rule too); a batch refused by a
+/// rule or by admission records none.
 #[dbtest::test]
 async fn a_native_batch_records_its_output_as_not_read(pool: PgPool) {
     let w = world_with(pool, true, false, 1, None).await;
@@ -282,6 +283,32 @@ async fn a_native_batch_records_its_output_as_not_read(pool: PgPool) {
         recorded,
         [("output".into(), "skipped".into(), false, false)]
     );
+    // Admission refuses the next one (one job at a time, one already open):
+    // no batch, so nothing is recorded for its output.
+    sqlx::query("INSERT INTO workspace_platform_policy_overrides(workspace_id,concurrent_jobs) VALUES($1,1) ON CONFLICT(workspace_id) DO UPDATE SET concurrent_jobs=1")
+        .bind(f.principal.workspace_id)
+        .execute(&f.store.pool)
+        .await
+        .unwrap();
+    assert!(
+        w.create(f.principal, &file, BatchEndpoint::ChatCompletions, None)
+            .await
+            .is_err(),
+        "admission refuses a second job"
+    );
+    let output: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM guardrail_events WHERE stage='output'")
+            .fetch_one(&f.store.pool)
+            .await
+            .unwrap();
+    assert_eq!(output, 1);
+    sqlx::query(
+        "UPDATE workspace_platform_policy_overrides SET concurrent_jobs=NULL WHERE workspace_id=$1",
+    )
+    .bind(f.principal.workspace_id)
+    .execute(&f.store.pool)
+    .await
+    .unwrap();
     // A block rule refuses the native batch: nothing is recorded for its
     // output, which never comes (decision rows are append-only: the rows
     // are counted per stage).

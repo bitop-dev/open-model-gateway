@@ -105,7 +105,11 @@ const ruleFields = (rule: StoredRule | undefined, others: number, actions: Input
     { name: "action", label: "On input", type: "select", required: true, value: rule?.input.action ?? "monitor", options: actions.map(a => ({ value: a, label: `${actionLabels[a]}: ${actionHelp[a]}` })) },
     // Responses are checked on generation requests only (#842); a stored mode this release doesn't run is shown as it is.
     { name: "output", label: "On responses", type: "select", value: rule?.output?.mode ?? "off", help: outputHelp,
-      validate: (v, all) => { try { return v !== "off" && !parseCheckboxValues(all.workloads ?? "[]").includes("generation") ? "Responses are checked on generation requests only: tick Generation, or turn this off." : undefined; } catch { return undefined; } },
+      validate: (v, all) => {
+        // A new rule that is off on input checks only responses.
+        if (!rule && v === "off" && all.action === "off") return "A rule that is off on input checks only responses: choose Monitor here, or an action on input.";
+        try { return v !== "off" && !parseCheckboxValues(all.workloads ?? "[]").includes("generation") ? "Responses are checked on generation requests only: tick Generation, or turn this off." : undefined; } catch { return undefined; }
+      },
       options: [{ value: "off", label: "Off: responses are not checked" }, { value: "monitor", label: "Monitor: record what responses contain, never change them" },
         ...(rule?.output?.mode && !["off", "monitor"].includes(rule.output.mode) ? [{ value: rule.output.mode, label: `${rule.output.mode} (not run in this release)` }] : [])] },
     // A stored value that is its action's default shows as the default, so changing the action changes it too.
@@ -140,7 +144,7 @@ export function LayerEditor({ title, description, set, writable, save, localOnly
   const ask = useAction(), entries = set?.rules ?? [], all = () => entries.map(toInput);
   const others = (id?: string) => entries.filter(e => e.id !== id).reduce((n, e) => n + patternCount(e), 0);
   const write = <T,>(run: () => Promise<T>) => guardrailWrite(run, names);
-  const add = () => ask({ title: `Add a rule to ${title.toLowerCase()}`, description: reach?.change, fields: ruleFields(undefined, others(), undefined, audience), submitLabel: "Add rule", successNotice: "Rule added.", run: (v, signal) => write(() => save([...all(), ruleInput(v)], signal)) });
+  const add = () => ask({ title: `Add a rule to ${title.toLowerCase()}`, description: reach?.change, fields: ruleFields(undefined, others(), ["off", "monitor", "redact", "block"], audience), submitLabel: "Add rule", successNotice: "Rule added.", run: (v, signal) => write(() => save([...all(), ruleInput(v)], signal)) });
   const edit = (rule: StoredRule) => ask({ title: `Edit ${rule.name}`, description: reach?.change, fields: ruleFields(rule, others(rule.id), rule.input.action === "off" ? ["off", "monitor", "redact", "block"] : ["monitor", "redact", "block"], audience), submitLabel: "Save rule", successNotice: "Rule saved.", run: (v, signal) => write(() => save(entries.map(e => e.id === rule.id ? ruleInput(v, toInput(rule)) : toInput(e)), signal)) });
   const remove = (e: Entry) => ask({ title: isTightening(e) ? "Remove this tightening?" : `Remove ${(e as StoredRule).name}?`, description: isTightening(e) ? "The platform rule runs as the platform set it." : `Requests are no longer checked by this rule.${reach ? ` ${reach.remove}` : ""}`, danger: true, submitLabel: "Remove", successNotice: "Rule removed.", run: (_, signal) => write(() => save(entries.filter(x => x.id !== e.id).map(toInput), signal)) });
   const local = () => ask({ title: "Keep text inside the gateway?", description: `When on, no rule of this layer or of a workspace's own rules may send text out of the gateway to be checked. Every rule in this release checks text inside the gateway.${reach ? ` ${reach.change}` : ""}`, fields: [{ name: "local_only", label: "Keep text inside the gateway", type: "switch", value: String(!!localOnly) }], submitLabel: "Save", run: (v, signal) => write(() => onLocalOnly!(v.local_only === "true", signal)) });
@@ -179,12 +183,14 @@ export function tightenRule(ask: ReturnType<typeof useAction>, rule: EffectiveEn
     ...(options.length ? [{ name: "action", label: "On input", type: "select" as const, required: !outputs, value: options[options.length - 1] ?? "block", helpFor: warning,
       options: [...(outputs ? [{ value: "", label: `Keep: ${actionLabels[current]}` }] : []), ...options.map(a => ({ value: a, label: `${actionLabels[a]}: ${actionHelp[a]}` }))] }] : []),
     // Only a Block rule refuses: offered when the rule blocks, or is made to. A rule that already blocks has only this to tighten.
-    ...(unread ? [{ name: "uninspectable", label: "What it can't read", type: "select" as const, value: "deny", help: unreadableHelp, helpFor: warning, required: current === "block",
+    // With responses to check as well, a rule that already blocks may keep letting unreadable content through.
+    ...(unread ? [{ name: "uninspectable", label: "What it can't read", type: "select" as const, value: "deny", help: unreadableHelp, helpFor: warning, required: current === "block" && !outputs,
       visibleWhen: (all: Record<string, string | undefined>) => current === "block" || all.action === "block",
-      options: [...(current === "block" ? [] : [{ value: "", label: "Keep: let it through unread" }]), { value: "deny", label: "Refuse the request" }] }] : []),
+      options: [...(current === "block" && !outputs ? [] : [{ value: "", label: "Keep: let it through unread" }]), { value: "deny", label: "Refuse the request" }] }] : []),
     ...(outputs ? [{ name: "output", label: "On responses", type: "select" as const, value: options.length || unread ? "" : "monitor", help: outputHelp, required: !options.length && !unread,
       // A tightening that keeps everything would change nothing: then responses must be chosen.
-      requiredWhen: (all: Record<string, string | undefined>) => !all.action && !all.uninspectable,
+      // A hidden "What it can't read" (shown only for a rule that blocks or is made to) counts for nothing.
+      requiredWhen: (all: Record<string, string | undefined>) => !all.action && !((current === "block" || all.action === "block") && all.uninspectable),
       options: [...(options.length || unread ? [{ value: "", label: "Keep: responses are not checked" }] : []), { value: "monitor", label: "Monitor: record what responses contain, never change them" }] }] : []),
   ],
     submitLabel: "Tighten", successNotice: "Rule tightened.",
