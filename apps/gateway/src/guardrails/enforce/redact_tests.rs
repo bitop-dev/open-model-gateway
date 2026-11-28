@@ -88,7 +88,7 @@ fn run(p: &Policy, r: &mut ChatRequest) -> Decision {
     let mut d = p.decide(Workload::Generation, Some(&chat_inspection(r)));
     if d.refusal.is_none() && d.redact {
         let redaction = p.redact(r);
-        d.merge(redaction);
+        d = d.rewritten(p, redaction);
     }
     d
 }
@@ -168,6 +168,7 @@ fn the_latest_user_turn_and_all_scopes() {
     let messages = || {
         vec![
             said(Role::User, "old alice@acme-corp.io"),
+            said(Role::Assistant, "ok"),
             said(Role::Tool, "read bob@acme-corp.io"),
             said(Role::User, "new carol@acme-corp.io"),
         ]
@@ -178,6 +179,7 @@ fn the_latest_user_turn_and_all_scopes() {
         texts(&r),
         [
             "old alice@acme-corp.io",
+            "ok",
             "read bob@acme-corp.io",
             "new [REDACTED:EMAIL_1]"
         ]
@@ -188,6 +190,7 @@ fn the_latest_user_turn_and_all_scopes() {
         texts(&r),
         [
             "old [REDACTED:EMAIL_1]",
+            "ok",
             "read [REDACTED:EMAIL_2]",
             "new [REDACTED:EMAIL_3]"
         ]
@@ -317,4 +320,154 @@ fn secrets_and_several_kinds_take_their_own_labels() {
             (Category::Secret, None)
         ]
     );
+}
+
+#[test]
+fn every_occurrence_is_replaced_and_overlapping_matches_together() {
+    let p = email(RedactScope::UserText);
+    let mut r = request(vec![said(
+        Role::User,
+        "to alice@acme-corp.io, cc alice@acme-corp.io",
+    )]);
+    run(&p, &mut r);
+    assert_eq!(texts(&r), ["to [REDACTED:EMAIL_1], cc [REDACTED:EMAIL_1]"]);
+    // A custom pattern that overlaps a card: replaced as one value, no digit
+    // of the card left.
+    let mut custom = rule(
+        &[Category::Custom],
+        &[],
+        InputAction::Redact,
+        RedactScope::UserText,
+    );
+    custom.protection = Protection::Custom;
+    custom.detector.patterns = vec!["ACCT-[0-9]+".into()];
+    let card = rule(
+        &[Category::PersonalData],
+        &[Kind::Card],
+        InputAction::Redact,
+        RedactScope::UserText,
+    );
+    let p = policy(vec![custom, card]);
+    let mut r = request(vec![said(
+        Role::User,
+        "pay with ACCT-4111 1111 1111 1111 today",
+    )]);
+    let d = run(&p, &mut r);
+    assert!(d.refusal.is_none());
+    assert_eq!(texts(&r), ["pay with [REDACTED:CUSTOM_1] today"]);
+}
+
+#[test]
+fn what_cannot_be_replaced_in_full_refuses_the_request() {
+    // More occurrences than a scan keeps: refused, never half redacted.
+    let p = email(RedactScope::UserText);
+    let many = "a@acme-corp.io ".repeat(crate::guardrails::secrets::MAX_FINDINGS + 1);
+    let mut r = request(vec![said(Role::User, &many)]);
+    let d = run(&p, &mut r);
+    assert_eq!(d.refusal.map(|r| r.kind), Some(RefusalKind::Unavailable));
+    // A value split across two text parts cannot be replaced in place.
+    let mut r = request(vec![Message {
+        content: Some(Content::Parts(vec![
+            crate::inference::types::Part::Text("mail alice@acme-".into()),
+            crate::inference::types::Part::Text("corp.io".into()),
+        ])),
+        ..said(Role::User, "")
+    }]);
+    let d = run(&p, &mut r);
+    assert_eq!(d.refusal.map(|r| r.kind), Some(RefusalKind::NotSupported));
+    assert!(d.events.iter().any(|e| e.refused && e.refuses));
+}
+
+#[test]
+fn the_latest_user_turn_is_everything_since_the_assistant_last_replied() {
+    // One wire message [text, tool_result, text] becomes User, Tool, User.
+    let mut r = request(vec![
+        said(Role::User, "old alice@acme-corp.io"),
+        said(Role::Assistant, "ok"),
+        said(Role::User, "a bob@acme-corp.io"),
+        said(Role::Tool, "result"),
+        said(Role::User, "b carol@acme-corp.io"),
+    ]);
+    run(&email(RedactScope::LatestUserTurn), &mut r);
+    assert_eq!(
+        texts(&r),
+        [
+            "old alice@acme-corp.io",
+            "ok",
+            "a [REDACTED:EMAIL_1]",
+            "result",
+            "b [REDACTED:EMAIL_2]"
+        ]
+    );
+}
+
+#[test]
+fn a_refused_request_still_records_what_a_redact_rule_found() {
+    let p = policy(vec![
+        rule(
+            &[Category::PersonalData],
+            &[Kind::Email],
+            InputAction::Redact,
+            RedactScope::UserText,
+        ),
+        rule(
+            &[Category::PersonalData],
+            &[Kind::Email],
+            InputAction::Block,
+            RedactScope::UserText,
+        ),
+    ]);
+    let mut r = request(vec![said(Role::User, "mail alice@acme-corp.io")]);
+    let d = run(&p, &mut r);
+    assert_eq!(
+        actions(&d),
+        [(Action::Monitored, 1), (Action::Blocked, 1)],
+        "nothing was sent: the redact rule's finding is monitored"
+    );
+}
+
+#[test]
+fn native_tool_results_under_all_and_the_latest_turn() {
+    let native = || {
+        vec![
+            json!({"role":"user","content":"old alice@acme-corp.io"}),
+            json!({"role":"assistant","content":"ok"}),
+            json!({"role":"user","content":[
+                {"type":"tool_result","tool_use_id":"t1","content":[{"type":"text","text":"read bob@acme-corp.io"}]},
+                {"type":"text","text":"new carol@acme-corp.io"}
+            ]}),
+        ]
+    };
+    let with = |native| {
+        let mut r = request(vec![
+            said(Role::User, "old alice@acme-corp.io"),
+            said(Role::Assistant, "ok"),
+            said(Role::Tool, "read bob@acme-corp.io"),
+            said(Role::User, "new carol@acme-corp.io"),
+        ]);
+        r.messages_options = Some(std::sync::Arc::new(MessagesOptions {
+            native_messages: native,
+            ..Default::default()
+        }));
+        r
+    };
+    let mut r = with(native());
+    run(&email(RedactScope::All), &mut r);
+    let n = &r.messages_options.as_ref().unwrap().native_messages;
+    assert_eq!(n[0]["content"], "old [REDACTED:EMAIL_1]");
+    assert_eq!(
+        n[2]["content"][0]["content"][0]["text"],
+        "read [REDACTED:EMAIL_2]"
+    );
+    assert_eq!(n[2]["content"][1]["text"], "new [REDACTED:EMAIL_3]");
+    let mut r = with(native());
+    run(&email(RedactScope::LatestUserTurn), &mut r);
+    let n = &r.messages_options.as_ref().unwrap().native_messages;
+    assert_eq!(n[0]["content"], "old alice@acme-corp.io");
+    assert_eq!(
+        n[2]["content"][0]["content"][0]["text"],
+        "read bob@acme-corp.io"
+    );
+    assert_eq!(n[2]["content"][1]["text"], "new [REDACTED:EMAIL_1]");
+    assert_eq!(texts(&r)[3], "new [REDACTED:EMAIL_1]", "both forms alike");
 }

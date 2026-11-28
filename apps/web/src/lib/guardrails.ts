@@ -115,15 +115,15 @@ export function inspectionSentence(e: Partial<StoredRule>): string {
 }
 export type RedactScope = "user_text" | "latest_user_turn" | "all";
 /** What each redact scope covers, as a noun phrase. */
-export const redactScopeNouns: Record<RedactScope, string> = { user_text: "users' own text on every turn", latest_user_turn: "the latest user message", all: "users' own text and tool results" };
+export const redactScopeNouns: Record<RedactScope, string> = { user_text: "users' own text on every turn", latest_user_turn: "what users sent since the assistant last replied", all: "users' own text and tool results" };
 /** The redact scopes in the rule dialog. */
 export const redactScopeLabels: Record<RedactScope, string> = {
   user_text: "Users' own text, every turn (recommended: earlier turns stay the same, so the provider's cache keeps working)",
-  latest_user_turn: "Only the latest user message (earlier turns are sent as written)",
+  latest_user_turn: "Only what users sent since the assistant last replied (earlier turns are sent as written)",
   all: "Users' own text and tool results (a placeholder in a file the agent read can be written back into the file)",
 };
 /** What a redact rule leaves as it is, in plain words (design §8). */
-const redactNote = (scope: RedactScope) => ` It does not change assistant turns, tool-call arguments, system text${scope === "all" ? "" : ", tool results"} or thinking: what it finds there is sent and recorded as monitored.${scope === "latest_user_turn" ? " Earlier turns are sent as written, so a value seen before reaches the provider again." : ""} Only Block keeps a value from leaving.`;
+const redactNote = (scope: RedactScope) => ` It does not change assistant turns, tool-call arguments, system text${scope === "all" ? "" : ", tool results"} or thinking: what it finds there is sent and recorded as monitored.${scope === "latest_user_turn" ? " Earlier turns are sent as written, so a value seen before reaches the provider again." : ""} Only Block keeps a value it finds there from leaving.`;
 export const inspectedSentence = (workloads: Workload[]) => `Guardrails check the input of ${list(workloads.map(w => workloadLabels[w]?.toLowerCase() ?? w))} requests (also token counts and gateway-run batch lines). A rule may also name image generation, transcription and realtime, whose content is never read; other workloads (speech, rerank, video) are not checked. Response text is never checked in this release. A Block rule refuses a request it can't read (one with an image, audio or a document that isn't plain text, or any request of a workload that is never read) unless it lets such content through unread, recorded as not readable, and refuses a native batch when it is created whatever it says: a batch run in the gateway has each line checked. When the gateway is too busy to check a request, or a custom pattern takes too long on it, the request is refused with a 503 under any rule, Monitor included: nothing goes on unchecked.`;
 /**
  * What a rule's `on_error` covers (enforce.rs `failed`, design §4): only a
@@ -218,8 +218,10 @@ const actionRank = order(strictness), outputRank = order(["off", "monitor", "sto
 export function stricterPart(t: Record<string, unknown>, base: StoredRule): Record<string, unknown> | null {
   const input = (t.input as { action?: InputAction } | undefined)?.action, output = (t.output as { mode?: string } | undefined)?.mode as "off" | "monitor" | "stop" | "block" | undefined;
   const onError = t.on_error as "fail_open" | "fail_closed" | undefined, threshold = t.threshold as number | undefined;
+  // Redact applies only while the platform rule covers generation alone (the server then runs the rule as the platform set it).
+  const redactable = (base.workloads ?? ["generation", "embeddings"]).every(w => w === "generation");
   const keep = {
-    ...(input !== undefined && actionRank(input) >= actionRank(base.input.action) ? { input: { action: input } } : {}),
+    ...(input !== undefined && actionRank(input) >= actionRank(base.input.action) && (input !== "redact" || redactable) ? { input: { action: input } } : {}),
     ...(output !== undefined && outputRank(output) >= outputRank((base.output?.mode ?? "off") as "off") ? { output: { mode: output } } : {}),
     ...(onError !== undefined && base.on_error !== undefined && errorRank(onError) >= errorRank(base.on_error) ? { on_error: onError } : {}),
     // A threshold for a rule that does not score is refused (`write.rs`).

@@ -563,7 +563,7 @@ describe("Redaction (#841)", () => {
     const sentence = inspectionSentence(redacting);
     expect(sentence).toContain("in the input of generation requests and replaces what it finds with [REDACTED:…] in users' own text on every turn before anything is sent.");
     expect(sentence).toContain("It does not change assistant turns, tool-call arguments, system text, tool results or thinking: what it finds there is sent and recorded as monitored.");
-    expect(sentence).toContain("Only Block keeps a value from leaving.");
+    expect(sentence).toContain("Only Block keeps a value it finds there from leaving.");
     expect(inspectionSentence({ ...redacting, input: { action: "redact", redact_scope: "all" } })).toContain("It does not change assistant turns, tool-call arguments, system text or thinking");
     expect(inspectionSentence({ ...redacting, input: { action: "redact", redact_scope: "latest_user_turn" } })).toContain("Earlier turns are sent as written");
   });

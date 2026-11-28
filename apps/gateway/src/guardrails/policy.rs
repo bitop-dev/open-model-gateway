@@ -266,7 +266,13 @@ pub enum Refusal {
 /// The rule with a tightening entry applied: the stricter value of each field.
 pub fn tighten(base: &Rule, t: &Tightening) -> Rule {
     let mut r = base.clone();
-    if let Some(a) = t.input_action {
+    // Redact rewrites generation requests only: a tightening to redact of a
+    // rule that has since come to cover another workload no longer applies
+    // (the rule runs as the platform set it, never as one this release
+    // cannot run), and the dashboard marks the entry.
+    let redacts_elsewhere = t.input_action == Some(InputAction::Redact)
+        && base.workloads.iter().any(|w| *w != Workload::Generation);
+    if let Some(a) = t.input_action.filter(|_| !redacts_elsewhere) {
         r.input_action = r.input_action.max(a);
     }
     if let Some(m) = t.output_mode {

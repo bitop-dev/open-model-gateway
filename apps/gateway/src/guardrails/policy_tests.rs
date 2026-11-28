@@ -835,3 +835,50 @@ fn a_redact_rule_covers_generation_only() {
     let (target, _) = only_rule(&only);
     assert!(tighten(&only, target).is_ok());
 }
+
+#[test]
+fn a_tightening_to_redact_never_makes_its_platform_rule_unrunnable() {
+    // Written against a platform rule that covered generation alone, which
+    // later came to cover embeddings too: the rule runs as the platform set
+    // it, active, never as one this release cannot run.
+    let mut generation = secrets("monitor");
+    generation["workloads"] = json!(["generation"]);
+    let (_, rules) = write(
+        Layer::TypeDefault,
+        None,
+        None,
+        body(Some(false), json!([generation])),
+    )
+    .unwrap();
+    let platform = set(Layer::TypeDefault, Some(false), rules);
+    let (target, _) = only_rule(&platform);
+    let (_, local) = write(
+        Layer::WorkspaceLocal,
+        Some(&platform),
+        None,
+        body(
+            None,
+            json!([{"tightens": target, "input": {"action": "redact"}}]),
+        ),
+    )
+    .unwrap();
+    let local = set(Layer::WorkspaceLocal, None, local);
+    assert_eq!(
+        compose(Some(&platform), Some(&local))[0]
+            .rule
+            .as_ref()
+            .unwrap()
+            .input_action,
+        InputAction::Redact
+    );
+    let mut widened = platform.clone();
+    if let Entry::Rule(r) = &mut widened.rules[0].entry {
+        r.workloads.insert(Workload::Embeddings);
+    }
+    let eff = compose(Some(&widened), Some(&local));
+    assert!(eff[0].active(), "{:?}", eff[0].inactive_reason);
+    assert_eq!(
+        eff[0].rule.as_ref().unwrap().input_action,
+        InputAction::Monitor
+    );
+}

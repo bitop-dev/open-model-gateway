@@ -443,12 +443,10 @@ impl Policy {
                     if count == 0 {
                         continue;
                     }
-                    // Recorded by the rewrite, which counts what it
-                    // replaced and what its scope left as it was.
-                    if r.action == InputAction::Redact {
-                        decision.redact = true;
-                        continue;
-                    }
+                    // A redact rule's findings are monitored until the
+                    // rewrite replaces them with what it did; on a request
+                    // another rule refuses, nothing was sent, and they stay.
+                    decision.redact |= r.action == InputAction::Redact;
                     let action = if blocking {
                         Action::Blocked
                     } else {

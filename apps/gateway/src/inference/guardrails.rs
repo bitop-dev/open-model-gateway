@@ -364,7 +364,7 @@ impl super::Engine {
                 .await?;
             let request = if decision.refusal.is_none() && decision.redact {
                 let (request, redaction) = self.redacted(principal, &policy, request).await?;
-                decision.merge(redaction);
+                decision = decision.rewritten(&policy, redaction);
                 request
             } else {
                 request
@@ -466,8 +466,9 @@ impl super::Engine {
         policy: &Arc<crate::guardrails::enforce::Policy>,
         request: super::types::ChatRequest,
     ) -> Result<(super::types::ChatRequest, Decision), InferenceError> {
+        // No slot in time: refused as busy, like the decision's own scan.
         let Ok(slot) = Self::slots(policy).acquire(principal.workspace_id).await else {
-            no_slot(policy, Workload::Generation)?;
+            crate::metrics::METRICS.guardrail_unscanned("no_slot");
             return Err(InferenceError::GuardrailUnavailable);
         };
         let policy = Arc::clone(policy);

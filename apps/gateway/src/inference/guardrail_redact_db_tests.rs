@@ -17,6 +17,12 @@ const TURNS: [&str; 3] = [
     "and bob@acme-corp.io with alice@acme-corp.io",
     "now carol@acme-corp.io",
 ];
+/// The user turns as the provider receives them.
+const REDACTED: [&str; 3] = [
+    "mail [REDACTED:EMAIL_1]",
+    "and [REDACTED:EMAIL_2] with [REDACTED:EMAIL_1]",
+    "now [REDACTED:EMAIL_3]",
+];
 /// The assistant's reply in the history, which names a value too.
 const REPLY: &str = "noted alice@acme-corp.io";
 
@@ -50,11 +56,22 @@ async fn replay(
         let bodies = w.bodies.lock().unwrap()[before..].to_vec();
         assert_eq!(bodies.len(), 1, "{path}: one upstream call per turn");
         let upstream: Value = serde_json::from_str(&bodies[0].1).unwrap();
+        // Every user turn is sent as its redacted text, and no user value.
+        for (i, redacted) in REDACTED[..n].iter().enumerate() {
+            assert!(
+                bodies[0].1.contains(redacted),
+                "{path} turn {n}: user turn {i} is not sent as {redacted}"
+            );
+        }
+        for user in TURNS {
+            assert!(
+                !bodies[0].1.contains(user),
+                "{path} turn {n}: a user's text reached the provider"
+            );
+        }
         assert!(
-            !bodies[0].1.contains("mail alice@acme-corp.io")
-                && !bodies[0].1.contains("bob@acme-corp.io")
-                && !bodies[0].1.contains("carol@acme-corp.io"),
-            "{path} turn {n}: a user's value reached the provider"
+            !bodies[0].1.contains("bob@") && !bodies[0].1.contains("carol@"),
+            "{path} turn {n}"
         );
         if n > 1 {
             assert!(
@@ -180,12 +197,12 @@ async fn a_token_count_counts_the_redacted_text(pool: PgPool) {
     let before = w.bodies.lock().unwrap().len();
     let (status, _, answer) = send(&w, "/v1/messages/count_tokens", body).await;
     let bodies = w.bodies.lock().unwrap()[before..].to_vec();
-    assert!(
-        bodies
-            .iter()
-            .all(|(_, b)| !b.contains("alice@acme-corp.io")),
-        "{status}: {answer}"
-    );
+    // The provider's count was asked (whatever the mock answers), with the
+    // rewritten text.
+    assert_eq!(bodies.len(), 1, "{status}: {answer}");
+    assert!(bodies[0].0.ends_with("/count_tokens"), "{}", bodies[0].0);
+    assert!(bodies[0].1.contains(REDACTED[0]), "{}", bodies[0].1);
+    assert!(!bodies[0].1.contains("alice@acme-corp.io"));
     let actions: Vec<(String, String)> =
         sqlx::query_as("SELECT operation,action FROM guardrail_events ORDER BY created_at,id")
             .fetch_all(&w.f.store.pool)

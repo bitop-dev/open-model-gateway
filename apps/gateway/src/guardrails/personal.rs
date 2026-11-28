@@ -297,6 +297,27 @@ pub fn findings(input: &Inspection<'_>) -> Findings {
 /// the scan's cost is the input's, as a custom pattern's is). A request is scanned only for
 /// the kinds its rules name, each once (`DetectContext::personal`).
 pub fn findings_of(input: &Inspection<'_>, kind: Kind, budget: &Budget) -> (Findings, bool) {
+    let (found, scan) = scan(input, kind, budget, false);
+    (found, scan == Scan::Spent)
+}
+
+/// Every occurrence of `kind` in `input`, for redaction (a repeated value
+/// too); `None` when the budget or the cap of `MAX_FINDINGS` occurrences
+/// stops the scan first, so nothing is left in clear without a refusal.
+pub fn spans_of(input: &Inspection<'_>, kind: Kind, budget: &Budget) -> Option<Findings> {
+    let (found, scan) = scan(input, kind, budget, true);
+    (scan == Scan::Done).then_some(found)
+}
+
+#[derive(PartialEq, Eq)]
+enum Scan {
+    Done,
+    Spent,
+    Capped,
+}
+
+/// The scan of `kind`: distinct values (`every`: every occurrence).
+fn scan(input: &Inspection<'_>, kind: Kind, budget: &Budget, every: bool) -> (Findings, Scan) {
     let mut found = Vec::new();
     let (d, re) = KINDS
         .iter()
@@ -310,7 +331,7 @@ pub fn findings_of(input: &Inspection<'_>, kind: Kind, budget: &Budget) -> (Find
     for (index, segment) in input.segments.iter().enumerate() {
         let text: &str = &segment.text;
         if budget.check().is_err() {
-            return (Findings(found), true);
+            return (Findings(found), Scan::Spent);
         }
         let mut pos = 0;
         // Starts of candidates that failed, at or after `pos`: a candidate
@@ -319,7 +340,7 @@ pub fn findings_of(input: &Inspection<'_>, kind: Kind, budget: &Budget) -> (Find
         let mut failed = std::collections::BTreeSet::new();
         while let Some(m) = re.find_at(text, pos) {
             if budget.check().is_err() {
-                return (Findings(found), true);
+                return (Findings(found), Scan::Spent);
             }
             if failed.len() > 64 {
                 failed = failed.split_off(&pos);
@@ -355,11 +376,17 @@ pub fn findings_of(input: &Inspection<'_>, kind: Kind, budget: &Budget) -> (Find
                 continue;
             };
             pos = span.end.max(m.start() + 1);
-            if !seen.insert(&text[span.clone()]) {
-                continue;
-            }
-            if seen.len() > MAX_FINDINGS {
-                return (Findings(found), false);
+            if every {
+                if found.len() == MAX_FINDINGS {
+                    return (Findings(found), Scan::Capped);
+                }
+            } else {
+                if !seen.insert(&text[span.clone()]) {
+                    continue;
+                }
+                if seen.len() > MAX_FINDINGS {
+                    return (Findings(found), Scan::Capped);
+                }
             }
             found.push(Finding {
                 category: Category::PersonalData,
@@ -369,7 +396,7 @@ pub fn findings_of(input: &Inspection<'_>, kind: Kind, budget: &Budget) -> (Find
             });
         }
     }
-    (Findings(found), false)
+    (Findings(found), Scan::Done)
 }
 
 /// The char boundary at or after `i`.

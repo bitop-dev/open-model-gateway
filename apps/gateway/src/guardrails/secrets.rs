@@ -363,11 +363,9 @@ impl Detector for PatternDetector {
     fn categories(&self) -> &[Category] {
         &self.categories
     }
-    /// Distinct values per category: the shared built-in findings for
-    /// `secret`, the shared personal-data findings for `personal_data` (one
-    /// count per kind the rule names), the rule's custom patterns for
-    /// `custom` (incomplete when the budget ran out first).
-    /// Every match of the rule's categories and kinds, with its span.
+    /// Every occurrence of the rule's categories and kinds, with its span.
+    /// `None` when the budget ran out, or a scan stopped at its cap of
+    /// `MAX_FINDINGS` occurrences: what came after would be left in clear.
     fn spans(
         &self,
         input: &Inspection<'_>,
@@ -375,24 +373,31 @@ impl Detector for PatternDetector {
     ) -> Result<Option<Findings>, DetectorError> {
         let mut found = Vec::new();
         if self.secrets {
-            found.extend(builtin(input).0);
-        }
-        for &kind in &self.kinds {
-            let (findings, spent) = super::personal::findings_of(input, kind, budget);
-            if spent {
+            let secrets = builtin(input).0;
+            if secrets.len() >= MAX_FINDINGS {
                 return Ok(None);
             }
+            found.extend(secrets);
+        }
+        for &kind in &self.kinds {
+            let Some(findings) = super::personal::spans_of(input, kind, budget) else {
+                return Ok(None);
+            };
             found.extend(findings.0);
         }
         if self.has_custom() {
             let custom = self.custom_findings(input, budget);
-            if custom.spent {
+            if custom.spent || custom.findings.0.len() >= MAX_FINDINGS {
                 return Ok(None);
             }
             found.extend(custom.findings.0);
         }
         Ok(Some(Findings(found)))
     }
+    /// Distinct values per category: the shared built-in findings for
+    /// `secret`, the shared personal-data findings for `personal_data` (one
+    /// count per kind the rule names), the rule's custom patterns for
+    /// `custom` (incomplete when the budget ran out first).
     fn inspect(
         &self,
         ctx: &DetectContext<'_>,

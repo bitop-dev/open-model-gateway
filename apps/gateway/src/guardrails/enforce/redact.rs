@@ -2,7 +2,8 @@
 //! rule replaces what it finds in the text its scope covers with
 //! `[REDACTED:<LABEL>_<n>]` before the request is routed, admitted or sent:
 //! in a user's own text (`user_text`, every user turn; `latest_user_turn`,
-//! the last user message with text) and, with `all`, in tool results too.
+//! what users sent since the assistant last replied) and, with `all`, in
+//! tool results too.
 //! Assistant turns, tool-call arguments, system and developer text and
 //! thinking are never changed; what a rule finds there is sent as it is and
 //! recorded as monitored.
@@ -26,7 +27,9 @@ use crate::inference::types::{Content, Message, Part as Piece};
 /// Where a text sits in the conversation.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Place {
-    /// A user's own text; `latest`: in the last user message with text.
+    /// A user's own text; `latest`: sent since the assistant last replied
+    /// (the latest user turn, alike in both forms of the request: one wire
+    /// message may become several canonical ones).
     User {
         latest: bool,
     },
@@ -51,32 +54,29 @@ fn label(category: Category, kind: Option<Kind>) -> &'static str {
     }
 }
 
+/// A text a scope can cover: the index of its message, the text, where it
+/// sits.
+type Located<'a> = (usize, &'a mut String, Place);
+
 /// The texts of the canonical messages a scope can cover, in conversation
 /// order: user text, and tool results.
-fn canonical(messages: &mut [Message]) -> Vec<(&mut String, Place)> {
-    let has_text = |m: &Message| match &m.content {
-        Some(Content::Text(t)) => !t.is_empty(),
-        Some(Content::Parts(p)) => p.iter().any(|p| matches!(p, Piece::Text(_))),
-        None => false,
-    };
-    let latest = messages
-        .iter()
-        .rposition(|m| m.role == Role::User && has_text(m));
+fn canonical(messages: &mut [Message]) -> Vec<Located<'_>> {
+    let replied = messages.iter().rposition(|m| m.role == Role::Assistant);
     let mut out = Vec::new();
     for (i, m) in messages.iter_mut().enumerate() {
         let place = match m.role {
             Role::User => Place::User {
-                latest: Some(i) == latest,
+                latest: replied.is_none_or(|a| i > a),
             },
             Role::Tool => Place::ToolResult,
             _ => continue,
         };
         match &mut m.content {
-            Some(Content::Text(t)) => out.push((t, place)),
+            Some(Content::Text(t)) => out.push((i, t, place)),
             Some(Content::Parts(parts)) => {
                 for p in parts {
                     if let Piece::Text(t) = p {
-                        out.push((t, place));
+                        out.push((i, t, place));
                     }
                 }
             }
@@ -88,48 +88,46 @@ fn canonical(messages: &mut [Message]) -> Vec<(&mut String, Place)> {
 
 /// The same texts in native Messages envelopes (Anthropic routes send
 /// these): a user message's string content and `text` blocks, and the
-/// content of its `tool_result` blocks.
-fn native(messages: &mut [Value]) -> Vec<(&mut String, Place)> {
-    let user_text = |m: &Value| {
-        m["role"] == "user"
-            && match &m["content"] {
-                Value::String(s) => !s.is_empty(),
-                Value::Array(blocks) => blocks.iter().any(|b| b["type"] == "text"),
-                _ => false,
-            }
-    };
-    let latest = messages.iter().rposition(user_text);
+/// content of its `tool_result` blocks. Message indices start at `first`,
+/// after the canonical ones.
+fn native(messages: &mut [Value], first: usize) -> Vec<Located<'_>> {
+    let replied = messages.iter().rposition(|m| m["role"] == "assistant");
     let mut out = Vec::new();
     for (i, m) in messages.iter_mut().enumerate() {
         if m["role"] != "user" {
             continue;
         }
-        let user = Place::User {
-            latest: Some(i) == latest,
-        };
+        let (at, user) = (
+            first + i,
+            Place::User {
+                latest: replied.is_none_or(|a| i > a),
+            },
+        );
         match m.get_mut("content") {
-            Some(Value::String(s)) => out.push((s, user)),
+            Some(Value::String(s)) => out.push((at, s, user)),
             Some(Value::Array(blocks)) => {
                 for b in blocks {
-                    let tool_result = b["type"] == "tool_result";
                     if b["type"] == "text" {
                         if let Some(Value::String(t)) = b.get_mut("text") {
-                            out.push((t, user));
+                            out.push((at, t, user));
                         }
-                    } else if tool_result {
-                        match b.get_mut("content") {
-                            Some(Value::String(s)) => out.push((s, Place::ToolResult)),
-                            Some(Value::Array(parts)) => {
-                                for p in parts {
-                                    if p["type"] == "text"
-                                        && let Some(Value::String(t)) = p.get_mut("text")
-                                    {
-                                        out.push((t, Place::ToolResult));
-                                    }
+                        continue;
+                    }
+                    if b["type"] != "tool_result" {
+                        continue;
+                    }
+                    match b.get_mut("content") {
+                        Some(Value::String(s)) => out.push((at, s, Place::ToolResult)),
+                        Some(Value::Array(parts)) => {
+                            for p in parts {
+                                if p["type"] == "text"
+                                    && let Some(Value::String(t)) = p.get_mut("text")
+                                {
+                                    out.push((at, t, Place::ToolResult));
                                 }
                             }
-                            _ => {}
                         }
+                        _ => {}
                     }
                 }
             }
@@ -167,8 +165,8 @@ impl Numbers {
     }
 }
 
-/// Why a rewrite stopped: the rule that could not finish.
-struct Stopped<'r>(&'r CompiledRule, RefusalKind);
+/// Why a rewrite stopped: the rule that could not finish, and why.
+struct Stopped<'r>(&'r CompiledRule, Category, RefusalKind);
 
 /// Rewrite one text for the rules whose scope covers `place`.
 fn rewrite<'r>(
@@ -195,35 +193,43 @@ fn rewrite<'r>(
                     category: f.category,
                     kind: f.kind,
                 })),
-                Ok(None) => return Err(Stopped(r, RefusalKind::Unavailable)),
-                Err(_) => return Err(Stopped(r, RefusalKind::DetectorFailed)),
+                Ok(None) => return Err(Stopped(r, r.first(), RefusalKind::Unavailable)),
+                Err(_) => return Err(Stopped(r, r.first(), RefusalKind::DetectorFailed)),
             }
         }
     }
     if hits.is_empty() {
         return Ok(());
     }
-    // Leftmost, then longest; a match overlapping a kept one is part of it.
+    // Leftmost, then longest. Overlapping matches are replaced together, as
+    // one value with the label of the leftmost-longest: no part of either
+    // is left in clear.
     hits.sort_by_key(|h| (h.span.start, std::cmp::Reverse(h.span.end)));
     let mut out = String::with_capacity(text.len());
     let mut end = 0;
-    for (i, h) in hits.iter().enumerate() {
-        if h.span.start < end {
-            continue;
+    let mut i = 0;
+    while i < hits.len() {
+        let first = &hits[i];
+        let mut span = first.span.clone();
+        let mut j = i + 1;
+        while j < hits.len() && hits[j].span.start < span.end {
+            span.end = span.end.max(hits[j].span.end);
+            j += 1;
         }
-        let value = &text[h.span.clone()];
-        let tag = label(h.category, h.kind);
+        let value = &text[span.clone()];
+        let tag = label(first.category, first.kind);
         let n = numbers.of(tag, value);
-        // Every rule that found this very value counts it.
-        for same in hits[i..].iter().take_while(|o| o.span == h.span) {
-            replaced[same.rule]
-                .entry((same.category, same.kind))
+        // Every rule whose match is part of this value counts it.
+        for h in &hits[i..j] {
+            replaced[h.rule]
+                .entry((h.category, h.kind))
                 .or_default()
-                .insert(value.to_owned());
+                .insert(text[h.span.clone()].to_owned());
         }
-        out.push_str(&text[end..h.span.start]);
+        out.push_str(&text[end..span.start]);
         out.push_str(&format!("[REDACTED:{tag}_{n}]"));
-        end = h.span.end;
+        end = span.end;
+        i = j;
     }
     out.push_str(&text[end..]);
     *text = out;
@@ -256,22 +262,31 @@ impl Policy {
             messages_options,
             ..
         } = request;
+        let first = messages.len();
         let mut places = canonical(messages);
         if let Some(options) = messages_options.as_mut() {
-            places.extend(native(&mut Arc::make_mut(options).native_messages));
+            places.extend(native(&mut Arc::make_mut(options).native_messages, first));
         }
-        for (text, place) in places {
-            if let Err(Stopped(r, kind)) =
-                rewrite(text, place, &rules, &budget, &mut numbers, &mut replaced)
+        for (_, text, place) in &mut places {
+            if let Err(Stopped(r, category, kind)) =
+                rewrite(text, *place, &rules, &budget, &mut numbers, &mut replaced)
             {
-                failed(&mut decision, r, r.first(), kind);
-                mark_refused(&mut decision);
-                return decision;
+                return stopped(decision, r, category, kind);
             }
         }
+        // Nothing a rule's scope covers is left: each text, and the texts of
+        // one message joined (as a provider reads them), are read again. A
+        // value split across two parts of a message cannot be replaced in
+        // place, so the request is refused.
+        if let Err(Stopped(r, category, kind)) = left_in_scope(&places, &rules, &budget) {
+            return stopped(decision, r, category, kind);
+        }
+        drop(places);
         for (r, by) in rules.iter().zip(&replaced) {
             for (&(category, kind), values) in by {
-                let count = u32::try_from(values.len()).unwrap_or(u32::MAX);
+                let count = u32::try_from(values.len())
+                    .unwrap_or(u32::MAX)
+                    .min(1_000_000);
                 decision.events.push(Event {
                     kind,
                     ..r.event(category, Action::Redacted, count)
@@ -282,13 +297,61 @@ impl Policy {
         mark_refused(&mut decision);
         decision
     }
+}
 
-    /// Whether a rule redacts this workload's input.
-    pub fn redacts(&self, workload: Workload) -> bool {
-        self.rules
-            .iter()
-            .any(|r| r.action == InputAction::Redact && r.workloads.contains(&workload))
+/// A rewrite left part way refuses whatever the rule's `on_error`: the
+/// request is never sent half redacted.
+fn stopped(
+    mut decision: Decision,
+    r: &CompiledRule,
+    category: Category,
+    kind: RefusalKind,
+) -> Decision {
+    decision
+        .events
+        .push(r.event(category, refusing_action(kind), 1));
+    refuse(&mut decision, r, kind, category);
+    mark_refused(&mut decision);
+    decision
+}
+
+/// The first rule that still finds something in the texts its scope covers
+/// (alone, or joined per message).
+fn left_in_scope<'r>(
+    places: &[Located<'_>],
+    rules: &[&'r CompiledRule],
+    budget: &Budget,
+) -> Result<(), Stopped<'r>> {
+    for r in rules {
+        let mut input = Inspection::default();
+        let mut message = None;
+        let mut joined: Vec<&str> = Vec::new();
+        for (at, text, place) in places.iter().filter(|(_, _, p)| covers(r.redact_scope, *p)) {
+            if message != Some((*at, *place)) {
+                if joined.len() > 1 {
+                    input.push_owned(joined.concat(), Part::Content);
+                }
+                joined.clear();
+                message = Some((*at, *place));
+            }
+            input.push(text.as_str(), Part::Content);
+            joined.push(text.as_str());
+        }
+        if joined.len() > 1 {
+            input.push_owned(joined.concat(), Part::Content);
+        }
+        let detector = r.detector.as_ref().expect("a runnable rule");
+        match detector.spans(&input, budget) {
+            Ok(Some(found)) => {
+                if let Some(f) = found.0.first() {
+                    return Err(Stopped(r, f.category, RefusalKind::NotSupported));
+                }
+            }
+            Ok(None) => return Err(Stopped(r, r.first(), RefusalKind::Unavailable)),
+            Err(_) => return Err(Stopped(r, r.first(), RefusalKind::DetectorFailed)),
+        }
     }
+    Ok(())
 }
 
 /// What the rules still find in the rewritten request lies outside their
@@ -329,6 +392,20 @@ fn remaining(
 }
 
 impl Decision {
+    /// This decision once its request was rewritten: its redact rules'
+    /// findings, recorded as monitored while the request might still be
+    /// refused, are replaced by what the rewrite did.
+    pub fn rewritten(mut self, policy: &Policy, redaction: Decision) -> Self {
+        self.events.retain(|e| {
+            e.action != Action::Monitored
+                || !policy
+                    .rules
+                    .iter()
+                    .any(|r| r.id == e.rule_id && r.action == InputAction::Redact)
+        });
+        self.merge(redaction);
+        self
+    }
     /// Add `other`'s decisions; the stronger refusal answers, and only its
     /// decision is the one the client was refused with.
     pub fn merge(&mut self, other: Decision) {
