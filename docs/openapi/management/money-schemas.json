@@ -679,6 +679,10 @@
             "output_video_microusd": {
               "type": "string",
               "pattern": "^(0|[1-9][0-9]*)$"
+            },
+            "input_image_tokens_microusd": {
+              "type": "string",
+              "pattern": "^(0|[1-9][0-9]*)$"
             }
           },
           "required": [
@@ -9969,6 +9973,10 @@
               "type": "string",
               "pattern": "^(0|[1-9][0-9]*)$"
             },
+            "input_image_tokens_microusd": {
+              "type": "string",
+              "pattern": "^(0|[1-9][0-9]*)$"
+            },
             "legacy_microusd": {
               "type": "string",
               "pattern": "^(0|[1-9][0-9]*)$"
@@ -9988,6 +9996,7 @@
             "search_units_microusd",
             "requests_microusd",
             "output_video_microusd",
+            "input_image_tokens_microusd",
             "legacy_microusd"
           ],
           "additionalProperties": false
@@ -10476,6 +10485,10 @@
               "type": "string",
               "pattern": "^(0|[1-9][0-9]*)$"
             },
+            "input_image_tokens_microusd": {
+              "type": "string",
+              "pattern": "^(0|[1-9][0-9]*)$"
+            },
             "legacy_microusd": {
               "type": "string",
               "pattern": "^(0|[1-9][0-9]*)$"
@@ -10495,6 +10508,7 @@
             "search_units_microusd",
             "requests_microusd",
             "output_video_microusd",
+            "input_image_tokens_microusd",
             "legacy_microusd"
           ],
           "additionalProperties": false

@@ -9064,6 +9064,10 @@
                 "pattern": "^(0|[1-9][0-9]*)$",
                 "type": "string"
               },
+              "input_image_tokens_microusd": {
+                "pattern": "^(0|[1-9][0-9]*)$",
+                "type": "string"
+              },
               "output_audio_microusd": {
                 "pattern": "^(0|[1-9][0-9]*)$",
                 "type": "string"
@@ -9976,6 +9980,10 @@
                 "pattern": "^(0|[1-9][0-9]*)$",
                 "type": "string"
               },
+              "input_image_tokens_microusd": {
+                "pattern": "^(0|[1-9][0-9]*)$",
+                "type": "string"
+              },
               "legacy_microusd": {
                 "pattern": "^(0|[1-9][0-9]*)$",
                 "type": "string"
@@ -10023,6 +10031,7 @@
               "search_units_microusd",
               "requests_microusd",
               "output_video_microusd",
+              "input_image_tokens_microusd",
               "legacy_microusd"
             ],
             "type": "object"
@@ -17311,6 +17320,10 @@
                 "pattern": "^(0|[1-9][0-9]*)$",
                 "type": "string"
               },
+              "input_image_tokens_microusd": {
+                "pattern": "^(0|[1-9][0-9]*)$",
+                "type": "string"
+              },
               "legacy_microusd": {
                 "pattern": "^(0|[1-9][0-9]*)$",
                 "type": "string"
@@ -17358,6 +17371,7 @@
               "search_units_microusd",
               "requests_microusd",
               "output_video_microusd",
+              "input_image_tokens_microusd",
               "legacy_microusd"
             ],
             "type": "object"
@@ -44064,6 +44078,11 @@
             "minimum": 0,
             "type": "integer"
           },
+          "image_edit_routes_not_priced": {
+            "description": "Images models: enabled OpenAI gpt-image routes whose latest price has no image input token rate, so they refuse image edits (image_edit_not_priced) while still generating. Informational: such a route still counts as serving.",
+            "minimum": 0,
+            "type": "integer"
+          },
           "openrouter_free_routes": {
             "minimum": 0,
             "type": "integer"
@@ -44124,6 +44143,7 @@
           "direct_workspaces",
           "unsupported_profiles",
           "video_routes_not_set_up",
+          "image_edit_routes_not_priced",
           "type_tokens_per_minute",
           "connections"
         ],

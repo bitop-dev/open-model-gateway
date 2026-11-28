@@ -1016,6 +1016,11 @@
           "minimum": 0,
           "description": "Video models: enabled routes whose profile serves video but that have no video options or no video-seconds rate yet, so they serve nothing (not counted in serving_routes)."
         },
+        "image_edit_routes_not_priced": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "Images models: enabled OpenAI gpt-image routes whose latest price has no image input token rate, so they refuse image edits (image_edit_not_priced) while still generating. Informational: such a route still counts as serving."
+        },
         "type_tokens_per_minute": {
           "anyOf": [
             {
@@ -1061,6 +1066,7 @@
         "direct_workspaces",
         "unsupported_profiles",
         "video_routes_not_set_up",
+        "image_edit_routes_not_priced",
         "type_tokens_per_minute",
         "connections"
       ],

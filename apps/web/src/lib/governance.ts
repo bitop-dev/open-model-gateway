@@ -68,7 +68,7 @@ export function budgetTightenError(amount: bigint | null, period: BudgetPeriod, 
 }
 export type CacheRate = { status: "priced"; microusd_per_million: string } | { status: "unknown" } | { status: "not_applicable" };
 export type CachePricing = { read: CacheRate; write: CacheRate; write_5m: CacheRate; write_1h: CacheRate };
-export type Meter = "input_tokens" | "output_tokens" | "cache_read_tokens" | "cache_write_tokens" | "cache_write_5m_tokens" | "cache_write_1h_tokens" | "output_images" | "input_characters" | "input_audio_seconds_ms" | "output_audio_seconds_ms" | "search_units" | "requests" | "input_audio_tokens" | "cache_read_audio_tokens" | "output_audio_tokens" | "output_video_seconds_ms";
+export type Meter = "input_tokens" | "output_tokens" | "cache_read_tokens" | "cache_write_tokens" | "cache_write_5m_tokens" | "cache_write_1h_tokens" | "output_images" | "input_characters" | "input_audio_seconds_ms" | "output_audio_seconds_ms" | "search_units" | "requests" | "input_audio_tokens" | "cache_read_audio_tokens" | "output_audio_tokens" | "output_video_seconds_ms" | "input_image_tokens";
 export type UnitMeter = "output_images" | "input_characters" | "input_audio_seconds_ms" | "output_audio_seconds_ms" | "search_units" | "requests" | "output_video_seconds_ms";
 /** Pricing-v3 line: integer micro-USD per batch, or an explicit not-applicable assertion. A missing meter is unknown, never free. */
 export type PriceLine = { meter: Meter; microusd_per_batch: string; batch: number; unit_label: string; sku_label: string; variant?: string; min_prompt_tokens?: number } | { meter: Meter; not_applicable: true };
