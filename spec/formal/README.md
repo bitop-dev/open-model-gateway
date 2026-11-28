@@ -111,7 +111,7 @@ wide runs dominate).
 
 | # | Invariant (AGENTS.md sentence) | TLC name | Code that is meant to guarantee it |
 |---|---|---|---|
-| 1 | "Every actual upstream attempt needs its own durable reservation" | `OwnReservation` | `admit_unobserved` commits ([`tx.commit().await`](../../apps/gateway/src/governance.rs#L471)) before `call_upstream`; new execution id per attempt |
+| 1 | "Every actual upstream attempt needs its own durable reservation" | `OwnReservation` | `admit_unobserved` commits ([`tx.commit().await`](../../apps/gateway/src/governance.rs#L568)) before `call_upstream`; new execution id per attempt |
 | 2 | "Never delete unknown reservations"; a hold is never released before settlement or reconciliation (request path) | `UnknownRetainsHold`, `HoldNeverReleased` (action) | `reconcile_batch` only flips state; the settlement UPDATE keeps or raises `held`; docs/governance.md "Cancellation, reconciliation and retention" |
 | 3 | Settlement exactly once; no un-settling | `SettleOnce`, `LedgerConsistent`, `SettledTerminal` (action) | row lock + the state reads/predicates in section 1; ledger UNIQUE; `finished` flag in `ExecutionGuard` |
 | 4 | "Never treat unknown usage as zero" | `SettledMatchesTruth` | `finish_unobserved` ([`record.outcome == Outcome::Succeeded && input.is_some() && output.is_some()`](../../apps/gateway/src/governance/settlement.rs#L680)), `free_rejection` |

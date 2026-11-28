@@ -39,6 +39,12 @@ pub struct RoutePlan {
     /// A probe slot the caller already holds for one route (a batch line
     /// claims it before its route capacity), with its epoch.
     pub held_probe: Option<(Uuid, i64)>,
+    /// The residency label a plan that may fail over (more than one attempt
+    /// and more than one route) was made for, its first route's: every
+    /// attempt's route must still carry it when the attempt is admitted
+    /// (`governance::residency_admits`), so failover never leaves the first
+    /// attempt's residency. `None` for a plan that cannot fail over.
+    pub residency: Option<String>,
 }
 
 impl Default for RoutePlan {
@@ -56,6 +62,7 @@ impl RoutePlan {
             allow_ambiguous_failover: false,
             probes: Vec::new(),
             held_probe: None,
+            residency: None,
         }
     }
 }
@@ -304,6 +311,13 @@ async fn live_inputs(
         .map_err(route_lookup_storage)?;
     Ok((policy, rows))
 }
+
+/// The residency label of route `d` as routing reads it (`'unspecified'`
+/// without one), for admission's re-check (#893).
+pub(crate) const ROUTE_RESIDENCY: &str = "COALESCE((SELECT rr.residency FROM deployment_routing rr WHERE rr.deployment_id=d.id),'unspecified')";
+/// The residency model `m` requires (NULL: none), for admission's re-check.
+pub(crate) const REQUIRED_RESIDENCY: &str =
+    "(SELECT rp.required_residency FROM routing_policies rp WHERE rp.model_id=m.id)";
 
 const POLICY_SQL: &str = r#"SELECT r.strategy, r.max_attempts, r.allow_ambiguous_failover,
                   3 AS failure_threshold, 30 AS cooldown_seconds, r.required_residency
@@ -661,6 +675,7 @@ fn order_candidates(
             c.deployment_id == first_id || (residency != "unspecified" && c.residency == residency)
         });
     }
+    let kept = ordered.len();
     Ok(RoutePlan {
         probes: ordered
             .iter()
@@ -671,6 +686,8 @@ fn order_candidates(
         max_attempts: policy.max_attempts as usize,
         allow_ambiguous_failover: policy.allow_ambiguous_failover,
         held_probe: None,
+        // Only a plan that kept more than one route can fail over.
+        residency: (policy.max_attempts > 1 && kept > 1).then_some(residency),
     })
 }
 

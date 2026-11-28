@@ -634,6 +634,9 @@ fn inference_limits_from_env() -> Result<crate::inference::EngineLimits> {
         (1..=10_000).contains(&max_concurrent) && (1..=3600).contains(&seconds),
         "inference limits out of range"
     );
+    let image_input = crate::inference::image_buffer::ImageInputLimits::from_lookup(|name| {
+        std::env::var(name).ok()
+    })?;
     Ok(crate::inference::EngineLimits {
         max_concurrent,
         request_timeout: Duration::from_secs(seconds),
@@ -659,9 +662,11 @@ fn inference_limits_from_env() -> Result<crate::inference::EngineLimits> {
             crate::inference::count::COUNT_CONCURRENCY as u32,
             1_024,
         )? as usize,
-        image_input: crate::inference::image_buffer::ImageInputLimits::from_lookup(|name| {
-            std::env::var(name).ok()
-        })?,
+        image_input,
+        image_edits: crate::inference::image_edits::ImageEditLimits::from_lookup(
+            |name| std::env::var(name).ok(),
+            &image_input,
+        )?,
         guardrail_max_output_bytes: crate::guardrails::output::max_output_bytes(|name| {
             std::env::var(name).ok()
         })?,

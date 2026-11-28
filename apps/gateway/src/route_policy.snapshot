@@ -31,6 +31,7 @@ POST	/v1/embeddings	InferenceKey	denied
 POST	/v1/realtime/client_secrets	InferenceKey	denied
 POST	/v1/realtime/calls	InferenceKey	denied
 POST	/v1/images/generations	InferenceKey	denied
+POST	/v1/images/edits	InferenceKey	denied
 POST	/v1/rerank	InferenceKey	denied
 POST	/v1/systemone	InferenceKey	denied
 POST	/v1/audio/transcriptions	InferenceKey	denied

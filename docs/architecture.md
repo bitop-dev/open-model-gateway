@@ -45,7 +45,7 @@ A personal workspace is created on an entitled user's successful sign-in. It is 
 
 Human inference keys require live platform entitlement and actual shared membership, even for a Platform Admin. Shared service-account keys require an active account/workspace, not continued employment of their creator. Removal/disablement revokes affected credentials; later reactivation never revives revoked keys. Rotation retains budget/model-restriction lineage.
 
-Every attempt rechecks keys, membership, live model authorization and enabled target configuration under locks, whatever the per-replica caches answered before admission. The dispatched target must still match the loaded endpoint, credential reference, model and protocol metadata. Already-admitted work may complete after revocation; there is no promise of retroactive cancellation. Query scoping is still essential: this is not PostgreSQL row-level security.
+Every attempt rechecks keys, membership, live model authorization, enabled target configuration and the route's residency under locks, whatever the per-replica caches answered before admission. The dispatched target must still match the loaded endpoint, credential reference, model and protocol metadata. Already-admitted work may complete after revocation; there is no promise of retroactive cancellation. Query scoping is still essential: this is not PostgreSQL row-level security.
 
 ## Models, catalogs and execution
 

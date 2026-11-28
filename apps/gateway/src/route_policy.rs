@@ -141,6 +141,7 @@ pub(crate) const ROUTES: &[Route] = routes! {
     "POST"                 "/v1/realtime/client_secrets" => InferenceKey, DENIED;
     "POST"                 "/v1/realtime/calls" => InferenceKey, DENIED;
     "POST"                 "/v1/images/generations" => InferenceKey, DENIED;
+    "POST"                 "/v1/images/edits" => InferenceKey, DENIED;
     "POST"                 "/v1/rerank" => InferenceKey, DENIED;
     "POST"                 "/v1/systemone" => InferenceKey, DENIED;
     "POST"                 "/v1/audio/transcriptions" => InferenceKey, DENIED;

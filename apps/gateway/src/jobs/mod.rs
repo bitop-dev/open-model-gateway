@@ -501,6 +501,9 @@ impl Jobs {
             streamed: false,
             upstream_model,
             client: crate::inference::client::current(),
+            // One attempt, never failed over: the model's required
+            // residency is still checked at admission.
+            route_residency: None,
         };
         match video {
             Some(check) => {
@@ -737,6 +740,8 @@ mod batch_tests;
 pub(crate) mod db_tests;
 #[cfg(all(test, feature = "integration-tests"))]
 mod provider_cost_tests;
+#[cfg(all(test, feature = "integration-tests"))]
+mod residency_tests;
 #[cfg(all(test, feature = "integration-tests"))]
 mod schedule_db_tests;
 #[cfg(test)]

@@ -4,6 +4,7 @@ pub mod chat_completions;
 pub mod embeddings;
 pub mod file_input;
 pub mod files;
+pub mod image_edits;
 pub mod image_input;
 pub mod images;
 pub mod messages;
@@ -409,6 +410,7 @@ mod tests {
             allow_ambiguous_failover: false,
             probes: Vec::new(),
             held_probe: None,
+            residency: None,
         };
         assert!(!crate::routing::may_failover(&plan, error));
         assert!(!crate::routing::may_fail_over_unsent(&plan, error));
