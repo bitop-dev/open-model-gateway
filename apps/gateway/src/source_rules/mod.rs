@@ -6,6 +6,7 @@
 //! rule, the check that enforces it, and what each check cannot see.
 #[macro_use]
 mod tree;
+mod detector_exception;
 mod engine_no_provider_switch;
 mod governance_locks;
 mod live_tests;

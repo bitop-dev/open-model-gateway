@@ -289,6 +289,7 @@ pub(crate) mod db {
                 upstream_model: None,
                 client: Default::default(),
                 route_residency: None,
+                guardrail_parent: None,
             }
         }
         pub async fn price(&self, rate: i64) -> Uuid {

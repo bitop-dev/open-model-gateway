@@ -1834,3 +1834,19 @@ async fn a_lone_route_drained_at_admission_reports_the_drain() {
     );
     assert_eq!(adapter.calls.load(Ordering::SeqCst), 0);
 }
+
+#[test]
+fn the_guardrail_pool_size_is_read_from_its_setting() {
+    let read = |value: Option<&str>| {
+        super::guardrail_concurrency(|name| {
+            assert_eq!(name, "GATEWAY_GUARDRAIL_MAX_CONCURRENT");
+            value.map(str::to_owned)
+        })
+    };
+    assert_eq!(read(None).unwrap(), super::GUARDRAIL_CONCURRENCY);
+    assert_eq!(read(Some("1")).unwrap(), 1);
+    assert_eq!(read(Some("10000")).unwrap(), 10_000);
+    for bad in ["0", "10001", "-1", "+5", " 5", "five", ""] {
+        assert!(read(Some(bad)).is_err(), "{bad:?}");
+    }
+}

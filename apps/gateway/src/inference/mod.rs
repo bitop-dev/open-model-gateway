@@ -93,6 +93,26 @@ pub struct EngineLimits {
     /// Inserts of output decisions this process runs at once: one in ten of
     /// the database pool's connections, at least one.
     pub guardrail_output_records: usize,
+    /// Guardrail detector calls this process runs at once, from a pool
+    /// separate from `max_concurrent` (`Engine::detect`): the client request
+    /// a detector inspects already holds a permit of that one.
+    pub guardrail_concurrency: usize,
+}
+/// Default of [`EngineLimits::guardrail_concurrency`]
+/// (`GATEWAY_GUARDRAIL_MAX_CONCURRENT`).
+pub const GUARDRAIL_CONCURRENCY: usize = 32;
+/// [`EngineLimits::guardrail_concurrency`] from `GATEWAY_GUARDRAIL_MAX_CONCURRENT`:
+/// an integer from 1 to 10,000, [`GUARDRAIL_CONCURRENCY`] when unset.
+pub fn guardrail_concurrency(get: impl Fn(&str) -> Option<String>) -> anyhow::Result<usize> {
+    const NAME: &str = "GATEWAY_GUARDRAIL_MAX_CONCURRENT";
+    let Some(value) = get(NAME) else {
+        return Ok(GUARDRAIL_CONCURRENCY);
+    };
+    value
+        .parse::<usize>()
+        .ok()
+        .filter(|n| (1..=10_000).contains(n) && value.bytes().all(|b| b.is_ascii_digit()))
+        .ok_or_else(|| anyhow::anyhow!("{NAME} must be an integer from 1 to 10000"))
 }
 impl Default for EngineLimits {
     fn default() -> Self {
@@ -108,6 +128,7 @@ impl Default for EngineLimits {
             image_edits: image_edits::ImageEditLimits::default(),
             guardrail_max_output_bytes: crate::guardrails::output::DEFAULT_MAX_OUTPUT_BYTES,
             guardrail_output_records: 1,
+            guardrail_concurrency: GUARDRAIL_CONCURRENCY,
         }
     }
 }
@@ -117,6 +138,12 @@ pub struct Engine {
     repository: Arc<dyn InferenceRepository>,
     registry: ProviderRegistry,
     capacity: Arc<Semaphore>,
+    /// Guardrail detector calls' own pool ([`EngineLimits::guardrail_concurrency`]).
+    guardrail_capacity: Arc<Semaphore>,
+    /// The interactive repository, which detector calls go through
+    /// (`Engine::detect`), also from an engine with another repository
+    /// (`with_repository`, gateway-run batch lines).
+    detector_repository: Arc<dyn InferenceRepository>,
     limits: EngineLimits,
     /// Realtime session limits (`Engine::with_realtime_limits`).
     realtime: realtime::RealtimeLimits,
@@ -199,13 +226,17 @@ impl Engine {
                 && limits.counts_per_connection_per_minute > 0
                 && limits.count_concurrency > 0
                 && limits.count_concurrency <= Semaphore::MAX_PERMITS
-                && (1..=Semaphore::MAX_PERMITS).contains(&limits.guardrail_output_records),
+                && (1..=Semaphore::MAX_PERMITS).contains(&limits.guardrail_output_records)
+                && limits.guardrail_concurrency > 0
+                && limits.guardrail_concurrency <= Semaphore::MAX_PERMITS,
             "invalid inference limits"
         );
         Ok(Self {
+            detector_repository: repository.clone(),
             repository,
             registry,
             capacity: Arc::new(Semaphore::new(limits.max_concurrent)),
+            guardrail_capacity: Arc::new(Semaphore::new(limits.guardrail_concurrency)),
             limits,
             realtime: realtime::RealtimeLimits::default(),
             recorder: None,
@@ -245,6 +276,8 @@ impl Engine {
             capacity: Arc::new(Semaphore::new(
                 max_concurrent.clamp(1, Semaphore::MAX_PERMITS),
             )),
+            guardrail_capacity: self.guardrail_capacity.clone(),
+            detector_repository: self.detector_repository.clone(),
             limits: self.limits,
             realtime: self.realtime,
             // Background work (gateway-run batch lines) is out of scope for
@@ -762,6 +795,8 @@ impl Drop for ExecutionGuard {
 pub(crate) mod admission_validation_tests;
 #[cfg(all(test, feature = "integration-tests"))]
 mod count_db_tests;
+#[cfg(all(test, feature = "integration-tests"))]
+mod detector_call_tests;
 #[cfg(all(test, feature = "integration-tests"))]
 mod drain_e2e_tests;
 #[cfg(all(test, feature = "integration-tests"))]

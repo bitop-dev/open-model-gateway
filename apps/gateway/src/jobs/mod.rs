@@ -504,6 +504,7 @@ impl Jobs {
             // One attempt, never failed over: the model's required
             // residency is still checked at admission.
             route_residency: None,
+            guardrail_parent: None,
         };
         match video {
             Some(check) => {
