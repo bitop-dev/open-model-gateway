@@ -362,7 +362,13 @@ impl Engine {
         // decisions wrote rows counts toward the key's bound of unadmitted
         // recorded requests (its own per-key bound can be set higher).
         let (request, _recorded) = self
-            .guard_chat(&principal, request, request_id, "count_tokens", deadline)
+            .guard_chat(
+                &principal,
+                request,
+                request_id,
+                super::guardrails::COUNT_OPERATION,
+                deadline,
+            )
             .await?;
         let plan = timeout_at(
             deadline,

@@ -44,9 +44,9 @@ pub struct CompiledRule {
     /// `None`: a rule this release cannot run (a later release's detector,
     /// or a pattern that no longer compiles), or a model rule (`model`).
     detector: Option<std::sync::Arc<dyn Detector>>,
-    /// A System One rule this release runs: it is judged by its detector
-    /// model, after the pattern rules (`Engine::judged`).
-    pub model: Option<super::systemone::ModelRule>,
+    /// A model rule this release runs (System One): its detector model
+    /// decides, after the pattern rules (`Engine::model_stage`).
+    pub model: Option<super::model::ModelRule>,
     /// The rule has custom patterns from a local layer (user-written).
     local_custom: bool,
     custom: bool,
@@ -116,14 +116,14 @@ impl Policy {
             };
             let model = match (rule.detector.kind, &rule.detector.reference) {
                 (DetectorKind::Systemone, Some(model)) if runnable => {
-                    Some(super::systemone::ModelRule {
+                    Some(super::model::ModelRule {
                         model: model.clone(),
-                        threshold: rule
-                            .threshold
-                            .unwrap_or(super::systemone::DEFAULT_THRESHOLD),
-                        timeout_ms: rule
-                            .timeout_ms
-                            .unwrap_or(super::systemone::DEFAULT_TIMEOUT_MS),
+                        timeout_ms: rule.timeout_ms.unwrap_or(super::model::DEFAULT_TIMEOUT_MS),
+                        detector: super::model::ModelDetector::Systemone {
+                            threshold: rule
+                                .threshold
+                                .unwrap_or(super::systemone::DEFAULT_THRESHOLD),
+                        },
                     })
                 }
                 _ => None,
@@ -173,12 +173,16 @@ impl Policy {
             .iter()
             .any(|r| r.id == rule && (r.detector.is_some() || r.model.is_some()))
     }
-    /// The System One rules that apply to `workload`, which a detector model
-    /// judges after the pattern rules.
-    pub fn model_rules(&self, workload: Workload) -> impl Iterator<Item = &CompiledRule> {
+    /// The model rules that apply to `workload`, with what each runs: their
+    /// detector models decide after the pattern rules.
+    pub fn model_rules(
+        &self,
+        workload: Workload,
+    ) -> impl Iterator<Item = (&CompiledRule, &super::model::ModelRule)> {
         self.rules
             .iter()
-            .filter(move |r| r.model.is_some() && r.workloads.contains(&workload))
+            .filter(move |r| r.workloads.contains(&workload))
+            .filter_map(|r| r.model.as_ref().map(|m| (r, m)))
     }
     /// Whether any rule scans custom patterns.
     pub fn has_custom(&self) -> bool {
@@ -283,7 +287,7 @@ pub enum RefusalKind {
     /// `guardrail_not_supported`).
     NotSupported,
     /// A fail-closed model rule's new content is above what one detector call
-    /// sends (`systemone::MAX_INPUT_BYTES`; 400 `guardrail_input_too_large`,
+    /// sends (`ModelDetector::max_input_bytes`; 400 `guardrail_input_too_large`,
     /// not retryable).
     InputTooLarge,
 }
@@ -308,6 +312,16 @@ pub struct Refusal {
     pub retry_after: u32,
 }
 impl Refusal {
+    /// A pattern scan whose custom-pattern budget ran out (a wall-clock
+    /// budget a busy replica can spend too, so a batch line is tried again):
+    /// an `Unavailable` that scanned, of a detector that runs in the
+    /// gateway. A model detector's `Unavailable` is its call's answer, which
+    /// a line's retry would only pay for again.
+    pub fn spent(&self) -> bool {
+        self.kind == RefusalKind::Unavailable
+            && self.scanned
+            && self.detector.egress() == super::policy::Egress::Local
+    }
     /// The `guardrail` object of an error body: the policy (rule set), the
     /// rule, the stage, the category family and the detector.
     pub fn json(&self) -> Value {
@@ -564,16 +578,21 @@ impl Policy {
 impl Decision {
     /// Record a model rule's verdict, as `decide` records a pattern rule's:
     /// each category found is monitored or blocked (one value: a model
-    /// answers whether, not how many); a failure records `detector_failed`
-    /// and refuses only under a fail-closed rule.
-    pub fn judge(&mut self, r: &CompiledRule, found: &[Category], failure: Option<RefusalKind>) {
-        if let Some(kind) = failure {
-            self.events
-                .push(r.event(r.first(), Action::DetectorFailed, 1));
-            if r.on_error == OnError::FailClosed {
-                refuse(self, r, kind, r.first());
+    /// answers whether, not how many); a failure (`Err`, the refusal it
+    /// makes) records `detector_failed` and refuses only under a fail-closed
+    /// rule. Call [`Decision::model_refused`] once every verdict is in.
+    pub fn model_verdict(&mut self, r: &CompiledRule, verdict: Result<&[Category], RefusalKind>) {
+        let found = match verdict {
+            Ok(found) => found,
+            Err(kind) => {
+                self.events
+                    .push(r.event(r.first(), Action::DetectorFailed, 1));
+                if r.on_error == OnError::FailClosed {
+                    refuse(self, r, kind, r.first());
+                }
+                return;
             }
-        }
+        };
         let blocking = r.action == InputAction::Block;
         for category in found {
             let action = if blocking {
@@ -586,20 +605,26 @@ impl Decision {
                 refuse(self, r, RefusalKind::InputBlocked, *category);
             }
         }
-        mark_refused(self);
     }
-    /// Record a model rule whose detector call admission refused (a budget,
-    /// unresolved usage, a token reservation): `detector_failed`, and whether
-    /// the rule fails closed, in which case the request is answered with
-    /// that denial unchanged (design §4), not a guardrail refusal.
-    pub fn judge_denied(&mut self, r: &CompiledRule) -> Option<usize> {
+    /// Record a model rule whose detector call the request's own
+    /// credentials or limits refused (a budget, unresolved usage, a token
+    /// reservation, a revoked key): `detector_failed`, refusing under a
+    /// fail-closed rule, whose event's index is returned for
+    /// [`Decision::denied`] (the request is then answered with that error
+    /// unchanged, design §4, not a guardrail refusal).
+    pub fn model_denied(&mut self, r: &CompiledRule) -> Option<usize> {
         let mut event = r.event(r.first(), Action::DetectorFailed, 1);
         event.refuses = r.on_error == OnError::FailClosed;
         self.events.push(event);
         event.refuses.then(|| self.events.len() - 1)
     }
+    /// Mark the decision the request is refused with, once every model
+    /// rule's verdict is recorded.
+    pub fn model_refused(&mut self) {
+        mark_refused(self);
+    }
     /// Answer the request with the admission denial recorded at `event`
-    /// ([`Decision::judge_denied`]) unless a rule blocked it: a finding is
+    /// ([`Decision::model_denied`]) unless a rule blocked it: a finding is
     /// the request's own answer, while a detector that failed or was
     /// unavailable says less than a spent budget, which a retry does not
     /// change. The denial then replaces the guardrail refusal, and its event
@@ -631,17 +656,25 @@ impl Decision {
 }
 
 /// The text a model rule judges in a generation request: its new content,
-/// what follows the last assistant turn (design §13.6), the user's and the
+/// what follows the last assistant turn (design §13.6; a trailing assistant
+/// prefill does not count), the user's and the
 /// tools' text, not the system prompt or earlier turns. Image parts are not
 /// text; what cannot be read is decided by `decide` (`uninspectable`).
 pub fn new_content(request: &ChatRequest) -> String {
-    let start = request
+    // A trailing assistant turn is a prefill (the start of the answer the
+    // client asks for), not history: the boundary is the last assistant turn
+    // before the last turn of anyone else.
+    let end = request
         .messages
+        .iter()
+        .rposition(|m| m.role != Role::Assistant)
+        .map_or(0, |i| i + 1);
+    let start = request.messages[..end]
         .iter()
         .rposition(|m| m.role == Role::Assistant)
         .map_or(0, |i| i + 1);
     let mut texts: Vec<&str> = Vec::new();
-    for m in &request.messages[start..] {
+    for m in &request.messages[start..end] {
         if !matches!(m.role, Role::User | Role::Tool) {
             continue;
         }
@@ -657,6 +690,7 @@ pub fn new_content(request: &ChatRequest) -> String {
             None => {}
         }
     }
+    texts.retain(|t| !t.trim().is_empty());
     texts.join("\n\n")
 }
 

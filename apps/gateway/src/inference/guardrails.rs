@@ -329,6 +329,9 @@ pub(crate) struct Guarded<'a> {
     pub(crate) workload: Workload,
 }
 
+/// `guardrail_events.operation` of a token count.
+pub(super) const COUNT_OPERATION: &str = "count_tokens";
+
 /// What the model rules' stage leaves of a request's deadline for recording
 /// its decisions: a detector call that runs out of time is recorded as
 /// `detector_failed` before the request's own deadline drops the stage.
@@ -417,7 +420,7 @@ impl super::Engine {
             request_id,
             operation,
             model: &model,
-            streamed: request.stream && operation != "count_tokens",
+            streamed: request.stream && operation != COUNT_OPERATION,
             workload: Workload::Generation,
         };
         tokio::time::timeout_at(deadline, async {
@@ -440,19 +443,22 @@ impl super::Engine {
             } else {
                 request
             };
-            // The model rules judge the request as it would be sent: a value
-            // a redact rule replaced never reaches a detector model either.
-            let text = policy
-                .model_rules(Workload::Generation)
-                .next()
+            // The model rules decide on the request as it would be sent: a
+            // value a redact rule replaced never reaches a detector model
+            // either. A token count sends nothing to a model that answers
+            // and is never admitted, so no detector call is made (and paid)
+            // for it: only its pattern rules apply.
+            let text = (operation != COUNT_OPERATION)
+                .then(|| policy.model_rules(Workload::Generation).next())
+                .flatten()
                 .map(|_| crate::guardrails::enforce::new_content(&request));
-            let judge = Judge {
+            let stage = ModelStage {
                 parent: request_id,
                 workload: Workload::Generation,
                 deadline,
             };
             let denial = self
-                .judged(principal, &policy, judge, text.as_deref(), &mut decision)
+                .model_stage(principal, &policy, stage, text.as_deref(), &mut decision)
                 .await;
             let unadmitted = self.recorded(principal, facts, decision).await?;
             if let Some(denial) = denial {
@@ -488,13 +494,13 @@ impl super::Engine {
         let mut decision = self
             .decided(principal, &policy, request.workload, input)
             .await?;
-        let judge = Judge {
+        let stage = ModelStage {
             parent: request.request_id,
             workload: request.workload,
             deadline,
         };
         let denial = self
-            .judged(principal, &policy, judge, text.as_deref(), &mut decision)
+            .model_stage(principal, &policy, stage, text.as_deref(), &mut decision)
             .await;
         let unadmitted = self.recorded(principal, request, decision).await?;
         match denial {
@@ -504,99 +510,107 @@ impl super::Engine {
     }
 
     /// The model rules' stage (#843, design §3 and §4): after the pattern
-    /// rules, and only when none of them refused, each System One rule that
+    /// rules, and only when none of them refused, each model rule that
     /// applies asks its detector model about `text` (the request's new
-    /// content), each through its own detector call (`Engine::detect`, its
-    /// own root request linked to `parent`) within its `timeout_ms` and the
-    /// request's deadline, less the time recording the decision takes. They
-    /// run at once, but never more of them than a workspace's share of the
-    /// detector pool, so a policy with more model rules than the share still
-    /// answers on an idle gateway. A finding is monitored or blocked like a
-    /// pattern rule's; a failure records `detector_failed` and refuses under
-    /// a fail-closed rule (§4's classes). Returns the admission denial a
-    /// fail-closed rule's detector call met, which the request is answered
-    /// with unchanged unless a rule blocked it ([`Decision::denied`]). No
-    /// input, answer or score is kept.
-    async fn judged(
+    /// content) through its own detector call ([`Self::ask`]) within its
+    /// `timeout_ms` and the request's deadline, less the time recording the
+    /// decision takes. They run at once, but never more of them than a
+    /// workspace's share of the detector pool, so a policy with more model
+    /// rules than the share still answers on an idle gateway. A finding is
+    /// monitored or blocked like a pattern rule's; a failure records
+    /// `detector_failed` and refuses under a fail-closed rule (§4's
+    /// classes). Returns the denial a fail-closed rule's detector call met,
+    /// which the request is answered with unchanged unless a rule blocked it
+    /// ([`Decision::denied`]). No input, answer or score is kept.
+    async fn model_stage(
         &self,
         principal: &Principal,
         policy: &Policy,
-        judge: Judge,
+        stage: ModelStage,
         text: Option<&str>,
         decision: &mut Decision,
     ) -> Option<InferenceError> {
-        use crate::guardrails::systemone::{self, Failure};
+        use crate::guardrails::model::{Failure, failure};
         use futures_util::StreamExt as _;
         if decision.refusal.is_some() {
             return None;
         }
-        let rules: Vec<_> = policy
-            .model_rules(judge.workload)
-            .filter_map(|r| r.model.as_ref().map(|m| (r, m)))
-            .collect();
         let text = text.filter(|t| !t.trim().is_empty())?;
-        if rules.is_empty() {
-            return None;
+        let rules: Vec<_> = policy.model_rules(stage.workload).collect();
+        let (fits, too_large): (Vec<_>, Vec<_>) = rules
+            .into_iter()
+            .partition(|(_, m)| text.len() <= m.detector.max_input_bytes());
+        for (r, _) in too_large {
+            decision.model_verdict(r, Err(RefusalKind::InputTooLarge));
         }
-        if text.len() > systemone::MAX_INPUT_BYTES {
-            for (r, _) in &rules {
-                decision.judge(r, &[], Some(RefusalKind::InputTooLarge));
-            }
-            return None;
-        }
-        let deadline = judge
+        let deadline = stage
             .deadline
             .checked_sub(RECORDING_TIME)
-            .unwrap_or(judge.deadline);
-        let calls: Vec<_> = rules
+            .unwrap_or(stage.deadline);
+        let calls: Vec<_> = fits
             .iter()
-            .map(|&(r, model)| {
-                let request = systemone::request(model, &r.categories, text);
-                // Read when the call starts: its own timeout runs from then.
-                async move {
-                    let until = deadline.min(
-                        tokio::time::Instant::now()
-                            + std::time::Duration::from_millis(u64::from(model.timeout_ms)),
-                    );
-                    self.detect(*principal, judge.parent, request, until).await
-                }
-            })
+            .map(|&(r, model)| self.ask(principal, stage.parent, r, model, text, deadline))
             .collect();
         let answers: Vec<_> = futures_util::stream::iter(calls)
             .buffered(self.guardrail_shares.share())
             .collect()
             .await;
         let mut denial = None;
-        for ((r, model), answer) in rules.iter().zip(answers) {
-            let failure = match answer {
-                Ok(response) => match systemone::found(model, &r.categories, &response) {
-                    Some(found) => {
-                        decision.judge(r, &found, None);
-                        continue;
-                    }
-                    None => RefusalKind::DetectorFailed,
-                },
-                Err(error) => match systemone::failure(error) {
+        for ((r, _), answer) in fits.iter().zip(answers) {
+            match answer {
+                Ok(Some(found)) => decision.model_verdict(r, Ok(&found)),
+                Ok(None) => decision.model_verdict(r, Err(RefusalKind::DetectorFailed)),
+                Err(error) => match failure(error) {
                     Failure::Unavailable => {
-                        decision.judge(r, &[], Some(RefusalKind::Unavailable));
+                        decision.model_verdict(r, Err(RefusalKind::Unavailable));
                         if let Some(seconds) = error.retry_after_seconds() {
                             decision.wait_at_least(seconds);
                         }
-                        continue;
                     }
-                    Failure::DetectorFailed => RefusalKind::DetectorFailed,
+                    Failure::DetectorFailed => {
+                        decision.model_verdict(r, Err(RefusalKind::DetectorFailed));
+                    }
                     Failure::Denied(error) => {
-                        if let Some(event) = decision.judge_denied(r) {
+                        if let Some(event) = decision.model_denied(r) {
                             denial.get_or_insert((event, error));
                         }
-                        continue;
                     }
                 },
-            };
-            decision.judge(r, &[], Some(failure));
+            }
         }
+        decision.model_refused();
         let (event, error) = denial?;
         decision.denied(event).then_some(error)
+    }
+
+    /// One model rule's detector call about `text`, by `deadline` and its
+    /// own `timeout_ms` (from when it starts): the categories it found, or
+    /// `None` for an invalid answer. A second model detector adds its arm.
+    async fn ask(
+        &self,
+        principal: &Principal,
+        parent: Uuid,
+        rule: &crate::guardrails::enforce::CompiledRule,
+        model: &crate::guardrails::model::ModelRule,
+        text: &str,
+        deadline: tokio::time::Instant,
+    ) -> Result<Option<Vec<crate::guardrails::policy::Category>>, InferenceError> {
+        use crate::guardrails::{model::ModelDetector, systemone};
+        let started = std::time::Instant::now();
+        let until = deadline.min(
+            tokio::time::Instant::now()
+                + std::time::Duration::from_millis(u64::from(model.timeout_ms)),
+        );
+        let found = match model.detector {
+            ModelDetector::Systemone { threshold } => {
+                let request = systemone::request(&model.model, &rule.categories, text);
+                let response = self.detect(*principal, parent, request, until).await?;
+                systemone::found(threshold, &rule.categories, &response)
+            }
+        };
+        crate::metrics::METRICS
+            .guardrail_detector_seconds(model.detector.label(), started.elapsed());
+        Ok(found)
     }
 
     /// The workspace's policy when a rule applies to `workload` (after the
@@ -705,10 +719,7 @@ impl super::Engine {
         // the one that ran), never a refusal of a request that then ran. A
         // line its batch stops meanwhile is reported as not run. The metrics
         // count every try's decisions.
-        if let Some(refusal) = decision
-            .refusal
-            .filter(|r| r.kind == RefusalKind::Unavailable && r.scanned && spent_retried())
-        {
+        if let Some(refusal) = decision.refusal.filter(|r| r.spent() && spent_retried()) {
             count(&decision, "input");
             return Err(InferenceError::Guardrail(refusal));
         }
@@ -834,10 +845,10 @@ pub(super) fn operation(protocol: super::types::ApiProtocol) -> &'static str {
     }
 }
 
-/// Which request a model stage judges (`Engine::judged`): the client
+/// The request a model stage decides on (`Engine::model_stage`): the client
 /// request its detector calls are linked to, its workload and its deadline.
 #[derive(Clone, Copy)]
-struct Judge {
+struct ModelStage {
     parent: Uuid,
     workload: Workload,
     deadline: tokio::time::Instant,

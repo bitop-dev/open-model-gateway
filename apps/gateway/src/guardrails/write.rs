@@ -388,9 +388,15 @@ pub(crate) fn availability(r: &Rule) -> Result<(), Refusal> {
 /// (`Policy::decide`), so it never falls to a `fail_open` that would send
 /// the request unscanned.
 pub(crate) fn runnable(r: &Rule) -> Result<(), Refusal> {
-    if r.detector.kind == super::policy::DetectorKind::Systemone {
-        return systemone_runnable(r);
+    match r.detector.kind {
+        super::policy::DetectorKind::Systemone => systemone_runnable(r),
+        _ => pattern_runnable(r),
     }
+}
+
+/// [`runnable`] for a pattern rule (and a detector this release lacks,
+/// which `available::DETECTORS` refuses).
+fn pattern_runnable(r: &Rule) -> Result<(), Refusal> {
     needs(available::DETECTORS, &r.detector.kind)?;
     needs(available::PROTECTIONS, &r.protection)?;
     for c in &r.detector.categories {
@@ -420,6 +426,10 @@ fn systemone_runnable(r: &Rule) -> Result<(), Refusal> {
     needs(systemone::PROTECTIONS, &r.protection)?;
     for c in &r.detector.categories {
         needs(systemone::CATEGORIES, c)?;
+    }
+    // The protection is one of the categories the rule asks about.
+    if !systemone::category(r.protection).is_some_and(|c| r.detector.categories.contains(&c)) {
+        return Err(Refusal::DetectorUnavailable);
     }
     needs(systemone::INPUT_ACTIONS, &r.input_action)?;
     needs(&[OutputMode::Off], &r.output_mode)?;

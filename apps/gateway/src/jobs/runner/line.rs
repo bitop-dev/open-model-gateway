@@ -764,14 +764,13 @@ enum Rescan {
     Spent,
 }
 fn rescan_cause(e: InferenceError) -> Option<Rescan> {
-    use crate::guardrails::enforce::{Refusal, RefusalKind};
+    use crate::guardrails::enforce::RefusalKind;
     match e {
         InferenceError::GuardrailUnavailable => Some(Rescan::Busy),
-        InferenceError::Guardrail(Refusal {
-            kind: RefusalKind::Unavailable,
-            scanned,
-            ..
-        }) => Some(if scanned { Rescan::Spent } else { Rescan::Busy }),
+        InferenceError::Guardrail(r) if r.kind == RefusalKind::Unavailable && !r.scanned => {
+            Some(Rescan::Busy)
+        }
+        InferenceError::Guardrail(r) if r.spent() => Some(Rescan::Spent),
         _ => None,
     }
 }
@@ -783,12 +782,15 @@ mod guardrail_busy_tests {
     use crate::guardrails::policy::{Category, DetectorKind};
 
     fn refusal(kind: RefusalKind, scanned: bool) -> InferenceError {
+        refusal_of(kind, scanned, DetectorKind::Pattern)
+    }
+    fn refusal_of(kind: RefusalKind, scanned: bool, detector: DetectorKind) -> InferenceError {
         InferenceError::Guardrail(Refusal {
             kind,
             rule_set_id: Uuid::nil(),
             rule_id: Uuid::nil(),
             category: Category::Custom,
-            detector: DetectorKind::Pattern,
+            detector,
             scanned,
             retry_after: 0,
         })
@@ -846,6 +848,16 @@ mod guardrail_busy_tests {
             Some(Rescan::Spent)
         );
         assert_eq!(rescan_cause(refusal(RefusalKind::InputBlocked, true)), None);
+        // A model detector's call that could not answer is its answer: a
+        // retry would only ask (and pay for) the detector again.
+        assert_eq!(
+            rescan_cause(refusal_of(
+                RefusalKind::Unavailable,
+                true,
+                DetectorKind::Systemone
+            )),
+            None
+        );
         assert_eq!(
             rescan_cause(refusal(RefusalKind::DetectorFailed, false)),
             None

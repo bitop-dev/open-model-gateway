@@ -148,7 +148,7 @@ groups:
         labels: {severity: warning}
         annotations:
           summary: Guardrail detector calls rejected by GATEWAY_GUARDRAIL_MAX_CONCURRENT or a workspace's share of it
-          description: "Model guardrail rules are refusing or failing requests: raise GATEWAY_GUARDRAIL_MAX_CONCURRENT, scale out replicas, or find the workspace holding its share (a quarter of the pool)."
+          description: "Model guardrail rules are refusing or failing requests: the pool is full, or one workspace holds its share (a quarter of the pool; the same scope counts both). Raise GATEWAY_GUARDRAIL_MAX_CONCURRENT or scale out replicas, and look in Logs for the workspace with the most detector calls."
 
   - name: open-model-gateway.upstream
     rules:

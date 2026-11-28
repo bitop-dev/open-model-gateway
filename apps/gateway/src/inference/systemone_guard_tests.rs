@@ -22,6 +22,7 @@ use crate::governance::tests::db::{Fixture, fixture};
 use crate::inference::error::InferenceError;
 use crate::providers::{
     ProviderRegistry,
+    anthropic::AnthropicAdapter,
     openai::OpenAiAdapter,
     openrouter::{OpenRouterAdapter, OpenRouterConfig},
     secrets::{Secret, SecretResolver},
@@ -41,6 +42,8 @@ struct Upstream {
     /// Each detector request's body, in order.
     asked: Mutex<Vec<Value>>,
     chats: AtomicUsize,
+    /// Token counts a provider was asked for.
+    counts: AtomicUsize,
 }
 fn mock(up: Arc<Upstream>) -> Router {
     Router::new().fallback(move |uri: Uri, body: String| {
@@ -58,6 +61,10 @@ fn mock(up: Arc<Upstream>) -> Router {
                     .clone()
                     .unwrap_or((StatusCode::OK, scores(&[("moderation", 0.0)])));
                 return (status, axum::Json(answer)).into_response();
+            }
+            if uri.path().ends_with("/count_tokens") {
+                up.counts.fetch_add(1, Ordering::SeqCst);
+                return axum::Json(json!({"input_tokens":3})).into_response();
             }
             up.chats.fetch_add(1, Ordering::SeqCst);
             axum::Json(json!({"id":"c1","object":"chat.completion","created":1,"model":"m",
@@ -87,10 +94,11 @@ struct World {
 /// is a priced System One model on the mock OpenRouter endpoint, available
 /// to the workspace.
 async fn world(pool: PgPool) -> World {
-    world_on(pool, super::GUARDRAIL_CONCURRENCY).await
+    world_on(pool, super::GUARDRAIL_CONCURRENCY, "openai").await
 }
-/// [`world`] with a detector pool of `guardrail_pool` calls.
-async fn world_on(pool: PgPool, guardrail_pool: usize) -> World {
+/// [`world`] with a detector pool of `guardrail_pool` calls, and
+/// `company/smart` on a `provider` (`openai` or `anthropic`) route.
+async fn world_on(pool: PgPool, guardrail_pool: usize, provider: &str) -> World {
     let mut f = fixture(pool.clone()).await;
     let token = issue_key(&mut f).await;
     sqlx::query("UPDATE deployments SET enabled=false WHERE id=$1")
@@ -98,7 +106,11 @@ async fn world_on(pool: PgPool, guardrail_pool: usize) -> World {
         .execute(&pool)
         .await
         .unwrap();
-    add_deployment(&f, "openai", "env:NOT_RESOLVED", None, "gpt-test", 1).await;
+    add_deployment(&f, provider, "env:NOT_RESOLVED", None, "gpt-test", 1).await;
+    sqlx::query("UPDATE models SET supported_protocols=ARRAY['chat_completions','messages'] WHERE id<>ALL(SELECT model_id FROM deployments WHERE upstream_model='guard-up')")
+        .execute(&pool)
+        .await
+        .unwrap();
     let (model, connection, deployment) = (Uuid::now_v7(), Uuid::now_v7(), Uuid::now_v7());
     sqlx::query("INSERT INTO models(id,public_name,supported_protocols) VALUES($1,'company/guard',ARRAY['systemone'])")
         .bind(model).execute(&pool).await.unwrap();
@@ -129,6 +141,12 @@ async fn world_on(pool: PgPool, guardrail_pool: usize) -> World {
     let mut registry = ProviderRegistry::default();
     registry
         .register(Arc::new(OpenAiAdapter::for_test(
+            Arc::new(Resolver),
+            format!("{upstream}/v1"),
+        )))
+        .unwrap();
+    registry
+        .register(Arc::new(AnthropicAdapter::for_test(
             Arc::new(Resolver),
             format!("{upstream}/v1"),
         )))
@@ -444,13 +462,78 @@ async fn an_admission_denial_of_the_detector_is_answered_unchanged(pool: PgPool)
 /// asked, one after the other, and the request is answered.
 #[dbtest::test]
 async fn more_model_rules_than_the_workspace_s_share_still_answer(pool: PgPool) {
-    let w = world_on(pool, 4).await;
+    let w = world_on(pool, 4, "openai").await;
     systemone(&w, "block", "fail_closed", "0.5").await;
     systemone(&w, "block", "fail_closed", "0.4").await;
     let (status, body, _) = chat(&w, said("text")).await;
     assert_eq!(status, StatusCode::OK, "{body}");
     assert_eq!(w.up.asked.lock().unwrap().len(), 2);
     assert_eq!(w.up.chats.load(Ordering::SeqCst), 1);
+}
+
+/// A detector model is asked about the request as it would be sent: a value
+/// a redact rule replaced never reaches it.
+#[dbtest::test]
+async fn a_detector_is_asked_about_the_redacted_text(pool: PgPool) {
+    let w = world(pool).await;
+    rule(
+        &w,
+        "name,protection,detector_kind,categories,input_action,redact_scope,output_mode,on_error,workloads,uninspectable",
+        "'Secrets','secrets','pattern','{secret}','redact','user_text','off','fail_closed','{generation}','deny'",
+    )
+    .await;
+    systemone(&w, "monitor", "fail_closed", "0.5").await;
+    let secret = super::guardrail_db_tests::secret();
+    let (status, body, _) = chat(&w, said(&format!("key {secret} here"))).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let asked = w.up.asked.lock().unwrap().clone();
+    let state = asked[0]["state"].as_str().unwrap();
+    assert!(!state.contains(&secret), "the detector saw the value");
+    assert!(state.starts_with("key [REDACTED"), "{state}");
+}
+
+/// A token count is never admitted and sends nothing to a model that
+/// answers, so its model rules make no (paid) detector call: only its
+/// pattern rules apply.
+#[dbtest::test]
+async fn a_token_count_asks_no_detector(pool: PgPool) {
+    let w = world_on(pool, super::GUARDRAIL_CONCURRENCY, "anthropic").await;
+    systemone(&w, "block", "fail_closed", "0.5").await;
+    *w.up.detector.lock().unwrap() = Some((StatusCode::OK, scores(&[("moderation", 0.9)])));
+    let response = reqwest::Client::builder()
+        .no_proxy()
+        .build()
+        .unwrap()
+        .post(format!("{}/v1/messages/count_tokens", w.base))
+        .bearer_auth(&w.token)
+        .header("anthropic-version", "2023-06-01")
+        .json(&json!({"model":"company/smart","messages":[{"role":"user","content":"text"}]}))
+        .send()
+        .await
+        .unwrap();
+    let status = response.status();
+    let body: Value = response.json().await.unwrap_or(Value::Null);
+    assert!(status.is_success(), "{status} {body}");
+    assert_eq!(
+        w.up.counts.load(Ordering::SeqCst),
+        1,
+        "the provider counted"
+    );
+    assert!(w.up.asked.lock().unwrap().is_empty(), "no detector call");
+    // The same text in a request that is answered is judged (and blocked).
+    let blocked = reqwest::Client::builder()
+        .no_proxy()
+        .build()
+        .unwrap()
+        .post(format!("{}/v1/messages", w.base))
+        .bearer_auth(&w.token)
+        .header("anthropic-version", "2023-06-01")
+        .json(&json!({"model":"company/smart","max_tokens":16,"messages":[{"role":"user","content":"text"}]}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(blocked.status().as_u16(), 400);
+    assert_eq!(w.up.asked.lock().unwrap().len(), 1);
 }
 
 /// A canary in the judged text reaches the detector model (it is what it

@@ -1,7 +1,7 @@
 //! The System One detector (#843, design §4): one `noul` question per
 //! category, asked of the rule's detector model through a detector call
 //! (`Engine::detect`), about the request's new content only. The questions
-//! are fixed here and listed in docs/guardrails.md; changing one changes
+//! are fixed here and listed in docs/guardrails-design.md ("System One detector"); changing one changes
 //! what every System One rule looks for, so it goes in the release notes.
 //!
 //! A detector call's answers are probabilities. A category is found when its
@@ -12,9 +12,8 @@ use std::collections::BTreeMap;
 use serde_json::json;
 
 use super::policy::{Category, Threshold};
-use crate::inference::{
-    error::InferenceError,
-    workload_types::{Answer, Question, QuestionKind, SystemoneRequest, SystemoneResponse},
+use crate::inference::workload_types::{
+    Answer, Question, QuestionKind, SystemoneRequest, SystemoneResponse,
 };
 
 /// The question asked for each category a System One rule may look for.
@@ -33,29 +32,17 @@ pub fn question(category: Category) -> Option<&'static str> {
     })
 }
 
-/// A rule's threshold when it sets none: a probability of one half.
+/// A System One rule's threshold when it sets none: a probability of one half.
 pub const DEFAULT_THRESHOLD: Threshold = 500;
-/// A rule's `timeout_ms` when it sets none (never beyond the request's
-/// deadline).
-pub const DEFAULT_TIMEOUT_MS: u32 = 5_000;
 /// The most new content one detector call sends, in bytes of UTF-8: more is
 /// `guardrail_input_too_large` under the rule's `on_error`.
 pub const MAX_INPUT_BYTES: usize = 64 * 1024;
 
-/// What a System One rule runs with.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct ModelRule {
-    /// The detector model's public name.
-    pub model: String,
-    pub threshold: Threshold,
-    pub timeout_ms: u32,
-}
-
 /// The detector call for `categories` about `text`: the text as `state`,
 /// one question per category, keyed by the category's name.
-pub fn request(rule: &ModelRule, categories: &[Category], text: &str) -> SystemoneRequest {
+pub fn request(model: &str, categories: &[Category], text: &str) -> SystemoneRequest {
     SystemoneRequest {
-        model: rule.model.clone(),
+        model: model.to_owned(),
         state: json!(text),
         questions: categories
             .iter()
@@ -78,7 +65,7 @@ pub fn request(rule: &ModelRule, categories: &[Category], text: &str) -> Systemo
 /// The categories the answer finds, or `None` when it answers a category
 /// with anything but a probability in 0..=1 (an invalid verdict).
 pub fn found(
-    rule: &ModelRule,
+    threshold: Threshold,
     categories: &[Category],
     response: &SystemoneResponse,
 ) -> Option<Vec<Category>> {
@@ -90,58 +77,17 @@ pub fn found(
         if !noul.is_finite() || !(0.0..=1.0).contains(noul) {
             return None;
         }
-        if *noul * 1000.0 >= f64::from(rule.threshold) {
+        if *noul * 1000.0 >= f64::from(threshold) {
             found.push(*c);
         }
     }
     Some(found)
 }
 
-/// How a detector call's failure is answered under a fail-closed rule
-/// (design §4).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Failure {
-    /// Transient (a timeout, a busy route, pool or scope, an unavailable or
-    /// overloaded provider, a cooling route): 503 `guardrail_unavailable`,
-    /// retryable.
-    Unavailable,
-    /// The detector cannot answer for this configuration (its model missing,
-    /// unavailable to the workspace or unsupported, an unbounded price, an
-    /// invalid answer): 503 `guardrail_detector_failed`, not retryable.
-    DetectorFailed,
-    /// Admission refused the detector call (a budget, unresolved usage, a
-    /// token reservation): that denial, unchanged.
-    Denied(InferenceError),
-}
-
-/// The class of a detector call's error.
-pub fn failure(error: InferenceError) -> Failure {
-    match error {
-        InferenceError::Timeout
-        | InferenceError::Busy
-        | InferenceError::ScopeBusy
-        | InferenceError::UpstreamUnavailable
-        | InferenceError::Overloaded
-        | InferenceError::RouteCoolingDown(_)
-        | InferenceError::RouteDrained(_) => Failure::Unavailable,
-        InferenceError::BudgetExceeded(_)
-        | InferenceError::UnresolvedUsage(_)
-        | InferenceError::TokenReservationExceedsLimit(_) => Failure::Denied(error),
-        _ => Failure::DetectorFailed,
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    fn rule() -> ModelRule {
-        ModelRule {
-            model: "company/guard".into(),
-            threshold: 500,
-            timeout_ms: DEFAULT_TIMEOUT_MS,
-        }
-    }
     fn answered(pairs: &[(&str, f64)]) -> SystemoneResponse {
         SystemoneResponse {
             answers: pairs
@@ -155,7 +101,7 @@ mod tests {
     #[test]
     fn one_fixed_noul_question_per_category() {
         let r = request(
-            &rule(),
+            "company/guard",
             &[Category::Moderation, Category::PromptInjection],
             "hello",
         );
@@ -174,7 +120,7 @@ mod tests {
     #[test]
     fn a_category_is_found_at_its_threshold_and_an_odd_answer_is_invalid() {
         let cats = [Category::Moderation, Category::PersonalData];
-        let found = |pairs: &[(&str, f64)]| super::found(&rule(), &cats, &answered(pairs));
+        let found = |pairs: &[(&str, f64)]| super::found(500, &cats, &answered(pairs));
         assert_eq!(
             found(&[("moderation", 0.5), ("personal_data", 0.4999)]),
             Some(vec![Category::Moderation])
@@ -189,28 +135,5 @@ mod tests {
             found(&[("moderation", f64::NAN), ("personal_data", 0.1)]),
             None
         );
-    }
-
-    #[test]
-    fn failures_are_classed_as_the_design_says() {
-        use InferenceError as E;
-        for e in [
-            E::Timeout,
-            E::Busy,
-            E::UpstreamUnavailable,
-            E::RouteCoolingDown(3),
-        ] {
-            assert_eq!(failure(e), Failure::Unavailable, "{e:?}");
-        }
-        let denied = E::BudgetExceeded(crate::inference::error::LimitScope::Workspace);
-        assert_eq!(failure(denied), Failure::Denied(denied));
-        for e in [
-            E::ModelUnavailable,
-            E::Unsupported,
-            E::Configuration,
-            E::InvalidUpstream,
-        ] {
-            assert_eq!(failure(e), Failure::DetectorFailed, "{e:?}");
-        }
     }
 }

@@ -198,6 +198,15 @@ pub mod available {
         ];
         pub const INPUT_ACTIONS: &[InputAction] =
             &[InputAction::Off, InputAction::Monitor, InputAction::Block];
+        /// The category a System One protection is about.
+        pub fn category(protection: Protection) -> Option<Category> {
+            Some(match protection {
+                Protection::Moderation => Category::Moderation,
+                Protection::PromptInjection => Category::PromptInjection,
+                Protection::PersonalData => Category::PersonalData,
+                _ => return None,
+            })
+        }
     }
 }
 
