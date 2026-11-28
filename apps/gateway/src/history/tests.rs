@@ -516,6 +516,7 @@ async fn concurrent_guardrail_events_lock_no_parent_rows(pool: PgPool) {
                     operation: "chat_completions",
                     model: "m",
                     streamed: false,
+                    stage: "input",
                     events: &events,
                     omitted: 0,
                 })

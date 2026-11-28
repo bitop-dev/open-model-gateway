@@ -169,6 +169,15 @@ impl Metrics {
             .inc();
     }
 
+    /// An output check that was not scanned or recorded in full (`busy`,
+    /// `no_slot`, `record_failed`, `no_runtime`, `late`).
+    pub(crate) fn guardrail_output_unrecorded(&self, reason: &'static str) {
+        self.guardrails
+            .output_unrecorded
+            .get_or_create(&[("reason", reason.to_owned())])
+            .inc();
+    }
+
     /// How long a request's guardrail detectors of one kind took.
     pub(crate) fn guardrail_detector_seconds(
         &self,

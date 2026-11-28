@@ -11,6 +11,7 @@ inference/guardrails.rs :: impl Store::guardrail_policy :: warn :: workspace_id=
 inference/mod.rs :: end_probe_in_background :: warn :: execution_id=%execution_id
 inference/mod.rs :: impl ExecutionGuard::drop :: error :: execution_id=%execution_id ; trace_id=log_trace_id.as_ref().map(LogTraceId::as_str)
 inference/mod.rs :: impl ExecutionGuard::finish :: warn :: execution_id=%self.id ; trace_id=self.log_trace_id.as_ref().map(LogTraceId::as_str)
+inference/output_check.rs :: record :: warn :: workspace_id=%facts.principal.workspace_id
 inference/realtime.rs :: impl RealtimeSession::final_write :: error :: execution_id=%record.id
 inference/realtime.rs :: impl RealtimeSession::finish :: warn :: execution_id=%self.id
 jobs/batch.rs :: impl Jobs::create_batch :: warn :: file_id=%plan.work_file
