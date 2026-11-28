@@ -1,6 +1,6 @@
 # Guardrails design (issue #36)
 
-**Status:** phase 1 (#840) complete: the policy model of §5 (migration 0092), input enforcement (the pattern detector, the engine step for generation and embeddings, the client errors of §6, `guardrail_events` in migration 0095, the metrics and Logs) and the dashboard pages of §5 ("Dashboard"; [dashboard](dashboard.md#guardrails-840)). Response text is not inspected. Phase 2 (#841) complete: personal-data detection ([§14](#personal-data-kinds-841)), the handling of content a rule cannot read ([§14](#content-a-rule-cannot-read-841)) and the redact action ([§14](#redaction-841)). Phases 3–7 are #842–#846. **Date:** 2026-10-13; implementation notes 2026-11-25 ([§14](#14-implementation-notes-phase-1)).
+**Status:** phase 1 (#840) complete: the policy model of §5 (migration 0092), input enforcement (the pattern detector, the engine step for generation and embeddings, the client errors of §6, `guardrail_events` in migration 0095, the metrics and Logs) and the dashboard pages of §5 ("Dashboard"; [dashboard](dashboard.md#guardrails-840)). Response text is not inspected. Phase 2 (#841) complete: personal-data detection ([§14](#personal-data-kinds-841)), the handling of content a rule cannot read ([§14](#content-a-rule-cannot-read-841)) and the redact action ([§14](#redaction-841)). Phases 3–6 are #842–#845; phase 7 (external detectors, was #846) is not scheduled ([roadmap](roadmap.md#later-not-scheduled)). **Date:** 2026-10-13; implementation notes 2026-11-25 ([§14](#14-implementation-notes-phase-1)).
 
 *User decision* marks the user's decisions of 2026-10-13. **Recommendation** marks proposals that still need review. Today the gateway never inspects prompt or response text.
 
@@ -434,7 +434,7 @@ Each phase is one issue with tests, review and a PR.
   - outcomes match section 7;
   - batch lines carry the interactive error bodies.
 
-**7. External-detector interface.** Approved endpoints, credential references and prices.
+**7. External-detector interface.** Approved endpoints, credential references and prices. Not scheduled (2026-11-28; was #846): built with the first specific service adapter that is asked for.
 - *Accept when:* an external mock works through the unchanged policy model.
 
 ## 13. Decisions on the open questions (2026-10-13)
