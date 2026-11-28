@@ -94,7 +94,7 @@ pub async fn handle(
     }
 }
 
-fn render(response: ImageResponse) -> Value {
+pub(super) fn render(response: ImageResponse) -> Value {
     let data: Vec<Value> = response
         .images
         .into_iter()

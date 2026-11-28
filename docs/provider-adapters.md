@@ -90,6 +90,8 @@ OpenRouter `:free` variants may train on prompts. Under the default `deny` they 
 
 ### OpenAI images
 
+`POST /v1/images/edits` (#50) is supported for the same `gpt-image-*` models and sizes. The adapter writes its own multipart form (`model`, `prompt`, `n`, `size?`, `quality?`, `image[]` parts named `image-<n>.<ext>` and an optional `mask.png`, each typed by its magic bytes) from slices of the received body, with an exact `Content-Length` and no copy of the images; client filenames and part headers are never forwarded. The response, usage and status mapping are generation's below; image input tokens arrive inside `input_tokens`.
+
 `POST /v1/images/generations` is supported only for upstream models named `gpt-image-*`. The request sends `model, prompt, n`, plus `size` (`auto|1024x1024|1536x1024|1024x1536`) and `quality` (`auto|low|medium|high`) when given. No `response_format` is sent, because gpt-image always returns base64. `seed` and tiers are rejected before admission. Usage (live probe shape): `input_tokens` is the total input, and `output_tokens` is the image output. Per-modality details must sum to their totals, and `total_tokens` must equal input plus output. The Images API defines no cache categories, so cache reads are `cached_tokens` when reported and otherwise 0, and cache writes are 0. A missing usage object stays unknown. `output_image_variant` is the generated size. Statuses map like Chat: 400/422/other 4xx → `upstream_rejected` (including moderation blocks), 401/403/3xx → `provider_configuration_error`, 429 → `rate_limit_error`, 5xx → `upstream_unavailable`. Error bodies are never read.
 
 ### OpenAI audio

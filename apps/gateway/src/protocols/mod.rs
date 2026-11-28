@@ -4,6 +4,7 @@ pub mod chat_completions;
 pub mod embeddings;
 pub mod file_input;
 pub mod files;
+pub mod image_edits;
 pub mod image_input;
 pub mod images;
 pub mod messages;
