@@ -15,6 +15,14 @@ struct Repo {
 }
 #[async_trait]
 impl InferenceRepository for Repo {
+    // No residency in this in-memory repository: nothing to re-check.
+    async fn residency_admits(
+        &self,
+        _deployment: Uuid,
+        _planned: Option<&str>,
+    ) -> Result<bool, InferenceError> {
+        Ok(true)
+    }
     async fn guardrails(
         &self,
         _: Uuid,
@@ -402,6 +410,7 @@ async fn explicit_failover_creates_distinct_admitted_attempts() {
         allow_ambiguous_failover: false,
         probes: Vec::new(),
         held_probe: None,
+        residency: None,
     });
     let root = Uuid::new_v4();
     engine

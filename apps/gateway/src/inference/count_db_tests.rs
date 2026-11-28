@@ -868,6 +868,39 @@ async fn a_stale_cache_never_serves_a_disabled_deployment(pool: PgPool) {
     stale_cache_case(pool, Change::DisableDeployment, 404).await;
 }
 
+/// A provider count sends the prompt, so residency is read again before it
+/// (#893): on a stale replica, whose route snapshot still has no required
+/// residency, a model that came to require `eu` (its route has none) sends
+/// nothing and is answered as a model with no eligible route.
+#[dbtest::test]
+async fn a_stale_cache_never_counts_past_a_residency_change(pool: PgPool) {
+    let World {
+        f,
+        base,
+        personal,
+        anthropic,
+        _servers,
+        ..
+    } = world_with(
+        pool,
+        Setup {
+            stale_cache: true,
+            ..Default::default()
+        },
+    )
+    .await;
+    assert_eq!(count(&base, &personal, &body("company/smart")).await.0, 200);
+    assert_eq!(anthropic.lock().unwrap().len(), 1);
+    sqlx::query("INSERT INTO routing_policies(model_id,required_residency) VALUES($1,'eu')")
+        .bind(f.model)
+        .execute(&f.store.pool)
+        .await
+        .unwrap();
+    let (status, _, reply) = count(&base, &personal, &body("company/smart")).await;
+    assert_eq!(status, 404, "{reply}");
+    assert_eq!(anthropic.lock().unwrap().len(), 1, "nothing sent");
+}
+
 /// A model the key may use but whose deployments do not serve `messages`
 /// is 501, as for generation; the 404 cases are the model being unknown,
 /// ungranted or restricted.
