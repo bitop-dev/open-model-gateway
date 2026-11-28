@@ -324,6 +324,7 @@ protocols/chat_completions.rs :: respond :: metrics call :: crate :: metrics :: 
 protocols/file_input.rs :: hold :: metrics call :: crate :: metrics :: METRICS . image_input_refused ("busy")
 protocols/file_input.rs :: hold :: metrics call :: crate :: metrics :: METRICS . image_input_refused ("file_reads")
 protocols/file_input.rs :: hold :: metrics call :: crate :: metrics :: METRICS . image_input_refused ("key_share")
+protocols/file_input.rs :: resolve :: metrics call :: crate :: metrics :: METRICS . image_input_refused ("file_reads")
 protocols/messages.rs :: beyond_image_sources :: metrics call :: crate :: metrics :: METRICS . image_input_refused ("too_large")
 protocols/messages.rs :: beyond_images :: metrics call :: crate :: metrics :: METRICS . image_input_refused ("too_large")
 protocols/realtime/events.rs :: validate_measured :: metrics call :: crate :: metrics :: METRICS . json_structure_refused ("realtime")
