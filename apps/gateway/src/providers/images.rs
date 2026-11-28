@@ -108,15 +108,11 @@ fn image(item: &Value, format: Option<ImageMediaType>) -> Result<GeneratedImage>
     })
 }
 
-fn images(
-    value: &Value,
-    request: &ImageRequest,
-    format: Option<ImageMediaType>,
-) -> Result<Vec<GeneratedImage>> {
+fn images(value: &Value, n: u32, format: Option<ImageMediaType>) -> Result<Vec<GeneratedImage>> {
     let data = value["data"]
         .as_array()
         .ok_or(InferenceError::InvalidUpstream)?;
-    if data.len() != request.n as usize {
+    if data.len() != n as usize {
         return Err(InferenceError::InvalidUpstream);
     }
     data.iter().map(|item| image(item, format)).collect()
@@ -129,6 +125,16 @@ fn images(
 pub(crate) fn decode(
     value: &Value,
     request: &ImageRequest,
+    usage: Usage,
+    variant: Option<&str>,
+    format: Result<Option<ImageMediaType>>,
+) -> Result<ImageResponse> {
+    decode_n(value, request.n, usage, variant, format)
+}
+/// [`decode`] for any image workload that asked for `n` images (edits).
+pub(crate) fn decode_n(
+    value: &Value,
+    n: u32,
     mut usage: Usage,
     variant: Option<&str>,
     format: Result<Option<ImageMediaType>>,
@@ -141,7 +147,7 @@ pub(crate) fn decode(
             .max(0) as u64
     });
     let result = format
-        .and_then(|format| images(value, request, format))
+        .and_then(|format| images(value, n, format))
         .map(|images| ImageResponse {
             created,
             images,
@@ -168,6 +174,8 @@ pub(crate) mod mock {
         pub headers: HeaderMap,
         pub path: String,
         pub body: Value,
+        /// The request body as sent (a multipart edit is not JSON).
+        pub raw: Bytes,
     }
     pub struct Mock {
         pub base: String,
@@ -216,6 +224,7 @@ pub(crate) mod mock {
                         headers,
                         path: uri.path().to_owned(),
                         body: serde_json::from_slice(&raw).unwrap_or(Value::Null),
+                        raw,
                     });
                     let builder = Response::builder()
                         .status(status)
@@ -249,6 +258,11 @@ pub(crate) mod mock {
             let requests = self.requests.lock().unwrap();
             let c = requests.last().expect("no upstream request");
             (c.headers.clone(), c.path.clone(), c.body.clone())
+        }
+        pub fn last_raw(&self) -> (HeaderMap, String, Bytes) {
+            let requests = self.requests.lock().unwrap();
+            let c = requests.last().expect("no upstream request");
+            (c.headers.clone(), c.path.clone(), c.raw.clone())
         }
         pub fn count(&self) -> usize {
             self.requests.lock().unwrap().len()

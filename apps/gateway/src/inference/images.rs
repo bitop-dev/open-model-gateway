@@ -241,8 +241,12 @@ impl ImageResponse {
     /// Exactly `n` images with matching magic, bounded revised prompts, and
     /// meters reporting `n` images from one request within the ceilings.
     pub fn valid_for(&self, request: &ImageRequest) -> bool {
-        let ceilings = request.unit_ceilings();
-        self.images.len() == request.n as usize
+        self.valid_for_ceilings(request.n, request.unit_ceilings())
+    }
+    /// [`ImageResponse::valid_for`] for any image workload asking for `n`
+    /// images under `ceilings` (generation and edits).
+    pub fn valid_for_ceilings(&self, n: u32, ceilings: MeterUsage) -> bool {
+        self.images.len() == n as usize
             && self.images.iter().all(|i| {
                 sniff_base64_prefix(&i.b64_json) == Some(i.media_type)
                     && i.b64_json.len() % 4 == 0
@@ -251,7 +255,7 @@ impl ImageResponse {
                         .is_none_or(|p| p.len() <= IMAGE_MAX_REVISED_PROMPT_BYTES)
             })
             && self.usage.meters.is_some_and(|m| {
-                m.output_images == Some(u64::from(request.n))
+                m.output_images == Some(u64::from(n))
                     && m.requests == Some(1)
                     && m.counts()
                         .into_iter()
