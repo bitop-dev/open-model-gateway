@@ -131,7 +131,7 @@ OpenAI (shapes from the official OpenAPI spec via openai-python, 2026-10-08; moc
     - Zero settles as zero only when the route charges nothing for the admitted video: every video rate that may apply (the named size's, or every size's when none is named), and any request fee, zero. Otherwise zero is unknown.
     - The video's length is recorded unknown, never the requested one as observed.
     - Above the hold, it settles as reported and is marked `unbounded_cost`, as usage above a price's ceiling is.
-    - A price that prices tokens leaves the video unknown, with its hold, as on every video route: a video reports no tokens, and a settled charge records token counts. Mark a video route's token lines not applicable.
+    - A video route's price must mark its token lines not applicable, as on every video route (otherwise 400 `video_price_charges_tokens` before admission): a video reports no tokens, and a settled charge records token counts.
     - An operator resolving an unknown OpenRouter video does it as for any video: with the usage it records (the video's seconds), valued at the route's rates. A figure OpenRouter shows later cannot be entered as the charge.
   - Admission still needs the route's per-second video rate, for the hold.
   - OpenRouter has no Batch API.

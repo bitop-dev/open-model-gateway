@@ -62,7 +62,7 @@ async fn running_gateway_accepted_video_failure_and_refusals(pool: PgPool) {
     use crate::jobs::db_tests::{self, Fake, upstream_video, video_setup};
     let f = fixture(pool).await;
     video_setup(&f).await;
-    price(&f, true).await;
+    free_video_price(&f).await;
     let fake = Fake::default();
     fake.push_video(upstream_video(JobState::Queued, Some(8)));
     fake.push_video(upstream_video(JobState::Failed, None));

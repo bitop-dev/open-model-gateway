@@ -9,6 +9,7 @@ use crate::inference::{types::WorkloadKind, workload::OutputReservation};
 
 /// `POST /v1/videos` when no adapter offers video generation.
 pub const NO_VIDEO_PROVIDER: &str = "Video generation needs a route on a provider connection that serves video (OpenRouter, or a server of the OpenAI video contract)";
+pub(super) const VIDEO_PRICE_CHARGES_TOKENS: &str = "This route's price charges tokens, which a video never reports, so its videos could never be settled (a Platform Admin must mark the price's token lines not applicable)";
 pub(super) const VIDEO_PRICE_MISSING: &str = "This route has no video rate for this request (a Platform Admin must price its video seconds for every size it may produce)";
 
 fn observation(v: &UpstreamVideo) -> Observation<'_> {

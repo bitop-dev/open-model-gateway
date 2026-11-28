@@ -200,7 +200,7 @@
             }
           },
           "400": {
-            "description": "Validation or an explicit refusal before admission: a length or size none of the caller's routes takes, or a length and size no route takes together (unsupported_video_parameter, param null), an option the gateway does not take (unsupported_video_parameter, param names it), no video route (unsupported_capability), a route without a video rate for the request (video_price_missing), no file store accepting video outputs (video_storage_unavailable), or the workspace's storage at or over its quota, counting the largest output for each video still awaiting its stored output (storage_quota_exceeded).",
+            "description": "Validation or an explicit refusal before admission: a length or size none of the caller's routes takes, or a length and size no route takes together (unsupported_video_parameter, param null), an option the gateway does not take (unsupported_video_parameter, param names it), no video route (unsupported_capability), a route without a video rate for the request (video_price_missing; video_price_charges_tokens when a route's price charges tokens), no file store accepting video outputs (video_storage_unavailable), or the workspace's storage at or over its quota, counting the largest output for each video still awaiting its stored output (storage_quota_exceeded).",
             "headers": {
               "x-request-id": {
                 "$ref": "#/components/headers/RequestId"
@@ -348,6 +348,12 @@
             "envelope": "JobErrorEnvelope",
             "code": "video_price_missing",
             "trigger": "None of the caller's routes that take the request has a price valuing video seconds for every size the request may produce, as settlement values it."
+          },
+          {
+            "status": 400,
+            "envelope": "JobErrorEnvelope",
+            "code": "video_price_charges_tokens",
+            "trigger": "None of the caller's routes that take the request is priced for video, and one of them has a price that charges tokens: a video reports no tokens, so it could never be settled. A Platform Admin marks the price's token lines not applicable."
           },
           {
             "status": 400,

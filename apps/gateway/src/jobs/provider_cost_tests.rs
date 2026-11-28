@@ -186,7 +186,7 @@ fn video_line(rate: &str, size: Option<&str>) -> Value {
 }
 
 /// Whether a route charges anything covers every rate the admitted video
-/// may be charged at; a price that prices tokens leaves a video unknown (it
+/// may be charged at; a price that charges tokens is refused (a video
 /// reports none); and a price that bounds no hold is already unbounded.
 #[dbtest::test]
 async fn the_route_s_rates_decide_a_zero_and_a_figure(pool: PgPool) {
@@ -252,9 +252,8 @@ async fn the_route_s_rates_decide_a_zero_and_a_figure(pool: PgPool) {
         ("settled", Some(0)),
         "every size free"
     );
-    // A priced output-token line: a video reports no tokens, so it stays
-    // unknown with its hold (as on every video route), never retried as a
-    // settlement the row cannot hold.
+    // A priced output-token line: a video reports no tokens, so it could
+    // never settle; the route refuses the request before admission.
     price(
         &f,
         Some(line(Meter::OutputTokens, "1000000", 1_000_000)),
@@ -262,8 +261,16 @@ async fn the_route_s_rates_decide_a_zero_and_a_figure(pool: PgPool) {
         json!({}),
     )
     .await;
-    let (state, _, actual, _) = settle(ReportedCost::Known(700_000)).await;
-    assert_eq!((state.as_str(), actual), ("unknown", None), "token lines");
+    let refused = j
+        .create_video(f.principal, video_request(), Uuid::new_v4())
+        .await;
+    assert!(
+        matches!(
+            refused,
+            Err(JobError::Conflict("video_price_charges_tokens", _))
+        ),
+        "token lines: {refused:?}"
+    );
     // A video ceiling below the admitted length: no finite hold (no budget
     // applies here), so the figure settles, marked unbounded.
     price(

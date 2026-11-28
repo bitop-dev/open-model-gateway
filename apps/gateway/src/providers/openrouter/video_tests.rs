@@ -47,8 +47,10 @@ async fn serve(server: Arc<Server>) -> (String, tokio::task::JoinHandle<()>) {
         .route(
             "/api/v1/videos",
             axum::routing::post(
-                async move |State(s): State<Arc<Server>>, headers: HeaderMap, body: String| {
-                    seen(&s, "POST", "/videos".into(), &headers, serde_json::from_str(&body).ok());
+                async move |State(s): State<Arc<Server>>,
+                            headers: HeaderMap,
+                            axum::Json(body): axum::Json<Value>| {
+                    seen(&s, "POST", "/videos".into(), &headers, Some(body));
                     (
                         StatusCode::ACCEPTED,
                         [("content-type", "application/json")],

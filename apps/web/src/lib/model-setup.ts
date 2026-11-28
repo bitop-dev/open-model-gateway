@@ -9,7 +9,7 @@ import type { CatalogType } from "./permissions";
 // Missing readiness is unknown, never "not ready" or "ready".
 // ---------------------------------------------------------------------------
 export type ReadinessWarning = "disabled" | "no_route" | "unsupported_route" | "video_not_set_up" | "unpriced" | "not_offered" | "token_ceiling" | "free_blocked" | "provider_retired";
-export const readinessLabels: Record<ReadinessWarning, string> = { disabled: "Disabled", no_route: "No enabled route", unsupported_route: "A route's connection can't serve this model", video_not_set_up: "A video route has no video options or no video rate", unpriced: "Unpriced route", not_offered: "Not offered", token_ceiling: "Token ceilings exceed a tokens-per-minute default", free_blocked: "Free OpenRouter route blocked by the data-collection policy", provider_retired: "Provider API retired" };
+export const readinessLabels: Record<ReadinessWarning, string> = { disabled: "Disabled", no_route: "No enabled route", unsupported_route: "A route's connection can't serve this model", video_not_set_up: "A video route has no video options, no video rate, or a price that charges tokens", unpriced: "Unpriced route", not_offered: "Not offered", token_ceiling: "Token ceilings exceed a tokens-per-minute default", free_blocked: "Free OpenRouter route blocked by the data-collection policy", provider_retired: "Provider API retired" };
 export type Readiness = { state: "ready" | "needs_attention" | "needs_setup" | "not_serving" | "retired" | "unknown"; warnings: ReadinessWarning[] };
 /**
  * Workloads whose provider API no longer exists, with the reason. None today: video generation, which OpenAI's
@@ -62,7 +62,7 @@ export function notServingReason(model: Pick<Model, "enabled"> & { supported_pro
   const r = model.readiness;
   if (!model.enabled || !r || (r.serving_routes ?? r.enabled_routes) > 0) return;
   if (r.enabled_routes <= 0) return "Not serving: no enabled route to a provider, so requests fail.";
-  if ((r.video_routes_not_set_up ?? 0) > 0) return "Not serving: no route is set up for video, so requests fail. Each video route needs its video options (the clip lengths and sizes it accepts: PATCH /api/v1/platform/deployments/{id}, `video`) and a price with a video-seconds rate.";
+  if ((r.video_routes_not_set_up ?? 0) > 0) return "Not serving: no route is set up for video, so requests fail. Each video route needs its video options (the clip lengths and sizes it accepts: PATCH /api/v1/platform/deployments/{id}, `video`) and a price with a video-seconds rate whose token lines are not applicable (a video reports no tokens, so a price that charges them could never settle).";
   const profiles = r.unsupported_profiles ?? [], workload = workloadLabels[workloadOf((model.supported_protocols ?? []) as ModelProtocol[])] ?? "this model";
   const on = profiles.length ? `${profiles.join(", ")} connection${profiles.length === 1 ? "" : "s"}` : "its connection";
   return `Not serving: ${on} can't serve ${workload}, so requests fail. Add a route on a connection that serves it, then disable the unsupported route.`;

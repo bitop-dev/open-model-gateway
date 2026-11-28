@@ -228,13 +228,31 @@ impl Jobs {
             // A route takes the request; none of them prices it.
             JobError::Inference(InferenceError::Unsupported) => {
                 match self.priced_routes(&routes, request).await {
-                    Ok(priced) if priced.is_empty() => price_missing(),
+                    Ok(priced) if priced.is_empty() => self.unpriced(&routes).await,
                     Ok(_) => outcome.into(),
                     Err(e) => e,
                 }
             }
             refused => refused,
         }
+    }
+
+    /// Why none of these routes prices the request: a price that charges
+    /// tokens names that remedy; otherwise the video rate is missing.
+    async fn unpriced(&self, routes: &HashMap<Uuid, VideoRoute>) -> JobError {
+        for id in routes.keys() {
+            match crate::governance::video_route_prices_tokens(&self.store, *id).await {
+                Ok(true) => {
+                    return JobError::Conflict(
+                        "video_price_charges_tokens",
+                        super::video::VIDEO_PRICE_CHARGES_TOKENS,
+                    );
+                }
+                Ok(false) => {}
+                Err(e) => return e.into(),
+            }
+        }
+        price_missing()
     }
 
     /// The routes that take the request and whose latest price values it
