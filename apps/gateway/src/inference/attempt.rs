@@ -38,6 +38,7 @@ impl Engine {
             upstream_model: upstream_snapshot(&deployment.upstream_model),
             client: labels.clone(),
             route_residency: scope.plan.residency.clone(),
+            guardrail_parent: None,
         };
         let admission_future = timeout_at(
             deadline,

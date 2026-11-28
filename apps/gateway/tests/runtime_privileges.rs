@@ -2935,6 +2935,7 @@ async fn realtime_accounting_runs_as_runtime(pool: &PgPool) {
                 upstream_model: Some("gpt-realtime".into()),
                 client: Default::default(),
                 route_residency: None,
+                guardrail_parent: None,
             },
             &WorkloadAdmission {
                 kind: WorkloadKind::Realtime,

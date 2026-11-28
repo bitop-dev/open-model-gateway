@@ -641,6 +641,11 @@ impl Unadmitted {
             admitted: std::sync::atomic::AtomicBool::new(false),
         }
     }
+    /// A request whose guardrails never ran (a guardrail detector call the
+    /// engine makes itself): it never counts.
+    pub(super) fn none() -> Self {
+        Self::new(None)
+    }
     /// An attempt of the request was admitted: it does not count.
     pub(super) fn admitted(&self) {
         self.admitted

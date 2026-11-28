@@ -66,6 +66,7 @@ Notes for changes on `main` after [v0.20.0](v0.20.0.md). They become the next re
   - Turn on video outputs if videos are to be created (see above).
   - Run migration 0101 (below).
 - **#51:** run migration 0102 and reapply the runtime grants (`UPDATE(document_input)` on `deployments`), in that order, before the new binary starts.
+- **#843:** run migration 0103 (below).
 
 ### Migrations
 
@@ -81,3 +82,10 @@ Notes for changes on `main` after [v0.20.0](v0.20.0.md). They become the next re
 - A constant default: a catalog-only change, no table rewrite or scan. It holds `ACCESS EXCLUSIVE` on `deployments` only for that change; `lock_timeout` is 10 s, and on a timeout it rolls back and can be rerun.
 - Every existing route starts with it off. Like `image_input` it is not enablement: no revision or configuration history.
 - Apply the runtime grants after it (`grants apply`): they grant `UPDATE(document_input)`, which a PATCH that sets it needs.
+
+**Migration 0103** (#843) adds `inference_executions.guardrail_parent_request_id` (`uuid`, nullable, no default: no rewrite) and the partial index `inference_executions_guardrail_parent` on it, `WHERE guardrail_parent_request_id IS NOT NULL`.
+- It links a guardrail detector call (a model rule's call to its detector model, its own root request) to the client request it inspected. It is NULL on every client request and every earlier row.
+- It is not a foreign key: the client request may never have an execution row (refused by its guardrails, or by its own admission after the detector ran).
+- It needs no grant change: the runtime role inserts execution rows, and has no `UPDATE` on this column, so a link is never changed (`verify-privileges.sql` checks it).
+- It holds `ACCESS EXCLUSIVE` on `inference_executions` and its partitions from adding the column until it commits, through the index build (one scan of every partition): **every reader of the table waits meanwhile, reporting queries included**. Drain the gateway first, as for any migration ([upgrade procedure](../operations.md#upgrade-and-migration-procedure)), and expect the scan to take as long as reading the request history once. `lock_timeout` is 10 s, for this migration only: it bounds waiting for the lock, not the scan; on a timeout it rolls back and can be rerun.
+- **New setting:** `GATEWAY_GUARDRAIL_MAX_CONCURRENT` (default 32, per replica), the pool detector calls run from, separate from `GATEWAY_MAX_CONCURRENT_REQUESTS` ([operations](../operations.md)). No rule uses a detector model yet.

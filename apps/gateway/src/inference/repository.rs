@@ -24,6 +24,25 @@ pub struct ExecutionStart {
     /// (`routing::RoutePlan::residency`): admission refuses the attempt when
     /// its route no longer carries it. Admission input only, never stored.
     pub route_residency: Option<String>,
+    /// The client request a guardrail detector call inspects (its
+    /// `root_request_id`): `Some` only for a call the engine makes itself
+    /// (`Engine::detect`), never from a client's request. Such an attempt is
+    /// admitted without the key's model restriction (an administrator chose
+    /// the detector model), with every other check and limit, and the link is
+    /// recorded on its execution (`guardrail_parent_request_id`, 0103).
+    pub guardrail_parent: Option<Uuid>,
+}
+
+/// Who a candidate lookup is for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Purpose {
+    /// A client's own request: the key's model restriction applies.
+    Client,
+    /// A guardrail detector call the engine makes for a client request: the
+    /// key's model restriction does not apply (only that predicate is left
+    /// out; the key, the workspace's model availability and the enabled
+    /// checks stay).
+    Guardrail,
 }
 
 /// Output bound resolved under the admission transaction's price/catalog lock.
@@ -169,6 +188,16 @@ pub trait InferenceRepository: Send + Sync {
         principal: &Principal,
         model: &str,
     ) -> Result<Vec<Deployment>, InferenceError>;
+    /// The candidates of a guardrail detector call (`Purpose::Guardrail`).
+    /// Default: none, so a repository without them fails a detector call
+    /// (the model is unavailable) rather than skipping the key's other checks.
+    async fn guardrail_deployments(
+        &self,
+        _principal: &Principal,
+        _model: &str,
+    ) -> Result<Vec<Deployment>, InferenceError> {
+        Ok(Vec::new())
+    }
     /// The deployments [`super::Engine::execute_protocol`] validates and
     /// routes against for one attempt. Default: every live candidate
     /// (`deployments`), unchanged for interactive requests.
@@ -421,36 +450,16 @@ impl InferenceRepository for Store {
         principal: &Principal,
         model: &str,
     ) -> Result<Vec<Deployment>, InferenceError> {
-        // A name that can never match, and would break the query, is unknown
-        // without one (PostgreSQL rejects NUL in text: a 5xx for a probe).
-        if !super::types::model_name_is_queryable(model) {
-            return Ok(Vec::new());
-        }
-        // Candidate planning only (admission re-checks every condition live):
-        // the per-replica cache serves the eligible deployments of a key and
-        // model while the catalog, access and key versions are unchanged.
-        use crate::cache::Lookup;
-        let cache_key = (principal.workspace_id, principal.key_id, model.to_owned());
-        let stamp = match self
-            .caches
-            .candidates
-            .get(&self.caches.versions, &cache_key)
-        {
-            Lookup::Hit(list) => return Ok(list.as_ref().clone()),
-            Lookup::Miss(stamp) => Some(stamp),
-            Lookup::Bypass => None,
-        };
-        let deployments = self.live_deployments(principal, model).await?;
-        if let Some(stamp) = stamp
-            && !deployments.is_empty()
-        {
-            self.caches.candidates.insert(
-                cache_key,
-                std::sync::Arc::new(deployments.clone()),
-                stamp,
-            );
-        }
-        Ok(deployments)
+        self.cached_deployments(principal, model, Purpose::Client)
+            .await
+    }
+    async fn guardrail_deployments(
+        &self,
+        principal: &Principal,
+        model: &str,
+    ) -> Result<Vec<Deployment>, InferenceError> {
+        self.cached_deployments(principal, model, Purpose::Guardrail)
+            .await
     }
 
     async fn live_candidates(
@@ -461,7 +470,8 @@ impl InferenceRepository for Store {
         if !super::types::model_name_is_queryable(model) {
             return Ok(Vec::new());
         }
-        self.live_deployments(principal, model).await
+        self.live_deployments(principal, model, Purpose::Client)
+            .await
     }
     async fn start(&self, record: &ExecutionStart) -> Result<(), InferenceError> {
         self.start_unaccounted(record).await
@@ -654,13 +664,60 @@ pub(crate) fn route_lookup_storage(error: sqlx::Error) -> InferenceError {
 }
 
 impl Store {
+    /// The candidates of `principal` for `model` and `purpose`.
+    async fn cached_deployments(
+        &self,
+        principal: &Principal,
+        model: &str,
+        purpose: Purpose,
+    ) -> Result<Vec<Deployment>, InferenceError> {
+        // A name that can never match, and would break the query, is unknown
+        // without one (PostgreSQL rejects NUL in text: a 5xx for a probe).
+        if !super::types::model_name_is_queryable(model) {
+            return Ok(Vec::new());
+        }
+        // Candidate planning only (admission re-checks every condition live):
+        // the per-replica cache serves the eligible deployments of a key,
+        // model and purpose while the catalog, access and key versions are
+        // unchanged.
+        use crate::cache::Lookup;
+        let cache_key = (
+            principal.workspace_id,
+            principal.key_id,
+            model.to_owned(),
+            purpose,
+        );
+        let stamp = match self
+            .caches
+            .candidates
+            .get(&self.caches.versions, &cache_key)
+        {
+            Lookup::Hit(list) => return Ok(list.as_ref().clone()),
+            Lookup::Miss(stamp) => Some(stamp),
+            Lookup::Bypass => None,
+        };
+        let deployments = self.live_deployments(principal, model, purpose).await?;
+        if let Some(stamp) = stamp
+            && !deployments.is_empty()
+        {
+            self.caches.candidates.insert(
+                cache_key,
+                std::sync::Arc::new(deployments.clone()),
+                stamp,
+            );
+        }
+        Ok(deployments)
+    }
+
     /// The eligible deployments of `model` for the principal, read live
-    /// (revalidation, catalog eligibility and key restrictions in one
+    /// (revalidation, catalog eligibility and the key's model restriction unless `purpose` is a guardrail
+    /// detector call's, in one
     /// transaction). `Unauthenticated` when the key is no longer valid.
     pub(crate) async fn live_deployments(
         &self,
         principal: &Principal,
         model: &str,
+        purpose: Purpose,
     ) -> Result<Vec<Deployment>, InferenceError> {
         let mut tx = crate::db::begin(&self.pool)
             .await
@@ -678,15 +735,14 @@ impl Store {
             self.caches.forget_key(principal.key_id);
             return Err(InferenceError::Unauthenticated);
         };
-        let deployments = sqlx::query_as::<_, Deployment>(r#"
+        let deployments = sqlx::query_as::<_, Deployment>(&format!(r#"
             SELECT d.id,p.provider,d.upstream_model,p.credential_ref,p.endpoint,p.region,m.supported_protocols,d.image_input
             FROM models m JOIN deployments d ON d.model_id=m.id
             JOIN provider_connections p ON p.id=d.provider_connection_id
             WHERE m.public_name=$2 AND workspace_model_allowed($1,m.id) AND d.enabled AND p.enabled
-              AND (NOT EXISTS(SELECT 1 FROM key_model_restrictions WHERE workspace_id=$1 AND governance_key_id=$3)
-                OR EXISTS(SELECT 1 FROM key_model_selections WHERE workspace_id=$1 AND governance_key_id=$3 AND model_id=m.id))
+              AND {}
             ORDER BY d.created_at,d.id LIMIT 257
-        "#).bind(principal.workspace_id).bind(model).bind(lineage)
+        "#, key_model_allowed(purpose, "$1", "$3"))).bind(principal.workspace_id).bind(model).bind(lineage)
             .fetch_all(&mut *tx).await.map_err(route_lookup_storage)?;
         tx.commit().await.map_err(route_lookup_storage)?;
         if deployments.len() > crate::routing::MAX_CANDIDATES {
@@ -697,17 +753,31 @@ impl Store {
 
     async fn start_unaccounted(&self, record: &ExecutionStart) -> Result<(), InferenceError> {
         sqlx::query(r#"INSERT INTO inference_executions
-            (id, workspace_id, api_key_id, deployment_id, public_model, provider, streamed, state, root_request_id, attempt_number, upstream_model, client_session_id, client_app)
-            VALUES ($1,$2,$3,$4,$5,$6,$7,'started',$8,$9,$10,$11,$12)"#)
+            (id, workspace_id, api_key_id, deployment_id, public_model, provider, streamed, state, root_request_id, attempt_number, upstream_model, client_session_id, client_app, guardrail_parent_request_id)
+            VALUES ($1,$2,$3,$4,$5,$6,$7,'started',$8,$9,$10,$11,$12,$13)"#)
             .bind(record.id).bind(record.principal.workspace_id)
             .bind(record.principal.key_id).bind(record.deployment_id).bind(&record.model)
             .bind(&record.provider).bind(record.streamed).bind(record.root_request_id).bind(record.attempt_number)
-            .bind(&record.upstream_model).bind(&record.client.session_id).bind(&record.client.app).execute(&self.pool).await
+            .bind(&record.upstream_model).bind(&record.client.session_id).bind(&record.client.app).bind(record.guardrail_parent).execute(&self.pool).await
             .map_err(|error| {
                 // A single statement on the pool (#389).
                 crate::db::accounting_failure::pool_statement_error(&error);
                 InferenceError::Storage
             })?;
         Ok(())
+    }
+}
+
+/// The key's model restriction as SQL over `m` (the model), with the
+/// workspace and the key's governance lineage as the placeholders
+/// `workspace` and `lineage`: a key with a restriction may use only the
+/// models it selected. A guardrail detector call leaves only this predicate
+/// out (`Purpose::Guardrail`).
+pub(crate) fn key_model_allowed(purpose: Purpose, workspace: &str, lineage: &str) -> String {
+    match purpose {
+        Purpose::Client => format!(
+            "(NOT EXISTS(SELECT 1 FROM key_model_restrictions WHERE workspace_id={workspace} AND governance_key_id={lineage}) OR EXISTS(SELECT 1 FROM key_model_selections WHERE workspace_id={workspace} AND governance_key_id={lineage} AND model_id=m.id))"
+        ),
+        Purpose::Guardrail => "true".to_owned(),
     }
 }

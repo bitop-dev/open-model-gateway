@@ -134,6 +134,16 @@ impl Metrics {
             .inc();
     }
 
+    /// The guardrail detector pool is full (`GATEWAY_GUARDRAIL_MAX_CONCURRENT`).
+    pub fn observe_guardrail_capacity_denial(&self) {
+        self.denials
+            .get_or_create(&[
+                ("code", InferenceError::Busy.code().to_owned()),
+                ("scope", "guardrail_capacity".to_owned()),
+            ])
+            .inc();
+    }
+
     /// Gateway-local concurrency limit (`GATEWAY_MAX_CONCURRENT_REQUESTS`).
     pub fn observe_capacity_denial(&self) {
         self.denials
