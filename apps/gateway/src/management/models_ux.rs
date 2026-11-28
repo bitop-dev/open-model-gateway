@@ -285,7 +285,7 @@ pub(super) fn workspace_catalog_sql(sort: PlatformModelSort) -> String {
 /// input tokens, so it refuses edits (`image_edit_not_priced`) while still
 /// generating. Informational: it does not make the route not serving. Needs
 /// `p`, the route's connection.
-const IMAGE_EDIT_NOT_PRICED: &str = "('images'=ANY(m.supported_protocols) AND p.provider='openai' AND d.upstream_model LIKE 'gpt-image-%' AND NOT coalesce((SELECT ip.pricing_version=3 AND EXISTS(SELECT 1 FROM jsonb_array_elements(ip.price_lines) l WHERE l->>'meter'='input_image_tokens' AND l ? 'microusd_per_batch') FROM deployment_prices ip WHERE ip.deployment_id=d.id ORDER BY ip.created_at DESC,ip.id DESC LIMIT 1),false))";
+const IMAGE_EDIT_NOT_PRICED: &str = "('images'=ANY(m.supported_protocols) AND p.provider='openai' AND d.upstream_model LIKE 'gpt-image-%' AND NOT coalesce((SELECT ip.pricing_version=3 AND ip.input_token_limit>=1 AND EXISTS(SELECT 1 FROM jsonb_array_elements(ip.price_lines) l WHERE l->>'meter'='input_image_tokens' AND l ? 'microusd_per_batch') FROM deployment_prices ip WHERE ip.deployment_id=d.id ORDER BY ip.created_at DESC,ip.id DESC LIMIT 1),false))";
 /// The latest price version's worst-case per-attempt token reservation.
 const ROUTE_TOKEN_CEILING: &str = "(SELECT dp.input_token_limit+dp.output_token_limit FROM deployment_prices dp WHERE dp.deployment_id=d.id ORDER BY dp.created_at DESC,dp.id DESC LIMIT 1)";
 /// Model metadata plus aggregate readiness counts. Connection labels never include credential references.

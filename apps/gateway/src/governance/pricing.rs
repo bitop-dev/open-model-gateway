@@ -102,6 +102,21 @@ impl Price {
         let side = if video { Side::Video } else { Side::None };
         self.bound_with(requests, output, ceilings, side)
     }
+    /// Whether this price values an image edit: a v3 price with a rated
+    /// `input_image_tokens` line and an input token ceiling (the hold
+    /// charges the line on it). The one rule for an edit's price: admission
+    /// enforces it on the pinned price, and [`image_input_priced`] and the
+    /// model readiness read it before.
+    pub(super) fn rates_image_input(&self) -> bool {
+        self.pricing_version == 3
+            && self.input_token_limit >= 1
+            && self.lines().is_ok_and(|(lines, _)| {
+                lines
+                    .0
+                    .iter()
+                    .any(|l| l.meter == billing::v3::Meter::InputImageTokens && l.rate.is_some())
+            })
+    }
     /// [`Price::bound`] for an image edit: the v3 `input_image_tokens` meter
     /// on the input ceiling too (`billing::v3::bound_image_edit`). A v1/v2
     /// price has one input rate, which is all it can hold (edits are refused
@@ -264,16 +279,15 @@ pub fn price_meters(kind: WorkloadKind) -> Vec<billing::v3::Meter> {
         | WorkloadKind::Batches => Meter::ALL.to_vec(),
     }
 }
-/// The deployments among `deployments` whose latest price is a v3 price with
-/// a rated `input_image_tokens` line, read now. An image edit goes only to
-/// these. Without a lock: a price published after this read is pinned at
-/// admission, and an edit on a pinned price without the line is held
-/// unbounded and settles unknown, never at the text rate.
+/// The deployments among `deployments` whose latest price values an image
+/// edit ([`Price::rates_image_input`]), read now: an edit is planned only on
+/// these. Without a lock, so admission checks the price it pins again,
+/// under the catalog lock, and refuses an edit on any other price.
 pub async fn image_input_priced(
     store: &crate::store::Store,
     deployments: &[Uuid],
 ) -> Result<Vec<Uuid>, InferenceError> {
-    sqlx::query_scalar("SELECT d.id FROM unnest($1::uuid[]) d(id) WHERE EXISTS(SELECT 1 FROM (SELECT p.pricing_version,p.price_lines FROM deployment_prices p WHERE p.deployment_id=d.id ORDER BY p.created_at DESC,p.id DESC LIMIT 1) latest WHERE latest.pricing_version=3 AND EXISTS(SELECT 1 FROM jsonb_array_elements(latest.price_lines) l WHERE l->>'meter'='input_image_tokens' AND l ? 'microusd_per_batch'))")
+    sqlx::query_scalar("SELECT d.id FROM unnest($1::uuid[]) d(id) WHERE EXISTS(SELECT 1 FROM (SELECT p.pricing_version,p.input_token_limit,p.price_lines FROM deployment_prices p WHERE p.deployment_id=d.id ORDER BY p.created_at DESC,p.id DESC LIMIT 1) latest WHERE latest.pricing_version=3 AND latest.input_token_limit>=1 AND EXISTS(SELECT 1 FROM jsonb_array_elements(latest.price_lines) l WHERE l->>'meter'='input_image_tokens' AND l ? 'microusd_per_batch'))")
         .bind(deployments)
         .fetch_all(&store.pool)
         .await

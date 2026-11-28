@@ -233,7 +233,23 @@ async fn resolve_usage_once(
         .is_none_or(|old| m.variant.as_ref() == Some(old))
         && r.provider_cost_microusd
             .is_none_or(|old| m.provider_cost == Some(old));
+    // An image count belongs to an edit, fits in its uncached input, and,
+    // once recorded, is kept.
+    let image_ok = match usage.input_image_tokens {
+        None => true,
+        Some(n) => {
+            r.image_edit
+                && r.input_image_tokens
+                    .is_none_or(|old| u64::try_from(old).ok() == Some(n))
+                && usage
+                    .billing
+                    .and_then(|b| b.uncached_input_tokens)
+                    .is_none_or(|u| n <= u)
+                && i64::try_from(n).is_ok()
+        }
+    };
     if r.state != "unknown"
+        || !image_ok
         || !preserved_meters
         || !terminal
         || r.input_tokens
@@ -247,7 +263,7 @@ async fn resolve_usage_once(
     let value = pinned_value(&mut tx, &r, usage).await?;
     let actual = value.actual.ok_or(InferenceError::Configuration)?;
     lock_rows(&mut tx, &[r.touch()], None).await?;
-    sqlx::query("UPDATE governance_reservations SET state='settled',actual_microusd=$2,input_tokens=$3,output_tokens=$4,billing_usage=$5,cost_components=$6,meter_usage=$7,output_image_variant=$8,provider_cost_microusd=$9 WHERE execution_id=$1 AND admitted_at=$10").bind(execution).bind(actual).bind(input).bind(output).bind(&billing).bind(value.components.map(|c|c.to_value())).bind(&m.meters).bind(&m.variant).bind(m.provider_cost).bind(r.admitted_at).execute(&mut *tx).await.map_err(storage)?;
+    sqlx::query("UPDATE governance_reservations SET state='settled',actual_microusd=$2,input_tokens=$3,output_tokens=$4,billing_usage=$5,cost_components=$6,meter_usage=$7,output_image_variant=$8,provider_cost_microusd=$9,input_image_tokens=CASE WHEN image_edit THEN coalesce($11,input_image_tokens) END WHERE execution_id=$1 AND admitted_at=$10").bind(execution).bind(actual).bind(input).bind(output).bind(&billing).bind(value.components.map(|c|c.to_value())).bind(&m.meters).bind(&m.variant).bind(m.provider_cost).bind(r.admitted_at).bind(usage.input_image_tokens.and_then(|n| i64::try_from(n).ok())).execute(&mut *tx).await.map_err(storage)?;
     sqlx::query("UPDATE inference_executions SET input_tokens=$2,output_tokens=$3,billing_usage=$4,meter_usage=$5,output_image_variant=$6,provider_cost_microusd=$7 WHERE id=$1 AND started_at=$8").bind(execution).bind(input).bind(output).bind(billing).bind(m.meters).bind(m.variant).bind(m.provider_cost).bind(r.admitted_at).execute(&mut *tx).await.map_err(storage)?;
     ledger(
         &mut tx,

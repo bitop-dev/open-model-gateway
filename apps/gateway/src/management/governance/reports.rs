@@ -611,6 +611,9 @@ pub(super) struct Reconcile {
     output_image_variant: Option<crate::billing::MeterVariant>,
     #[serde(default)]
     provider_cost_microusd: Option<String>,
+    /// An image edit's image input tokens (inside `input_tokens`).
+    #[serde(default)]
+    input_image_tokens: Option<String>,
 }
 #[cfg(test)]
 #[test]
@@ -645,13 +648,16 @@ fn management_openapi_money_reconcile_request_vectors() {
             if let Some(v) = b.provider_cost_microusd {
                 money(&v, false).map_err(|e| serde::de::Error::custom(e.1))?;
             }
+            if let Some(v) = b.input_image_tokens {
+                money(&v, false).map_err(|e| serde::de::Error::custom(e.1))?;
+            }
             Ok(Self)
         }
     }
     super::super::openapi::requests::vectors::<DecodedReconcile>(
         "POST",
         "/api/v1/workspaces/{ws}/costs/{execution}/reconcile",
-        json!({"input_tokens":"3","output_tokens":"2","billing_usage":crate::billing::BillingUsage::default(),"evidence":"receipt:test","meter_usage":crate::billing::MeterUsage::default(),"output_image_variant":"1024x1024","provider_cost_microusd":"5"}),
+        json!({"input_tokens":"3","output_tokens":"2","billing_usage":crate::billing::BillingUsage::default(),"evidence":"receipt:test","meter_usage":crate::billing::MeterUsage::default(),"output_image_variant":"1024x1024","provider_cost_microusd":"5","input_image_tokens":"1"}),
     );
 }
 pub(super) async fn reconcile(
@@ -687,7 +693,11 @@ pub(super) async fn reconcile(
         provider_cost_is_charge: false,
         reasoning_tokens: None,
         reported_model: None,
-        input_image_tokens: None,
+        input_image_tokens: p
+            .input_image_tokens
+            .as_deref()
+            .map(|v| money(v, false).map(|n| n as u64))
+            .transpose()?,
     };
     // Operator evidence is client input, unlike provider settlement observations.
     crate::governance::validate_token_usage(usage).map_err(|_| invalid())?;

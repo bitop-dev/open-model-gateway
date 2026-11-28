@@ -467,6 +467,13 @@ async fn admit_unobserved(
     {
         return Err(InferenceError::Configuration);
     }
+    // An image edit is admitted only on a price that values its image input
+    // tokens, checked on the price pinned here, under the shared catalog
+    // lock: one published since the edit was planned (a v1/v2 price, or a v3
+    // price without the line) refuses it before anything is written or sent.
+    if workload.image_input && !price.as_ref().is_some_and(Price::rates_image_input) {
+        return Err(InferenceError::ImageEditNotPriced);
+    }
     if let Some(check) = video {
         video::admit_check(&mut tx, current.id, price.as_ref(), check).await?;
     }

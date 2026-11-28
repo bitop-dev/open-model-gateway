@@ -263,6 +263,12 @@ pub(super) async fn pinned_value(
         V2(i64, i64, CachePricing),
         V3(PriceLines, MaxUnits),
     }
+    // An edit is admitted only on a v3 price with an image input rate
+    // (`Price::rates_image_input`): any other price could value its image
+    // tokens only as text, so it stays unresolved, never settled so.
+    if r.image_edit && p.pricing_version != 3 {
+        return Ok(unresolved(true));
+    }
     let rates = match p.pricing_version {
         1 | 2 => {
             let (i, o) = p.token_rates()?;
