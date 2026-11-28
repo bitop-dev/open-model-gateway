@@ -113,6 +113,9 @@ impl Collected {
 pub(super) struct OutputCheck {
     collected: Arc<Mutex<Option<Collected>>>,
     deadline: Option<tokio::task::JoinHandle<()>>,
+    /// An event was forwarded after the deadline hand-off took the copy
+    /// (counted once per stream).
+    late: bool,
 }
 
 impl OutputCheck {
@@ -134,12 +137,21 @@ impl OutputCheck {
         Self {
             collected,
             deadline,
+            late: false,
         }
     }
     /// Read a streamed event the client receives (never changed).
     pub(super) fn observe(&mut self, event: &ChatEvent) {
-        if let Some(c) = lock(&self.collected).as_mut() {
-            c.text.observe(event);
+        match lock(&self.collected).as_mut() {
+            Some(c) => c.text.observe(event),
+            // The deadline hand-off took the copy and the stream still
+            // forwards (its watchdog was starved past `AFTER_DEADLINE`): the
+            // event goes out unread, which is counted once.
+            None if !self.late => {
+                self.late = true;
+                crate::metrics::METRICS.guardrail_output_unrecorded("late");
+            }
+            None => {}
         }
     }
     /// Read a complete response the client receives, and hand it off.

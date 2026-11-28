@@ -480,7 +480,7 @@ impl Metrics {
         );
         registry.register(
             "guardrail_output_unrecorded",
-            "Output checks whose output was not scanned or whose decisions were not recorded, by reason (busy: the replica's bound of pending output checks; no_slot: no output scan slot in time, recorded as skipped; record_failed: the insert failed; no_runtime)",
+            "Output checks whose output was not scanned or whose decisions were not recorded, by reason (busy: the replica's bound of pending output checks; no_slot: no output scan slot in time, recorded as skipped; record_failed: the insert failed; no_runtime; late: a stream forwarded an event after its copy was handed off at the deadline, counted once per stream)",
             self.guardrails.output_unrecorded.clone(),
         );
         registry.register(

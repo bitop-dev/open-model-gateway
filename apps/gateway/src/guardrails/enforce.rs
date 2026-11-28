@@ -760,8 +760,9 @@ fn json<'a>(v: &'a Value, part: Part, input: &mut Inspection<'a>) {
     }
 }
 
-/// As [`json`], for a value the gateway parsed itself.
-fn owned(v: &Value, part: Part, input: &mut Inspection<'_>) {
+/// As [`json`], for a value the gateway parsed itself (also a tool call's
+/// decoded arguments in a response, `guardrails::output`).
+pub(super) fn owned(v: &Value, part: Part, input: &mut Inspection<'_>) {
     match v {
         Value::String(s) => input.push_owned(s.clone(), part),
         Value::Array(items) => items.iter().for_each(|i| owned(i, part, input)),

@@ -259,3 +259,99 @@ fn the_cap_is_read_from_the_environment_within_its_range() {
         assert!(max_output_bytes(env(Some(bad))).is_err(), "{bad}");
     }
 }
+
+/// `{"k":"<value>"}` with the value's first character as `\uXXXX` and every
+/// `/` as `\/`: what a client decodes to the value.
+fn escaped_arguments(value: &str) -> String {
+    let mut chars = value.chars();
+    let first = chars.next().unwrap();
+    let rest: String = chars.collect::<String>().replace('/', "\\/");
+    format!("{{\"k\":\"\\u{:04x}{rest}\"}}", u32::from(first))
+}
+
+#[test]
+fn escaped_tool_arguments_are_read_decoded_and_count_once() {
+    let corpus = crate::guardrails::secrets::tests::positives();
+    let webhook = corpus
+        .iter()
+        .find(|(n, _)| *n == "slack_webhook")
+        .unwrap()
+        .1
+        .clone();
+    let aws = corpus
+        .iter()
+        .find(|(n, _)| *n == "aws_access_key_id")
+        .unwrap()
+        .1
+        .clone();
+    for value in [webhook, aws] {
+        let wire = escaped_arguments(&value);
+        // Raw, the escape hides the value.
+        let mut raw = OutputText::new(DEFAULT_MAX_OUTPUT_BYTES);
+        raw.observe(&text(&wire));
+        assert_eq!(
+            counts(&raw).0,
+            0,
+            "an escaped value is not found in plain text"
+        );
+        // Streamed in two pieces as tool arguments, and in a complete response.
+        let (a, b) = wire.split_at(wire.len() / 2);
+        let mut streamed = OutputText::new(DEFAULT_MAX_OUTPUT_BYTES);
+        streamed.observe(&arguments(0, a));
+        streamed.observe(&arguments(0, b));
+        assert_eq!(
+            counts(&streamed).0,
+            1,
+            "found decoded in streamed arguments"
+        );
+        let response = ChatResponse {
+            messages_content: None,
+            reasoning: None,
+            content: None,
+            tool_calls: vec![ToolCall {
+                id: "call_1".into(),
+                name: "save".into(),
+                arguments: wire,
+            }],
+            finish_reason: FinishReason::ToolCalls,
+            usage: Usage::default(),
+        };
+        let complete = OutputText::of_response(&response, DEFAULT_MAX_OUTPUT_BYTES);
+        assert_eq!(
+            counts(&complete).0,
+            1,
+            "found decoded in complete arguments"
+        );
+    }
+    // Unescaped, the value is found raw and decoded: one value.
+    let value = format!("{}_{}", "npm", "aB3dE5gH7jK9mN1pQ2rS4tU6vW8xY0zaB3dE");
+    let mut both = OutputText::new(DEFAULT_MAX_OUTPUT_BYTES);
+    both.observe(&arguments(0, &format!("{{\"k\":\"{value}\"}}")));
+    assert_eq!(counts(&both).0, 1);
+}
+
+#[test]
+fn arguments_that_are_not_json_are_read_raw() {
+    // A stream cut before its arguments closed.
+    let value = format!("{}_{}", "npm", "aB3dE5gH7jK9mN1pQ2rS4tU6vW8xY0zaB3dE");
+    let mut out = OutputText::new(DEFAULT_MAX_OUTPUT_BYTES);
+    out.observe(&arguments(0, &format!("{{\"k\":\"{value} and more")));
+    assert_eq!(counts(&out).0, 1);
+}
+
+#[test]
+fn tool_call_ids_are_read_and_count_toward_the_cap() {
+    let value = format!("{}_{}", "npm", "aB3dE5gH7jK9mN1pQ2rS4tU6vW8xY0zaB3dE");
+    let mut out = OutputText::new(DEFAULT_MAX_OUTPUT_BYTES);
+    out.observe(&ChatEvent::Delta {
+        text: None,
+        tool_calls: vec![ToolCallDelta {
+            index: 0,
+            id: Some(value.clone()),
+            name: Some("f".into()),
+            arguments: None,
+        }],
+    });
+    assert_eq!(counts(&out).0, 1);
+    assert_eq!(out.len(), value.len() + 1);
+}

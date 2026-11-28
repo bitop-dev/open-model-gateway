@@ -58,7 +58,8 @@ struct GuardrailMetrics {
     unscanned: Family<L1, Counter>,
     /// Output checks whose decisions were not recorded: `busy` (the
     /// replica's bound of pending checks), `no_slot` (no output scan slot in
-    /// time; the rules recorded `skipped`), `record_failed`, `no_runtime`.
+    /// time; the rules recorded `skipped`), `record_failed`, `no_runtime`, `late` (a stream forwarded an event after
+    /// its copy was handed off at the deadline).
     output_unrecorded: Family<L1, Counter>,
 }
 

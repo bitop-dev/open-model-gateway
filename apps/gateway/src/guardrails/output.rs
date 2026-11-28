@@ -4,8 +4,11 @@
 //!
 //! - **What is read.** The answer's text, the reasoning a Messages client
 //!   receives (native `thinking` blocks; translated `Reasoning` only when the
-//!   caller says the client is shown it), and each tool call's name and
-//!   arguments. Signatures and redacted thinking are opaque provider data,
+//!   caller says the client is shown it), and each tool call's id, name and
+//!   arguments, the arguments also decoded (as input reads them: a JSON
+//!   escape such as `\u0041` or `\/` never hides a value the client decodes;
+//!   arguments that are not valid JSON, such as a cut stream's, are read
+//!   raw only). Signatures and redacted thinking are opaque provider data,
 //!   not text a model wrote, and are not read.
 //! - **Joined.** The text deltas are appended in order, and each tool call's
 //!   argument deltas to that call's own arguments, so a value split across
@@ -46,9 +49,10 @@ pub fn max_output_bytes(get: impl Fn(&str) -> Option<String>) -> anyhow::Result<
     Ok(n)
 }
 
-/// One tool call's name and arguments, as received.
+/// One tool call's id, name and arguments, as received.
 #[derive(Default)]
 struct Call {
+    id: String,
     name: String,
     arguments: String,
 }
@@ -110,6 +114,7 @@ impl OutputText {
             }
         }
         for (index, call) in (0_u32..).zip(&response.tool_calls) {
+            out.keep(Field::Id(index), &call.id);
             out.keep(Field::Name(index), &call.name);
             out.keep(Field::Arguments(index), &call.arguments);
         }
@@ -124,6 +129,9 @@ impl OutputText {
                     self.keep(Field::Text, text);
                 }
                 for call in tool_calls {
+                    if let Some(id) = &call.id {
+                        self.keep(Field::Id(call.index), id);
+                    }
                     if let Some(name) = &call.name {
                         self.keep(Field::Name(call.index), name);
                     }
@@ -169,6 +177,7 @@ impl OutputText {
         let target = match field {
             Field::Text => &mut self.text,
             Field::Reasoning => &mut self.reasoning,
+            Field::Id(i) => &mut self.calls.entry(i).or_default().id,
             Field::Name(i) => &mut self.calls.entry(i).or_default().name,
             Field::Arguments(i) => &mut self.calls.entry(i).or_default().arguments,
         };
@@ -180,6 +189,7 @@ impl OutputText {
         self.text.shrink_to_fit();
         self.reasoning.shrink_to_fit();
         for call in self.calls.values_mut() {
+            call.id.shrink_to_fit();
             call.name.shrink_to_fit();
             call.arguments.shrink_to_fit();
         }
@@ -202,14 +212,21 @@ impl OutputText {
     }
 
     /// The kept text, for the output rules: the answer, the reasoning, and
-    /// each tool call's name and arguments.
+    /// each tool call's id, name and arguments, raw and decoded. Decoding
+    /// parses the arguments (within the same bound input parses them with,
+    /// `json_weight::parse_document`), so this runs in the output check,
+    /// never on the request path. A value found raw and decoded is one value.
     pub fn inspection(&self) -> Inspection<'_> {
         let mut input = Inspection::default();
         input.push(&self.text, Part::Content);
         input.push(&self.reasoning, Part::Content);
         for call in self.calls.values() {
+            input.push(&call.id, Part::ToolArguments);
             input.push(&call.name, Part::ToolArguments);
             input.push(&call.arguments, Part::ToolArguments);
+            if let Some(parsed) = crate::inference::json_weight::parse_document(&call.arguments) {
+                super::enforce::owned(&parsed, Part::ToolArguments, &mut input);
+            }
         }
         input
     }
@@ -219,6 +236,7 @@ impl OutputText {
 enum Field {
     Text,
     Reasoning,
+    Id(u32),
     Name(u32),
     Arguments(u32),
 }

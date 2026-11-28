@@ -82,6 +82,7 @@ inference/mod.rs :: impl ExecutionGuard::drop :: metrics call :: crate :: metric
 inference/output_check.rs :: check :: metrics call :: crate :: metrics :: METRICS . guardrail_output_unrecorded ("no_slot")
 inference/output_check.rs :: impl Collected::hand_off :: metrics call :: crate :: metrics :: METRICS . guardrail_output_unrecorded ("busy")
 inference/output_check.rs :: impl Collected::hand_off :: metrics call :: crate :: metrics :: METRICS . guardrail_output_unrecorded ("no_runtime")
+inference/output_check.rs :: impl OutputCheck::observe :: metrics call :: crate :: metrics :: METRICS . guardrail_output_unrecorded ("late")
 inference/output_check.rs :: record :: metrics call :: crate :: metrics :: METRICS . guardrail_output_unrecorded ("busy")
 inference/output_check.rs :: record :: metrics call :: crate :: metrics :: METRICS . guardrail_output_unrecorded ("record_failed")
 inference/output_check.rs :: timed :: metrics call :: crate :: metrics :: METRICS . guardrail_detector_seconds ("pattern" , started . elapsed ())

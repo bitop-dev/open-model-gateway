@@ -170,7 +170,7 @@ impl Metrics {
     }
 
     /// An output check that was not scanned or recorded in full (`busy`,
-    /// `no_slot`, `record_failed`, `no_runtime`).
+    /// `no_slot`, `record_failed`, `no_runtime`, `late`).
     pub(crate) fn guardrail_output_unrecorded(&self, reason: &'static str) {
         self.guardrails
             .output_unrecorded
