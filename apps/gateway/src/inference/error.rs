@@ -215,7 +215,7 @@ impl InferenceError {
             Self::Guardrail(r)
                 if r.kind == crate::guardrails::enforce::RefusalKind::Unavailable =>
             {
-                Some(GUARDRAIL_RETRY_SECONDS)
+                Some(GUARDRAIL_RETRY_SECONDS.max(r.retry_after))
             }
             Self::GuardrailThrottled(seconds) => Some(seconds.max(1)),
             _ => None,

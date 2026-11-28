@@ -790,6 +790,7 @@ mod guardrail_busy_tests {
             category: Category::Custom,
             detector: DetectorKind::Pattern,
             scanned,
+            retry_after: 0,
         })
     }
 

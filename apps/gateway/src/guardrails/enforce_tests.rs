@@ -775,3 +775,66 @@ fn of_two_block_rules_on_one_request_only_the_deny_one_refuses() {
         ]
     );
 }
+
+fn model_rule() -> Rule {
+    let mut r = rule(&[Category::Moderation], &[], InputAction::Block);
+    r.protection = Protection::Moderation;
+    r.detector.kind = DetectorKind::Systemone;
+    r.detector.reference = Some("company/guard".into());
+    r
+}
+
+#[test]
+fn exactly_one_model_rule_decision_is_the_refused_one() {
+    let p = policy(vec![model_rule(), model_rule()]);
+    let rules: Vec<_> = p.model_rules(Workload::Generation).collect();
+    assert_eq!(rules.len(), 2, "both run");
+    let mut d = Decision::default();
+    d.judge(rules[0], &[], Some(RefusalKind::Unavailable));
+    d.judge(rules[1], &[Category::Moderation], None);
+    assert_eq!(d.refusal.unwrap().kind, RefusalKind::InputBlocked);
+    let refused: Vec<_> = d.events.iter().filter(|e| e.refused).collect();
+    assert_eq!(refused.len(), 1, "a later, stronger refusal replaces it");
+    assert_eq!(refused[0].action, Action::Blocked);
+    assert!(d.events.iter().all(|e| e.refuses), "both rules refuse");
+}
+
+#[test]
+fn an_admission_denial_answers_unless_a_rule_blocked() {
+    let p = policy(vec![model_rule(), model_rule()]);
+    let rules: Vec<_> = p.model_rules(Workload::Generation).collect();
+    let mut d = Decision::default();
+    d.judge(rules[0], &[], Some(RefusalKind::Unavailable));
+    d.wait_at_least(30);
+    assert_eq!(
+        crate::inference::error::InferenceError::Guardrail(d.refusal.unwrap())
+            .retry_after_seconds(),
+        Some(30),
+        "a detector route's cooldown is the Retry-After"
+    );
+    let denied = d.judge_denied(rules[1]).unwrap();
+    assert!(
+        d.denied(denied),
+        "a spent budget says more than a busy detector"
+    );
+    assert!(d.refusal.is_none());
+    assert_eq!(
+        d.events
+            .iter()
+            .map(|e| (e.refuses, e.refused))
+            .collect::<Vec<_>>(),
+        [(true, false), (true, true)]
+    );
+    let mut d = Decision::default();
+    d.judge(rules[0], &[Category::Moderation], None);
+    let denied = d.judge_denied(rules[1]).unwrap();
+    assert!(!d.denied(denied), "a finding is the request's own answer");
+    assert_eq!(d.refusal.unwrap().kind, RefusalKind::InputBlocked);
+    let mut open = model_rule();
+    open.on_error = OnError::FailOpen;
+    let p = policy(vec![open]);
+    let r = p.model_rules(Workload::Generation).next().unwrap();
+    let mut d = Decision::default();
+    assert_eq!(d.judge_denied(r), None, "a fail-open rule lets it through");
+    assert!(!d.events[0].refuses);
+}

@@ -24,6 +24,12 @@ impl Shares {
             held: Mutex::new(HashMap::new()),
         })
     }
+    /// The detector calls one workspace may hold at once: one request's
+    /// model rules run no more of them at once than this, so a policy never
+    /// refuses its own request on an idle gateway.
+    pub(crate) fn share(&self) -> usize {
+        self.share
+    }
     /// One more detector call for `workspace`, unless it holds its share.
     pub(crate) fn take(self: &Arc<Self>, workspace: Uuid) -> Option<Share> {
         let mut held = self.held.lock().unwrap_or_else(|e| e.into_inner());

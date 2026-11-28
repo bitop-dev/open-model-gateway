@@ -17,7 +17,7 @@ use serde_json::{Value, json};
 use sqlx::PgPool;
 use uuid::Uuid;
 
-use super::admission_validation_tests::{Server, add_deployment, issue_key, serve, start_gateway};
+use super::admission_validation_tests::{Server, add_deployment, issue_key, serve};
 use crate::governance::tests::db::{Fixture, fixture};
 use crate::inference::error::InferenceError;
 use crate::providers::{
@@ -87,6 +87,10 @@ struct World {
 /// is a priced System One model on the mock OpenRouter endpoint, available
 /// to the workspace.
 async fn world(pool: PgPool) -> World {
+    world_on(pool, super::GUARDRAIL_CONCURRENCY).await
+}
+/// [`world`] with a detector pool of `guardrail_pool` calls.
+async fn world_on(pool: PgPool, guardrail_pool: usize) -> World {
     let mut f = fixture(pool.clone()).await;
     let token = issue_key(&mut f).await;
     sqlx::query("UPDATE deployments SET enabled=false WHERE id=$1")
@@ -136,7 +140,21 @@ async fn world(pool: PgPool) -> World {
             format!("{upstream}/api/v1"),
         )))
         .unwrap();
-    let (base, gateway) = start_gateway(&f, registry).await;
+    let engine = super::Engine::new(
+        Arc::new(f.store.clone()),
+        registry,
+        super::EngineLimits {
+            guardrail_concurrency: guardrail_pool,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let (base, gateway) = serve(crate::http::router_with_engine(
+        f.store.clone(),
+        None,
+        engine,
+    ))
+    .await;
     World {
         f,
         token,
@@ -414,7 +432,25 @@ async fn an_admission_denial_of_the_detector_is_answered_unchanged(pool: PgPool)
     );
     assert_eq!(w.up.chats.load(Ordering::SeqCst), 0);
     let last = events(&w).await.pop().unwrap();
-    assert_eq!(last.0, "detector_failed");
+    assert_eq!(
+        (last.0.as_str(), last.3),
+        ("detector_failed", true),
+        "the decision the client was refused with"
+    );
+}
+
+/// One request's model rules never take more of the detector pool than a
+/// workspace's share: with a share of one, two fail-closed rules are both
+/// asked, one after the other, and the request is answered.
+#[dbtest::test]
+async fn more_model_rules_than_the_workspace_s_share_still_answer(pool: PgPool) {
+    let w = world_on(pool, 4).await;
+    systemone(&w, "block", "fail_closed", "0.5").await;
+    systemone(&w, "block", "fail_closed", "0.4").await;
+    let (status, body, _) = chat(&w, said("text")).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(w.up.asked.lock().unwrap().len(), 2);
+    assert_eq!(w.up.chats.load(Ordering::SeqCst), 1);
 }
 
 /// A canary in the judged text reaches the detector model (it is what it
@@ -436,6 +472,11 @@ async fn a_canary_in_judged_text_is_stored_logged_and_measured_nowhere(pool: PgP
             .unwrap()
             .contains(&canary)
     );
+    nowhere(&w, &canary, &capture).await;
+}
+
+/// `canary` is in no table, log line or metric.
+async fn nowhere(w: &World, canary: &str, capture: &crate::log_capture_test::Capture) {
     let tables: Vec<String> = sqlx::query_scalar(
         "SELECT tablename FROM pg_tables WHERE schemaname='public' ORDER BY tablename",
     )
@@ -449,10 +490,49 @@ async fn a_canary_in_judged_text_is_stored_logged_and_measured_nowhere(pool: PgP
         .fetch_one(&w.f.store.pool)
         .await
         .unwrap();
-        assert!(!rows.contains(&canary), "found in table {table}");
+        assert!(!rows.contains(canary), "found in table {table}");
     }
     let metrics = crate::metrics::METRICS.render(None).await;
     for (name, text) in [("metrics", metrics), ("log", capture.text())] {
-        assert!(!text.contains(&canary), "found in the {name}");
+        assert!(!text.contains(canary), "found in the {name}");
     }
+}
+
+/// A canary in what a detector model answers (an answer of the wrong type,
+/// an error body) reaches neither the client nor any table, log or metric.
+#[dbtest::test]
+async fn a_canary_in_a_detector_s_answer_reaches_no_client_table_log_or_metric(pool: PgPool) {
+    let capture = crate::log_capture_test::Capture::start();
+    let w = world(pool).await;
+    systemone(&w, "block", "fail_closed", "0.5").await;
+    let canary = format!("CANARY-{}", &Uuid::now_v7().simple().to_string()[..12]);
+    for answer in [
+        (
+            StatusCode::OK,
+            json!({"answers":{"moderation":{"type":"noul","noul":canary}},"usage":{"input_tokens":1,"output_tokens":0}}),
+        ),
+        (
+            StatusCode::OK,
+            json!({"answers":{"moderation":{"type":"text","text":canary}},"usage":{"input_tokens":1,"output_tokens":0}}),
+        ),
+        (
+            StatusCode::BAD_REQUEST,
+            json!({"error":{"message":canary,"code":canary}}),
+        ),
+    ] {
+        *w.up.detector.lock().unwrap() = Some(answer);
+        let (status, body, headers) = chat(&w, said("text")).await;
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{body}");
+        assert!(!body.to_string().contains(&canary), "in the client's body");
+        assert!(
+            headers.values().all(|v| !v
+                .as_bytes()
+                .windows(canary.len())
+                .any(|x| x == canary.as_bytes())),
+            "in the client's headers"
+        );
+    }
+    assert_eq!(w.up.asked.lock().unwrap().len(), 3);
+    assert_eq!(w.up.chats.load(Ordering::SeqCst), 0);
+    nowhere(&w, &canary, &capture).await;
 }

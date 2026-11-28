@@ -511,6 +511,7 @@ impl Engine {
                         streamed: W::STREAMED,
                         workload: W::GUARDRAIL,
                     },
+                    deadline,
                     || request.inspection(),
                 ),
             )

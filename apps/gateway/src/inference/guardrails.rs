@@ -329,6 +329,11 @@ pub(crate) struct Guarded<'a> {
     pub(crate) workload: Workload,
 }
 
+/// What the model rules' stage leaves of a request's deadline for recording
+/// its decisions: a detector call that runs out of time is recorded as
+/// `detector_failed` before the request's own deadline drops the stage.
+const RECORDING_TIME: std::time::Duration = std::time::Duration::from_millis(250);
+
 /// Count a decision's events in the metrics.
 fn count(decision: &Decision, stage: &'static str) {
     for event in &decision.events {
@@ -468,6 +473,7 @@ impl super::Engine {
         &self,
         principal: &Principal,
         request: Guarded<'_>,
+        deadline: tokio::time::Instant,
         input: impl FnOnce() -> Option<Inspection<'a>>,
     ) -> Result<Unadmitted, InferenceError> {
         let Some(policy) = self.guard_policy(principal, request.workload).await? else {
@@ -485,7 +491,7 @@ impl super::Engine {
         let judge = Judge {
             parent: request.request_id,
             workload: request.workload,
-            deadline: tokio::time::Instant::now() + self.limits.request_timeout,
+            deadline,
         };
         let denial = self
             .judged(principal, &policy, judge, text.as_deref(), &mut decision)
@@ -500,13 +506,17 @@ impl super::Engine {
     /// The model rules' stage (#843, design §3 and §4): after the pattern
     /// rules, and only when none of them refused, each System One rule that
     /// applies asks its detector model about `text` (the request's new
-    /// content), all of them at once, each through its own detector call
-    /// (`Engine::detect`, its own root request linked to `parent`) within its
-    /// `timeout_ms` and the request's deadline. A finding is monitored or
-    /// blocked like a pattern rule's; a failure records `detector_failed` and
-    /// refuses under a fail-closed rule (§4's classes). Returns the admission
-    /// denial a fail-closed rule's detector call met, which the request is
-    /// answered with unchanged. No input, answer or score is kept.
+    /// content), each through its own detector call (`Engine::detect`, its
+    /// own root request linked to `parent`) within its `timeout_ms` and the
+    /// request's deadline, less the time recording the decision takes. They
+    /// run at once, but never more of them than a workspace's share of the
+    /// detector pool, so a policy with more model rules than the share still
+    /// answers on an idle gateway. A finding is monitored or blocked like a
+    /// pattern rule's; a failure records `detector_failed` and refuses under
+    /// a fail-closed rule (§4's classes). Returns the admission denial a
+    /// fail-closed rule's detector call met, which the request is answered
+    /// with unchanged unless a rule blocked it ([`Decision::denied`]). No
+    /// input, answer or score is kept.
     async fn judged(
         &self,
         principal: &Principal,
@@ -516,33 +526,48 @@ impl super::Engine {
         decision: &mut Decision,
     ) -> Option<InferenceError> {
         use crate::guardrails::systemone::{self, Failure};
+        use futures_util::StreamExt as _;
         if decision.refusal.is_some() {
             return None;
         }
-        let rules: Vec<_> = policy.model_rules(judge.workload).collect();
+        let rules: Vec<_> = policy
+            .model_rules(judge.workload)
+            .filter_map(|r| r.model.as_ref().map(|m| (r, m)))
+            .collect();
         let text = text.filter(|t| !t.trim().is_empty())?;
         if rules.is_empty() {
             return None;
         }
         if text.len() > systemone::MAX_INPUT_BYTES {
-            for r in &rules {
+            for (r, _) in &rules {
                 decision.judge(r, &[], Some(RefusalKind::InputTooLarge));
             }
             return None;
         }
-        let calls = rules.iter().filter_map(|r| {
-            let model = r.model.as_ref()?;
-            let request = systemone::request(model, &r.categories, text);
-            let until = judge.deadline.min(
-                tokio::time::Instant::now()
-                    + std::time::Duration::from_millis(u64::from(model.timeout_ms)),
-            );
-            Some(self.detect(*principal, judge.parent, request, until))
-        });
-        let answers = futures_util::future::join_all(calls).await;
+        let deadline = judge
+            .deadline
+            .checked_sub(RECORDING_TIME)
+            .unwrap_or(judge.deadline);
+        let calls: Vec<_> = rules
+            .iter()
+            .map(|&(r, model)| {
+                let request = systemone::request(model, &r.categories, text);
+                // Read when the call starts: its own timeout runs from then.
+                async move {
+                    let until = deadline.min(
+                        tokio::time::Instant::now()
+                            + std::time::Duration::from_millis(u64::from(model.timeout_ms)),
+                    );
+                    self.detect(*principal, judge.parent, request, until).await
+                }
+            })
+            .collect();
+        let answers: Vec<_> = futures_util::stream::iter(calls)
+            .buffered(self.guardrail_shares.share())
+            .collect()
+            .await;
         let mut denial = None;
-        for (r, answer) in rules.iter().zip(answers) {
-            let Some(model) = &r.model else { continue };
+        for ((r, model), answer) in rules.iter().zip(answers) {
             let failure = match answer {
                 Ok(response) => match systemone::found(model, &r.categories, &response) {
                     Some(found) => {
@@ -552,11 +577,17 @@ impl super::Engine {
                     None => RefusalKind::DetectorFailed,
                 },
                 Err(error) => match systemone::failure(error) {
-                    Failure::Unavailable => RefusalKind::Unavailable,
+                    Failure::Unavailable => {
+                        decision.judge(r, &[], Some(RefusalKind::Unavailable));
+                        if let Some(seconds) = error.retry_after_seconds() {
+                            decision.wait_at_least(seconds);
+                        }
+                        continue;
+                    }
                     Failure::DetectorFailed => RefusalKind::DetectorFailed,
                     Failure::Denied(error) => {
-                        if decision.judge_denied(r) {
-                            denial.get_or_insert(error);
+                        if let Some(event) = decision.judge_denied(r) {
+                            denial.get_or_insert((event, error));
                         }
                         continue;
                     }
@@ -564,7 +595,8 @@ impl super::Engine {
             };
             decision.judge(r, &[], Some(failure));
         }
-        denial
+        let (event, error) = denial?;
+        decision.denied(event).then_some(error)
     }
 
     /// The workspace's policy when a rule applies to `workload` (after the

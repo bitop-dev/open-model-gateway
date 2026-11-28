@@ -302,6 +302,10 @@ pub struct Refusal {
     /// input, so a batch line is tried again; a spent budget is the input's
     /// own and is not). Not part of the error body.
     pub scanned: bool,
+    /// The least `Retry-After` of an `Unavailable` refusal, in seconds (0:
+    /// the guardrail default): a detector route's cooldown. Not part of the
+    /// error body.
+    pub retry_after: u32,
 }
 impl Refusal {
     /// The `guardrail` object of an error body: the policy (rule set), the
@@ -368,6 +372,7 @@ fn refuse(d: &mut Decision, r: &CompiledRule, kind: RefusalKind, category: Categ
         category,
         detector: r.kind,
         scanned: true,
+        retry_after: 0,
     };
     if d.refusal.is_none_or(|c| rank(kind) < rank(c.kind)) {
         d.refusal = Some(refusal);
@@ -587,10 +592,41 @@ impl Decision {
     /// unresolved usage, a token reservation): `detector_failed`, and whether
     /// the rule fails closed, in which case the request is answered with
     /// that denial unchanged (design §4), not a guardrail refusal.
-    pub fn judge_denied(&mut self, r: &CompiledRule) -> bool {
-        self.events
-            .push(r.event(r.first(), Action::DetectorFailed, 1));
-        r.on_error == OnError::FailClosed
+    pub fn judge_denied(&mut self, r: &CompiledRule) -> Option<usize> {
+        let mut event = r.event(r.first(), Action::DetectorFailed, 1);
+        event.refuses = r.on_error == OnError::FailClosed;
+        self.events.push(event);
+        event.refuses.then(|| self.events.len() - 1)
+    }
+    /// Answer the request with the admission denial recorded at `event`
+    /// ([`Decision::judge_denied`]) unless a rule blocked it: a finding is
+    /// the request's own answer, while a detector that failed or was
+    /// unavailable says less than a spent budget, which a retry does not
+    /// change. The denial then replaces the guardrail refusal, and its event
+    /// is the one refused. Returns whether it does.
+    pub fn denied(&mut self, event: usize) -> bool {
+        if self
+            .refusal
+            .is_some_and(|r| r.kind == RefusalKind::InputBlocked)
+        {
+            return false;
+        }
+        self.refusal = None;
+        for e in &mut self.events {
+            e.refused = false;
+        }
+        self.events[event].refused = true;
+        true
+    }
+    /// A retryable refusal waits at least `seconds` (a detector route
+    /// cooling down): a sooner retry would only run the other detectors
+    /// again.
+    pub fn wait_at_least(&mut self, seconds: u32) {
+        if let Some(r) = &mut self.refusal
+            && r.kind == RefusalKind::Unavailable
+        {
+            r.retry_after = r.retry_after.max(seconds);
+        }
     }
 }
 
@@ -638,6 +674,11 @@ pub fn inspected_text(input: &Inspection<'_>) -> String {
 
 /// Mark the event the request was refused with.
 fn mark_refused(decision: &mut Decision) {
+    // Exactly one event is the refused one: a later, stronger refusal (a
+    // model rule's finding after another's failure) takes its place.
+    for e in &mut decision.events {
+        e.refused = false;
+    }
     if let Some(r) = decision.refusal {
         let action = refusing_action(r.kind);
         if let Some(e) = decision.events.iter_mut().rev().find(|e| {
