@@ -153,6 +153,10 @@ impl OutputText {
     pub fn overflowed(&self) -> bool {
         self.overflowed
     }
+    /// The cap it was made with.
+    pub fn cap(&self) -> usize {
+        self.cap
+    }
     /// Bytes kept.
     pub fn len(&self) -> usize {
         self.bytes

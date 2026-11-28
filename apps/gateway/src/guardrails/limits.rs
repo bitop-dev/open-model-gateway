@@ -147,6 +147,20 @@ pub static LOCAL_SCANS: LazyLock<Arc<ScanSlots>> =
 pub static SHARED_SCANS: LazyLock<Arc<ScanSlots>> =
     LazyLock::new(|| ScanSlots::new(SLOTS, SHARE, WAITERS, WAIT));
 
+/// Output scans (`inference::guardrails::check_output`), in their own pool
+/// so they never take an input scan's slot: a request's input check never
+/// waits for, or is refused because of, another request's output.
+pub static OUTPUT_SCANS: LazyLock<Arc<ScanSlots>> =
+    LazyLock::new(|| ScanSlots::new(OUTPUT_SLOTS, 1, 2, WAIT));
+/// Output scan slots per replica.
+pub const OUTPUT_SLOTS: usize = 4;
+/// Output checks a replica runs or waits for at once after their responses
+/// ended (each holds its attempt's collected output). Beyond them an output
+/// is neither scanned nor recorded, only counted
+/// (`gateway_guardrail_output_unrecorded_total{reason="busy"}`).
+pub const OUTPUT_PENDING: usize = 64;
+pub static OUTPUT_CHECKS: Semaphore = Semaphore::const_new(OUTPUT_PENDING);
+
 /// Keys tracked at once; a key beyond them is not throttled (memory stays
 /// bounded; the tracked set restarts every minute).
 pub const TRACKED_KEYS: usize = 65_536;

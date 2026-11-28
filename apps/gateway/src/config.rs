@@ -662,6 +662,9 @@ fn inference_limits_from_env() -> Result<crate::inference::EngineLimits> {
         image_input: crate::inference::image_buffer::ImageInputLimits::from_lookup(|name| {
             std::env::var(name).ok()
         })?,
+        guardrail_max_output_bytes: crate::guardrails::output::max_output_bytes(|name| {
+            std::env::var(name).ok()
+        })?,
     })
 }
 

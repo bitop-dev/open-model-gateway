@@ -13,6 +13,7 @@ mod hand_off;
 pub mod image_buffer;
 pub mod images;
 pub mod json_weight;
+mod output_check;
 pub mod realtime;
 pub mod repository;
 mod request_telemetry;
@@ -83,6 +84,9 @@ pub struct EngineLimits {
     /// generation's `max_concurrent` (`count`).
     pub count_concurrency: usize,
     pub image_input: image_buffer::ImageInputLimits,
+    /// How much of a delivered attempt's output the output rules read
+    /// (`GATEWAY_GUARDRAIL_MAX_OUTPUT_BYTES`).
+    pub guardrail_max_output_bytes: usize,
 }
 impl Default for EngineLimits {
     fn default() -> Self {
@@ -95,6 +99,7 @@ impl Default for EngineLimits {
             counts_per_connection_per_minute: count::COUNTS_PER_CONNECTION_PER_MINUTE,
             count_concurrency: count::COUNT_CONCURRENCY,
             image_input: image_buffer::ImageInputLimits::default(),
+            guardrail_max_output_bytes: crate::guardrails::output::DEFAULT_MAX_OUTPUT_BYTES,
         }
     }
 }
@@ -313,6 +318,12 @@ impl Engine {
         let (request, unadmitted) = checked
             .await
             .inspect_err(|&e| telemetry.finish(telemetry::Outcome::Error, Some(e)))?;
+        // The workspace's output rules, from the policy the step just read
+        // (a cache hit): the delivered attempt's output is checked after it.
+        let output = self
+            .output_watch(&principal)
+            .await
+            .inspect_err(|&e| telemetry.finish(telemetry::Outcome::Error, Some(e)))?;
         let plan = timeout_at(
             deadline,
             self.repository
@@ -336,6 +347,8 @@ impl Engine {
             plan: &plan,
             protocol,
             streamed,
+            output: output.as_ref(),
+            operation: op,
         };
         let (mut attempt, mut passed, mut failed_over) = (0, Passed::default(), None);
         for id in &plan.deployment_ids {
@@ -747,6 +760,8 @@ mod guardrail_db_tests;
 mod guardrail_inner_tests;
 #[cfg(all(test, feature = "integration-tests"))]
 mod guardrail_limits_db_tests;
+#[cfg(all(test, feature = "integration-tests"))]
+mod guardrail_output_db_tests;
 #[cfg(all(test, feature = "integration-tests"))]
 mod guardrail_redact_db_tests;
 #[cfg(all(test, feature = "integration-tests"))]

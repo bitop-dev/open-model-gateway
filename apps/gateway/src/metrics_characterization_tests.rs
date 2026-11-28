@@ -171,6 +171,7 @@ pub(crate) fn populated_registry() -> &'static Metrics {
     m.guardrail_decision("input", "pattern", "secret", "blocked");
     m.guardrail_detector_seconds("pattern", std::time::Duration::from_millis(1));
     m.guardrail_unscanned("rate_limited");
+    m.guardrail_output_unrecorded("busy");
     m.image_input_refused("busy");
     m.json_structure_refused("chat_completions");
     m.upstream_connection_lost("local");

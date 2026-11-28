@@ -37,6 +37,8 @@ pub struct GuardrailRecord<'a> {
     pub model: &'a str,
     /// Whether the client asked for a stream.
     pub streamed: bool,
+    /// `input`, or `output` for a delivered attempt's output check.
+    pub stage: &'static str,
     /// The rows to write (the refused one first).
     pub events: &'a [Event],
     /// Further decisions of the request that were not written as rows.
@@ -94,10 +96,10 @@ impl Drop for Load {
 
 /// Inputs above this many bytes, and any input a custom pattern scans (its
 /// cost may be any user's), are scanned off the async workers in scan slots.
-const LARGE_INPUT: usize = 64 * 1024;
+pub(super) const LARGE_INPUT: usize = 64 * 1024;
 /// A personal-data scan costs up to six passes of the input: one above this
 /// many bytes is scanned in a slot too.
-const PERSONAL_INLINE: usize = 4 * 1024;
+pub(super) const PERSONAL_INLINE: usize = 4 * 1024;
 
 impl Store {
     /// A workspace's compiled guardrail policy (empty ones too): a cache hit
@@ -209,7 +211,7 @@ impl Store {
         }
         throttled(principal)?;
         let decision = policy.decide_unread(request.workload);
-        let (events, omitted) = rows(&decision);
+        let (events, omitted) = rows(&decision, "input");
         if !events.is_empty() {
             self.record_guardrail_events(&GuardrailRecord {
                 root_request_id: request.request_id,
@@ -217,6 +219,7 @@ impl Store {
                 operation: request.operation,
                 model: request.model,
                 streamed: request.streamed,
+                stage: "input",
                 events: &events,
                 omitted,
             })
@@ -245,7 +248,7 @@ impl Store {
             .collect();
         sqlx::query(
             "INSERT INTO guardrail_events(id,root_request_id,workspace_id,api_key_id,operation,model,streamed,stage,rule_set_id,rule_id,revision,layer,detector_kind,category,action,count,refused,tightened,omitted,kind,refuses)
-             SELECT id,$2,$3,$4,$5,$6,$16,'input',rule_set_id,rule_id,revision,layer,detector_kind,category,action,count,refused,tightened,omitted,kind,refuses
+             SELECT id,$2,$3,$4,$5,$6,$16,$21,rule_set_id,rule_id,revision,layer,detector_kind,category,action,count,refused,tightened,omitted,kind,refuses
              FROM unnest($1::uuid[],$7::uuid[],$8::uuid[],$9::bigint[],$10::text[],$11::text[],$12::text[],$13::text[],$14::int[],$15::boolean[],$17::boolean[],$18::int[],$19::text[],$20::boolean[])
               AS t(id,rule_set_id,rule_id,revision,layer,detector_kind,category,action,count,refused,tightened,omitted,kind,refuses)",
         )
@@ -275,6 +278,7 @@ impl Store {
         .bind(e.iter().map(|v| v.kind.map(|k| k.as_str())).collect::<Vec<_>>())
         // Each rule's own verdict (`Event::refuses`).
         .bind(e.iter().map(|v| v.refuses).collect::<Vec<_>>())
+        .bind(record.stage)
         .execute(&self.pool)
         .await
         .map_err(route_lookup_storage)?;
@@ -292,10 +296,10 @@ pub(crate) struct Guarded<'a> {
 }
 
 /// Count a decision's events in the metrics.
-fn count(decision: &Decision) {
+fn count(decision: &Decision, stage: &'static str) {
     for event in &decision.events {
         crate::metrics::METRICS.guardrail_decision(
-            "input",
+            stage,
             event.detector.as_str(),
             event.category.as_str(),
             event.action.as_str(),
@@ -305,8 +309,8 @@ fn count(decision: &Decision) {
 
 /// The rows to write: the refused decision first, then the others, at most
 /// `MAX_EVENT_ROWS`; the number left out is recorded on the first row.
-fn rows(decision: &Decision) -> (Vec<Event>, u32) {
-    count(decision);
+pub(super) fn rows(decision: &Decision, stage: &'static str) -> (Vec<Event>, u32) {
+    count(decision, stage);
     let mut events = decision.events.clone();
     events.sort_by_key(|e| !e.refused);
     let omitted = events.len().saturating_sub(MAX_EVENT_ROWS);
@@ -506,10 +510,10 @@ impl super::Engine {
             .refusal
             .filter(|r| r.kind == RefusalKind::Unavailable && r.scanned && spent_retried())
         {
-            count(&decision);
+            count(&decision, "input");
             return Err(InferenceError::Guardrail(refusal));
         }
-        let (events, omitted) = rows(&decision);
+        let (events, omitted) = rows(&decision, "input");
         // Taken before the insert, so a request dropped during it counts too.
         let unadmitted =
             Unadmitted::new((self.per_key_bound && !events.is_empty()).then_some(principal.key_id));
@@ -521,6 +525,7 @@ impl super::Engine {
                     operation,
                     model,
                     streamed,
+                    stage: "input",
                     events: &events,
                     omitted,
                 })
