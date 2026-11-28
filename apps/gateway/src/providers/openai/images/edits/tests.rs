@@ -1,7 +1,7 @@
 use super::*;
 use crate::{
     inference::{
-        image_edits::fixtures::{jpeg, png},
+        image_edits::fixtures::{jpeg, mask_png, png},
         images::{ImageQuality, ImageSize, fixtures::*},
     },
     protocols::audio::multipart,
@@ -44,7 +44,7 @@ fn request(n: u32) -> ImageEditRequest {
             EditImage::new(png()).unwrap(),
             EditImage::new(jpeg()).unwrap(),
         ],
-        mask: Some(EditImage::new(png()).unwrap()),
+        mask: Some(EditImage::new(mask_png()).unwrap()),
         n,
         size: Some(ImageSize::Pixels {
             width: 1024,
@@ -113,7 +113,7 @@ async fn the_upstream_form_is_the_gateways_own_and_carries_the_images_unchanged(
     );
     assert_eq!(parts[5].data, &png()[..]);
     assert_eq!(parts[6].data, &jpeg()[..]);
-    assert_eq!(parts[7].data, &png()[..]);
+    assert_eq!(parts[7].data, &mask_png()[..]);
 
     assert_eq!(response.images.len(), 2);
     // Image input tokens are inside `input_tokens`, charged at its rate.

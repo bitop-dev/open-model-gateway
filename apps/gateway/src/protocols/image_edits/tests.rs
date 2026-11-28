@@ -1,5 +1,5 @@
 use super::*;
-use crate::inference::image_edits::fixtures::{jpeg, png, png_sized};
+use crate::inference::image_edits::fixtures::{jpeg, mask_png, png, png_coloured, png_sized};
 
 const BOUNDARY: &str = "edit-boundary";
 
@@ -74,7 +74,7 @@ fn the_sdk_forms_parse_into_one_canonical_request() {
         P::File("image[]", Some("image/jpeg"), jpeg()),
         P::File("image[]", Some("application/octet-stream"), jpeg()),
         P::File("image[]", None, png()),
-        P::File("mask", Some("image/png"), png()),
+        P::File("mask", Some("image/png"), mask_png()),
         P::Field("n", "4"),
         P::Field("size", "1024x1536"),
         P::Field("quality", "high"),
@@ -153,6 +153,11 @@ fn malformed_requests_are_refused_with_the_field_named() {
         (with(P::Field("image", "not a file")), "image"),
         (with(P::Field("mask", "not a file")), "mask"),
         (with(P::File("mask", Some("image/jpeg"), jpeg())), "mask"),
+        (with(P::File("mask", Some("image/png"), png())), "mask"),
+        (
+            with(P::File("mask", Some("image/png"), png_coloured(1, 1, 0))),
+            "mask",
+        ),
         (
             with(P::File("mask", Some("image/png"), png_sized(2, 2))),
             "mask",
