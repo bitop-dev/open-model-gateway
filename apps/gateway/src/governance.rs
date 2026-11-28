@@ -80,7 +80,8 @@ pub(crate) use proof::SharedEligibilityCommitted;
 /// Other callers wait here without a connection. Settlements never queue
 /// behind admissions in-process, so holds are released promptly.
 pub struct LockGates {
-    admission: tokio::sync::Semaphore,
+    /// Shared fairly between workspaces (`gate`, #876).
+    admission: gate::FairGate,
     settlement: tokio::sync::Semaphore,
 }
 impl LockGates {
@@ -90,7 +91,7 @@ impl LockGates {
         // settlements queued in process (2 permits of 10).
         let (admission, settlement) = (pool / 2, pool * 3 / 10);
         Self {
-            admission: tokio::sync::Semaphore::new(admission.max(1)),
+            admission: gate::FairGate::new(admission.max(1)),
             settlement: tokio::sync::Semaphore::new(settlement.max(1)),
         }
     }
@@ -102,15 +103,20 @@ impl LockGates {
 fn admission_deadline(store: &Store) -> tokio::time::Instant {
     tokio::time::Instant::now() + store.admission_lock_wait
 }
-/// The replica's admission gate, waited for until `deadline`; past it the
+/// The replica's admission gate for an admission of `workspace`, waited for
+/// until `deadline` (shared fairly between workspaces: `gate`); past it the
 /// admission is shed (`ScopeBusy`) before it has a connection or a lock.
 async fn admission_gate(
     store: &Store,
+    workspace: Uuid,
     deadline: tokio::time::Instant,
-) -> Result<tokio::sync::SemaphorePermit<'_>, InferenceError> {
-    tokio::time::timeout_at(deadline, gate(&store.lock_gates.admission))
+) -> Result<gate::GatePermit<'_>, InferenceError> {
+    store
+        .lock_gates
+        .admission
+        .acquire(workspace, deadline)
         .await
-        .map_err(|_| {
+        .ok_or_else(|| {
             crate::metrics::METRICS.observe_admission_shed();
             InferenceError::ScopeBusy
         })
@@ -249,6 +255,10 @@ pub(crate) use totals::budget_consumption;
 mod admission;
 /// Batch admission, line admission and closing (`crate::jobs::batch`, 0021).
 pub mod batch;
+/// The admission gate, shared fairly between workspaces (#876).
+mod gate;
+#[cfg(test)]
+mod gate_tests;
 /// Lease extension and bound preview for async jobs (`crate::jobs`).
 pub mod jobs;
 /// Canonical lock order, authority scope locks and the admission setting.
@@ -296,6 +306,52 @@ pub use video::{
     ReportedSizeRate, VideoCheck, pinned_video_size_rate, video_route_priced,
     video_route_prices_tokens,
 };
+/// Whether the route of an admission `row` (its `required_residency` and
+/// `route_residency` columns, read under the shared catalog lock) still has
+/// the residency the attempt was planned for: the residency the model
+/// requires now, if any, and the one its plan was made for (`planned`,
+/// `ExecutionStart::route_residency`), if any. A failover attempt thus never
+/// leaves the first attempt's residency, whatever changed after the plan.
+pub(crate) fn residency_admits(
+    row: &sqlx::postgres::PgRow,
+    planned: Option<&str>,
+) -> Result<bool, InferenceError> {
+    let required: Option<String> =
+        sqlx::Row::try_get(row, "required_residency").map_err(storage)?;
+    let route: String = sqlx::Row::try_get(row, "route_residency").map_err(storage)?;
+    Ok(required.is_none_or(|r| r == route) && planned.is_none_or(|p| p == route))
+}
+
+/// [`residency_admits`] for a path that sends without an admission (a
+/// provider token count): the route's and its model's residency read under
+/// the shared catalog lock, as admission reads them. An unknown route is not
+/// admitted.
+pub async fn route_residency_admits(
+    store: &Store,
+    deployment: Uuid,
+    planned: Option<&str>,
+) -> Result<bool, InferenceError> {
+    let mut tx = crate::db::begin(&store.pool).await.map_err(begin_storage)?;
+    catalog_lock(&mut tx).await?;
+    let row = sqlx::query(&format!(
+        "SELECT {} AS required_residency,{} AS route_residency FROM deployments d JOIN models m ON m.id=d.model_id WHERE d.id=$1",
+        crate::routing::REQUIRED_RESIDENCY,
+        crate::routing::ROUTE_RESIDENCY,
+    ))
+    .bind(deployment)
+    .fetch_optional(&mut *tx)
+    .await
+    .map_err(storage)?;
+    let admits = match row {
+        Some(row) => residency_admits(&row, planned)?,
+        None => false,
+    };
+    // Nothing was written: ending the transaction only releases the shared
+    // catalog lock.
+    tx.rollback().await.map_err(storage)?;
+    Ok(admits)
+}
+
 #[allow(clippy::too_many_arguments)]
 #[cfg_attr(not(test), expect(clippy::too_many_lines, reason = "#499"))]
 async fn admit_unobserved(
@@ -316,7 +372,7 @@ async fn admit_unobserved(
     let workspace = record.principal.workspace_id;
     let key = record.principal.key_id;
     let deadline = admission_deadline(store);
-    let _queued = admission_gate(store, deadline).await?;
+    let _queued = admission_gate(store, workspace, deadline).await?;
     timer.phase("queue");
     crate::telemetry::mark_phase(crate::telemetry::SpanName::AdmissionQueue);
     let mut tx = crate::db::begin(&store.pool).await.map_err(begin_storage)?;
@@ -344,9 +400,11 @@ async fn admit_unobserved(
     // drain change takes exclusively: once a drain commits, no attempt is
     // admitted on it, whatever plan the request carries (`routing::drain`).
     let sql = format!(
-        "SELECT d.id,p.provider,d.upstream_model,p.credential_ref,p.endpoint,p.region,m.supported_protocols,clock_timestamp() AS admission_now,(SELECT x.id FROM deployment_prices x WHERE x.deployment_id=d.id ORDER BY x.created_at DESC,x.id DESC LIMIT 1) AS latest_price_id,{} AS drained,{} AS drain_retry_after FROM deployments d JOIN provider_connections p ON p.id=d.provider_connection_id JOIN models m ON m.id=d.model_id WHERE d.id=$2 AND m.public_name=$3 AND workspace_model_allowed($1,m.id) AND d.enabled AND p.enabled AND (NOT EXISTS(SELECT 1 FROM key_model_restrictions WHERE workspace_id=$1 AND governance_key_id=$4) OR EXISTS(SELECT 1 FROM key_model_selections WHERE workspace_id=$1 AND governance_key_id=$4 AND model_id=m.id))",
+        "SELECT d.id,p.provider,d.upstream_model,p.credential_ref,p.endpoint,p.region,m.supported_protocols,clock_timestamp() AS admission_now,(SELECT x.id FROM deployment_prices x WHERE x.deployment_id=d.id ORDER BY x.created_at DESC,x.id DESC LIMIT 1) AS latest_price_id,{} AS drained,{} AS drain_retry_after,{} AS required_residency,{} AS route_residency FROM deployments d JOIN provider_connections p ON p.id=d.provider_connection_id JOIN models m ON m.id=d.model_id WHERE d.id=$2 AND m.public_name=$3 AND workspace_model_allowed($1,m.id) AND d.enabled AND p.enabled AND (NOT EXISTS(SELECT 1 FROM key_model_restrictions WHERE workspace_id=$1 AND governance_key_id=$4) OR EXISTS(SELECT 1 FROM key_model_selections WHERE workspace_id=$1 AND governance_key_id=$4 AND model_id=m.id))",
         crate::routing::drain::ROUTE_DRAINED,
-        crate::routing::drain::DRAIN_RETRY_AFTER.as_str()
+        crate::routing::drain::DRAIN_RETRY_AFTER.as_str(),
+        crate::routing::REQUIRED_RESIDENCY,
+        crate::routing::ROUTE_RESIDENCY,
     );
     let row = sqlx::query(&sql)
         .bind(workspace)
@@ -357,6 +415,13 @@ async fn admit_unobserved(
         .await
         .map_err(storage)?
         .ok_or(InferenceError::ModelUnavailable)?;
+    // Residency is read again here, under the shared catalog lock its
+    // writers take exclusively, so a change committed after the plan
+    // refuses the attempt before its execution, hold or upstream call
+    // (#893).
+    if !residency_admits(&row, record.route_residency.as_deref())? {
+        return Err(InferenceError::ModelUnavailable);
+    }
     if sqlx::Row::try_get::<bool, _>(&row, "drained").map_err(storage)? {
         let retry =
             sqlx::Row::try_get::<Option<i32>, _>(&row, "drain_retry_after").map_err(storage)?;

@@ -395,6 +395,18 @@ impl Engine {
         ) {
             return Err(Limited);
         }
+        // A provider count sends the prompt: the route's residency is read
+        // again, as admission reads it, so a change committed after the plan
+        // sends nothing (#893).
+        let admits = self
+            .repository
+            .residency_admits(deployment.id, plan.residency.as_deref());
+        if !timeout_at(deadline, admits)
+            .await
+            .map_err(|_| InferenceError::Timeout)??
+        {
+            return Err(InferenceError::ModelUnavailable.into());
+        }
         let counted = timeout_at(deadline, adapter.count_input_tokens(deployment, &request))
             .await
             .map_err(|_| InferenceError::Timeout)??;

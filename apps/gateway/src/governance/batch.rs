@@ -94,13 +94,18 @@ async fn current_deployment(
     id: Uuid,
     model: &str,
     sends: bool,
+    planned: Option<&str>,
 ) -> Result<Deployment, InferenceError> {
     // A drained route admits nothing that sends (`routing::drain`); a line
-    // is retried after its backoff, as for an open circuit.
+    // is retried after its backoff, as for an open circuit. Nor does a route
+    // without the residency its model requires now, or the one its plan was
+    // made for (#893, `governance::residency_admits`).
     let sql = format!(
-        "SELECT d.id,p.provider,d.upstream_model,p.credential_ref,p.endpoint,p.region,m.supported_protocols,{} AS drained,{} AS drain_retry_after FROM deployments d JOIN provider_connections p ON p.id=d.provider_connection_id JOIN models m ON m.id=d.model_id WHERE d.id=$2 AND m.public_name=$3 AND workspace_model_allowed($1,m.id) AND d.enabled AND p.enabled AND (NOT EXISTS(SELECT 1 FROM key_model_restrictions WHERE workspace_id=$1 AND governance_key_id=$4) OR EXISTS(SELECT 1 FROM key_model_selections WHERE workspace_id=$1 AND governance_key_id=$4 AND model_id=m.id))",
+        "SELECT d.id,p.provider,d.upstream_model,p.credential_ref,p.endpoint,p.region,m.supported_protocols,{} AS drained,{} AS drain_retry_after,{} AS required_residency,{} AS route_residency FROM deployments d JOIN provider_connections p ON p.id=d.provider_connection_id JOIN models m ON m.id=d.model_id WHERE d.id=$2 AND m.public_name=$3 AND workspace_model_allowed($1,m.id) AND d.enabled AND p.enabled AND (NOT EXISTS(SELECT 1 FROM key_model_restrictions WHERE workspace_id=$1 AND governance_key_id=$4) OR EXISTS(SELECT 1 FROM key_model_selections WHERE workspace_id=$1 AND governance_key_id=$4 AND model_id=m.id))",
         crate::routing::drain::ROUTE_DRAINED,
-        crate::routing::drain::DRAIN_RETRY_AFTER.as_str()
+        crate::routing::drain::DRAIN_RETRY_AFTER.as_str(),
+        crate::routing::REQUIRED_RESIDENCY,
+        crate::routing::ROUTE_RESIDENCY,
     );
     let row = sqlx::query(&sql)
         .bind(workspace)
@@ -111,6 +116,9 @@ async fn current_deployment(
         .await
         .map_err(storage)?
         .ok_or(InferenceError::ModelUnavailable)?;
+    if sends && !super::residency_admits(&row, planned)? {
+        return Err(InferenceError::ModelUnavailable);
+    }
     if sends && sqlx::Row::try_get::<bool, _>(&row, "drained").map_err(storage)? {
         let retry =
             sqlx::Row::try_get::<Option<i32>, _>(&row, "drain_retry_after").map_err(storage)?;
@@ -313,7 +321,7 @@ async fn admit_batch_unobserved(
         .ok_or(InferenceError::Configuration)?;
     let workspace = record.principal.workspace_id;
     let admit_by = admission_deadline(store);
-    let _queued = admission_gate(store, admit_by).await?;
+    let _queued = admission_gate(store, workspace, admit_by).await?;
     let mut tx = crate::db::begin(&store.pool).await.map_err(begin_storage)?;
     admission_prefix(&mut tx, &record.principal).await?;
     let (lineage, _shared) = authorize(store, &mut tx, &record.principal).await?;
@@ -327,6 +335,7 @@ async fn admit_batch_unobserved(
             g.deployment.id,
             &g.model,
             native,
+            record.route_residency.as_deref(),
         )
         .await?;
         if !same_target(&current, &g.deployment) || !serves(&current, g.protocol, native) {
@@ -519,7 +528,7 @@ async fn admit_line_unobserved(
     }
     let workspace = record.principal.workspace_id;
     let admit_by = admission_deadline(store);
-    let _queued = admission_gate(store, admit_by).await?;
+    let _queued = admission_gate(store, workspace, admit_by).await?;
     let mut tx = crate::db::begin(&store.pool).await.map_err(begin_storage)?;
     admission_prefix(&mut tx, &record.principal).await?;
     let (lineage, _shared) = authorize(store, &mut tx, &record.principal).await?;
@@ -548,6 +557,7 @@ async fn admit_line_unobserved(
         record.deployment_id,
         &record.model,
         true,
+        record.route_residency.as_deref(),
     )
     .await?;
     if current.provider != record.provider

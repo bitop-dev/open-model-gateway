@@ -13,6 +13,7 @@ mod hand_off;
 pub mod image_buffer;
 pub mod images;
 pub mod json_weight;
+mod output_check;
 pub mod realtime;
 pub mod repository;
 mod request_telemetry;
@@ -83,6 +84,12 @@ pub struct EngineLimits {
     /// generation's `max_concurrent` (`count`).
     pub count_concurrency: usize,
     pub image_input: image_buffer::ImageInputLimits,
+    /// How much of a delivered attempt's output the output rules read
+    /// (`GATEWAY_GUARDRAIL_MAX_OUTPUT_BYTES`).
+    pub guardrail_max_output_bytes: usize,
+    /// Inserts of output decisions this process runs at once: one in ten of
+    /// the database pool's connections, at least one.
+    pub guardrail_output_records: usize,
 }
 impl Default for EngineLimits {
     fn default() -> Self {
@@ -95,6 +102,8 @@ impl Default for EngineLimits {
             counts_per_connection_per_minute: count::COUNTS_PER_CONNECTION_PER_MINUTE,
             count_concurrency: count::COUNT_CONCURRENCY,
             image_input: image_buffer::ImageInputLimits::default(),
+            guardrail_max_output_bytes: crate::guardrails::output::DEFAULT_MAX_OUTPUT_BYTES,
+            guardrail_output_records: 1,
         }
     }
 }
@@ -113,6 +122,8 @@ pub struct Engine {
     recorder: Option<telemetry::Recorder>,
     /// Token-count windows, concurrency and clock of this process (`count`).
     counts: Arc<count::Counts>,
+    /// Inserts of output decisions running at once (`output_check`).
+    output_records: Arc<Semaphore>,
     /// Whether the guardrail step applies its per-key bound (not to
     /// gateway-run batch lines: their batch was accepted with a bounded line
     /// count, and a clean line never fails because others were refused).
@@ -183,7 +194,8 @@ impl Engine {
                 && limits.counts_per_key_per_minute > 0
                 && limits.counts_per_connection_per_minute > 0
                 && limits.count_concurrency > 0
-                && limits.count_concurrency <= Semaphore::MAX_PERMITS,
+                && limits.count_concurrency <= Semaphore::MAX_PERMITS
+                && (1..=Semaphore::MAX_PERMITS).contains(&limits.guardrail_output_records),
             "invalid inference limits"
         );
         Ok(Self {
@@ -194,6 +206,7 @@ impl Engine {
             realtime: realtime::RealtimeLimits::default(),
             recorder: None,
             counts: Arc::new(count::Counts::new(limits.count_concurrency)),
+            output_records: Arc::new(Semaphore::new(limits.guardrail_output_records)),
             per_key_bound: true,
             health_write_bound: HEALTH_WRITE_BOUND,
         })
@@ -235,6 +248,8 @@ impl Engine {
             // same as every other non-interactive admission path.
             recorder: None,
             counts: self.counts.clone(),
+            // Batch lines' output rows share the process's insert bound.
+            output_records: self.output_records.clone(),
             per_key_bound: false,
             health_write_bound: self.health_write_bound,
         }
@@ -309,8 +324,10 @@ impl Engine {
         // Guardrails, once per root request, before the route plan and any
         // admission: a refused input reserves nothing and reaches no provider.
         let op = guardrails::operation(protocol);
-        let checked = self.guard_chat(&principal, request, request_id, op, deadline);
-        let (request, unadmitted) = checked
+        // The workspace's output rules come from the same policy: the
+        // delivered attempt's output is checked after it.
+        let checked = self.guard_generation(&principal, request, request_id, op, deadline);
+        let (request, unadmitted, output) = checked
             .await
             .inspect_err(|&e| telemetry.finish(telemetry::Outcome::Error, Some(e)))?;
         let plan = timeout_at(
@@ -336,6 +353,8 @@ impl Engine {
             plan: &plan,
             protocol,
             streamed,
+            output: output.as_ref(),
+            operation: op,
         };
         let (mut attempt, mut passed, mut failed_over) = (0, Passed::default(), None);
         for id in &plan.deployment_ids {
@@ -748,9 +767,13 @@ mod guardrail_inner_tests;
 #[cfg(all(test, feature = "integration-tests"))]
 mod guardrail_limits_db_tests;
 #[cfg(all(test, feature = "integration-tests"))]
+mod guardrail_output_db_tests;
+#[cfg(all(test, feature = "integration-tests"))]
 mod guardrail_redact_db_tests;
 #[cfg(all(test, feature = "integration-tests"))]
 mod guardrail_unread_db_tests;
+#[cfg(all(test, feature = "integration-tests"))]
+mod residency_race_tests;
 mod route_use;
 use route_use::after;
 pub(crate) use route_use::{Passed, RouteUse, exhausted, route_use};

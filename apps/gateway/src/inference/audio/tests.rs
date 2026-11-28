@@ -298,6 +298,14 @@ struct Repo {
 }
 #[async_trait]
 impl InferenceRepository for Repo {
+    // No residency in this in-memory repository: nothing to re-check.
+    async fn residency_admits(
+        &self,
+        _deployment: Uuid,
+        _planned: Option<&str>,
+    ) -> std::result::Result<bool, crate::inference::error::InferenceError> {
+        Ok(true)
+    }
     async fn guardrails(
         &self,
         _: Uuid,

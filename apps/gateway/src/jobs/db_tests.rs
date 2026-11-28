@@ -33,7 +33,7 @@ impl Fake {
     pub(crate) fn push_video(&self, v: UpstreamVideo) {
         self.0.lock().unwrap().videos.push_back(v);
     }
-    fn calls(&self) -> Vec<&'static str> {
+    pub(crate) fn calls(&self) -> Vec<&'static str> {
         self.0.lock().unwrap().calls.clone()
     }
     fn call(&self, name: &'static str) {

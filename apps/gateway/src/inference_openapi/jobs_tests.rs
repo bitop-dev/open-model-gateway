@@ -205,6 +205,7 @@ mod fixtures {
                 streamed: false,
                 upstream_model: None,
                 client: Default::default(),
+                route_residency: None,
             })
             .await
             .unwrap();
