@@ -19,8 +19,8 @@ use uuid::Uuid;
 mod image_body_scan;
 pub(crate) mod json_body;
 mod json_structure;
-pub use json_structure::BodyWeight;
 pub(crate) use json_structure::inner_refusal;
+pub use json_structure::{BodyWeight, TextBytes};
 mod read_deadline;
 
 use crate::{
@@ -282,9 +282,7 @@ async fn image_input_body(
             if let Some(response) = json_structure::refusal(parts.uri.path(), scan.structure) {
                 return response;
             }
-            parts
-                .extensions
-                .insert(json_structure::BodyWeight(scan.structure));
+            json_structure::record(&mut parts, scan.structure, scan.outside);
             let body = axum::body::Body::from(bytes);
             next.run(Request::from_parts(parts, body))
                 .await
