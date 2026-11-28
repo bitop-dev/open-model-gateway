@@ -10,7 +10,8 @@
 //! it (`http::image_edits_body`), not per image: this endpoint takes photos.
 //! They are shared slices of the received body, so cloning a request for
 //! another attempt, or writing the upstream body, copies no image byte. The
-//! mask is a PNG of the first image's dimensions. No `Debug` on any type that carries a prompt or an image.
+//! mask is a PNG of the first image's dimensions whose colour type can
+//! carry alpha (a greyscale or truecolour mask without it is refused). No `Debug` on any type that carries a prompt or an image.
 //!
 //! Pricing: the workload is `images`, held and settled as generation is.
 //! Providers count image input tokens in `input_tokens`, which the price's
@@ -64,6 +65,15 @@ impl EditImage {
     pub fn dimensions(&self) -> (u32, u32) {
         self.dimensions
     }
+    /// Whether a PNG may carry the alpha channel a mask needs, from its
+    /// `IHDR` colour type (the byte after the bit depth, offset 25): 4
+    /// (greyscale with alpha) and 6 (truecolour with alpha) do; 0
+    /// (greyscale) and 2 (truecolour) cannot; 3 (palette) carries its
+    /// transparency in a later chunk the header does not show, so it is
+    /// left to the provider. `new` has read this header for the dimensions.
+    fn may_have_alpha(&self) -> bool {
+        self.media_type == ImageType::Png && matches!(self.bytes.get(25), Some(3 | 4 | 6))
+    }
 }
 
 #[derive(Clone)]
@@ -95,7 +105,7 @@ impl ImageEditRequest {
         }
         if let Some(mask) = &self.mask {
             let first = self.images[0].dimensions;
-            if mask.media_type != ImageType::Png || mask.dimensions != first {
+            if !mask.may_have_alpha() || mask.dimensions != first {
                 return Err(InferenceError::InvalidField("mask"));
             }
         }
@@ -161,14 +171,10 @@ impl ImageEditLimits {
         Ok(Self { body_bytes })
     }
 }
-/// One key's share of the image buffer in bytes, as
-/// `ImageBuffer::key_share` computes it in MiB from the same limits.
+/// One key's share of the image buffer in bytes: the buffer's own rule
+/// (`ImageInputLimits::key_share_mib`, which `ImageBuffer` enforces).
 fn key_share_bytes(limits: &ImageInputLimits) -> usize {
-    let total_mib = limits.buffer_bytes / MIB;
-    (total_mib / 2)
-        .max(limits.body_bytes.div_ceil(MIB))
-        .min(total_mib)
-        * MIB
+    limits.key_share_mib() * MIB
 }
 
 #[async_trait]
@@ -230,10 +236,21 @@ pub(crate) mod fixtures {
     }
     /// A PNG header stating `width`×`height` (enough for the dimension read).
     pub fn png_sized(width: u32, height: u32) -> Bytes {
+        png_coloured(width, height, 6)
+    }
+    /// A PNG header of `width`×`height` and colour type `colour`.
+    pub fn png_coloured(width: u32, height: u32, colour: u8) -> Bytes {
         let mut bytes = b"\x89PNG\r\n\x1a\n\0\0\0\x0dIHDR".to_vec();
         bytes.extend_from_slice(&width.to_be_bytes());
         bytes.extend_from_slice(&height.to_be_bytes());
-        bytes.extend_from_slice(&[8, 6, 0, 0, 0]);
+        bytes.extend_from_slice(&[8, colour, 0, 0, 0]);
+        Bytes::from(bytes)
+    }
+    /// The 1×1 PNG fixture (truecolour) marked truecolour with alpha, a mask
+    /// for [`png`]-sized images.
+    pub fn mask_png() -> Bytes {
+        let mut bytes = png().to_vec();
+        bytes[25] = 6;
         Bytes::from(bytes)
     }
 }
@@ -365,6 +382,24 @@ mod tests {
         ] {
             assert!(EditImage::new(no_size).is_none());
         }
+        // A mask whose colour type cannot carry alpha (greyscale 0,
+        // truecolour 2) is refused; with alpha (4, 6) or a palette (3,
+        // whose transparency the header does not show) it is taken.
+        for (colour, ok) in [(0, false), (2, false), (3, true), (4, true), (6, true)] {
+            assert_eq!(
+                with_mask(png_sized(64, 32), png_coloured(64, 32, colour))
+                    .validate()
+                    .is_ok(),
+                ok,
+                "colour type {colour}"
+            );
+        }
+        assert_eq!(
+            with_mask(png(), png()).validate(),
+            Err(InferenceError::InvalidField("mask")),
+            "the truecolour fixture has no alpha"
+        );
+        assert!(with_mask(png(), mask_png()).validate().is_ok());
         // The JPEG fixture states 1x1, so a 64x32 mask does not fit it.
         assert_eq!(
             with_mask(jpeg(), png_sized(64, 32)).validate(),

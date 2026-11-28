@@ -665,6 +665,12 @@ async fn the_official_sdk_edits_through_the_gateway(pool: PgPool) {
             .env("SDK_TEST_BASE_URL", &base)
             .env("SDK_TEST_API_KEY", &w.token)
             .env("SDK_TEST_PNG_BASE64", PNG_1X1)
+            .env(
+                "SDK_TEST_MASK_BASE64",
+                crate::inference::images::fixtures::encode_base64(
+                    &crate::inference::image_edits::fixtures::mask_png(),
+                ),
+            )
             .kill_on_drop(true)
             .output(),
     )

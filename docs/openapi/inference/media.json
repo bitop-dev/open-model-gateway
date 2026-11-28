@@ -289,7 +289,7 @@
             "Content-Type"
           ],
           "framing": "CRLF; no preamble or epilogue except final CRLF; no nested or encoded parts",
-          "file": "image, image[] and mask are file parts (a filename is required and never forwarded, stored or logged). PNG, JPEG or WebP by magic bytes; a declared image Content-Type must match them (application/octet-stream or none leaves the bytes to decide); the header must state the dimensions, no side over 16384 pixels. The mask is a PNG of the first image's dimensions; its alpha channel is left to the provider. No per-image byte limit: the body cap and the image buffer bound them."
+          "file": "image, image[] and mask are file parts (a filename is required and never forwarded, stored or logged). PNG, JPEG or WebP by magic bytes; a declared image Content-Type must match them (application/octet-stream or none leaves the bytes to decide); the header must state the dimensions, no side over 16384 pixels. The mask is a PNG of the first image's dimensions with a colour type that can carry alpha (4 or 6; a palette PNG, 3, is left to the provider); greyscale (0) and truecolour (2) masks are refused. No per-image byte limit: the body cap and the image buffer bound them."
         },
         "x-omg-refusals": [
           {

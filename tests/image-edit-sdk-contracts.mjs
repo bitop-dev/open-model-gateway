@@ -8,6 +8,7 @@ const base = process.env.SDK_TEST_BASE_URL;
 assert.equal(new URL(base).hostname, "127.0.0.1");
 const png = Buffer.from(process.env.SDK_TEST_PNG_BASE64, "base64");
 const client = new OpenAI({ apiKey: process.env.SDK_TEST_API_KEY, baseURL: `${base}/v1`, maxRetries: 0 });
+const mask = Buffer.from(process.env.SDK_TEST_MASK_BASE64, "base64");
 const file = (name) => toFile(png, name, { type: "image/png" });
 
 const one = await client.images.edit({ model: "company/smart", prompt: "add a hat", image: await file("a.png") });
@@ -17,7 +18,7 @@ assert.deepEqual(one.usage, { input_tokens: 300, output_tokens: 600, total_token
 
 const two = await client.images.edit({
   model: "company/smart", prompt: "add a hat", n: 1, size: "1024x1024", quality: "low",
-  image: [await file("a.png"), await file("b.png")], mask: await file("mask.png"),
+  image: [await file("a.png"), await file("b.png")], mask: await toFile(mask, "mask.png", { type: "image/png" }),
 });
 assert.equal(two.data.length, 1);
 
