@@ -19,7 +19,7 @@ use uuid::Uuid;
 use super::detector::{Budget, DetectContext, Detector, Findings, Inspection, Part};
 use super::policy::{
     Category, DetectorKind, EffectiveRule, InactiveReason, InputAction, Kind, Layer, OnError,
-    Uninspectable, Workload,
+    RedactScope, Uninspectable, Workload,
 };
 use super::secrets::PatternDetector;
 use crate::inference::types::{ChatRequest, Role};
@@ -36,6 +36,7 @@ pub struct CompiledRule {
     on_error: OnError,
     workloads: BTreeSet<Workload>,
     uninspectable: Uninspectable,
+    redact_scope: RedactScope,
     /// A local tightening entry made this platform rule stricter, so its
     /// outcome may be an owner-made choice.
     tightened: bool,
@@ -113,6 +114,7 @@ impl Policy {
                 on_error: rule.on_error,
                 workloads: rule.workloads.clone(),
                 uninspectable: rule.uninspectable,
+                redact_scope: rule.redact_scope,
                 tightened: !e.tightened_by.is_empty(),
                 detector,
                 local_custom: custom && e.layer == Layer::WorkspaceLocal,
@@ -184,6 +186,7 @@ pub const INSPECTED_WORKLOADS: [&str; 2] = ["generation", "embeddings"];
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Action {
     Monitored,
+    Redacted,
     Blocked,
     DetectorFailed,
     Skipped,
@@ -192,6 +195,7 @@ impl Action {
     pub fn as_str(self) -> &'static str {
         match self {
             Self::Monitored => "monitored",
+            Self::Redacted => "redacted",
             Self::Blocked => "blocked",
             Self::DetectorFailed => "detector_failed",
             Self::Skipped => "skipped",
@@ -273,6 +277,9 @@ impl Refusal {
 pub struct Decision {
     pub events: Vec<Event>,
     pub refusal: Option<Refusal>,
+    /// A redact rule found something to replace: unless the request is
+    /// refused, it is rewritten (`Policy::redact`) before it is sent.
+    pub redact: bool,
 }
 
 fn rank(kind: RefusalKind) -> u8 {
@@ -417,7 +424,17 @@ impl Policy {
                 failed(&mut decision, r, r.first(), RefusalKind::DetectorFailed);
                 continue;
             };
-            let blocking = r.action == InputAction::Block;
+            // Only a generation request is ever rewritten. A redact rule
+            // covers generation alone (the write side refuses any other
+            // workload; no database constraint does), so one that reaches
+            // another workload anyway blocks what it finds: its value is
+            // never sent as a Monitor rule's would be.
+            let redacting = r.action == InputAction::Redact && workload == Workload::Generation;
+            let blocking =
+                r.action == InputAction::Block || (r.action == InputAction::Redact && !redacting);
+            // A redact rule enforces too: what it cannot read it cannot
+            // redact, so `deny` refuses it as a Block rule does.
+            let enforcing = blocking || redacting;
             if let Some(input) = input {
                 let Ok(inspected) = detector.inspect(&ctx, input) else {
                     failed(&mut decision, r, r.first(), RefusalKind::DetectorFailed);
@@ -433,6 +450,10 @@ impl Policy {
                     if count == 0 {
                         continue;
                     }
+                    // A redact rule's findings are monitored until the
+                    // rewrite replaces them with what it did; on a request
+                    // another rule refuses, nothing was sent, and they stay.
+                    decision.redact |= redacting;
                     let action = if blocking {
                         Action::Blocked
                     } else {
@@ -451,7 +472,7 @@ impl Policy {
             if input.is_none_or(|i| i.uninspectable) {
                 // Nothing was found: the rule could not read the request.
                 decision.events.push(r.event(r.first(), Action::Skipped, 1));
-                if blocking && (r.uninspectable == Uninspectable::Deny || readable_text) {
+                if enforcing && (r.uninspectable == Uninspectable::Deny || readable_text) {
                     refuse(&mut decision, r, RefusalKind::NotSupported, r.first());
                 }
             }
@@ -489,11 +510,11 @@ impl Policy {
 fn mark_refused(decision: &mut Decision) {
     if let Some(r) = decision.refusal {
         let action = refusing_action(r.kind);
-        if let Some(e) = decision
-            .events
-            .iter_mut()
-            .find(|e| e.rule_id == r.rule_id && e.category == r.category && e.action == action)
-        {
+        if let Some(e) = decision.events.iter_mut().rev().find(|e| {
+            e.rule_id == r.rule_id && e.category == r.category && e.action == action && e.refuses
+        }) {
+            // The decision `refuse` recorded as refusing (its rule's own
+            // verdict): the refused decision always refuses.
             e.refused = true;
         }
     }
@@ -737,6 +758,8 @@ fn owned(v: &Value, part: Part, input: &mut Inspection<'_>) {
         _ => {}
     }
 }
+
+mod redact;
 
 #[cfg(test)]
 #[path = "enforce_tests.rs"]

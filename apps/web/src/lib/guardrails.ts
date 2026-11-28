@@ -96,9 +96,12 @@ export function inspectionSentence(e: Partial<StoredRule>): string {
   const cats = e.detector?.categories ?? [];
   const parts = cats.length ? [...(cats.includes("personal_data") ? [personal] : []), ...(cats.includes("secret") ? [secrets] : []), ...(cats.includes("custom") ? [custom] : [])] : [];
   const what = parts.length ? list(parts) : looks === "personal" ? personal : looks === "both" ? `${secrets} and ${custom}` : looks === "custom" ? custom : secrets;
-  const workloads = e.workloads ?? ["generation", "embeddings"], block = e.input?.action === "block", allow = e.uninspectable === "allow";
+  const workloads = e.workloads ?? (e.input?.action === "redact" ? ["generation"] : ["generation", "embeddings"]), allow = e.uninspectable === "allow";
+  // A redact rule enforces too: what it cannot read it cannot redact.
+  const redact = e.input?.action === "redact", block = e.input?.action === "block" || redact;
   const read = workloads.filter(w => !unreadWorkloads.includes(w)), unread = workloads.filter(w => unreadWorkloads.includes(w));
-  const how = block ? "and refuses a request that has one" : e.input?.action === "monitor" ? "and records what it finds; the request goes on" : "";
+  const scope = (e.input?.redact_scope ?? "user_text") as RedactScope;
+  const how = redact ? `and replaces what it finds with [REDACTED:…] in ${redactScopeNouns[scope]} before anything is sent` : block ? "and refuses a request that has one" : e.input?.action === "monitor" ? "and records what it finds; the request goes on" : "";
   const looking = read.length ? `Looks for ${what} in the input of ${list(read.map(workloadNoun))} requests${how ? ` ${how}` : ""}.` : "";
   // Content it can't read: an image, audio or a document beside text, a native batch.
   const unreadable = !read.length ? "" : block && !allow ? " It also refuses a request it can't read (one with an image, audio or a document that isn't plain text), and a native batch when it is created."
@@ -108,8 +111,19 @@ export function inspectionSentence(e: Partial<StoredRule>): string {
   const egress = e.detector?.egress && e.detector.egress !== "local" ? "Text is sent out of the gateway to be checked." : "Checked inside the gateway; nothing is sent anywhere else.";
   // `on_error` covers only a rule that can't run at all (`onErrorHelp`).
   const failure = e.on_error === "fail_closed" ? " If the rule can't run, the request is refused." : e.on_error === "fail_open" ? " If the rule can't run, the request goes on and that is recorded." : "";
-  return `${looking}${unreadable}${never}${failure} ${egress}`.trim();
+  return `${looking}${redact ? redactNote(scope) : ""}${unreadable}${never}${failure} ${egress}`.trim();
 }
+export type RedactScope = "user_text" | "latest_user_turn" | "all";
+/** What each redact scope covers, as a noun phrase. */
+export const redactScopeNouns: Record<RedactScope, string> = { user_text: "users' own text on every turn", latest_user_turn: "what users sent since the assistant last replied", all: "users' own text and tool results" };
+/** The redact scopes in the rule dialog. */
+export const redactScopeLabels: Record<RedactScope, string> = {
+  user_text: "Users' own text, every turn (recommended: earlier turns stay the same, so the provider's cache keeps working)",
+  latest_user_turn: "Only what users sent since the assistant last replied (earlier turns are sent as written)",
+  all: "Users' own text and tool results (a placeholder in a file the agent read can be written back into the file)",
+};
+/** What a redact rule leaves as it is, in plain words (design §8). */
+const redactNote = (scope: RedactScope) => ` It does not change assistant turns, tool calls (their ids, names and arguments)${scope === "all" ? "" : ", tool results"}, system text, thinking, tool definitions (descriptions and parameter schemas), stop sequences, the output format or a forced tool's name: what it finds there is sent as written and recorded as monitored.${scope === "latest_user_turn" ? " Earlier turns are sent as written, so a value seen before reaches the provider again." : ""} Only Block keeps a value it finds there from leaving. Nothing maps a placeholder back: replies may contain [REDACTED:…].`;
 export const inspectedSentence = (workloads: Workload[]) => `Guardrails check the input of ${list(workloads.map(w => workloadLabels[w]?.toLowerCase() ?? w))} requests (also token counts and gateway-run batch lines). A rule may also name image generation, transcription and realtime, whose content is never read; other workloads (speech, rerank, video) are not checked. Response text is never checked in this release. A Block rule refuses a request it can't read (one with an image, audio or a document that isn't plain text, or any request of a workload that is never read) unless it lets such content through unread, recorded as not readable, and refuses a native batch when it is created whatever it says: a batch run in the gateway has each line checked. When the gateway is too busy to check a request, or a custom pattern takes too long on it, the request is refused with a 503 under any rule, Monitor included: nothing goes on unchecked.`;
 /**
  * What a rule's `on_error` covers (enforce.rs `failed`, design §4): only a
@@ -186,7 +200,7 @@ export function ruleInput(v: Record<string, string | undefined>, base?: Record<s
   const protection = same ? base!.protection : looks === "personal" ? (stored?.categories?.includes("personal_data") ? base!.protection : "personal_data") : looks === "secrets" ? "secrets" : looks === "custom" ? "custom" : (base?.protection ?? "custom");
   return {
     ...kept, name: (v.name ?? "").trim(), protection, detector,
-    input: { ...(base?.input as object | undefined), action: v.action }, ...(v.on_error ? { on_error: v.on_error } : {}), ...(workloads.length ? { workloads } : {}),
+    input: { ...(base?.input as object | undefined), action: v.action, ...(v.action === "redact" && v.redact_scope ? { redact_scope: v.redact_scope } : {}) }, ...(v.on_error ? { on_error: v.on_error } : {}), ...(workloads.length ? { workloads } : {}),
     // A new rule leaves out the default (deny); an edited one sends what is chosen.
     ...(v.uninspectable && (base || v.uninspectable !== "deny") ? { uninspectable: v.uninspectable } : {}),
   };
@@ -204,8 +218,10 @@ const actionRank = order(strictness), outputRank = order(["off", "monitor", "sto
 export function stricterPart(t: Record<string, unknown>, base: StoredRule): Record<string, unknown> | null {
   const input = (t.input as { action?: InputAction } | undefined)?.action, output = (t.output as { mode?: string } | undefined)?.mode as "off" | "monitor" | "stop" | "block" | undefined;
   const onError = t.on_error as "fail_open" | "fail_closed" | undefined, threshold = t.threshold as number | undefined;
+  // Redact applies only while the platform rule covers generation alone (the server then runs the rule as the platform set it).
+  const redactable = (base.workloads ?? ["generation", "embeddings"]).every(w => w === "generation");
   const keep = {
-    ...(input !== undefined && actionRank(input) >= actionRank(base.input.action) ? { input: { action: input } } : {}),
+    ...(input !== undefined && actionRank(input) >= actionRank(base.input.action) && (input !== "redact" || redactable) ? { input: { action: input } } : {}),
     ...(output !== undefined && outputRank(output) >= outputRank((base.output?.mode ?? "off") as "off") ? { output: { mode: output } } : {}),
     ...(onError !== undefined && base.on_error !== undefined && errorRank(onError) >= errorRank(base.on_error) ? { on_error: onError } : {}),
     // A threshold for a rule that does not score is refused (`write.rs`).
@@ -221,5 +237,6 @@ export const refusalMessages: Record<string, string> = {
   guardrail_egress_not_allowed: "This workspace's platform rules keep text inside the gateway, so this rule isn't allowed.",
   guardrail_detector_unavailable: "That option isn't available in this release.",
   guardrail_pattern_invalid: "A pattern doesn't compile within the limits. Check it and try again.",
+  guardrail_redact_generation_only: "A redact rule can only cover generation requests: untick the other request types.",
   guardrail_layer_changed: "This changed since you opened it. The page now shows the current rules: check them and try again.",
 };

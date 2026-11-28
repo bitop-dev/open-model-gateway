@@ -174,7 +174,7 @@ export function attemptFilters(filters: RequestFilters): RequestFilters {
   return { ...filters, guardrail: undefined, status };
 }
 export const guardrailFilterOptions: { value: NonNullable<DashboardSearch["guardrail"]>; label: string }[] = [
-  { value: "any", label: "Any decision" }, { value: "refused", label: "Refused" }, { value: "monitored", label: "Monitored" }, { value: "blocked", label: "Blocked" }, { value: "detector_failed", label: "Could not check" }, { value: "skipped", label: "Not readable" },
+  { value: "any", label: "Any decision" }, { value: "refused", label: "Refused" }, { value: "monitored", label: "Monitored" }, { value: "redacted", label: "Redacted" }, { value: "blocked", label: "Blocked" }, { value: "detector_failed", label: "Could not check" }, { value: "skipped", label: "Not readable" },
 ];
 export const guardrailActionLabels: Record<string, string> = { monitored: "Monitored", redacted: "Redacted", blocked: "Blocked", stopped: "Stopped", detector_failed: "Could not check", skipped: "Not readable" };
 export type RequestPage = { data: RequestRow[]; next_cursor: string | null };

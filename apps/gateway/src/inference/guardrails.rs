@@ -334,28 +334,44 @@ fn verdict(decision: &Decision) -> Result<(), InferenceError> {
 }
 
 impl super::Engine {
-    /// The guardrail step of a generation request, within its deadline.
+    /// The guardrail step of a generation request (a token count too),
+    /// within its deadline. The request comes back as it is to be sent:
+    /// rewritten by the workspace's redact rules when one found something
+    /// and nothing refused it.
     pub(super) async fn guard_chat(
         &self,
         principal: &Principal,
-        request: &super::types::ChatRequest,
+        request: super::types::ChatRequest,
         request_id: Uuid,
-        protocol: super::types::ApiProtocol,
+        operation: &'static str,
         deadline: tokio::time::Instant,
-    ) -> Result<Unadmitted, InferenceError> {
+    ) -> Result<(super::types::ChatRequest, Unadmitted), InferenceError> {
+        let model = request.model.clone();
         let facts = Guarded {
             request_id,
-            operation: operation(protocol),
-            model: &request.model,
-            streamed: request.stream,
+            operation,
+            model: &model,
+            streamed: request.stream && operation != "count_tokens",
             workload: Workload::Generation,
         };
-        tokio::time::timeout_at(
-            deadline,
-            self.guard_input(principal, facts, || {
-                Some(crate::guardrails::enforce::chat_inspection(request))
-            }),
-        )
+        tokio::time::timeout_at(deadline, async {
+            let Some(policy) = self.guard_policy(principal, Workload::Generation).await? else {
+                return Ok((request, Unadmitted::new(None)));
+            };
+            let input = Some(crate::guardrails::enforce::chat_inspection(&request));
+            let mut decision = self
+                .decided(principal, &policy, Workload::Generation, input)
+                .await?;
+            let request = if decision.refusal.is_none() && decision.redact {
+                let (request, redaction) = self.redacted(principal, &policy, request).await?;
+                decision = decision.rewritten(&policy, redaction);
+                request
+            } else {
+                request
+            };
+            let unadmitted = self.recorded(principal, facts, decision).await?;
+            Ok((request, unadmitted))
+        })
         .await
         .map_err(|_| InferenceError::Timeout)?
     }
@@ -371,22 +387,51 @@ impl super::Engine {
         request: Guarded<'_>,
         input: impl FnOnce() -> Option<Inspection<'a>>,
     ) -> Result<Unadmitted, InferenceError> {
-        let Guarded {
-            request_id,
-            operation,
-            model,
-            streamed,
-            workload,
-        } = request;
+        let Some(policy) = self.guard_policy(principal, request.workload).await? else {
+            return Ok(Unadmitted::new(None));
+        };
+        let decision = self
+            .decided(principal, &policy, request.workload, input())
+            .await?;
+        self.recorded(principal, request, decision).await
+    }
+
+    /// The workspace's policy when a rule applies to `workload` (after the
+    /// key's bound of recorded unadmitted requests).
+    async fn guard_policy(
+        &self,
+        principal: &Principal,
+        workload: Workload,
+    ) -> Result<Option<Arc<crate::guardrails::enforce::Policy>>, InferenceError> {
         let policy = self.repository.guardrails(principal.workspace_id).await?;
         if !policy.applies_to(workload) {
-            return Ok(Unadmitted::new(None));
+            return Ok(None);
         }
         if self.per_key_bound {
             throttled(principal)?;
         }
-        let input = input();
-        let decision = match input {
+        Ok(Some(policy))
+    }
+
+    /// The scan slots a policy's scans take: the local pool when a local
+    /// layer's writer chose custom patterns or personal data.
+    fn slots(policy: &crate::guardrails::enforce::Policy) -> &'static Arc<limits::ScanSlots> {
+        if policy.has_local_custom() || policy.has_local_personal() {
+            &LOCAL_SCANS
+        } else {
+            &SHARED_SCANS
+        }
+    }
+
+    /// The decision on `input`.
+    async fn decided(
+        &self,
+        principal: &Principal,
+        policy: &Arc<crate::guardrails::enforce::Policy>,
+        workload: Workload,
+        input: Option<Inspection<'_>>,
+    ) -> Result<Decision, InferenceError> {
+        Ok(match input {
             // Off the async workers, in a bounded slot that moves into the
             // scan (held until the scan ends even when the request is
             // dropped). No slot in time: every rule is unavailable.
@@ -395,15 +440,10 @@ impl super::Engine {
                     || policy.has_custom()
                     || (policy.has_personal() && input.len() > PERSONAL_INLINE) =>
             {
-                let slots = if policy.has_local_custom() || policy.has_local_personal() {
-                    &LOCAL_SCANS
-                } else {
-                    &SHARED_SCANS
-                };
-                match slots.acquire(principal.workspace_id).await {
+                match Self::slots(policy).acquire(principal.workspace_id).await {
                     Ok(slot) => {
                         let owned = input.into_owned();
-                        let policy = Arc::clone(&policy);
+                        let policy = Arc::clone(policy);
                         tokio::task::spawn_blocking(move || {
                             let _slot = slot;
                             timed(|| policy.decide(workload, Some(&owned)))
@@ -411,30 +451,51 @@ impl super::Engine {
                         .await
                         .map_err(|_| InferenceError::GuardrailUnavailable)?
                     }
-                    Err(limits::NoSlot) => {
-                        let mut decision = policy.unavailable(workload);
-                        // Busy, like an admission `Busy`: nothing was scanned,
-                        // so the refusal writes no row and does not count
-                        // toward the key's bound (a saturated replica
-                        // never throttles clean traffic).
-                        if let Some(refusal) = decision
-                            .refusal
-                            .filter(|r| r.kind == RefusalKind::Unavailable)
-                        {
-                            crate::metrics::METRICS.guardrail_unscanned("no_slot");
-                            return Err(InferenceError::Guardrail(refusal));
-                        }
-                        // Refused anyway by a rule this release cannot run
-                        // (fail-closed), or let through by fail-open ones:
-                        // only their decisions are recorded, never one for a
-                        // rule that was not scanned.
-                        decision.events.retain(|e| !policy.runnable(e.rule_id));
-                        decision
-                    }
+                    Err(limits::NoSlot) => no_slot(policy, workload)?,
                 }
             }
             input => timed(|| policy.decide(workload, input.as_ref())),
+        })
+    }
+
+    /// The request rewritten by its redact rules, off the async workers in a
+    /// scan slot (the rewrite reads every text its rules' scopes cover).
+    async fn redacted(
+        &self,
+        principal: &Principal,
+        policy: &Arc<crate::guardrails::enforce::Policy>,
+        request: super::types::ChatRequest,
+    ) -> Result<(super::types::ChatRequest, Decision), InferenceError> {
+        // No slot in time: refused as busy, like the decision's own scan.
+        let Ok(slot) = Self::slots(policy).acquire(principal.workspace_id).await else {
+            crate::metrics::METRICS.guardrail_unscanned("no_slot");
+            return Err(InferenceError::GuardrailUnavailable);
         };
+        let policy = Arc::clone(policy);
+        tokio::task::spawn_blocking(move || {
+            let _slot = slot;
+            let mut request = request;
+            let decision = timed(|| policy.redact(&mut request));
+            (request, decision)
+        })
+        .await
+        .map_err(|_| InferenceError::GuardrailUnavailable)
+    }
+
+    /// Record a decision and answer with it.
+    async fn recorded(
+        &self,
+        principal: &Principal,
+        request: Guarded<'_>,
+        decision: Decision,
+    ) -> Result<Unadmitted, InferenceError> {
+        let Guarded {
+            request_id,
+            operation,
+            model,
+            streamed,
+            ..
+        } = request;
         // A gateway-run batch line whose budget ran out is tried again by
         // the runner: this try's decisions are not recorded, so Logs and the
         // totals show only the try that answered (the line's last try, or
@@ -468,6 +529,28 @@ impl super::Engine {
         verdict(&decision)?;
         Ok(unadmitted)
     }
+}
+
+/// No scan slot in time. Busy, like an admission `Busy`: nothing was
+/// scanned, so the refusal writes no row and does not count toward the
+/// key's bound (a saturated replica never throttles clean traffic). A rule
+/// this release cannot run still refuses (fail-closed) or lets through
+/// (fail-open) under its own `on_error`: only its decisions are kept, never
+/// one for a rule that was not scanned.
+fn no_slot(
+    policy: &crate::guardrails::enforce::Policy,
+    workload: Workload,
+) -> Result<Decision, InferenceError> {
+    let mut decision = policy.unavailable(workload);
+    if let Some(refusal) = decision
+        .refusal
+        .filter(|r| r.kind == RefusalKind::Unavailable)
+    {
+        crate::metrics::METRICS.guardrail_unscanned("no_slot");
+        return Err(InferenceError::Guardrail(refusal));
+    }
+    decision.events.retain(|e| !policy.runnable(e.rule_id));
+    Ok(decision)
 }
 
 /// A request whose guardrail decisions wrote rows and that was not admitted

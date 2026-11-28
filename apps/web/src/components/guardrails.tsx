@@ -9,7 +9,7 @@
  */
 import { api, ApiError } from "../lib/api";
 import {
-  actionHelp, actionLabels, inactiveLabels, inspectionSentence, isTightening, kindMatches, kinds, personalKindLabels, looksFor, looksForLabels, onErrorHelp, refusalMessages, refusesWhole, ruleInput, sourceLabels, stricterActions, toInput,
+  actionHelp, actionLabels, inactiveLabels, inspectionSentence, isTightening, kindMatches, kinds, personalKindLabels, looksFor, looksForLabels, onErrorHelp, redactScopeLabels, refusalMessages, refusesWhole, ruleInput, sourceLabels, stricterActions, toInput,
   type EffectiveEntry, type Entry, type InputAction, type RuleSet, type StoredRule, type Tightening, type Workload,
 } from "../lib/guardrails";
 import { parseCheckboxValues, type Field } from "../lib/forms";
@@ -48,7 +48,7 @@ export const refetchOnConflict = (refetch: () => unknown) => <T,>(write: Promise
   throw error;
 });
 
-const actionTone = (a?: InputAction) => a === "block" ? "danger" as const : a === "monitor" ? "info" as const : "neutral" as const;
+const actionTone = (a?: InputAction) => a === "block" ? "danger" as const : a === "redact" ? "warning" as const : a === "monitor" ? "info" as const : "neutral" as const;
 export function ActionBadge({ action }: { action?: InputAction }) { return <Badge size="sm" tone={actionTone(action)}>{actionLabels[action ?? "off"]}</Badge>; }
 
 /** The rules in effect, each with its provenance, status and sentence. */
@@ -85,7 +85,7 @@ const unreadableHelp = "Content the gateway can't read: an image, audio or a doc
  * share its limit. `audience`: who the layer's rules apply to, for the
  * warning before a Block rule refuses a whole workload.
  */
-const ruleFields = (rule: StoredRule | undefined, others: number, actions: InputAction[] = ["monitor", "block"], audience = "this workspace"): Field[] => {
+const ruleFields = (rule: StoredRule | undefined, others: number, actions: InputAction[] = ["monitor", "redact", "block"], audience = "this workspace"): Field[] => {
   const looks = rule ? looksFor(rule) : "secrets", left = LAYER_PATTERNS - others;
   return [
     { name: "name", label: "Name", required: true, maxLength: 100, value: rule?.name ?? "" },
@@ -100,10 +100,15 @@ const ruleFields = (rule: StoredRule | undefined, others: number, actions: Input
     { name: "patterns", label: "Patterns", type: "textarea", value: rule?.detector.patterns?.join("\n") ?? "", visibleWhen: v => v.protection === "custom" || v.protection === "both", requiredWhen: v => v.protection === "custom" || v.protection === "both", help: `Regular expressions, one per line, 512 bytes each: at most ${LAYER_PATTERNS} in this layer, ${left} for this rule. Use ASCII classes like [0-9].`, validate: (v, all) => all.protection !== "custom" && all.protection !== "both" ? undefined : v.split("\n").filter(p => p.trim()).length > left ? `This layer allows ${LAYER_PATTERNS} patterns in all; ${left} are left for this rule.` : undefined },
     { name: "action", label: "On input", type: "select", required: true, value: rule?.input.action ?? "monitor", options: actions.map(a => ({ value: a, label: `${actionLabels[a]}: ${actionHelp[a]}` })) },
     // A stored value that is its action's default shows as the default, so changing the action changes it too.
-    { name: "on_error", label: "If the rule can't run", type: "select", value: rule?.on_error && rule.on_error !== defaultOnError(rule) ? rule.on_error : "", help: onErrorHelp, options: [{ value: "", label: "Default: refused for Block, goes on for Monitor" }, { value: "fail_closed", label: "Refuse the request" }, { value: "fail_open", label: "Let the request go on and record it" }] },
-    { name: "uninspectable", label: "What it can't read", type: "select", value: rule?.uninspectable ?? "deny", help: unreadableHelp, options: [{ value: "deny", label: "Refuse the request (Block rules)" }, { value: "allow", label: "Let it through unread and record it" }] },
+    { name: "on_error", label: "If the rule can't run", type: "select", value: rule?.on_error && rule.on_error !== defaultOnError(rule) ? rule.on_error : "", help: onErrorHelp, options: [{ value: "", label: "Default: refused for Block and Redact, goes on for Monitor" }, { value: "fail_closed", label: "Refuse the request" }, { value: "fail_open", label: "Let the request go on and record it" }] },
+    // Redaction rewrites the text of generation requests only (#841).
+    { name: "redact_scope", label: "Replace in", type: "select", value: rule?.input.redact_scope ?? "user_text", visibleWhen: v => v.action === "redact",
+      help: "Redact replaces what the rule finds with [REDACTED:…] before the request is sent. Only users' own text is changed (and tool results, when included): assistant turns, tool calls, system text, thinking, tool definitions, stop sequences, the output format and a forced tool's name are sent as written, and what the rule finds there is recorded as monitored. Nothing maps a placeholder back, so replies may contain [REDACTED:…]. For secrets, Block is the action that keeps a value from leaving.",
+      options: (["user_text", "latest_user_turn", "all"] as const).map(s => ({ value: s, label: redactScopeLabels[s] })) },
+    { name: "uninspectable", label: "What it can't read", type: "select", value: rule?.uninspectable ?? "deny", help: unreadableHelp, options: [{ value: "deny", label: "Refuse the request (Block and Redact rules)" }, { value: "allow", label: "Let it through unread and record it" }] },
     { name: "workloads", label: "Requests", type: "checkboxes", required: true, value: JSON.stringify(rule?.workloads ?? ["generation", "embeddings"]),
       helpFor: v => { try { return refusesWhole({ action: v.action, uninspectable: v.uninspectable, workloads: parseCheckboxValues(v.workloads ?? "[]") as Workload[] }, audience); } catch { return undefined; } },
+      validate: (w, all) => { try { return all.action === "redact" && parseCheckboxValues(w).some(x => x !== "generation") ? "A redact rule covers generation requests only: untick the others." : undefined; } catch { return undefined; } },
       options: [{ value: "generation", label: "Generation (chat, responses, messages)" }, { value: "embeddings", label: "Embeddings" }, { value: "images", label: "Image generation (never read)" }, { value: "audio_transcriptions", label: "Transcription (never read)" }, { value: "realtime", label: "Realtime sessions (never read)" }] },
   ];
 };
@@ -127,7 +132,7 @@ export function LayerEditor({ title, description, set, writable, save, localOnly
   const others = (id?: string) => entries.filter(e => e.id !== id).reduce((n, e) => n + patternCount(e), 0);
   const write = <T,>(run: () => Promise<T>) => guardrailWrite(run, names);
   const add = () => ask({ title: `Add a rule to ${title.toLowerCase()}`, description: reach?.change, fields: ruleFields(undefined, others(), undefined, audience), submitLabel: "Add rule", successNotice: "Rule added.", run: (v, signal) => write(() => save([...all(), ruleInput(v)], signal)) });
-  const edit = (rule: StoredRule) => ask({ title: `Edit ${rule.name}`, description: reach?.change, fields: ruleFields(rule, others(rule.id), rule.input.action === "off" ? ["off", "monitor", "block"] : ["monitor", "block"], audience), submitLabel: "Save rule", successNotice: "Rule saved.", run: (v, signal) => write(() => save(entries.map(e => e.id === rule.id ? ruleInput(v, toInput(rule)) : toInput(e)), signal)) });
+  const edit = (rule: StoredRule) => ask({ title: `Edit ${rule.name}`, description: reach?.change, fields: ruleFields(rule, others(rule.id), rule.input.action === "off" ? ["off", "monitor", "redact", "block"] : ["monitor", "redact", "block"], audience), submitLabel: "Save rule", successNotice: "Rule saved.", run: (v, signal) => write(() => save(entries.map(e => e.id === rule.id ? ruleInput(v, toInput(rule)) : toInput(e)), signal)) });
   const remove = (e: Entry) => ask({ title: isTightening(e) ? "Remove this tightening?" : `Remove ${(e as StoredRule).name}?`, description: isTightening(e) ? "The platform rule runs as the platform set it." : `Requests are no longer checked by this rule.${reach ? ` ${reach.remove}` : ""}`, danger: true, submitLabel: "Remove", successNotice: "Rule removed.", run: (_, signal) => write(() => save(entries.filter(x => x.id !== e.id).map(toInput), signal)) });
   const local = () => ask({ title: "Keep text inside the gateway?", description: `When on, no rule of this layer or of a workspace's own rules may send text out of the gateway to be checked. Every rule in this release checks text inside the gateway.${reach ? ` ${reach.change}` : ""}`, fields: [{ name: "local_only", label: "Keep text inside the gateway", type: "switch", value: String(!!localOnly) }], submitLabel: "Save", run: (v, signal) => write(() => onLocalOnly!(v.local_only === "true", signal)) });
   return <Card title={title} titleAs="h2" description={description} flush={entries.length > 0}
@@ -148,7 +153,9 @@ export function LayerEditor({ title, description, set, writable, save, localOnly
  * is no longer stricter than the live platform rule).
  */
 export function tightenRule(ask: ReturnType<typeof useAction>, rule: EffectiveEntry, local: RuleSet | null, save: (rules: Record<string, unknown>[], signal: AbortSignal) => Promise<unknown>, names: Record<string, string> = {}) {
-  const current = rule.input?.action ?? "off", options = stricterActions(current).filter(a => a !== current);
+  // Redact is offered only for a rule that covers generation alone (the one workload it can rewrite).
+  const redactable = (rule.workloads ?? ["generation", "embeddings"]).every(w => w === "generation");
+  const current = rule.input?.action ?? "off", options = stricterActions(current, redactable ? ["off", "monitor", "redact", "block"] : undefined).filter(a => a !== current);
   const others = (local?.rules ?? []).filter(e => !(isTightening(e) && e.tightens === rule.id));
   const existing = (local?.rules ?? []).find((e): e is Tightening => isTightening(e) && e.tightens === rule.id);
   // Refusing what it can't read is stricter than letting it through: offered when the rule lets it through.
