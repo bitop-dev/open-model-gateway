@@ -29,7 +29,7 @@ fn noise(seed: u64) -> impl Iterator<Item = u64> {
     })
 }
 
-fn positives() -> Vec<(&'static str, String)> {
+pub(crate) fn positives() -> Vec<(&'static str, String)> {
     vec![
         (
             "aws_access_key_id",

@@ -335,7 +335,8 @@ async fn later_phase_rules_and_egress_are_refused_on_write(pool: PgPool) {
         (StatusCode::BAD_REQUEST, "guardrail_redact_generation_only")
     );
     redact["input"]["action"] = json!("block");
-    redact["output"] = json!({"mode":"monitor"});
+    // Output monitor is accepted (#842); stopping output is a later phase.
+    redact["output"] = json!({"mode":"stop"});
     let (status, body) = put(
         &f.s,
         &f.admin,
