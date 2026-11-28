@@ -677,13 +677,19 @@ async fn a_large_body_and_its_references_that_can_never_fit_are_refused_for_good
 
 /// A blocking secrets rule as this workspace kind's default.
 async fn blocking_secrets_rule(w: &World) {
+    secrets_rule(w, "deny").await;
+}
+
+/// A blocking secrets rule as this workspace kind's default, with
+/// `uninspectable` as given.
+async fn secrets_rule(w: &World, uninspectable: &str) {
     // The set and its rule in one transaction, as the guard requires.
     let mut tx = w.f.store.pool.begin().await.unwrap();
     let set = Uuid::now_v7();
     sqlx::query("INSERT INTO guardrail_rule_sets(id,layer,kind,local_only,updated_by) VALUES($1,'type_default','personal',false,$2)")
         .bind(set).bind(w.f.owner).execute(&mut *tx).await.unwrap();
-    sqlx::query("INSERT INTO guardrail_rules(id,rule_set_id,position,name,protection,detector_kind,categories,input_action,redact_scope,output_mode,on_error,workloads,uninspectable,patterns,kinds) VALUES($1,$2,0,'Rule','secrets','pattern','{secret}','block','user_text','off','fail_closed','{generation,embeddings}','deny','{}','{}')")
-        .bind(Uuid::now_v7()).bind(set).execute(&mut *tx).await.unwrap();
+    sqlx::query("INSERT INTO guardrail_rules(id,rule_set_id,position,name,protection,detector_kind,categories,input_action,redact_scope,output_mode,on_error,workloads,uninspectable,patterns,kinds) VALUES($1,$2,0,'Rule','secrets','pattern','{secret}','block','user_text','off','fail_closed','{generation,embeddings}',$3,'{}','{}')")
+        .bind(Uuid::now_v7()).bind(set).bind(uninspectable).execute(&mut *tx).await.unwrap();
     tx.commit().await.unwrap();
 }
 
@@ -1320,11 +1326,21 @@ async fn a_pdf_is_held_to_its_own_size_and_an_image_to_an_image_s(pool: PgPool) 
     assert_eq!(w.upstream.bodies.lock().unwrap().len(), 1);
 }
 
+/// `(operation, action, refused)` of every guardrail decision, in order.
+async fn decisions(w: &World) -> Vec<(String, String, bool)> {
+    sqlx::query_as("SELECT operation,action,refused FROM guardrail_events ORDER BY created_at,id")
+        .fetch_all(&w.f.store.pool)
+        .await
+        .unwrap()
+}
+
+/// Guardrails do not extract a PDF's text: a document is content a rule
+/// cannot read, under the rule's `uninspectable` setting.
 #[dbtest::test]
-async fn an_enforcing_rule_refuses_a_pdf_it_cannot_read(pool: PgPool) {
+async fn a_rule_that_refuses_what_it_cannot_read_refuses_a_pdf(pool: PgPool) {
     let w = documents_world(pool, "openai").await;
     let me = bearer(&w);
-    blocking_secrets_rule(&w).await;
+    secrets_rule(&w, "deny").await;
     let id = upload(&w, &me, "user_data", &pdf(2048, "Unread")).await;
     let (status, _, value) = chat(&w, &me, &chat_files(&[&id])).await;
     assert_eq!(
@@ -1333,6 +1349,38 @@ async fn an_enforcing_rule_refuses_a_pdf_it_cannot_read(pool: PgPool) {
         "{value}"
     );
     assert!(w.upstream.bodies.lock().unwrap().is_empty());
+    assert_eq!(
+        decisions(&w).await,
+        [("chat_completions".into(), "skipped".into(), true)]
+    );
+}
+
+#[dbtest::test]
+async fn a_rule_that_lets_through_what_it_cannot_read_passes_a_pdf_unread(pool: PgPool) {
+    let w = documents_world(pool, "openai").await;
+    let me = bearer(&w);
+    secrets_rule(&w, "allow").await;
+    // A secret inside the PDF is not found: its text is never read.
+    let mut bytes = pdf(2048, "Unread");
+    bytes.extend_from_slice(secret().as_bytes());
+    let id = upload(&w, &me, "user_data", &bytes).await;
+    let (status, _, value) = chat(&w, &me, &chat_files(&[&id])).await;
+    assert_eq!(status, StatusCode::OK, "{value}");
+    assert_eq!(w.upstream.bodies.lock().unwrap().len(), 1);
+    assert_eq!(
+        decisions(&w).await,
+        [("chat_completions".into(), "skipped".into(), false)]
+    );
+    // The text beside it is still read: a secret there is blocked.
+    let mut body = chat_files(&[&id]);
+    body["messages"][0]["content"][0]["text"] = json!(format!("deploy with {}", secret()));
+    let (status, _, value) = chat(&w, &me, &body).await;
+    assert_eq!(
+        (status, value["error"]["code"].as_str()),
+        (StatusCode::BAD_REQUEST, Some("guardrail_input_blocked")),
+        "{value}"
+    );
+    assert_eq!(w.upstream.bodies.lock().unwrap().len(), 1);
 }
 
 #[dbtest::test]
