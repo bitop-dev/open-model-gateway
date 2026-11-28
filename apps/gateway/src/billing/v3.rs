@@ -104,7 +104,7 @@ impl TryFrom<RawLine> for PriceLine {
         if r.meter.unit_label(batch) != Some(unit.as_str())
             || !label_valid(&sku)
             || (r.variant.is_some() && !r.meter.has_variants())
-            || (r.min_prompt_tokens.is_some() && r.meter.is_audio_token())
+            || (r.min_prompt_tokens.is_some() && r.meter.is_side_token())
             || r.min_prompt_tokens
                 .is_some_and(|n| !(1..=i32::MAX as u64).contains(&n))
         {
@@ -178,14 +178,15 @@ impl PriceLines {
                 return Err(BillingError::InvalidRate);
             }
         }
-        // Audio-token lines extend a price; they never stand alone.
-        if self.0.iter().all(|l| l.meter.is_audio_token()) {
+        // Audio- and image-token lines extend a price; they never stand alone.
+        if self.0.iter().all(|l| l.meter.is_side_token()) {
             return Err(BillingError::InvalidRate);
         }
         for m in Meter::ALL
             .into_iter()
             .chain(Meter::AUDIO_TOKENS)
             .chain(Meter::VIDEO)
+            .chain(Meter::IMAGE_TOKENS)
         {
             let n = self.0.iter().filter(|l| l.meter == m).count();
             if n > 1 && self.0.iter().any(|l| l.meter == m && l.rate.is_none()) {
@@ -286,7 +287,7 @@ impl<'de> Deserialize<'de> for MaxUnits {
         BTreeMap::<Meter, String>::deserialize(d)?
             .into_iter()
             .map(|(k, v)| match money(&v) {
-                Some(n) if !k.is_token() && !k.is_audio_token() => Ok((k, n as u64)),
+                Some(n) if !k.is_token() && !k.is_side_token() => Ok((k, n as u64)),
                 _ => Err(serde::de::Error::custom("invalid max_units")),
             })
             .collect::<Result<_, _>>()
@@ -367,6 +368,11 @@ pub struct Observed<'a> {
     /// `true` only for the video workload: `output_video_seconds_ms` applies
     /// (read from `meters`). Every other workload cannot produce video.
     pub video: bool,
+    /// `Some` only for an image edit: its image input tokens (`None` inside:
+    /// unknown, never zero), valued at `input_image_tokens`, and its uncached
+    /// text input is the uncached input less them. `None` (everything else):
+    /// the meter cannot apply, whatever the price lists.
+    pub image_input: Option<Option<u64>>,
 }
 impl Observed<'_> {
     fn count(&self, meter: Meter) -> Option<u64> {
@@ -389,6 +395,7 @@ impl Observed<'_> {
             Meter::CacheReadAudioTokens => self.audio.and_then(|a| a.cache_read),
             Meter::OutputAudioTokens => self.audio.and_then(|a| a.output),
             Meter::OutputVideoSecondsMs => m.and_then(|m| m.output_video_seconds_ms),
+            Meter::InputImageTokens => self.image_input.flatten(),
         }
     }
 }
@@ -414,6 +421,10 @@ fn check_observed(lines: &PriceLines, obs: &Observed) -> Result<(), BillingError
         m.validate()?;
     }
     if obs.output_tokens.is_some_and(|n| n > i64::MAX as u64)
+        || obs
+            .image_input
+            .flatten()
+            .is_some_and(|n| n > i64::MAX as u64)
         || obs.audio.is_some_and(|a| {
             [a.input, a.cache_read, a.output]
                 .into_iter()
@@ -427,8 +438,9 @@ fn check_observed(lines: &PriceLines, obs: &Observed) -> Result<(), BillingError
 }
 /// Charges per meter slot, and whether the settlement is complete or the hold violated.
 struct Tally {
-    /// Indices: Meter::ALL 0..12, audio tokens 12..15, video 15.
-    amounts: [i64; 16],
+    /// Indices: Meter::ALL 0..12, audio tokens 12..15, video 15, image input
+    /// tokens 16.
+    amounts: [i64; 17],
     complete: bool,
     violated: bool,
 }
@@ -479,7 +491,7 @@ impl Tally {
 /// Values every meter against the price lists and the per-meter maximums.
 fn tally_meters(lines: &PriceLines, max: &MaxUnits, obs: &Observed) -> Result<Tally, BillingError> {
     let mut tally = Tally {
-        amounts: [0i64; 16],
+        amounts: [0i64; 17],
         complete: true,
         violated: false,
     };
@@ -489,20 +501,35 @@ fn tally_meters(lines: &PriceLines, max: &MaxUnits, obs: &Observed) -> Result<Ta
         &[]
     };
     let video_meters: &[Meter] = if obs.video { &Meter::VIDEO } else { &[] };
+    let image_meters: &[Meter] = if obs.image_input.is_some() {
+        &Meter::IMAGE_TOKENS
+    } else {
+        &[]
+    };
     let residual_input = residual_uncached_input(lines, obs);
     for (i, meter) in Meter::ALL
         .into_iter()
         .chain(audio_meters.iter().copied())
         .enumerate()
         .chain(video_meters.iter().map(|m| (15, *m)))
+        .chain(image_meters.iter().map(|m| (16, *m)))
     {
         let count = match meter {
-            Meter::InputTokens => obs.count(meter).or(residual_input),
+            Meter::InputTokens => {
+                let uncached = obs.count(meter).or(residual_input);
+                match obs.image_input {
+                    // An edit's image tokens are part of its uncached input:
+                    // the text part is what is left, unknown when either is
+                    // unknown or they do not fit.
+                    Some(image) => uncached.zip(image).and_then(|(u, i)| u.checked_sub(i)),
+                    None => uncached,
+                }
+            }
             _ => obs.count(meter),
         };
         tally.price(lines, obs, i, meter, count)?;
         if !meter.is_token()
-            && !meter.is_audio_token()
+            && !meter.is_side_token()
             && let (Some(n), Some(limit)) = (count, max.0.get(&meter))
             && n > *limit
         {
@@ -575,6 +602,7 @@ impl Tally {
                 search_units_microusd: amounts[10],
                 requests_microusd: amounts[11],
                 output_video_microusd: amounts[15],
+                input_image_tokens_microusd: amounts[16],
             },
         ));
         Ok(Valuation {

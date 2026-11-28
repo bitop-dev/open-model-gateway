@@ -496,6 +496,10 @@ pub struct Usage {
     /// Model id the provider reports having served (telemetry only; `None` =
     /// not reported or not a valid bounded id). Never fails a request.
     pub reported_model: Option<ReportedModel>,
+    /// Image input tokens inside `input_tokens`, when the provider reports
+    /// them (`None` = not reported). Valued only for an image edit
+    /// (`billing::v3::Meter::InputImageTokens`).
+    pub input_image_tokens: Option<u64>,
 }
 
 /// A provider-reported upstream model id: 1..=[`ReportedModel::MAX`] bytes of

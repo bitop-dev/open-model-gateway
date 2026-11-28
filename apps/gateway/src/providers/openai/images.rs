@@ -102,10 +102,15 @@ pub(super) fn usage(value: &Value) -> Result<Usage> {
     billing
         .validate()
         .map_err(|_| InferenceError::InvalidUpstream)?;
+    // Image tokens beyond the uncached input cannot all be uncached: no
+    // count is taken from such a split (an edit then stays unknown), and
+    // generation, which never values them, is unaffected.
+    let image = count(&details["image_tokens"])?.filter(|i| uncached.is_some_and(|u| *i <= u));
     Ok(Usage {
         input_tokens: input,
         output_tokens: output,
         billing: Some(billing),
+        input_image_tokens: image,
         ..Default::default()
     })
 }

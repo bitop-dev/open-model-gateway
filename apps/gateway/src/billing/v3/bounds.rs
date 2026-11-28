@@ -71,6 +71,25 @@ pub fn bound_video(
         &meters,
     )
 }
+/// [`bound`] for an image edit: additionally `input_image_tokens` on the
+/// full input ceiling, as every input-family token meter is charged, so an
+/// edit whose input is all image tokens is held at the dearer of the two
+/// input rates or more.
+pub fn bound_image_edit(
+    lines: &PriceLines,
+    max: &MaxUnits,
+    input_limit: u64,
+    output_limit: u64,
+) -> Result<Option<i64>, BillingError> {
+    let mut meters = Meter::ALL.to_vec();
+    meters.extend(Meter::IMAGE_TOKENS);
+    bound_meters(
+        lines,
+        max,
+        TokenCeilings::uniform(input_limit, output_limit),
+        &meters,
+    )
+}
 /// Token-meter ceilings of [`bound_meters`]; `prompt` selects prompt tiers.
 #[derive(Clone, Copy)]
 struct TokenCeilings {
@@ -104,7 +123,7 @@ fn bound_meters(
             Some(c.output)
         } else if meter.is_audio_token() {
             Some(c.audio_input)
-        } else if meter.is_token() {
+        } else if meter.is_token() || meter.is_image_token() {
             Some(c.input)
         } else {
             max.0.get(&meter).copied()

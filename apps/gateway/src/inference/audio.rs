@@ -484,6 +484,7 @@ impl Workload for SpeechRequest {
             // Token-priced TTS may report output (audio) tokens.
             output: OutputReservation::PriceCeiling,
             unit_ceilings: ceilings,
+            image_input: false,
         }
     }
     fn supported_by(&self, adapter: &dyn ProviderAdapter, target: &Deployment) -> bool {

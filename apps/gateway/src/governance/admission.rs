@@ -7,6 +7,7 @@ fn generation(max_output_tokens: Option<u32>) -> WorkloadAdmission {
         kind: WorkloadKind::Generation,
         output: OutputReservation::Requested(max_output_tokens),
         unit_ceilings: MeterUsage::default(),
+        image_input: false,
     }
 }
 /// Admission without a route adapter: no output limit, and Messages
@@ -126,6 +127,7 @@ pub async fn admit_embeddings_for_deployment(
             kind: WorkloadKind::Embeddings,
             output: OutputReservation::None,
             unit_ceilings: MeterUsage::default(),
+            image_input: false,
         },
         lease_seconds,
         Some(deployment),
@@ -296,6 +298,8 @@ pub(super) fn reservation_bounds(
                     &workload.unit_ceilings,
                     workload.kind == WorkloadKind::Videos,
                 )?
+            } else if workload.image_input {
+                p.bound_image_edit(output as u64, &workload.unit_ceilings)?
             } else {
                 p.bound(output as u64, &workload.unit_ceilings)?
             },

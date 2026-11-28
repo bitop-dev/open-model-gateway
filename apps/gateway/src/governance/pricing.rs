@@ -99,6 +99,27 @@ impl Price {
         ceilings: &MeterUsage,
         video: bool,
     ) -> Result<Option<i64>, InferenceError> {
+        let side = if video { Side::Video } else { Side::None };
+        self.bound_with(requests, output, ceilings, side)
+    }
+    /// [`Price::bound`] for an image edit: the v3 `input_image_tokens` meter
+    /// on the input ceiling too (`billing::v3::bound_image_edit`). A v1/v2
+    /// price has one input rate, which is all it can hold (edits are refused
+    /// before admission on a price without an image input rate).
+    pub(super) fn bound_image_edit(
+        &self,
+        output: u64,
+        ceilings: &MeterUsage,
+    ) -> Result<Option<i64>, InferenceError> {
+        self.bound_with(1, output, ceilings, Side::ImageInput)
+    }
+    fn bound_with(
+        &self,
+        requests: u64,
+        output: u64,
+        ceilings: &MeterUsage,
+        side: Side,
+    ) -> Result<Option<i64>, InferenceError> {
         let input = u64::try_from(self.input_token_limit)
             .ok()
             .and_then(|n| n.checked_mul(requests))
@@ -136,16 +157,23 @@ impl Price {
                         (None, _) => {}
                     }
                 }
-                if video {
-                    billing::v3::bound_video(&lines, &max, input, output)
-                } else {
-                    billing::v3::bound(&lines, &max, input, output)
+                match side {
+                    Side::Video => billing::v3::bound_video(&lines, &max, input, output),
+                    Side::ImageInput => billing::v3::bound_image_edit(&lines, &max, input, output),
+                    Side::None => billing::v3::bound(&lines, &max, input, output),
                 }
                 .map_err(|_| InferenceError::Configuration)
             }
             _ => Err(InferenceError::Configuration),
         }
     }
+}
+/// The meters beside [`billing::v3::Meter::ALL`] an attempt's bound charges.
+#[derive(Clone, Copy)]
+enum Side {
+    None,
+    Video,
+    ImageInput,
 }
 pub(super) fn cost(input: u64, output: u64, i: i64, o: i64) -> Result<i64, InferenceError> {
     checked_cost(input, output, i, o).map_err(|_| InferenceError::Storage)
