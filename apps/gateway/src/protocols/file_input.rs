@@ -6,9 +6,13 @@
 //! object visibility allows. Every way a key may not have a file (no such
 //! id, a malformed one, another workspace's, deleted, expired, not visible
 //! to this key) is the same refusal, `file_not_found`, decided by one
-//! lookup before anything else about the file is looked at.
+//! lookup query for all of a request's references, before anything else
+//! about a file is looked at; one more query checks them again after the
+//! reads.
 //!
-//! Before the lookup the key is re-checked live: these routes authenticate
+//! First the key's lookups this minute are charged (each reference, before
+//! any query, the same whether it names a file or not). Then the key is
+//! re-checked live: these routes authenticate
 //! through the replica's key cache, which only the engine's admission
 //! re-checks, and the files are workspace data read outside the engine.
 //! After it, in this order: the purpose (`user_data`, `vision`,
@@ -41,7 +45,7 @@ use sha2::Digest as _;
 
 use crate::{
     auth::Principal,
-    filestore::files::{FileStorage, StoredFile, parse_public_id, public_id},
+    filestore::files::{FileStorage, StoredFile, parse_public_id},
     inference::{
         error::InferenceError,
         image_buffer::{Admission, BufferPermit, ImageBuffer},
@@ -234,6 +238,13 @@ pub async fn resolve(
     if let Some(extra) = references.get(MAX_FILES) {
         return Err(Refusal::TooMany(extra.field));
     }
+    // Every reference costs database work before admission: the key's
+    // lookups this minute are charged before the first query, the same
+    // whether the ids name files or not.
+    if let Err(seconds) = buffer.admit_file_lookups(principal.key_id, references.len()) {
+        crate::metrics::METRICS.image_input_refused("file_reads");
+        return Err(Refusal::Throttled(seconds));
+    }
     // These routes authenticate through the per-replica key cache, which
     // only the engine's admission re-checks: workspace data read outside the
     // engine needs the key live first.
@@ -242,19 +253,17 @@ pub async fn resolve(
     }
     let viewer = Viewer::of(principal);
     let workspace = principal.workspace_id;
-    // Every reference is looked up before any purpose, size or type is
-    // considered, so a missing file and a present one take the same path.
-    let mut found = Vec::with_capacity(references.len());
-    for reference in references {
-        found.push((
-            visible(files, &reference.id, workspace, viewer).await?,
-            reference.field,
-        ));
-    }
-    let mut stored = Vec::with_capacity(found.len());
-    for (file, field) in found {
-        let file = file.ok_or(Refusal::NotFound(field))?;
-        stored.push((file, field));
+    // Every reference is looked up, in one query, before any purpose, size
+    // or type is considered: a missing file, a malformed id (looked up as
+    // the nil id) and a present file take the same path.
+    let ids: Vec<Option<uuid::Uuid>> = references.iter().map(|r| parse_public_id(&r.id)).collect();
+    let mut found = visible_all(files, &ids, workspace, viewer).await?;
+    let mut stored = Vec::with_capacity(references.len());
+    for (reference, id) in references.iter().zip(&ids) {
+        let file = id
+            .and_then(|id| found.get(&id).cloned())
+            .ok_or(Refusal::NotFound(reference.field))?;
+        stored.push((file, reference.field));
     }
     for (file, field) in &stored {
         if !file
@@ -284,11 +293,10 @@ pub async fn resolve(
     // Visible when the reads began and still visible now that all of them
     // ended: a file deleted, expired or hidden meanwhile (its read may have
     // failed for that reason) is not found, whatever any read gave.
+    let ids: Vec<Option<uuid::Uuid>> = stored.iter().map(|(file, _)| Some(file.id)).collect();
+    found = visible_all(files, &ids, workspace, viewer).await?;
     for (file, field) in &stored {
-        if visible(files, &public_id(file.id), workspace, viewer)
-            .await?
-            .is_none()
-        {
+        if !found.contains_key(&file.id) {
             return Err(Refusal::NotFound(field));
         }
     }
@@ -299,9 +307,16 @@ pub async fn resolve(
         let bytes = read?;
         match kind_of(bytes, field, reference.images_only)? {
             Kind::Image(kind, bytes) => {
-                let mut url = String::with_capacity(data_url_len(file.size_bytes));
-                url.push_str(kind.data_url_prefix());
-                base64::engine::general_purpose::STANDARD.encode_string(&bytes, &mut url);
+                // Encoding is CPU work: off the async workers.
+                let capacity = data_url_len(file.size_bytes);
+                let url = tokio::task::spawn_blocking(move || {
+                    let mut url = String::with_capacity(capacity);
+                    url.push_str(kind.data_url_prefix());
+                    base64::engine::general_purpose::STANDARD.encode_string(&bytes, &mut url);
+                    url
+                })
+                .await
+                .map_err(|_| storage_failed("encode"))?;
                 data_bytes += url.len();
                 contents.push(Resolved::Image(url));
             }
@@ -371,6 +386,7 @@ fn hold(
 
 /// Whether `principal`'s key is valid now, read live (`auth::revalidate_admission`).
 async fn live(store: &crate::store::Store, principal: &Principal) -> Result<bool, Refusal> {
+    counted();
     let mut tx = crate::db::begin(&store.pool)
         .await
         .map_err(|_| storage_failed("database"))?;
@@ -416,22 +432,43 @@ pub(crate) fn escaped_len(text: &str) -> usize {
         .fold(0, usize::saturating_add)
 }
 
-/// The live Files API file `id` names in `workspace`, if this viewer may
-/// read it. A malformed id is no file, after the same query as any other.
-async fn visible(
+/// The live Files API files among `ids` (a malformed id is `None`, looked
+/// up as the nil id) of `workspace` this viewer may read, by id: one query
+/// whatever the ids name.
+async fn visible_all(
     files: &FileStorage,
-    id: &str,
+    ids: &[Option<uuid::Uuid>],
     workspace: uuid::Uuid,
     viewer: Viewer,
-) -> Result<Option<StoredFile>, Refusal> {
-    let parsed = parse_public_id(id);
-    match files
-        .get_visible(parsed.unwrap_or_else(uuid::Uuid::nil), workspace, viewer)
-        .await
-    {
-        Ok(file) => Ok(file.filter(|f| parsed.is_some() && f.api_purpose.is_some())),
+) -> Result<std::collections::HashMap<uuid::Uuid, StoredFile>, Refusal> {
+    let mut lookup: Vec<uuid::Uuid> = ids
+        .iter()
+        .map(|id| id.unwrap_or_else(uuid::Uuid::nil))
+        .collect();
+    lookup.sort_unstable();
+    lookup.dedup();
+    counted();
+    match files.get_visible_all(&lookup, workspace, viewer).await {
+        Ok(found) => Ok(found
+            .into_iter()
+            .filter(|f| f.api_purpose.is_some())
+            .map(|f| (f.id, f))
+            .collect()),
         Err(_) => Err(storage_failed("database")),
     }
+}
+
+/// Counts a database query of a resolution for a test that asserts how
+/// many one costs.
+fn counted() {
+    #[cfg(test)]
+    let _ = QUERIES.try_with(|n| n.set(n.get() + 1));
+}
+
+#[cfg(test)]
+tokio::task_local! {
+    /// The queries [`resolve`] made in this task's scope.
+    pub(crate) static QUERIES: std::cell::Cell<usize>;
 }
 
 /// A failed read of a referenced file, logged with its fixed reason only.
@@ -478,7 +515,14 @@ async fn read(
     let bytes = tokio::time::timeout_at(deadline, read)
         .await
         .map_err(|_| storage_failed("timeout"))??;
-    if bytes.len() != limit || sha2::Sha256::digest(&bytes).as_slice() != file.sha256 {
+    // Hashing is CPU work: off the async workers.
+    let expected = file.sha256;
+    let (matches, bytes) = tokio::task::spawn_blocking(move || {
+        (sha2::Sha256::digest(&bytes).as_slice() == expected, bytes)
+    })
+    .await
+    .map_err(|_| storage_failed("digest"))?;
+    if bytes.len() != limit || !matches {
         return Err(storage_failed("digest"));
     }
     Ok(bytes)

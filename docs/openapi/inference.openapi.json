@@ -3752,7 +3752,7 @@
         "type": "object"
       },
       "JobErrorCode": {
-        "description": "Code of a job error: not_found plus the JobError::{Conflict,Invalid,InvalidParameter,Forbidden} literals scanned from src/jobs.",
+        "description": "Code of a job error: not_found plus the JobError::{Conflict,Invalid,InvalidParameter,Forbidden,Gone} literals scanned from src/jobs.",
         "enum": [
           "batch_files_disabled",
           "batch_not_cancellable",
@@ -3761,18 +3761,23 @@
           "invalid_input_file",
           "invalid_metadata",
           "not_found",
+          "storage_quota_exceeded",
           "unsupported_capability",
           "unsupported_video_parameter",
           "video_in_progress",
           "video_not_owned",
           "video_not_ready",
-          "video_price_missing"
+          "video_output_expired",
+          "video_output_unavailable",
+          "video_price_charges_tokens",
+          "video_price_missing",
+          "video_storage_unavailable"
         ],
         "type": "string"
       },
       "JobErrorEnvelope": {
         "additionalProperties": false,
-        "description": "Job (video and batch) error: 404 and 400 are invalid_request_error, 403 permission_error (protocols/videos.rs job_error). param names the request parameter of an unsupported_video_parameter refusal (seconds, size, or the option the gateway does not take) and is null for every other code. Inference errors of a job route use OpenAiErrorEnvelope.",
+        "description": "Job (video and batch) error: 404, 400 and 410 are invalid_request_error, 403 permission_error (protocols/videos.rs job_error). param names the request parameter of an unsupported_video_parameter refusal (seconds, size, or the option the gateway does not take) and is null for every other code. A 410 (video_output_unavailable, video_output_expired) may add reason: why a video's output is not stored (video_output::UNAVAILABLE_REASONS: an OutputFailure code, or completed_before_storage). Inference errors of a job route use OpenAiErrorEnvelope.",
         "properties": {
           "error": {
             "additionalProperties": false,
@@ -3785,6 +3790,25 @@
               },
               "param": {
                 "pattern": "^[A-Za-z0-9_]{1,64}$",
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "reason": {
+                "enum": [
+                  "empty_output",
+                  "too_large",
+                  "upstream_refused",
+                  "storage_disabled",
+                  "download_failed",
+                  "route_unavailable",
+                  "storage_failed",
+                  "upstream_id_reused",
+                  "completed_before_storage",
+                  "unknown",
+                  null
+                ],
                 "type": [
                   "string",
                   "null"
@@ -4298,7 +4322,7 @@
                 "type": "null"
               }
             ],
-            "description": "The provider's expiry of its own copy, as it reports it: content is available only until then."
+            "description": "The provider's expiry of its own copy, as it reports it (the thumbnail and spritesheet are available only until then). The gateway's stored copy follows the video retention setting instead."
           },
           "id": {
             "pattern": "^video_[0-9a-f]{32}$",
@@ -4309,6 +4333,30 @@
           },
           "object": {
             "const": "video"
+          },
+          "output_unavailable": {
+            "additionalProperties": false,
+            "description": "Present only for a completed video whose output will never be available from the gateway (it is still charged), with why: a `video_output::OutputFailure` code, `upstream_id_reused` when the server gave its id to another job, or `completed_before_storage` for a video completed before the gateway stored outputs. Absent while the output is stored or not stored yet, and on every other job.",
+            "properties": {
+              "reason": {
+                "enum": [
+                  "empty_output",
+                  "too_large",
+                  "upstream_refused",
+                  "storage_disabled",
+                  "download_failed",
+                  "route_unavailable",
+                  "storage_failed",
+                  "upstream_id_reused",
+                  "completed_before_storage"
+                ],
+                "type": "string"
+              }
+            },
+            "required": [
+              "reason"
+            ],
+            "type": "object"
           },
           "progress": {
             "type": "integer"
@@ -4396,7 +4444,7 @@
             "const": "video.deleted"
           },
           "upstream_deleted": {
-            "description": "Whether the provider's copy is gone: `false` when the provider offers no delete (it answered `405`), or a create whose outcome is unknown left no provider id to delete; the copy then stays until the provider's own expiry. A `404` counts as gone.",
+            "description": "Whether the provider's copy is gone: `true` when it answered `204`, or `200` with a deletion object or without a JSON body, or no longer had it (`404`), or the create was never sent. `false` when it offers no delete (`405`), only queued the delete (`202`), refused or failed it, the route is disabled, a create of unknown outcome left no id to ask about, or the server gave the id to another job (never asked again); the copy then stays until the provider's own expiry. The gateway's delete stands either way, and cannot be retried.",
             "type": "boolean"
           }
         },
@@ -9396,7 +9444,7 @@
             "code": "file_reads_rate_limited",
             "envelope": "OpenAiErrorEnvelope",
             "status": 429,
-            "trigger": "this API key's file reads in the current UTC minute on this replica (GATEWAY_FILE_INPUT_READS_PER_KEY_PER_MINUTE, default 120; a fixed window, charged all or nothing and only for reads that will happen) cannot take the request's files; nothing was read or sent; Retry-After until the next minute"
+            "trigger": "this API key's file lookups (four times its file reads per minute, at least 20, charged per reference before any query whether the ids name files or not) or file reads (GATEWAY_FILE_INPUT_READS_PER_KEY_PER_MINUTE, default 120, charged all or nothing once the buffer is taken) in the current UTC minute on this replica, a fixed window, cannot take the request's references; nothing was read or sent; Retry-After until the next minute"
           },
           {
             "code": "file_store_unavailable",
@@ -11641,7 +11689,7 @@
     },
     "/v1/realtime": {
       "get": {
-        "description": "OpenAI GA Realtime WebSocket. HTTP errors precede upgrade; errors after upgrade are events and closes, not HTTP responses. Declared Content-Length above the fixed 2 MiB root limit is refused with plain text 413, including GET.",
+        "description": "OpenAI GA Realtime WebSocket. HTTP errors precede upgrade; errors after upgrade are events and closes, not HTTP responses. Declared Content-Length above the fixed 2 MiB root limit is refused with plain text 413, including GET. Guardrails decide on a session once, before the upgrade: a rule applies to sessions opened after it is saved, and a session already open runs on to its idle timeout or max_session (#841).",
         "operationId": "get_v1_realtime",
         "parameters": [
           {
@@ -11773,6 +11821,24 @@
             "envelope": "OpenAiErrorEnvelope",
             "status": 400,
             "trigger": "Invalid model query, unknown query parameter or missing WebSocket upgrade"
+          },
+          {
+            "code": "guardrail_not_supported",
+            "envelope": "OpenAiErrorEnvelope",
+            "status": 400,
+            "trigger": "An enforcing guardrail rule names realtime and refuses what it cannot read (uninspectable: deny): a session's events are never read, so it is refused before the upgrade and before admission, with error.guardrail naming the rule (#841)"
+          },
+          {
+            "code": "guardrail_rate_limited",
+            "envelope": "OpenAiErrorEnvelope",
+            "status": 429,
+            "trigger": "The key reached its per-minute bound of guardrail-recorded requests that were never admitted, before the upgrade"
+          },
+          {
+            "code": "guardrail_unavailable",
+            "envelope": "OpenAiErrorEnvelope",
+            "status": 503,
+            "trigger": "The workspace's guardrail policy cannot be read now, before the upgrade; retry after Retry-After"
           }
         ],
         "x-omg-request-schema": {
@@ -12335,7 +12401,7 @@
             "code": "file_reads_rate_limited",
             "envelope": "OpenAiErrorEnvelope",
             "status": 429,
-            "trigger": "this API key's file reads in the current UTC minute on this replica (GATEWAY_FILE_INPUT_READS_PER_KEY_PER_MINUTE, default 120; a fixed window, charged all or nothing and only for reads that will happen) cannot take the request's files; nothing was read or sent; Retry-After until the next minute"
+            "trigger": "this API key's file lookups (four times its file reads per minute, at least 20, charged per reference before any query whether the ids name files or not) or file reads (GATEWAY_FILE_INPUT_READS_PER_KEY_PER_MINUTE, default 120, charged all or nothing once the buffer is taken) in the current UTC minute on this replica, a fixed window, cannot take the request's references; nothing was read or sent; Retry-After until the next minute"
           },
           {
             "code": "file_store_unavailable",
@@ -12485,7 +12551,7 @@
     },
     "/v1/videos": {
       "get": {
-        "description": "Inference-key scoped video objects (servers of the OpenAI video contract on openai_compatible connections; jobs created before OpenAI shut down its Videos API stay readable). The /v1/videos create/list route uses GATEWAY_MAX_BODY_BYTES_VIDEOS (default 2 MiB); item and content routes use a fixed 2 MiB cap. Declared Content-Length above the applicable cap is rejected with plain text 413 even on GET. Hidden or foreign ids are indistinguishable from missing objects.",
+        "description": "Inference-key scoped video objects (servers of the OpenAI video contract on openai_compatible connections, and OpenRouter; jobs created before OpenAI shut down its Videos API stay readable). The /v1/videos create/list route uses GATEWAY_MAX_BODY_BYTES_VIDEOS (default 2 MiB); item and content routes use a fixed 2 MiB cap. Declared Content-Length above the applicable cap is rejected with plain text 413 even on GET. Hidden or foreign ids are indistinguishable from missing objects.",
         "operationId": "get_v1_videos",
         "parameters": [
           {
@@ -12669,7 +12735,7 @@
         "x-omg-token-policy": "Denied"
       },
       "post": {
-        "description": "Inference-key scoped video jobs on servers of the OpenAI video contract (openai_compatible connections). The /v1/videos create/list route uses GATEWAY_MAX_BODY_BYTES_VIDEOS (default 2 MiB); item and content routes use a fixed 2 MiB cap. Declared Content-Length above the applicable cap is rejected with plain text 413 even on GET. Hidden or foreign ids are indistinguishable from missing objects.",
+        "description": "Inference-key scoped video jobs on servers of the OpenAI video contract (openai_compatible connections) and OpenRouter. The /v1/videos create/list route uses GATEWAY_MAX_BODY_BYTES_VIDEOS (default 2 MiB); item and content routes use a fixed 2 MiB cap. Declared Content-Length above the applicable cap is rejected with plain text 413 even on GET. Hidden or foreign ids are indistinguishable from missing objects.",
         "operationId": "post_v1_videos",
         "parameters": [],
         "requestBody": {
@@ -12767,7 +12833,7 @@
                 }
               }
             },
-            "description": "Validation or an explicit refusal before admission: a length or size none of the caller's routes takes, or a length and size no route takes together (unsupported_video_parameter, param null), an option the gateway does not take (unsupported_video_parameter, param names it), no video route (unsupported_capability), or a route without a video rate for the request (video_price_missing).",
+            "description": "Validation or an explicit refusal before admission: a length or size none of the caller's routes takes, or a length and size no route takes together (unsupported_video_parameter, param null), an option the gateway does not take (unsupported_video_parameter, param names it), no video route (unsupported_capability), a route without a video rate for the request (video_price_missing; video_price_charges_tokens when a route's price charges tokens), no file store accepting video outputs (video_storage_unavailable), or the workspace's storage at or over its quota, counting the largest output for each video still awaiting its stored output (storage_quota_exceeded).",
             "headers": {
               "cache-control": {
                 "$ref": "#/components/headers/NoStore"
@@ -12851,6 +12917,24 @@
             "envelope": "JobErrorEnvelope",
             "status": 400,
             "trigger": "None of the caller's routes that take the request has a price valuing video seconds for every size the request may produce, as settlement values it."
+          },
+          {
+            "code": "video_price_charges_tokens",
+            "envelope": "JobErrorEnvelope",
+            "status": 400,
+            "trigger": "None of the caller's routes that take the request is priced for video, and one of them has a price that charges tokens: a video reports no tokens, so it could never be settled. A Platform Admin marks the price's token lines not applicable."
+          },
+          {
+            "code": "video_storage_unavailable",
+            "envelope": "JobErrorEnvelope",
+            "status": 400,
+            "trigger": "The gateway's file store is not configured, or it does not accept video outputs (installation storage setting): a finished video is stored there."
+          },
+          {
+            "code": "storage_quota_exceeded",
+            "envelope": "JobErrorEnvelope",
+            "status": 400,
+            "trigger": "The workspace's stored bytes, plus 512 MiB for each of its completed videos whose output is still awaited, are at or over its storage quota."
           }
         ],
         "x-omg-request-schema": {
@@ -12864,7 +12948,7 @@
     },
     "/v1/videos/{id}": {
       "delete": {
-        "description": "Inference-key scoped video objects (servers of the OpenAI video contract on openai_compatible connections; jobs created before OpenAI shut down its Videos API stay readable). The /v1/videos create/list route uses GATEWAY_MAX_BODY_BYTES_VIDEOS (default 2 MiB); item and content routes use a fixed 2 MiB cap. Declared Content-Length above the applicable cap is rejected with plain text 413 even on GET. Hidden or foreign ids are indistinguishable from missing objects.",
+        "description": "Inference-key scoped video objects (servers of the OpenAI video contract on openai_compatible connections, and OpenRouter; jobs created before OpenAI shut down its Videos API stay readable). The /v1/videos create/list route uses GATEWAY_MAX_BODY_BYTES_VIDEOS (default 2 MiB); item and content routes use a fixed 2 MiB cap. Declared Content-Length above the applicable cap is rejected with plain text 413 even on GET. Hidden or foreign ids are indistinguishable from missing objects.",
         "operationId": "delete_v1_videos_by_id",
         "parameters": [
           {
@@ -13027,7 +13111,7 @@
         "x-omg-token-policy": "Denied"
       },
       "get": {
-        "description": "Inference-key scoped video objects (servers of the OpenAI video contract on openai_compatible connections; jobs created before OpenAI shut down its Videos API stay readable). The /v1/videos create/list route uses GATEWAY_MAX_BODY_BYTES_VIDEOS (default 2 MiB); item and content routes use a fixed 2 MiB cap. Declared Content-Length above the applicable cap is rejected with plain text 413 even on GET. Hidden or foreign ids are indistinguishable from missing objects.",
+        "description": "Inference-key scoped video objects (servers of the OpenAI video contract on openai_compatible connections, and OpenRouter; jobs created before OpenAI shut down its Videos API stay readable). The /v1/videos create/list route uses GATEWAY_MAX_BODY_BYTES_VIDEOS (default 2 MiB); item and content routes use a fixed 2 MiB cap. Declared Content-Length above the applicable cap is rejected with plain text 413 even on GET. Hidden or foreign ids are indistinguishable from missing objects.",
         "operationId": "get_v1_videos_by_id",
         "parameters": [
           {
@@ -13180,7 +13264,7 @@
     },
     "/v1/videos/{id}/content": {
       "get": {
-        "description": "Inference-key scoped video objects (servers of the OpenAI video contract on openai_compatible connections; jobs created before OpenAI shut down its Videos API stay readable). The /v1/videos create/list route uses GATEWAY_MAX_BODY_BYTES_VIDEOS (default 2 MiB); item and content routes use a fixed 2 MiB cap. Declared Content-Length above the applicable cap is rejected with plain text 413 even on GET. Hidden or foreign ids are indistinguishable from missing objects.",
+        "description": "Inference-key scoped video objects (servers of the OpenAI video contract on openai_compatible connections, and OpenRouter; jobs created before OpenAI shut down its Videos API stay readable). The /v1/videos create/list route uses GATEWAY_MAX_BODY_BYTES_VIDEOS (default 2 MiB); item and content routes use a fixed 2 MiB cap. Declared Content-Length above the applicable cap is rejected with plain text 413 even on GET. Hidden or foreign ids are indistinguishable from missing objects.",
         "operationId": "get_v1_videos_by_id_content",
         "parameters": [
           {
@@ -13345,6 +13429,31 @@
               }
             }
           },
+          "410": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "anyOf": [
+                    {
+                      "$ref": "#/components/schemas/JobErrorEnvelope"
+                    },
+                    {
+                      "$ref": "#/components/schemas/OpenAiErrorEnvelope"
+                    }
+                  ]
+                }
+              }
+            },
+            "description": "The video's output is gone for good: never stored (`video_output_unavailable`, with `reason`) or expired by retention (`video_output_expired`).",
+            "headers": {
+              "cache-control": {
+                "$ref": "#/components/headers/NoStore"
+              },
+              "x-request-id": {
+                "$ref": "#/components/headers/RequestId"
+              }
+            }
+          },
           "413": {
             "$ref": "#/components/responses/OpenAiPayloadTooLarge"
           },
@@ -13406,13 +13515,31 @@
             "code": "video_not_ready",
             "envelope": "JobErrorEnvelope",
             "status": 400,
-            "trigger": "Job state is not completed, including failed, cancelled or expired jobs"
+            "trigger": "Job state is not completed (failed, cancelled or expired jobs too), or a completed video's output is still awaited (it reads in_progress)"
           },
           {
             "code": "invalid_request_error",
             "envelope": "OpenAiErrorEnvelope",
             "status": 400,
             "trigger": "Unknown query parameter or unsupported asset variant"
+          },
+          {
+            "code": "video_output_unavailable",
+            "envelope": "JobErrorEnvelope",
+            "status": 410,
+            "trigger": "A completed video whose output will never be stored (reason: why, completed_before_storage, or unknown)"
+          },
+          {
+            "code": "video_output_expired",
+            "envelope": "JobErrorEnvelope",
+            "status": 410,
+            "trigger": "The stored copy was removed by the video retention (file_video_retention_days)"
+          },
+          {
+            "code": "accounting_unavailable",
+            "envelope": "OpenAiErrorEnvelope",
+            "status": 503,
+            "trigger": "The file store is unavailable, or a stored copy's object is missing (data loss, logged at error)"
           }
         ],
         "x-omg-request-schema": {

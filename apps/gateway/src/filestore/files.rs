@@ -35,6 +35,7 @@ use crate::{
 
 mod quota;
 use quota::Meter;
+mod visible;
 
 /// Client-facing file id prefix (`file-<32 lowercase hex>`).
 pub const FILE_ID_PREFIX: &str = "file-";
@@ -785,30 +786,6 @@ impl FileStorage {
         let row: Option<Row> = sqlx::query_as(&sql)
             .bind(id)
             .bind(workspace_id)
-            .fetch_optional(&self.db.pool)
-            .await?;
-        row.map(Row::into_file).transpose()
-    }
-
-    /// A live file of workspace `workspace_id` that `viewer` may see
-    /// (`crate::visibility`): `None` for a hidden file exactly as for a
-    /// missing one, from the same single query.
-    pub async fn get_visible(
-        &self,
-        id: Uuid,
-        workspace_id: Uuid,
-        viewer: Viewer,
-    ) -> Result<Option<StoredFile>, FileError> {
-        let sql = format!(
-            "SELECT {cols} FROM stored_files f CROSS JOIN installation_settings s WHERE s.singleton AND f.id=$1 AND f.workspace_id=$2 AND f.deleted_at IS NULL AND f.committed_at IS NOT NULL AND coalesce({expiry},'infinity')>now() AND {visible}",
-            cols = row_columns(),
-            expiry = expiry_sql(),
-            visible = visible_sql("$2", "$3", "f.created_by_user_id"),
-        );
-        let row: Option<Row> = sqlx::query_as(&sql)
-            .bind(id)
-            .bind(workspace_id)
-            .bind(viewer.user())
             .fetch_optional(&self.db.pool)
             .await?;
         row.map(Row::into_file).transpose()

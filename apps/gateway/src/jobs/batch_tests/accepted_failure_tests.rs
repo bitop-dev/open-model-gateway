@@ -27,6 +27,21 @@ async fn price(f: &Fixture, free: bool) {
         .bind(Uuid::new_v4()).bind(f.deployment).bind(json!(lines)).execute(&f.store.pool).await.unwrap();
 }
 
+/// An entirely free video price: every rate zero, the token lines not
+/// applicable (a video route's price must mark them so; a video reports no
+/// tokens).
+async fn free_video_price(f: &Fixture) {
+    let lines: Vec<Value> = Meter::ALL.into_iter().chain(Meter::VIDEO).map(|m| {
+        if m.is_token() {
+            json!({"meter":m.as_str(),"not_applicable":true})
+        } else {
+            json!({"meter":m.as_str(),"microusd_per_batch":"0","batch":m.batches()[0],"unit_label":m.unit_label(m.batches()[0]).unwrap(),"sku_label":"Test"})
+        }
+    }).collect();
+    sqlx::query("INSERT INTO deployment_prices(id,deployment_id,input_token_limit,output_token_limit,pricing_version,price_lines,max_units) VALUES($1,$2,0,1,3,$3,'{}')")
+        .bind(Uuid::new_v4()).bind(f.deployment).bind(json!(lines)).execute(&f.store.pool).await.unwrap();
+}
+
 async fn unknown(f: &Fixture, id: Uuid, observed: Usage, held: Option<i64>) {
     let a = amounts(f, id).await;
     assert_eq!(a.0, "unknown");
@@ -90,11 +105,11 @@ async fn accepted_failed_video_preserves_unknown_usage(pool: PgPool) {
     let f = fixture(pool).await;
     video_setup(&f).await;
     let fake = Fake::default();
-    let jobs = db_tests::jobs(&f, &fake, false);
+    let jobs = db_tests::jobs(&f, &fake, false).await;
     // The NA-token price also must not invent observations for a failed job.
     for free in [true, false] {
         if free {
-            price(&f, true).await;
+            free_video_price(&f).await;
         } else {
             video_setup(&f).await;
         }

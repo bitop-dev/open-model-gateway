@@ -69,11 +69,14 @@ impl Rig {
         }
         let engine =
             Engine::new(Arc::new(f.store.clone()), registry, EngineLimits::default()).unwrap();
-        let (gateway, gateway_server) = serve(crate::http::router_with_engine(
-            f.store.clone(),
-            None,
-            engine,
-        ))
+        sqlx::query("UPDATE installation_settings SET file_video_enabled=true WHERE singleton")
+            .execute(&pool)
+            .await
+            .unwrap();
+        let (gateway, gateway_server) = serve(
+            crate::http::router_with_engine(f.store.clone(), None, engine)
+                .layer(axum::Extension(super::db_tests::test_files().await)),
+        )
         .await;
         let key = crate::auth::NewApiKey::generate().unwrap();
         sqlx::query("INSERT INTO api_keys(id,workspace_id,issued_to_user_id,name,secret_hash) VALUES($1,$2,$3,'http',$4)")
@@ -262,6 +265,36 @@ async fn a_video_goes_to_a_route_that_takes_and_prices_it(pool: PgPool) {
     assert_eq!(
         (status, body["error"]["code"].clone()),
         (StatusCode::BAD_REQUEST, json!("video_price_missing")),
+        "{body}"
+    );
+    assert_eq!(r.creates(), sent);
+    // A route whose price charges tokens (a video reports none, so it could
+    // never settle): never chosen ahead of a priced route, and alone it is
+    // refused naming that remedy, before anything is sent.
+    let charging = {
+        let mut l: Vec<Value> = serde_json::from_value(flat()).unwrap();
+        l.retain(|x| x["meter"] != "output_tokens");
+        l.push(line(Meter::OutputTokens, "1000000", 1_000_000));
+        json!(l)
+    };
+    let m = r.model("company/mixed").await;
+    r.route(m, "charging", &[4], None, Some(charging.clone()), 0)
+        .await;
+    r.route(m, "priced", &[4], None, Some(flat()), 1).await;
+    let (status, body) = r
+        .create(json!({"model":"company/mixed","prompt":"a lake"}))
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(r.sent().0.as_deref(), Some("priced"));
+    let m = r.model("company/tokens").await;
+    r.route(m, "charging", &[4], None, Some(charging), 0).await;
+    let sent = r.creates();
+    let (status, body) = r
+        .create(json!({"model":"company/tokens","prompt":"a lake"}))
+        .await;
+    assert_eq!(
+        (status, body["error"]["code"].clone()),
+        (StatusCode::BAD_REQUEST, json!("video_price_charges_tokens")),
         "{body}"
     );
     assert_eq!(r.creates(), sent);

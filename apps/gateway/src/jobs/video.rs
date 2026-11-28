@@ -8,8 +8,8 @@ use super::{store::Observation, *};
 use crate::inference::{types::WorkloadKind, workload::OutputReservation};
 
 /// `POST /v1/videos` when no adapter offers video generation.
-pub const NO_VIDEO_PROVIDER: &str =
-    "Video generation needs a route on a provider connection that serves the OpenAI video contract";
+pub const NO_VIDEO_PROVIDER: &str = "Video generation needs a route on a provider connection that serves video (OpenRouter, or a server of the OpenAI video contract)";
+pub(super) const VIDEO_PRICE_CHARGES_TOKENS: &str = "This route's price charges tokens, which a video never reports, so its videos could never be settled (a Platform Admin must mark the price's token lines not applicable)";
 pub(super) const VIDEO_PRICE_MISSING: &str = "This route has no video rate for this request (a Platform Admin must price its video seconds for every size it may produce)";
 
 fn observation(v: &UpstreamVideo) -> Observation<'_> {
@@ -47,6 +47,28 @@ pub(crate) fn settlement(
     use crate::governance::ReportedSizeRate as Rate;
     let requested = job.video_seconds.and_then(|s| u32::try_from(s).ok())?;
     match v.state {
+        // A provider that reports its cost and no duration (OpenRouter): the
+        // charge is that figure (`governance::settlement` checks it against
+        // the route's rates and the hold), at the admitted size; the length
+        // is recorded unknown (never the requested one as observed), and an
+        // unknown cost keeps the hold.
+        JobState::Completed if v.cost.is_some() => Some(Settlement {
+            outcome: Outcome::Succeeded,
+            error: None,
+            usage: Usage {
+                meters: Some(video_meters(None)),
+                output_image_variant: job
+                    .video_size
+                    .as_deref()
+                    .and_then(crate::billing::MeterVariant::new),
+                provider_cost_microusd: match v.cost {
+                    Some(ReportedCost::Known(cost)) => Some(cost),
+                    _ => None,
+                },
+                provider_cost_is_charge: true,
+                ..Usage::default()
+            },
+        }),
         JobState::Completed => {
             let named = job.video_size.as_deref();
             let reported_size = v.size.as_ref().map(|s| s.as_str());
@@ -136,25 +158,41 @@ pub fn render(job: &JobRow) -> Value {
     // A job whose provider id the server gave another job is no longer
     // served, whatever it had reached (its charge, if settled, stands).
     let reused = job.error_code.as_deref() == Some(super::UPSTREAM_ID_REUSED);
+    // A completed video whose output is still awaited reads in progress, so
+    // a client that downloads once it reads completed finds the output (the
+    // charge is made when the provider completes it).
+    let awaited = job.output_pending && job.job_state() == JobState::Completed;
     let state = if reused {
         JobState::Failed
+    } else if awaited {
+        JobState::InProgress
     } else {
         job.job_state()
     };
-    json!({
+    let mut rendered = json!({
         "id": client_id(JobKind::Video.prefix(), job.id),
         "object": "video",
         "model": job.public_model,
         "status": state.as_str(),
-        "progress": job.progress.map(i64::from).unwrap_or(if state == JobState::Completed { 100 } else { 0 }),
+        "progress": if awaited { 99 } else { job.progress.map(i64::from).unwrap_or(if state == JobState::Completed { 100 } else { 0 }) },
         "created_at": job.created_at.timestamp(),
-        "completed_at": unix(job.completed_at),
+        "completed_at": unix(job.completed_at.filter(|_| !awaited)),
         "expires_at": unix(job.expires_at),
         "seconds": job.video_seconds.map(|s| s.to_string()),
         "size": job.video_size,
         "remixed_from_video_id": Value::Null,
         "error": job.error_code.as_ref().filter(|_| state == JobState::Failed).map(|code| json!({"code": code, "message": if reused { "The provider gave this video's id to another job; it is no longer served" } else { "Video generation failed" }})),
-    })
+    });
+    // A completed video whose output will never be available from the
+    // gateway, with why (`video_output::unavailable_reason`); absent while
+    // the output is stored or still awaited, and for a job that reads
+    // failed.
+    if state == JobState::Completed
+        && let Some(reason) = super::video_output::unavailable_reason(job)
+    {
+        rendered["output_unavailable"] = json!({ "reason": reason });
+    }
+    rendered
 }
 
 impl Jobs {
@@ -173,6 +211,7 @@ impl Jobs {
                 NO_VIDEO_PROVIDER,
             ));
         }
+        self.require_video_storage(principal.workspace_id).await?;
         let original = request.clone();
         let (target, adapter, request) = self.video_route(&principal, &request, request_id).await?;
         let model = request.model.clone();
@@ -530,7 +569,7 @@ impl Jobs {
         self.limits.poll_interval.map_or(30.0, |d| d.as_secs_f64())
     }
 
-    async fn own_video(&self, principal: &Principal, id: &str) -> JobResult<JobRow> {
+    pub(super) async fn own_video(&self, principal: &Principal, id: &str) -> JobResult<JobRow> {
         let id = parse_client_id(JobKind::Video.prefix(), id).ok_or(JobError::NotFound)?;
         store::job(
             &self.store,
@@ -559,24 +598,78 @@ impl Jobs {
         job: JobRow,
         observer: store::Observer<'_>,
     ) -> JobResult<JobRow> {
+        self.refresh_video_until(job, observer, &std::sync::atomic::AtomicBool::new(false))
+            .await
+    }
+
+    /// [`Self::refresh_video`] for a claim whose renewal sets `lost` once it
+    /// ended: a download of its output stops then.
+    pub(crate) async fn refresh_video_until(
+        &self,
+        job: JobRow,
+        observer: store::Observer<'_>,
+        lost: &std::sync::atomic::AtomicBool,
+    ) -> JobResult<JobRow> {
         if job.upstream_id.is_none() {
             return self.refresh_unrecorded_video(job, observer).await;
         }
-        if job.error_code.as_deref() == Some(super::UPSTREAM_ID_REUSED) {
-            return self.settle_reused(job, observer).await;
+        let job = if job.error_code.as_deref() == Some(super::UPSTREAM_ID_REUSED) {
+            self.settle_reused(job, observer).await?
+        } else if job.job_state().is_terminal() && job.settled_at.is_some() {
+            // A finished, settled video is claimed only to store its output.
+            job
+        } else {
+            match self.refresh_upstream(&job, observer).await {
+                Ok(refreshed) => refreshed,
+                Err(e) => {
+                    // An awaited output past its window is given up even when
+                    // the job cannot be refreshed, so it leaves the claim
+                    // (its settlement stays as it is).
+                    if let store::Observer::Claim(fence) = observer
+                        && job.output_pending
+                        && super::video_output::past_output_window(&job)
+                    {
+                        self.give_up_output(
+                            &job,
+                            fence,
+                            super::video_output::OutputFailure::DownloadFailed,
+                        )
+                        .await?;
+                    }
+                    return Err(e);
+                }
+            }
+        };
+        // Only the poller that holds the claim stores the output (a client
+        // read never waits on a download); a marked job's is given up there.
+        match observer {
+            store::Observer::Claim(fence) if job.output_pending => {
+                self.refresh_output(job, fence, lost).await
+            }
+            _ => Ok(job),
         }
-        let (target, adapter) = match self.target(&job).await {
+    }
+
+    /// The job as the provider reports it now, observed and settled.
+    async fn refresh_upstream(
+        &self,
+        job: &JobRow,
+        observer: store::Observer<'_>,
+    ) -> JobResult<JobRow> {
+        match self.target(job).await {
             // Marked since `job` was read: the only `InvalidUpstream` of
             // `target`.
             Err(InferenceError::InvalidUpstream) => {
                 let now = store::reload(&self.store, job.id).await?;
-                return self.settle_reused(now, observer).await;
+                self.settle_reused(now, observer).await
             }
-            other => other?,
-        };
-        let upstream_id = job.upstream().ok_or(InferenceError::Storage)?;
-        let upstream = call(adapter.retrieve_video(&target, &upstream_id)).await?;
-        self.apply_video(&job, &upstream, observer).await
+            Err(e) => Err(e.into()),
+            Ok((target, adapter)) => {
+                let upstream_id = job.upstream().ok_or(InferenceError::Storage)?;
+                let upstream = call(adapter.retrieve_video(&target, &upstream_id)).await?;
+                self.apply_video(job, &upstream, observer).await
+            }
+        }
     }
 
     /// A job marked `upstream_id_reused` settles as interrupted (unknown
@@ -620,69 +713,26 @@ impl Jobs {
     ) -> JobResult<ContentStream> {
         let job = self.own_video(principal, id).await?;
         // A job marked `upstream_id_reused` reads failed (`render`).
+        // So does one whose output is still awaited (in progress).
         if job.job_state() != JobState::Completed
+            || job.output_pending
             || job.error_code.as_deref() == Some(super::UPSTREAM_ID_REUSED)
         {
             return Err(JobError::Conflict(
                 "video_not_ready",
-                "Video content is available once the video is completed",
+                super::video_output::NOT_READY,
             ));
         }
+        if asset == VideoAsset::Video {
+            // The stored copy only: the provider's may be gone, and reading
+            // it again would be a second download.
+            return self.stored_output(&job).await;
+        }
+        // Thumbnails and spritesheets are not stored: they come from the
+        // provider while it keeps them, size- and time-bounded.
         let (target, adapter) = self.target(&job).await?;
         let upstream_id = job.upstream().ok_or(InferenceError::Storage)?;
         let content = call(adapter.video_content(&target, &upstream_id, asset)).await?;
         Ok(super::content_bounds::bounded_content(content, asset)?)
-    }
-
-    /// Delete a finished video's provider assets. In-progress jobs cannot be
-    /// deleted (their accounting is still open). Returns whether the
-    /// provider's copy is gone: `false` when the provider offers no delete
-    /// (`405`), whose copy then stays until its own expiry, or when a create
-    /// whose outcome is unknown left no provider id to delete; a `404` counts
-    /// as gone.
-    pub async fn delete_video(&self, principal: &Principal, id: &str) -> JobResult<(JobRow, bool)> {
-        let job = self.own_video(principal, id).await?;
-        if !crate::visibility::may_modify_job(
-            &self.store.pool,
-            principal.workspace_id,
-            crate::visibility::Viewer::of(principal),
-            job.id,
-        )
-        .await?
-        {
-            return Err(JobError::Forbidden(
-                "video_not_owned",
-                "Only the creator or a workspace admin can delete this video",
-            ));
-        }
-        if !job.job_state().is_terminal() {
-            return Err(JobError::Conflict(
-                "video_in_progress",
-                "A video can be deleted once it is completed or failed",
-            ));
-        }
-        // A video that never got a provider id has no provider assets only
-        // when its create is known to have left none (`create_failed`: nothing
-        // sent, or refused); after an unknown outcome (`create_unconfirmed`,
-        // `create_interrupted`) the server may still have it. A job whose id
-        // the server gave another job is never asked about again
-        // (`Jobs::target`): only the record goes, and the copy may remain.
-        let mut upstream_deleted = job.error_code.as_deref() == Some("create_failed");
-        if job.upstream_id.is_some() && job.error_code.as_deref() != Some(super::UPSTREAM_ID_REUSED)
-        {
-            match self.target(&job).await {
-                // Marked since `job` was read: the record goes, the copy may
-                // remain.
-                Err(InferenceError::InvalidUpstream) => {}
-                Err(e) => return Err(e.into()),
-                Ok((target, adapter)) => {
-                    let upstream_id = job.upstream().ok_or(InferenceError::Storage)?;
-                    upstream_deleted = call(adapter.delete_video(&target, &upstream_id)).await?
-                        == VideoDeletion::Deleted;
-                }
-            }
-        }
-        store::mark_deleted(&self.store, job.id).await?;
-        Ok((job, upstream_deleted))
     }
 }

@@ -251,7 +251,7 @@ GRANT EXECUTE ON FUNCTION public.guardrail_kinds_valid(text[]) TO gateway_runtim
 -- Guardrail decisions (0095): appended by the engine, read by Logs; never
 -- changed or removed (append-only history, archived by the owner).
 -- #841 (0099): a personal-data decision's kind (a fixed label) is appended with it.
-GRANT SELECT,INSERT(id,root_request_id,workspace_id,api_key_id,operation,model,streamed,stage,rule_set_id,rule_id,revision,layer,detector_kind,category,action,count,refused,tightened,omitted,kind) ON public.guardrail_events TO gateway_runtime;
+GRANT SELECT,INSERT(id,root_request_id,workspace_id,api_key_id,operation,model,streamed,stage,rule_set_id,rule_id,revision,layer,detector_kind,category,action,count,refused,tightened,omitted,kind,refuses) ON public.guardrail_events TO gateway_runtime;
 -- Installation spend rules (0026) edit their period and reference amount.
 GRANT UPDATE(name,enabled,budget_layers,thresholds,spike_factor_percent,min_spend_microusd,
  window_minutes,error_rate_percent,min_requests,consecutive_failures,provider_connection_id,
@@ -464,6 +464,11 @@ GRANT UPDATE(paused_reason,checked_at,live_in_flight,metrics_checked_at,metrics_
 GRANT SELECT,INSERT,DELETE ON public.batch_route_waits TO gateway_runtime;
 GRANT UPDATE(waiting_lines,reason,ready,last_claim_at,updated_at) ON public.batch_route_waits TO gateway_runtime;
 GRANT UPDATE(last_waited_at) ON public.async_jobs TO gateway_runtime;
+-- #52 (0098): a video's stored output. The poller marks a completed video
+-- as awaiting its output when the provider reports it, and clears the mark
+-- when it stores it (`output_file_id`, above) or gives it up for good
+-- (`output_failure`, written once: trigger); a delete clears it too.
+GRANT UPDATE(output_pending,output_failure) ON public.async_jobs TO gateway_runtime;
 -- Installation logo (0023). The settings row references the current branding
 -- file (a live, committed installation branding object; trigger) with its
 -- dimensions; uploads/removals go through the reviewed stored_files grants.
