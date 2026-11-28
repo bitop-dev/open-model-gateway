@@ -620,7 +620,7 @@
                 "latest_user_turn",
                 "all"
               ],
-              "description": "A redact rule's scope (default user_text): user_text, every user turn's own text; latest_user_turn, the last user message with text; all, user text and tool results. Assistant turns, tool-call arguments, system and developer text and thinking are never changed: what the rule finds there is sent and recorded as monitored."
+              "description": "A redact rule's scope (default user_text): user_text, every user turn's own text; latest_user_turn, what users sent since the assistant last replied (a trailing prefill does not end the turn, a message of tool results only does not start one); all, user text and tool results. Assistant turns, tool-call arguments, system and developer text and thinking are never changed: what the rule finds there is sent and recorded as monitored."
             }
           },
           "required": [

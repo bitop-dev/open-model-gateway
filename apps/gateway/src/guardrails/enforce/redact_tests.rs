@@ -562,3 +562,40 @@ fn a_pattern_that_matches_the_tokens_does_not_refuse() {
     assert!(d.refusal.is_none());
     assert_eq!(texts(&r), ["see [REDACTED:CUSTOM_1] now"]);
 }
+
+#[test]
+fn a_last_message_of_tool_results_only_does_not_move_the_latest_turn() {
+    // An agent loop's second step: the prompt, the assistant's tool call,
+    // and a user message holding only the tool result (a `Tool` message in
+    // the canonical form). Both forms keep the prompt as the latest turn.
+    let native = vec![
+        json!({"role":"user","content":"my mail is alice@acme-corp.io, fill the form"}),
+        json!({"role":"assistant","content":[{"type":"tool_use","id":"t1","name":"fill","input":{}}]}),
+        json!({"role":"user","content":[{"type":"tool_result","tool_use_id":"t1","content":"done"}]}),
+    ];
+    let mut assistant = said(Role::Assistant, "");
+    assistant.content = None;
+    assistant.tool_calls.push(ToolCall {
+        id: "t1".into(),
+        name: "fill".into(),
+        arguments: "{}".into(),
+    });
+    let mut tool = said(Role::Tool, "done");
+    tool.tool_call_id = Some("t1".into());
+    let mut r = request(vec![
+        said(Role::User, "my mail is alice@acme-corp.io, fill the form"),
+        assistant,
+        tool,
+    ]);
+    r.messages_options = Some(std::sync::Arc::new(MessagesOptions {
+        native_messages: native,
+        ..Default::default()
+    }));
+    run(&email(RedactScope::LatestUserTurn), &mut r);
+    let n = &r.messages_options.as_ref().unwrap().native_messages;
+    assert_eq!(
+        n[0]["content"],
+        "my mail is [REDACTED:EMAIL_1], fill the form"
+    );
+    assert_eq!(texts(&r)[0], "my mail is [REDACTED:EMAIL_1], fill the form");
+}

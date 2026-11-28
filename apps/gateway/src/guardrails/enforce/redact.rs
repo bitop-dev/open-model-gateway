@@ -63,9 +63,20 @@ type Located<'a> = ((usize, usize), &'a mut String, Place);
 /// The texts of the canonical messages a scope can cover, in conversation
 /// order: user text, and tool results.
 fn canonical(messages: &mut [Message]) -> Vec<Located<'_>> {
-    // The assistant's last reply before the last user message (a trailing
-    // assistant prefill is no reply).
-    let last_user = messages.iter().rposition(|m| m.role == Role::User);
+    // The assistant's last reply before the last message with user text (a
+    // trailing prefill is no reply, and a message of tool results only, a
+    // `Tool` message here, carries none: as in the native form).
+    let user_text = |m: &Message| {
+        m.role == Role::User
+            && match &m.content {
+                Some(Content::Text(t)) => !t.is_empty(),
+                Some(Content::Parts(p)) => p
+                    .iter()
+                    .any(|p| matches!(p, Piece::Text(t) if !t.is_empty())),
+                None => false,
+            }
+    };
+    let last_user = messages.iter().rposition(user_text);
     let replied = last_user.and_then(|u| {
         messages[..u]
             .iter()
@@ -100,7 +111,19 @@ fn canonical(messages: &mut [Message]) -> Vec<Located<'_>> {
 /// content of its `tool_result` blocks. Message indices start at `first`,
 /// after the canonical ones.
 fn native(messages: &mut [Value], first: usize) -> Vec<Located<'_>> {
-    let last_user = messages.iter().rposition(|m| m["role"] == "user");
+    // As in the canonical form: the last message with user text (a string,
+    // or a text block, that is not empty), and the reply before it.
+    let user_text = |m: &Value| {
+        m["role"] == "user"
+            && match &m["content"] {
+                Value::String(s) => !s.is_empty(),
+                Value::Array(blocks) => blocks.iter().any(|b| {
+                    b["type"] == "text" && b["text"].as_str().is_some_and(|t| !t.is_empty())
+                }),
+                _ => false,
+            }
+    };
+    let last_user = messages.iter().rposition(user_text);
     let replied =
         last_user.and_then(|u| messages[..u].iter().rposition(|m| m["role"] == "assistant"));
     let mut out = Vec::new();
@@ -316,7 +339,13 @@ impl Policy {
                 });
             }
         }
-        remaining(&rules, request, &budget, &mut decision);
+        // Out of scope, read with a budget of its own (the rewrite's is
+        // spent on the texts it covers). A refusal here sends nothing, so
+        // nothing was redacted.
+        remaining(&rules, request, &Budget::time(CUSTOM_BUDGET), &mut decision);
+        if decision.refusal.is_some() {
+            decision.events.retain(|e| e.action != Action::Redacted);
+        }
         mark_refused(&mut decision);
         decision
     }
