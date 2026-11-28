@@ -20,7 +20,7 @@ import { FileQuestion } from "lucide-react";
 import { ApiError, platformPath, wsPath, type Session } from "../lib/api";
 import { formatUsd } from "../lib/governance";
 import { Money } from "../components/templates/money";
-import { costText, countText, videoOutputText, guardrailActionLabels, type GuardrailDecision, dataPolicyOf, finishReasonLabel, jobStateTone, jobText, type JobDetail, latencyText, logPaths, logsSearch, requestFilters, requestQuery, requestStatusLabel, requestStatusTone, requestTarget, servedModel, sessionTarget, timelineStatus, tokensText, tpsText, unresolvedText, workloadText, modalityText, realtimeResponseState, realtimeStatusLabel, type LogsScope, type RealtimeResponse, type RequestAttempt, type RequestDetail, type RequestPage } from "../lib/requests";
+import { costText, countText, videoOutputText, guardrailActionLabels, outputActionLabels, type GuardrailDecision, dataPolicyOf, finishReasonLabel, jobStateTone, jobText, type JobDetail, latencyText, logPaths, logsSearch, requestFilters, requestQuery, requestStatusLabel, requestStatusTone, requestTarget, servedModel, sessionTarget, timelineStatus, tokensText, tpsText, unresolvedText, workloadText, modalityText, realtimeResponseState, realtimeStatusLabel, type LogsScope, type RealtimeResponse, type RequestAttempt, type RequestDetail, type RequestPage } from "../lib/requests";
 import { kindLabel } from "../lib/guardrails";
 import type { DashboardSearch } from "../lib/permissions";
 import { Button, ErrorNotice, Stack, useAction, useApi } from "../components/ui";
@@ -134,9 +134,10 @@ export function GuardrailDecisions({ decisions }: { decisions: GuardrailDecision
   const layers: Record<string, string> = { type_default: "Workspace-type default", workspace_override: "Platform override", workspace_local: "Workspace's own rule" };
   // A not-readable decision let its request through only when no decision refused it.
   const refusedBy = decisions.some(d => d.refused);
-  return <Card title="Guardrail decisions" titleAs="h2" description="What each rule decided on the input. Findings count distinct matched values; the matched text is never kept or shown." flush>
-    <Table caption="Guardrail decisions" stack columns={["Outcome", "Looked for", "Rule", { label: "Findings", numeric: true }]}>{decisions.map((d, i) => <Tr key={`${d.rule_id}:${d.category}:${i}`}>
-      <Td><StatusBadge size="sm" tone={d.action === "blocked" || d.refused ? "danger" : d.action === "monitored" ? "info" : "warning"}>{guardrailActionLabels[d.action] ?? d.action}</StatusBadge>{d.refused ? <span className={s.secondary}>Refused the request</span> : d.action === "skipped" && !refusedBy && <span className={s.secondary}>Let through unread</span>}</Td>
+  return <Card title="Guardrail decisions" titleAs="h2" description="What each rule decided on the input, and on the response it delivered. Findings count distinct matched values; the matched text is never kept or shown." flush>
+    <Table caption="Guardrail decisions" stack columns={["Outcome", "Checked", "Looked for", "Rule", { label: "Findings", numeric: true }]}>{decisions.map((d, i) => <Tr key={`${d.rule_id}:${d.stage}:${d.category}:${i}`}>
+      <Td><StatusBadge size="sm" tone={d.action === "blocked" || d.refused ? "danger" : d.action === "monitored" ? "info" : "warning"}>{d.stage === "output" ? outputActionLabels[d.action] ?? d.action : guardrailActionLabels[d.action] ?? d.action}</StatusBadge>{d.refused ? <span className={s.secondary}>Refused the request</span> : d.stage === "output" ? d.action === "skipped" && <span className={s.secondary}>Not read: past the size checked, the gateway was busy, or a provider-run batch's results</span> : d.action === "skipped" && !refusedBy && <span className={s.secondary}>Let through unread</span>}</Td>
+      <Td>{d.stage === "output" ? "Response" : "Input"}</Td>
       <Td>{categories[d.category] ?? d.category}{d.kind ? ` · ${kindLabel(d.kind)}` : ""}</Td>
       <Td><span className={s.primary}>{layers[d.layer] ?? d.layer}</span><span className={s.secondary}>Revision {d.revision} · <code title={d.rule_id}>{shortId(d.rule_id)}</code></span></Td>
       <Td>{d.action === "monitored" || d.action === "redacted" || d.action === "blocked" ? d.count : "—"}</Td>

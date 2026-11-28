@@ -276,13 +276,13 @@ impl Jobs {
         // before anything is reserved (gateway-run lines are inspected one by
         // one by the engine). Whether a batch runs natively is the plan's
         // outcome, so this follows the plan.
+        let (operation, workload) = match request.endpoint {
+            BatchEndpoint::Embeddings => ("embeddings", Workload::Embeddings),
+            BatchEndpoint::Responses => ("responses", Workload::Generation),
+            BatchEndpoint::Messages => ("messages", Workload::Generation),
+            BatchEndpoint::ChatCompletions => ("chat_completions", Workload::Generation),
+        };
         if mode == BatchMode::Native {
-            let (operation, workload) = match request.endpoint {
-                BatchEndpoint::Embeddings => ("embeddings", Workload::Embeddings),
-                BatchEndpoint::Responses => ("responses", Workload::Generation),
-                BatchEndpoint::Messages => ("messages", Workload::Generation),
-                BatchEndpoint::ChatCompletions => ("chat_completions", Workload::Generation),
-            };
             let facts = crate::inference::guardrails::Guarded {
                 request_id,
                 operation,
@@ -342,6 +342,18 @@ impl Jobs {
             }
         };
         crate::metrics::METRICS.observe_batch_created(mode.as_str());
+        // A native batch's results are not read by output rules: recorded
+        // once it exists (gateway-run lines are checked one by one).
+        if mode == BatchMode::Native {
+            let facts = crate::inference::guardrails::Guarded {
+                request_id,
+                operation,
+                model: &plan.model,
+                streamed: false,
+                workload,
+            };
+            self.store.record_unread_output(&principal, facts).await;
+        }
         Ok(job)
     }
 

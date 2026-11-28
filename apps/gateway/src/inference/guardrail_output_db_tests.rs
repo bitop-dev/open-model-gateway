@@ -42,6 +42,11 @@ enum Wire {
     Messages,
 }
 
+/// A value only this process's mock writes, which a custom output rule finds
+/// and nothing may keep (the canary of design §11).
+static CANARY: std::sync::LazyLock<String> =
+    std::sync::LazyLock::new(|| format!("CANARY-{}", &Uuid::now_v7().simple().to_string()[20..]));
+
 /// The secret, cut where the upstream's pieces cut it.
 fn halves() -> (String, String) {
     let s = secret();
@@ -62,7 +67,10 @@ fn responses_done(text: &str) -> Value {
 /// head, then the rest.
 fn stream(wire: Wire) -> (Vec<Vec<u8>>, Vec<Vec<u8>>) {
     let (head, tail) = halves();
-    let first = format!("Mail ana.lima@acme-corp.io. Your key is {head}");
+    let first = format!(
+        "Mail ana.lima@acme-corp.io. Ref {}. Your key is {head}",
+        *CANARY
+    );
     let second = format!("{tail}, keep it.");
     let whole = format!("{first}{second}");
     match wire {
@@ -127,7 +135,8 @@ fn stream(wire: Wire) -> (Vec<Vec<u8>>, Vec<Vec<u8>>) {
 /// The upstream's complete (non-streamed) body.
 fn complete(wire: Wire) -> Value {
     let whole = format!(
-        "Mail ana.lima@acme-corp.io. Your key is {}, keep it.",
+        "Mail ana.lima@acme-corp.io. Ref {}. Your key is {}, keep it.",
+        *CANARY,
         secret()
     );
     match wire {
@@ -288,6 +297,11 @@ impl World {
     /// A platform output rule for the workspace's kind: secrets and email
     /// addresses, input off, output monitor.
     async fn output_rule(&self) -> Uuid {
+        self.output_rules(false).await
+    }
+    /// As [`World::output_rule`], with a custom-pattern output rule for the
+    /// canary beside it when `canary`.
+    async fn output_rules(&self, canary: bool) -> Uuid {
         let pool = &self.f.store.pool;
         let kind: String = sqlx::query_scalar("SELECT kind FROM workspaces WHERE id=$1")
             .bind(self.f.principal.workspace_id)
@@ -301,6 +315,10 @@ impl World {
         let rule = Uuid::now_v7();
         sqlx::query("INSERT INTO guardrail_rules(id,rule_set_id,position,name,protection,detector_kind,categories,input_action,redact_scope,output_mode,on_error,workloads,uninspectable,patterns,kinds) VALUES($1,$2,0,'Output','personal_data','pattern','{secret,personal_data}','off','user_text','monitor','fail_closed','{generation}','deny','{}','{email}')")
             .bind(rule).bind(set).execute(&mut *tx).await.unwrap();
+        if canary {
+            sqlx::query("INSERT INTO guardrail_rules(id,rule_set_id,position,name,protection,detector_kind,categories,input_action,redact_scope,output_mode,on_error,workloads,uninspectable,patterns,kinds) VALUES($1,$2,1,'Canary','custom','pattern','{custom}','off','user_text','monitor','fail_open','{generation}','deny',$3,'{}')")
+                .bind(Uuid::now_v7()).bind(set).bind(vec!["CANARY-[0-9a-f]{12}".to_owned()]).execute(&mut *tx).await.unwrap();
+        }
         tx.commit().await.unwrap();
         rule
     }
@@ -406,6 +424,9 @@ per_wire! {
     a_dropped_chat_stream_is_cancelled_as_before_and_checked: Wire::Chat => dropped;
     a_dropped_responses_stream_is_cancelled_as_before_and_checked: Wire::Responses => dropped;
     a_dropped_messages_stream_is_cancelled_as_before_and_checked: Wire::Messages => dropped;
+    a_canary_in_chat_output_is_stored_logged_and_measured_nowhere: Wire::Chat => canary;
+    a_canary_in_responses_output_is_stored_logged_and_measured_nowhere: Wire::Responses => canary;
+    a_canary_in_messages_output_is_stored_logged_and_measured_nowhere: Wire::Messages => canary;
 }
 
 /// What the client receives with the output rule on is byte for byte what
@@ -577,4 +598,52 @@ async fn a_failed_output_insert_never_fails_the_request(pool: PgPool) {
         tokio::time::sleep(Duration::from_millis(25)).await;
     }
     panic!("the failed inserts were not counted");
+}
+
+/// The canary of design §11 through the output path: a custom output rule
+/// finds it in streamed and complete responses, on each wire, and no table
+/// (bytea columns read as hex too, the archive schema included), log line or
+/// metric holds it.
+async fn canary(pool: PgPool, wire: Wire) {
+    let capture = crate::log_capture_test::Capture::start();
+    let w = world(pool, wire).await;
+    w.output_rules(true).await;
+    for stream in [true, false] {
+        let (id, body) = w.call(wire, stream).await;
+        assert!(
+            body.contains(&*CANARY),
+            "the client receives its output unchanged"
+        );
+        let rows = w.output_rows(id, 3).await;
+        assert!(
+            rows.contains(&("monitored".into(), "custom".into(), None, 1, false, false)),
+            "the canary is found ({wire:?}, stream={stream})"
+        );
+    }
+    let hex: String = CANARY.bytes().map(|b| format!("{b:02x}")).collect();
+    let tables: Vec<(String, String)> = sqlx::query_as(
+        "SELECT schemaname::text,tablename::text FROM pg_tables WHERE schemaname IN ('public','omg_archive') ORDER BY 1,2",
+    )
+    .fetch_all(&w.f.store.pool)
+    .await
+    .unwrap();
+    assert!(tables.iter().any(|(_, t)| t == "guardrail_events"));
+    for (schema, table) in tables {
+        let rows: String = sqlx::query_scalar(&format!(
+            "SELECT coalesce(jsonb_agg(to_jsonb(t)),'[]'::jsonb)::text FROM \"{schema}\".\"{table}\" t"
+        ))
+        .fetch_one(&w.f.store.pool)
+        .await
+        .unwrap();
+        assert!(!rows.contains(&*CANARY), "found in table {schema}.{table}");
+        assert!(
+            !rows.contains(&hex),
+            "found hex-encoded in table {schema}.{table}"
+        );
+    }
+    let metrics = crate::metrics::METRICS.render(None).await;
+    assert!(metrics.contains("gateway_guardrail_decisions_total"));
+    for (name, text) in [("metrics", metrics), ("log", capture.text())] {
+        assert!(!text.contains(&*CANARY), "found in the {name}");
+    }
 }

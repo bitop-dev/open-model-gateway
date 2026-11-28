@@ -177,6 +177,8 @@ export const guardrailFilterOptions: { value: NonNullable<DashboardSearch["guard
   { value: "any", label: "Any decision" }, { value: "refused", label: "Refused" }, { value: "monitored", label: "Monitored" }, { value: "redacted", label: "Redacted" }, { value: "blocked", label: "Blocked" }, { value: "detector_failed", label: "Could not check" }, { value: "skipped", label: "Not readable" },
 ];
 export const guardrailActionLabels: Record<string, string> = { monitored: "Monitored", redacted: "Redacted", blocked: "Blocked", stopped: "Stopped", detector_failed: "Could not check", skipped: "Not readable" };
+/** A decision on a delivered response (#842): `skipped` there is output past the size checked, or a busy gateway, never unreadable content. */
+export const outputActionLabels: Record<string, string> = { ...guardrailActionLabels, skipped: "Not checked" };
 export type RequestPage = { data: RequestRow[]; next_cursor: string | null };
 
 /** The URL filters shared by the Logs tabs and the request page (not the cursor, tab or table view). */
