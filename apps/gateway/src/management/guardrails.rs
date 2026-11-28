@@ -33,6 +33,8 @@ pub(super) const PATTERN_INVALID: &str =
     "A custom pattern does not compile within the guardrail pattern limits";
 pub(super) const LOOSEN_NOT_ALLOWED: &str =
     "A workspace may tighten a platform guardrail rule, never weaken, replace or remove it";
+pub(super) const REDACT_GENERATION_ONLY: &str =
+    "A redact rule rewrites the text of generation requests only: name no other workload";
 pub(super) const LAYER_CHANGED: &str =
     "This guardrail layer changed since it was read; read it again and retry";
 
@@ -120,6 +122,9 @@ fn refused(r: Refusal) -> GuardrailError {
         }
         Refusal::PatternInvalid => {
             GuardrailError::Api(ApiError(StatusCode::BAD_REQUEST, PATTERN_INVALID))
+        }
+        Refusal::RedactGenerationOnly => {
+            GuardrailError::Api(ApiError(StatusCode::BAD_REQUEST, REDACT_GENERATION_ONLY))
         }
         Refusal::LoosenNotAllowed(rule) => GuardrailError::Loosen(rule),
     }

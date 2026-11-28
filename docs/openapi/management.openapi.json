@@ -6558,6 +6558,7 @@
                   "guardrail_layer_changed",
                   "guardrail_loosen_not_allowed",
                   "guardrail_pattern_invalid",
+                  "guardrail_redact_generation_only",
                   "idempotency_key_reused",
                   "installation_limits_removed",
                   "invalid_request_error",
@@ -6909,13 +6910,16 @@
             "additionalProperties": false,
             "properties": {
               "action": {
+                "description": "redact (#841) replaces what the rule finds with [REDACTED:<LABEL>_<n>] in the text its redact_scope covers, before the request is routed or sent; a redact rule names generation only (without workloads it covers generation; any other workload is guardrail_redact_generation_only).",
                 "enum": [
                   "off",
                   "monitor",
+                  "redact",
                   "block"
                 ]
               },
               "redact_scope": {
+                "description": "A redact rule's scope (default user_text): user_text, every user turn's own text; latest_user_turn, what users sent since the assistant last replied (a trailing prefill does not end the turn, a message of tool results only does not start one); all, user text and tool results. Assistant turns, tool-call arguments, system and developer text and thinking are never changed: what the rule finds there is sent and recorded as monitored.",
                 "enum": [
                   "user_text",
                   "latest_user_turn",
@@ -7016,6 +7020,7 @@
                 "enum": [
                   "off",
                   "monitor",
+                  "redact",
                   "block"
                 ]
               }
@@ -72719,6 +72724,7 @@
                 "any",
                 "refused",
                 "monitored",
+                "redacted",
                 "blocked",
                 "detector_failed",
                 "skipped"
@@ -72931,6 +72937,7 @@
                 "any",
                 "refused",
                 "monitored",
+                "redacted",
                 "blocked",
                 "detector_failed",
                 "skipped"
@@ -73173,6 +73180,7 @@
                 "any",
                 "refused",
                 "monitored",
+                "redacted",
                 "blocked",
                 "detector_failed",
                 "skipped"
@@ -82715,7 +82723,7 @@
                 }
               }
             },
-            "description": "Invalid input; guardrail_detector_unavailable (a detector, action, output mode, workload or uninspectable setting this release does not provide); guardrail_pattern_invalid (a custom pattern does not compile within the limits); guardrail_expected_required (the body names no expected)"
+            "description": "Invalid input; guardrail_detector_unavailable (a detector, action, output mode, workload or uninspectable setting this release does not provide); guardrail_pattern_invalid (a custom pattern does not compile within the limits); guardrail_redact_generation_only (a redact rule, or a tightening to redact, that covers a workload other than generation); guardrail_expected_required (the body names no expected)"
           },
           "401": {
             "$ref": "#/components/responses/ManagementMiddleware401Variant2"
@@ -84132,7 +84140,7 @@
                 }
               }
             },
-            "description": "Invalid input; guardrail_detector_unavailable (a detector, action, output mode, workload or uninspectable setting this release does not provide); guardrail_pattern_invalid (a custom pattern does not compile within the limits); guardrail_expected_required (the body names no expected)"
+            "description": "Invalid input; guardrail_detector_unavailable (a detector, action, output mode, workload or uninspectable setting this release does not provide); guardrail_pattern_invalid (a custom pattern does not compile within the limits); guardrail_redact_generation_only (a redact rule, or a tightening to redact, that covers a workload other than generation); guardrail_expected_required (the body names no expected)"
           },
           "401": {
             "$ref": "#/components/responses/ManagementMiddleware401Variant2"
@@ -88927,7 +88935,7 @@
                 }
               }
             },
-            "description": "Invalid input; guardrail_detector_unavailable (a detector, action, output mode, workload or uninspectable setting this release does not provide); guardrail_pattern_invalid (a custom pattern does not compile within the limits); guardrail_expected_required (the body names no expected)"
+            "description": "Invalid input; guardrail_detector_unavailable (a detector, action, output mode, workload or uninspectable setting this release does not provide); guardrail_pattern_invalid (a custom pattern does not compile within the limits); guardrail_redact_generation_only (a redact rule, or a tightening to redact, that covers a workload other than generation); guardrail_expected_required (the body names no expected)"
           },
           "401": {
             "$ref": "#/components/responses/ManagementMiddleware401Variant2"
@@ -90785,6 +90793,7 @@
                 "any",
                 "refused",
                 "monitored",
+                "redacted",
                 "blocked",
                 "detector_failed",
                 "skipped"
@@ -92974,6 +92983,7 @@
                 "any",
                 "refused",
                 "monitored",
+                "redacted",
                 "blocked",
                 "detector_failed",
                 "skipped"
@@ -93214,6 +93224,7 @@
                 "any",
                 "refused",
                 "monitored",
+                "redacted",
                 "blocked",
                 "detector_failed",
                 "skipped"

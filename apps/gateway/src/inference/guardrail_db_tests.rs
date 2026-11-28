@@ -32,16 +32,27 @@ impl SecretResolver for Resolver {
     }
 }
 
-fn mock(hits: Arc<AtomicUsize>) -> Router {
-    Router::new().fallback(move |uri: axum::http::Uri| {
-        let hits = hits.clone();
+/// Upstream request bodies the mock received, by path, in order.
+pub(super) type Bodies = Arc<std::sync::Mutex<Vec<(String, String)>>>;
+
+fn mock(hits: Arc<AtomicUsize>, bodies: Bodies) -> Router {
+    Router::new().fallback(move |uri: axum::http::Uri, body: String| {
+        let (hits, bodies) = (hits.clone(), bodies.clone());
         async move {
             hits.fetch_add(1, Ordering::SeqCst);
+            bodies.lock().unwrap().push((uri.path().to_owned(), body));
             let body = if uri.path().ends_with("/messages") {
                 json!({"id":"m1","type":"message","role":"assistant","model":"m","content":[{"type":"text","text":"ok"}],
                     "stop_reason":"end_turn","stop_sequence":null,"usage":{"input_tokens":1,"output_tokens":1}})
             } else if uri.path().ends_with("/embeddings") {
                 json!({"object":"list","data":[{"object":"embedding","index":0,"embedding":[0.1,0.2]}],"model":"m","usage":{"prompt_tokens":1,"total_tokens":1}})
+            } else if uri.path().ends_with("/converse") {
+                json!({"output":{"message":{"role":"assistant","content":[{"text":"ok"}]}},"stopReason":"end_turn",
+                    "usage":{"inputTokens":1,"outputTokens":1,"totalTokens":2}})
+            } else if uri.path().ends_with("/responses") {
+                json!({"id":"r1","object":"response","created_at":1,"status":"completed","model":"m",
+                    "output":[{"type":"message","id":"o1","role":"assistant","status":"completed","content":[{"type":"output_text","text":"ok","annotations":[]}]}],
+                    "usage":{"input_tokens":1,"output_tokens":1,"total_tokens":2}})
             } else {
                 json!({"id":"c1","object":"chat.completion","created":1,"model":"m",
                     "choices":[{"index":0,"message":{"role":"assistant","content":"ok"},"finish_reason":"stop"}],
@@ -60,6 +71,7 @@ pub(super) struct World {
     pub(super) token: String,
     pub(super) base: String,
     pub(super) hits: Arc<AtomicUsize>,
+    pub(super) bodies: Bodies,
     pub(super) upstream: Server,
     _gateway: Server,
 }
@@ -86,7 +98,8 @@ pub(super) async fn world_on(pool: PgPool, protocols: &str, provider: &str) -> W
     };
     add_deployment(&f, provider, credential, region, "gpt-test", 1).await;
     let hits = Arc::new(AtomicUsize::new(0));
-    let (upstream, up) = serve(mock(hits.clone())).await;
+    let bodies = Bodies::default();
+    let (upstream, up) = serve(mock(hits.clone(), bodies.clone())).await;
     let mut registry = ProviderRegistry::default();
     if provider == "anthropic" {
         registry
@@ -115,6 +128,7 @@ pub(super) async fn world_on(pool: PgPool, protocols: &str, provider: &str) -> W
         token,
         base,
         hits,
+        bodies,
         upstream: up,
         _gateway: gw,
     }
@@ -427,6 +441,32 @@ async fn a_canary_through_every_action_is_stored_logged_and_measured_nowhere(poo
     );
     let (status, _, body) = send(&w, "/v1/messages", with_image).await;
     assert_eq!(status, StatusCode::OK, "{body}");
+    // Redacted (#841): sent upstream with the value replaced.
+    type_default_on(
+        &w,
+        "redact",
+        "{custom}",
+        std::slice::from_ref(&pattern),
+        &[],
+        "{generation}",
+        "deny",
+    )
+    .await;
+    let sent = w.bodies.lock().unwrap().len();
+    assert_eq!(
+        send(&w, "/v1/chat/completions", chat.clone()).await.0,
+        StatusCode::OK
+    );
+    let upstream = w.bodies.lock().unwrap()[sent..].to_vec();
+    assert!(
+        upstream
+            .iter()
+            .any(|(_, b)| b.contains("[REDACTED:CUSTOM_1]"))
+    );
+    assert!(
+        upstream.iter().all(|(_, b)| !b.contains(&canary)),
+        "the value never reaches the provider"
+    );
     // Blocked.
     type_default(&w, "block", "{custom}", std::slice::from_ref(&pattern)).await;
     let (status, _, body) = send(&w, "/v1/chat/completions", chat).await;
@@ -440,7 +480,13 @@ async fn a_canary_through_every_action_is_stored_logged_and_measured_nowhere(poo
     actions.dedup();
     assert_eq!(
         actions,
-        ["blocked", "detector_failed", "monitored", "skipped"]
+        [
+            "blocked",
+            "detector_failed",
+            "monitored",
+            "redacted",
+            "skipped"
+        ]
     );
     // Every table, the log and the metrics.
     let tables: Vec<String> = sqlx::query_scalar(
