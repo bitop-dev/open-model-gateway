@@ -9,7 +9,7 @@ import type { CatalogType } from "./permissions";
 // Missing readiness is unknown, never "not ready" or "ready".
 // ---------------------------------------------------------------------------
 export type ReadinessWarning = "disabled" | "no_route" | "unsupported_route" | "video_not_set_up" | "unpriced" | "not_offered" | "token_ceiling" | "free_blocked" | "provider_retired";
-export const readinessLabels: Record<ReadinessWarning, string> = { disabled: "Disabled", no_route: "No enabled route", unsupported_route: "A route's connection can't serve this model", video_not_set_up: "A video route has no video options or no video rate", unpriced: "Unpriced route", not_offered: "Not offered", token_ceiling: "Token ceilings exceed a tokens-per-minute default", free_blocked: "Free OpenRouter route blocked by the data-collection policy", provider_retired: "Provider API retired" };
+export const readinessLabels: Record<ReadinessWarning, string> = { disabled: "Disabled", no_route: "No enabled route", unsupported_route: "A route's connection can't serve this model", video_not_set_up: "A video route has no video options, no video rate, or a price that charges tokens", unpriced: "Unpriced route", not_offered: "Not offered", token_ceiling: "Token ceilings exceed a tokens-per-minute default", free_blocked: "Free OpenRouter route blocked by the data-collection policy", provider_retired: "Provider API retired" };
 export type Readiness = { state: "ready" | "needs_attention" | "needs_setup" | "not_serving" | "retired" | "unknown"; warnings: ReadinessWarning[] };
 /**
  * Workloads whose provider API no longer exists, with the reason. None today: video generation, which OpenAI's
@@ -62,7 +62,7 @@ export function notServingReason(model: Pick<Model, "enabled"> & { supported_pro
   const r = model.readiness;
   if (!model.enabled || !r || (r.serving_routes ?? r.enabled_routes) > 0) return;
   if (r.enabled_routes <= 0) return "Not serving: no enabled route to a provider, so requests fail.";
-  if ((r.video_routes_not_set_up ?? 0) > 0) return "Not serving: no route is set up for video, so requests fail. Each video route needs its video options (the clip lengths and sizes it accepts: PATCH /api/v1/platform/deployments/{id}, `video`) and a price with a video-seconds rate.";
+  if ((r.video_routes_not_set_up ?? 0) > 0) return "Not serving: no route is set up for video, so requests fail. Each video route needs its video options (the clip lengths and sizes it accepts: PATCH /api/v1/platform/deployments/{id}, `video`) and a price with a video-seconds rate whose token lines are not applicable (a video reports no tokens, so a price that charges them could never settle).";
   const profiles = r.unsupported_profiles ?? [], workload = workloadLabels[workloadOf((model.supported_protocols ?? []) as ModelProtocol[])] ?? "this model";
   const on = profiles.length ? `${profiles.join(", ")} connection${profiles.length === 1 ? "" : "s"}` : "its connection";
   return `Not serving: ${on} can't serve ${workload}, so requests fail. Add a route on a connection that serves it, then disable the unsupported route.`;
@@ -150,7 +150,7 @@ export function upstreamPlaceholder(profile?: string, workload: WorkloadKind = "
     rerank: { vllm: "BAAI/bge-reranker-v2-m3", sglang: "BAAI/bge-reranker-v2-m3", openai_compatible: "jina-reranker-v3", default: "cohere/rerank-v3.5" },
     systemone: { ollama: "nimble", openai_compatible: "openjev-latest", default: "typesafe/jev" },
     realtime: { default: "gpt-realtime" },
-    videos: { default: "sora-2" },
+    videos: { openrouter: "openai/sora-2", default: "sora-2" },
     batches: { default: "gpt-4.1-mini" },
   };
   const text: Record<string, string> = { openai: "gpt-4.1-mini", anthropic: "claude-sonnet-4-5", bedrock: "anthropic.claude-3-5-sonnet-20240620-v1:0", openrouter: "openai/gpt-4.1-mini", ollama: "llama3.1:8b", vllm: "meta-llama/Llama-3.1-8B-Instruct", sglang: "meta-llama/Llama-3.1-8B-Instruct", openai_compatible: "meta-llama/Llama-3.1-8B-Instruct", default: "gpt-4.1-mini" };
@@ -338,9 +338,9 @@ export const protocolProfiles: Record<ModelProtocol, string[]> = {
   rerank: ["openai_compatible", "vllm", "sglang", "openrouter"],
   systemone: ["openai_compatible", "ollama", "openrouter"],
   realtime: ["openai"],
-  // Async jobs (docs/async-jobs.md). Video: any server of the OpenAI video contract on an approved
-  // OpenAI-compatible connection (#52); OpenAI's own origin shut down its Videos API on 2026-09-24.
-  videos: ["openai_compatible"],
+  // Async jobs (docs/async-jobs.md). Video: OpenRouter, and any server of the OpenAI video contract on an
+  // approved OpenAI-compatible connection (#52); OpenAI's own origin shut down its Videos API on 2026-09-24.
+  videos: ["openrouter", "openai_compatible"],
   batches: ["openai"],
 };
 

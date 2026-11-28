@@ -3769,6 +3769,7 @@
           "video_not_ready",
           "video_output_expired",
           "video_output_unavailable",
+          "video_price_charges_tokens",
           "video_price_missing",
           "video_storage_unavailable"
         ],
@@ -12550,7 +12551,7 @@
     },
     "/v1/videos": {
       "get": {
-        "description": "Inference-key scoped video objects (servers of the OpenAI video contract on openai_compatible connections; jobs created before OpenAI shut down its Videos API stay readable). The /v1/videos create/list route uses GATEWAY_MAX_BODY_BYTES_VIDEOS (default 2 MiB); item and content routes use a fixed 2 MiB cap. Declared Content-Length above the applicable cap is rejected with plain text 413 even on GET. Hidden or foreign ids are indistinguishable from missing objects.",
+        "description": "Inference-key scoped video objects (servers of the OpenAI video contract on openai_compatible connections, and OpenRouter; jobs created before OpenAI shut down its Videos API stay readable). The /v1/videos create/list route uses GATEWAY_MAX_BODY_BYTES_VIDEOS (default 2 MiB); item and content routes use a fixed 2 MiB cap. Declared Content-Length above the applicable cap is rejected with plain text 413 even on GET. Hidden or foreign ids are indistinguishable from missing objects.",
         "operationId": "get_v1_videos",
         "parameters": [
           {
@@ -12734,7 +12735,7 @@
         "x-omg-token-policy": "Denied"
       },
       "post": {
-        "description": "Inference-key scoped video jobs on servers of the OpenAI video contract (openai_compatible connections). The /v1/videos create/list route uses GATEWAY_MAX_BODY_BYTES_VIDEOS (default 2 MiB); item and content routes use a fixed 2 MiB cap. Declared Content-Length above the applicable cap is rejected with plain text 413 even on GET. Hidden or foreign ids are indistinguishable from missing objects.",
+        "description": "Inference-key scoped video jobs on servers of the OpenAI video contract (openai_compatible connections) and OpenRouter. The /v1/videos create/list route uses GATEWAY_MAX_BODY_BYTES_VIDEOS (default 2 MiB); item and content routes use a fixed 2 MiB cap. Declared Content-Length above the applicable cap is rejected with plain text 413 even on GET. Hidden or foreign ids are indistinguishable from missing objects.",
         "operationId": "post_v1_videos",
         "parameters": [],
         "requestBody": {
@@ -12832,7 +12833,7 @@
                 }
               }
             },
-            "description": "Validation or an explicit refusal before admission: a length or size none of the caller's routes takes, or a length and size no route takes together (unsupported_video_parameter, param null), an option the gateway does not take (unsupported_video_parameter, param names it), no video route (unsupported_capability), a route without a video rate for the request (video_price_missing), no file store accepting video outputs (video_storage_unavailable), or the workspace's storage at or over its quota, counting the largest output for each video still awaiting its stored output (storage_quota_exceeded).",
+            "description": "Validation or an explicit refusal before admission: a length or size none of the caller's routes takes, or a length and size no route takes together (unsupported_video_parameter, param null), an option the gateway does not take (unsupported_video_parameter, param names it), no video route (unsupported_capability), a route without a video rate for the request (video_price_missing; video_price_charges_tokens when a route's price charges tokens), no file store accepting video outputs (video_storage_unavailable), or the workspace's storage at or over its quota, counting the largest output for each video still awaiting its stored output (storage_quota_exceeded).",
             "headers": {
               "cache-control": {
                 "$ref": "#/components/headers/NoStore"
@@ -12918,6 +12919,12 @@
             "trigger": "None of the caller's routes that take the request has a price valuing video seconds for every size the request may produce, as settlement values it."
           },
           {
+            "code": "video_price_charges_tokens",
+            "envelope": "JobErrorEnvelope",
+            "status": 400,
+            "trigger": "None of the caller's routes that take the request is priced for video, and one of them has a price that charges tokens: a video reports no tokens, so it could never be settled. A Platform Admin marks the price's token lines not applicable."
+          },
+          {
             "code": "video_storage_unavailable",
             "envelope": "JobErrorEnvelope",
             "status": 400,
@@ -12941,7 +12948,7 @@
     },
     "/v1/videos/{id}": {
       "delete": {
-        "description": "Inference-key scoped video objects (servers of the OpenAI video contract on openai_compatible connections; jobs created before OpenAI shut down its Videos API stay readable). The /v1/videos create/list route uses GATEWAY_MAX_BODY_BYTES_VIDEOS (default 2 MiB); item and content routes use a fixed 2 MiB cap. Declared Content-Length above the applicable cap is rejected with plain text 413 even on GET. Hidden or foreign ids are indistinguishable from missing objects.",
+        "description": "Inference-key scoped video objects (servers of the OpenAI video contract on openai_compatible connections, and OpenRouter; jobs created before OpenAI shut down its Videos API stay readable). The /v1/videos create/list route uses GATEWAY_MAX_BODY_BYTES_VIDEOS (default 2 MiB); item and content routes use a fixed 2 MiB cap. Declared Content-Length above the applicable cap is rejected with plain text 413 even on GET. Hidden or foreign ids are indistinguishable from missing objects.",
         "operationId": "delete_v1_videos_by_id",
         "parameters": [
           {
@@ -13104,7 +13111,7 @@
         "x-omg-token-policy": "Denied"
       },
       "get": {
-        "description": "Inference-key scoped video objects (servers of the OpenAI video contract on openai_compatible connections; jobs created before OpenAI shut down its Videos API stay readable). The /v1/videos create/list route uses GATEWAY_MAX_BODY_BYTES_VIDEOS (default 2 MiB); item and content routes use a fixed 2 MiB cap. Declared Content-Length above the applicable cap is rejected with plain text 413 even on GET. Hidden or foreign ids are indistinguishable from missing objects.",
+        "description": "Inference-key scoped video objects (servers of the OpenAI video contract on openai_compatible connections, and OpenRouter; jobs created before OpenAI shut down its Videos API stay readable). The /v1/videos create/list route uses GATEWAY_MAX_BODY_BYTES_VIDEOS (default 2 MiB); item and content routes use a fixed 2 MiB cap. Declared Content-Length above the applicable cap is rejected with plain text 413 even on GET. Hidden or foreign ids are indistinguishable from missing objects.",
         "operationId": "get_v1_videos_by_id",
         "parameters": [
           {
@@ -13257,7 +13264,7 @@
     },
     "/v1/videos/{id}/content": {
       "get": {
-        "description": "Inference-key scoped video objects (servers of the OpenAI video contract on openai_compatible connections; jobs created before OpenAI shut down its Videos API stay readable). The /v1/videos create/list route uses GATEWAY_MAX_BODY_BYTES_VIDEOS (default 2 MiB); item and content routes use a fixed 2 MiB cap. Declared Content-Length above the applicable cap is rejected with plain text 413 even on GET. Hidden or foreign ids are indistinguishable from missing objects.",
+        "description": "Inference-key scoped video objects (servers of the OpenAI video contract on openai_compatible connections, and OpenRouter; jobs created before OpenAI shut down its Videos API stay readable). The /v1/videos create/list route uses GATEWAY_MAX_BODY_BYTES_VIDEOS (default 2 MiB); item and content routes use a fixed 2 MiB cap. Declared Content-Length above the applicable cap is rejected with plain text 413 even on GET. Hidden or foreign ids are indistinguishable from missing objects.",
         "operationId": "get_v1_videos_by_id_content",
         "parameters": [
           {
