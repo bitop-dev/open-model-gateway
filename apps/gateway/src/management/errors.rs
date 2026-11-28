@@ -59,6 +59,10 @@ pub(super) const REASONS: &[(&str, &str)] = &[
     ),
     (guardrails::PATTERN_INVALID, "guardrail_pattern_invalid"),
     (
+        guardrails::REDACT_GENERATION_ONLY,
+        "guardrail_redact_generation_only",
+    ),
+    (
         guardrails::LOOSEN_NOT_ALLOWED,
         "guardrail_loosen_not_allowed",
     ),

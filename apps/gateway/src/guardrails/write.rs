@@ -260,6 +260,9 @@ fn parse_rule(e: EntryIn) -> Result<Rule, Refusal> {
         |v| name_of(OnError::parse, v),
     )?;
     let workloads = match e.workloads {
+        // A redact rule covers generation only (the one workload whose text
+        // it can rewrite); others cover generation and embeddings.
+        None if input_action == InputAction::Redact => BTreeSet::from([Workload::Generation]),
         None => BTreeSet::from([Workload::Generation, Workload::Embeddings]),
         Some(list) => {
             let set = list
@@ -363,8 +366,23 @@ fn parse_tightening(e: &EntryIn) -> Result<Tightening, Refusal> {
     Ok(t)
 }
 
-/// The refusal of a rule this release cannot run (after the egress check).
+/// The refusal of a rule this release cannot write (after the egress
+/// check): one it cannot run, or a redact rule on a workload other than
+/// generation.
 pub(crate) fn availability(r: &Rule) -> Result<(), Refusal> {
+    runnable(r)?;
+    if r.input_action == InputAction::Redact && !redacts_only_generation(r) {
+        return Err(Refusal::RedactGenerationOnly);
+    }
+    Ok(())
+}
+
+/// The refusal of a rule this release cannot run. A stored redact rule that
+/// names another workload (never written through the API) still runs: it
+/// redacts generation requests and blocks what it finds in any other
+/// (`Policy::decide`), so it never falls to a `fail_open` that would send
+/// the request unscanned.
+pub(crate) fn runnable(r: &Rule) -> Result<(), Refusal> {
     needs(available::DETECTORS, &r.detector.kind)?;
     needs(available::PROTECTIONS, &r.protection)?;
     for c in &r.detector.categories {
@@ -468,6 +486,9 @@ pub fn validate(
                 {
                     return Err(Refusal::DetectorUnavailable);
                 }
+                if t.input_action == Some(InputAction::Redact) && !redacts_only_generation(base) {
+                    return Err(Refusal::RedactGenerationOnly);
+                }
                 if t.threshold.is_some() && base.threshold.is_none() {
                     // A threshold for a rule whose detector does not score.
                     return Err(Refusal::Invalid);
@@ -496,6 +517,12 @@ pub fn validate(
         out.push(StoredRule { id, entry });
     }
     Ok((local_only, out))
+}
+
+/// Whether a rule names generation and no other workload (the only one a
+/// redact action can rewrite).
+fn redacts_only_generation(r: &Rule) -> bool {
+    r.workloads.iter().all(|w| *w == Workload::Generation)
 }
 
 /// Whether a tightening entry would make its platform rule weaker anywhere.

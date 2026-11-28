@@ -150,6 +150,10 @@ impl<K> Default for Limiter<K> {
 }
 impl<K: Hash + Eq> Limiter<K> {
     pub(crate) fn admit(&self, key: K, minute: i64, limit: u32) -> bool {
+        self.admit_many(key, minute, limit, 1)
+    }
+    /// Admits `n` at once, or none of them.
+    pub(crate) fn admit_many(&self, key: K, minute: i64, limit: u32, n: u32) -> bool {
         let mut windows = self.windows.lock().unwrap_or_else(|e| e.into_inner());
         if windows.len() >= TRACKED_KEYS && !windows.contains_key(&key) {
             windows.retain(|_, (m, _)| *m == minute);
@@ -161,10 +165,10 @@ impl<K: Hash + Eq> Limiter<K> {
         if window.0 != minute {
             *window = (minute, 0);
         }
-        if window.1 >= limit {
+        if window.1.saturating_add(n) > limit {
             return false;
         }
-        window.1 += 1;
+        window.1 += n;
         true
     }
 }
@@ -353,21 +357,13 @@ impl Engine {
         }
         // A count may send the request's text to the provider (a provider
         // count; a local estimate sends nothing): the guardrails of a Messages
-        // request apply before any route is used.
-        let facts = super::guardrails::Guarded {
-            request_id,
-            operation: "count_tokens",
-            model: &request.model,
-            streamed: false,
-            workload: crate::guardrails::policy::Workload::Generation,
-        };
-        let inspect = || Some(crate::guardrails::enforce::chat_inspection(&request));
-        // A count is never admitted, so one whose decisions wrote rows counts
-        // toward the key's bound of unadmitted recorded requests (its own
-        // per-key bound can be set higher).
-        let _recorded = timeout_at(deadline, self.guard_input(&principal, facts, inspect))
-            .await
-            .map_err(|_| InferenceError::Timeout)??;
+        // request apply before any route is used, and a redact rule's
+        // rewrite is what is counted. A count is never admitted, so one whose
+        // decisions wrote rows counts toward the key's bound of unadmitted
+        // recorded requests (its own per-key bound can be set higher).
+        let (request, _recorded) = self
+            .guard_chat(&principal, request, request_id, "count_tokens", deadline)
+            .await?;
         let plan = timeout_at(
             deadline,
             self.repository
