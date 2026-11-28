@@ -1339,12 +1339,13 @@ async fn slice6_fixtures(pool: PgPool, shard: usize) -> (PositiveFixtures, Vec<S
         &pool, "batch", f.team, log_key, deployment, j5root, None, None, None, None, None,
     )
     .await;
-    // Videos: one running with progress, one finished, cancelled and deleted.
+    // Videos: one completed whose output was given up (0098), one finished,
+    // cancelled and deleted.
     let v1 = job(
         &pool, "video", f.team, log_key, deployment, jv1, None, None, None, None, None,
     )
     .await;
-    sqlx::query("UPDATE async_jobs SET state='in_progress',upstream_status='processing',progress=40,expires_at=now()+interval '1 hour' WHERE id=$1").bind(v1).execute(&pool).await.unwrap();
+    sqlx::query("UPDATE async_jobs SET state='completed',upstream_status='processing',progress=40,expires_at=now()+interval '1 hour',completed_at=now(),settled_at=now(),output_failure='too_large' WHERE id=$1").bind(v1).execute(&pool).await.unwrap();
     let v2 = job(
         &pool, "video", f.team, log_key, deployment, jv2, None, None, None, None, None,
     )
@@ -1459,7 +1460,7 @@ async fn slice6_fixtures(pool: PgPool, shard: usize) -> (PositiveFixtures, Vec<S
         None,
     )
     .await;
-    sqlx::query("UPDATE async_jobs SET state='in_progress',upstream_status='processing',progress=40,expires_at=now()+interval '1 hour' WHERE id=$1").bind(jp3).execute(&pool).await.unwrap();
+    sqlx::query("UPDATE async_jobs SET state='completed',upstream_status='processing',progress=40,expires_at=now()+interval '1 hour',completed_at=now(),settled_at=now(),output_failure='too_large' WHERE id=$1").bind(jp3).execute(&pool).await.unwrap();
     let jp4 = job(
         &pool,
         "video",
@@ -1486,7 +1487,7 @@ async fn slice6_fixtures(pool: PgPool, shard: usize) -> (PositiveFixtures, Vec<S
         (private_root, f.personal, private_key, "monitored", false),
         (refused_private, f.personal, private_key, "blocked", true),
     ] {
-        sqlx::query("INSERT INTO guardrail_events(id,root_request_id,workspace_id,api_key_id,operation,model,stage,rule_set_id,rule_id,revision,layer,detector_kind,category,action,count,refused) VALUES(gen_random_uuid(),$1,$2,$3,'chat_completions','contract-log','input',gen_random_uuid(),gen_random_uuid(),2,'type_default','pattern','secret',$4,1,$5)")
+        sqlx::query("INSERT INTO guardrail_events(id,root_request_id,workspace_id,api_key_id,operation,model,stage,rule_set_id,rule_id,revision,layer,detector_kind,category,action,count,refused,refuses) VALUES(gen_random_uuid(),$1,$2,$3,'chat_completions','contract-log','input',gen_random_uuid(),gen_random_uuid(),2,'type_default','pattern','secret',$4,1,$5,$5)")
             .bind(root)
             .bind(ws)
             .bind(key)
@@ -1502,7 +1503,7 @@ async fn slice6_fixtures(pool: PgPool, shard: usize) -> (PositiveFixtures, Vec<S
         (refused_root, f.team, log_key),
         (private_root, f.personal, private_key),
     ] {
-        sqlx::query("INSERT INTO guardrail_events(id,root_request_id,workspace_id,api_key_id,operation,model,stage,rule_set_id,rule_id,revision,layer,detector_kind,category,kind,action,count) VALUES(gen_random_uuid(),$1,$2,$3,'chat_completions','contract-log','input',gen_random_uuid(),gen_random_uuid(),2,'type_default','pattern','personal_data','email','monitored',2)")
+        sqlx::query("INSERT INTO guardrail_events(id,root_request_id,workspace_id,api_key_id,operation,model,stage,rule_set_id,rule_id,revision,layer,detector_kind,category,kind,action,count,refuses) VALUES(gen_random_uuid(),$1,$2,$3,'chat_completions','contract-log','input',gen_random_uuid(),gen_random_uuid(),2,'type_default','pattern','personal_data','email','monitored',2,false)")
             .bind(root)
             .bind(ws)
             .bind(key)
