@@ -9516,13 +9516,13 @@
             "code": "unsupported_file_type",
             "envelope": "OpenAiErrorEnvelope",
             "status": 400,
-            "trigger": "a referenced file whose bytes are neither a PNG, JPEG, WebP or GIF image nor UTF-8 text without NUL (decided from the bytes, whatever its declared type; invalid UTF-8 is refused, never converted); the message begins with messages.content.file.file_id"
+            "trigger": "a referenced file whose bytes are neither a PNG, JPEG, WebP or GIF image, a PDF (beginning %PDF-) nor UTF-8 text without NUL (decided from the bytes, whatever its declared type; invalid UTF-8 is refused, never converted); the message begins with messages.content.file.file_id"
           },
           {
             "code": "file_too_large",
             "envelope": "OpenAiErrorEnvelope",
             "status": 413,
-            "trigger": "a referenced file over 5 MiB; referenced text that, with the request's own text outside image data, is more than 2 MiB; or a request's referenced files together (their bytes and base64), with what its own large body holds, more than one key may ever hold of the image input buffer (refused for good, before any read); the message begins with messages.content.file.file_id"
+            "trigger": "a referenced file over 10 MiB, or a referenced image over 5 MiB; referenced text that, with the request's own text outside image data, is more than 2 MiB; or a request's referenced files together (their bytes and base64), with what its own large body holds, more than one key may ever hold of the image input buffer (refused for good, before any read); the message begins with messages.content.file.file_id"
           },
           {
             "code": "file_reads_rate_limited",
@@ -12648,13 +12648,13 @@
             "code": "unsupported_file_type",
             "envelope": "OpenAiErrorEnvelope",
             "status": 400,
-            "trigger": "a referenced file whose bytes are neither a PNG, JPEG, WebP or GIF image nor UTF-8 text without NUL (decided from the bytes, whatever its declared type; invalid UTF-8 is refused, never converted); or a text file in an input_image; the message begins with input.content.file_id"
+            "trigger": "a referenced file whose bytes are neither a PNG, JPEG, WebP or GIF image, a PDF (beginning %PDF-) nor UTF-8 text without NUL (decided from the bytes, whatever its declared type; invalid UTF-8 is refused, never converted); or anything but an image in an input_image; the message begins with input.content.file_id"
           },
           {
             "code": "file_too_large",
             "envelope": "OpenAiErrorEnvelope",
             "status": 413,
-            "trigger": "a referenced file over 5 MiB; referenced text that, with the request's own text outside image data, is more than 2 MiB; or a request's referenced files together (their bytes and base64), with what its own large body holds, more than one key may ever hold of the image input buffer (refused for good, before any read); the message begins with input.content.file_id"
+            "trigger": "a referenced file over 10 MiB, or a referenced image over 5 MiB; referenced text that, with the request's own text outside image data, is more than 2 MiB; or a request's referenced files together (their bytes and base64), with what its own large body holds, more than one key may ever hold of the image input buffer (refused for good, before any read); the message begins with input.content.file_id"
           },
           {
             "code": "file_reads_rate_limited",

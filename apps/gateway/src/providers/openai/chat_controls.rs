@@ -1,6 +1,29 @@
 //! OpenAI Chat's controls for Messages fields (docs/protocol-matrix.md,
-//! "Reasoning and structured output on OpenAI-style routes").
+//! "Reasoning and structured output on OpenAI-style routes"), and what the
+//! OpenAI wires take of a request before admission.
 use super::{ChatRequest, Value, encode, json};
+use crate::providers::image_body::{DocumentLimits, check_documents};
+
+/// OpenAI's file input guide: at most 32 MB of file content per request
+/// (the page limit is not checked: the gateway does not read a PDF's pages).
+const DOCUMENTS: DocumentLimits = DocumentLimits {
+    per_document: usize::MAX,
+    count: usize::MAX,
+    total: 32_000_000,
+    request_bytes: usize::MAX,
+};
+
+/// What Chat Completions and Responses on OpenAI take, checked before
+/// admission: the Messages fields' rules, then the documents' limits.
+pub(in crate::providers) fn validate(
+    request: &ChatRequest,
+) -> Result<(), crate::inference::error::InferenceError> {
+    crate::providers::messages::validate(
+        request,
+        crate::providers::messages::ProviderClass::OpenAi,
+    )?;
+    check_documents(request, &DOCUMENTS)
+}
 
 /// OpenAI Chat's own wire: the shared encoding plus OpenAI's controls for
 /// Messages fields. Interactive requests and native batch lines both use it.

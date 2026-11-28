@@ -325,25 +325,7 @@ pub async fn resolve(
             .ok_or(Refusal::NotFound(reference.field))?;
         stored.push((file, reference.field));
     }
-    for (reference, (file, field)) in references.iter().zip(&stored) {
-        if !file
-            .api_purpose
-            .as_deref()
-            .is_some_and(|purpose| PURPOSES.contains(&purpose))
-        {
-            return Err(Refusal::Purpose(field));
-        }
-        // Where only an image may answer, an image's limit applies before
-        // anything is read.
-        let limit = if reference.images_only {
-            MAX_IMAGE_BYTES as u64
-        } else {
-            MAX_FILE_BYTES
-        };
-        if file.size_bytes > limit {
-            return Err(Refusal::TooLarge(field));
-        }
-    }
+    admissible(references, &stored)?;
     let permit = hold(buffer, principal, &stored, references[0].field, body_mib)?;
     // One deadline for every read of the request.
     let deadline = tokio::time::Instant::now() + READ_TOTAL;
@@ -410,6 +392,33 @@ pub async fn resolve(
         data_bytes,
         text_bytes,
     })
+}
+
+/// The purpose and size of every referenced file, before any is read.
+fn admissible(
+    references: &[Reference],
+    stored: &[(StoredFile, &'static str)],
+) -> Result<(), Refusal> {
+    for (reference, (file, field)) in references.iter().zip(stored) {
+        if !file
+            .api_purpose
+            .as_deref()
+            .is_some_and(|purpose| PURPOSES.contains(&purpose))
+        {
+            return Err(Refusal::Purpose(field));
+        }
+        // Where only an image may answer, an image's limit applies before
+        // anything is read.
+        let limit = if reference.images_only {
+            MAX_IMAGE_BYTES as u64
+        } else {
+            MAX_FILE_BYTES
+        };
+        if file.size_bytes > limit {
+            return Err(Refusal::TooLarge(field));
+        }
+    }
+    Ok(())
 }
 
 /// `bytes` as a base64 data URL after `prefix`; encoding is CPU work, so
