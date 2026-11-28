@@ -367,7 +367,7 @@ Rejections use the management envelope with a `reason`:
 
 | Status | `reason` | Cause |
 | --- | --- | --- |
-| 400 | `guardrail_detector_unavailable` | A detector, category, action, output mode, workload or `uninspectable` value this release does not provide (later phases: #841–#846). Never stored and ignored. |
+| 400 | `guardrail_detector_unavailable` | A detector, category, action, output mode, workload or `uninspectable` value this release does not provide (later phases: #842–#845). Never stored and ignored. |
 | 400 | `guardrail_pattern_invalid` | A custom pattern does not compile within the limits (compiled program 1 MiB, lazy DFA 1 MiB, nesting 64). |
 | 403 | `guardrail_egress_not_allowed` | The rule's detector sends text out of the gateway while `local_only` is set (on the layer, or on the platform layer above a local one). Checked before availability. |
 | 403 | `guardrail_loosen_not_allowed` (adds `rule`, the platform rule's id) | A tightening entry weaker than its platform rule in any field, or a local rule that reuses a platform rule's id. |
