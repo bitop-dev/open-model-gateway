@@ -128,7 +128,7 @@ A user message may reference a file uploaded through the Files API (#51) instead
   | Connection | Wire | Limits checked before admission (400 naming `document`) |
   | --- | --- | --- |
   | `openai` | Chat Completions: a `file` part with `file_data` (a data URL) and `filename`; Responses: an `input_file` with `file_data` and `filename` | 32 MB of documents per request (OpenAI's file input guide) |
-  | `anthropic` | Messages: a base64 `document` block | 24 MB of documents per request (a 32 MB request of base64) |
+  | `anthropic` | Messages: a base64 `document` block | a 32 MB request: the documents' and images' base64 and everything else sent |
   | `bedrock` | Converse: a `document` block (`format: pdf`) | 4.5 MB each, 5 per request, and text in the same message |
   | `openrouter`, local profiles | not carried: no route takes the request | |
 

@@ -322,7 +322,7 @@ pub async fn resolve(
             .ok_or(Refusal::NotFound(reference.field))?;
         stored.push((file, reference.field));
     }
-    for (file, field) in &stored {
+    for (reference, (file, field)) in references.iter().zip(&stored) {
         if !file
             .api_purpose
             .as_deref()
@@ -330,7 +330,14 @@ pub async fn resolve(
         {
             return Err(Refusal::Purpose(field));
         }
-        if file.size_bytes > MAX_FILE_BYTES {
+        // Where only an image may answer, an image's limit applies before
+        // anything is read.
+        let limit = if reference.images_only {
+            MAX_IMAGE_BYTES as u64
+        } else {
+            MAX_FILE_BYTES
+        };
+        if file.size_bytes > limit {
             return Err(Refusal::TooLarge(field));
         }
     }

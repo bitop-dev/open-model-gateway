@@ -21,6 +21,7 @@ const DOCUMENTS: super::image_body::DocumentLimits = super::image_body::Document
     per_document: usize::MAX,
     count: usize::MAX,
     total: 32_000_000,
+    request_bytes: usize::MAX,
 };
 #[cfg(test)]
 const BODY_LIMIT: usize = 4 * 1024 * 1024;

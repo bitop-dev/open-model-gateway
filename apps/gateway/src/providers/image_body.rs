@@ -83,6 +83,9 @@ pub(crate) struct DocumentLimits {
     pub count: usize,
     /// Decoded bytes of every document of the request together.
     pub total: usize,
+    /// The provider's request size with documents: their base64 and
+    /// everything else the wire sends ([`check_document_request_size`]).
+    pub request_bytes: usize,
 }
 
 /// Refuses a request whose documents the provider's wire cannot carry.
@@ -234,6 +237,26 @@ pub(crate) fn check_request_size(
         } else {
             "image"
         }));
+    }
+    Ok(())
+}
+
+/// Refuses a request with documents whose images' and documents' base64
+/// and `other` (as for [`check_request_size`]) exceed the provider's
+/// request size with documents.
+pub(crate) fn check_document_request_size(
+    request: &ChatRequest,
+    other: usize,
+    limits: &DocumentLimits,
+) -> Result<(), InferenceError> {
+    if !request.has_documents() {
+        return Ok(());
+    }
+    let total = inline(request)
+        .map(|i| i.base64().len())
+        .fold(0usize, usize::saturating_add);
+    if total.saturating_add(other) > limits.request_bytes {
+        return Err(InferenceError::InvalidField("document"));
     }
     Ok(())
 }
@@ -515,6 +538,7 @@ mod tests {
             per_document,
             count,
             total,
+            request_bytes: usize::MAX,
         };
         let refused = Err(InferenceError::InvalidField("document"));
         assert_eq!(check_documents(&r, &limits(20, 2, 30)), Ok(()));

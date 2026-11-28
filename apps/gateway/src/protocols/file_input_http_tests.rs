@@ -1411,3 +1411,28 @@ fn a_client_cannot_write_a_document_part() {
     // behind it and is refused.
     assert!(crate::protocols::chat_completions::openapi_normalize(forged).is_err());
 }
+
+#[dbtest::test]
+async fn an_input_image_is_held_to_an_image_s_size_before_it_is_read(pool: PgPool) {
+    let w = documents_world(pool, "openai").await;
+    let me = bearer(&w);
+    // A 6 MiB PDF: within a file's 10 MiB, over an image's 5 MiB. Where
+    // only an image may answer, it is refused by size, not read for its type.
+    let id = upload(&w, &me, "user_data", &pdf(6 * MIB, "NotAnImage")).await;
+    let body = json!({"model":"company/smart","input":[{"role":"user","content":[
+        {"type":"input_image","file_id":id}]}]});
+    let (status, _, value) = call(
+        &w,
+        &me,
+        "POST",
+        "/v1/responses",
+        Body::from(body.to_string()),
+        false,
+    )
+    .await;
+    assert_eq!(
+        (status, value["error"]["code"].as_str()),
+        (StatusCode::PAYLOAD_TOO_LARGE, Some("file_too_large")),
+        "{value}"
+    );
+}

@@ -798,3 +798,25 @@ async fn images_the_messages_wire_cannot_carry_are_refused_before_anything_is_se
     );
     assert!(!String::from_utf8(encoded).unwrap().contains("omg-image-"));
 }
+
+#[test]
+fn a_request_with_documents_alone_is_held_to_the_32_mb_request() {
+    use crate::inference::types::{DocumentInput, Part};
+    let document = DocumentInput::new(format!("{}JVBERi0x", DocumentInput::PREFIX), 6, 1);
+    let with_text = |text: String| {
+        let mut r = request(false);
+        r.messages[0].content = Some(Content::Parts(vec![
+            Part::Text(text),
+            Part::Document(document.clone()),
+        ]));
+        r
+    };
+    // The document's base64 and the body around it: a body that fits is
+    // encoded, one past 32 MB is refused naming the document, before any
+    // image is involved.
+    assert!(encode("private-model", &with_text("x".repeat(1024))).is_ok());
+    assert_eq!(
+        encode("private-model", &with_text("x".repeat(32_000_000))).err(),
+        Some(InferenceError::InvalidField("document"))
+    );
+}

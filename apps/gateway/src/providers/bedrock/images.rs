@@ -36,6 +36,8 @@ pub(super) const DOCUMENTS: DocumentLimits = DocumentLimits {
     per_document: 4_500_000,
     count: 5,
     total: usize::MAX,
+    // The request size of [`LIMITS`] counts documents too.
+    request_bytes: usize::MAX,
 };
 
 /// Text, image and document blocks of content with parts, in order. With `decode`

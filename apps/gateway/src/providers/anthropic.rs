@@ -390,10 +390,12 @@ fn encode_within(
     }
     set_native_overrides(&mut value, request);
     set_tool_choice(&mut value, request);
-    if request.has_images() {
-        // The body without its images' data (each still a placeholder).
+    if request.has_images() || request.has_documents() {
+        // The body without its images' and documents' data (each still a
+        // placeholder).
         let other = serde_json::to_vec(&value).map_or(usize::MAX, |b| b.len());
         super::image_body::check_request_size(request, other, limits)?;
+        super::image_body::check_document_request_size(request, other, &images::DOCUMENTS)?;
     }
     Ok(value)
 }
