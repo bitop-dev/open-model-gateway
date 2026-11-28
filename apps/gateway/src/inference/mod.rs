@@ -314,14 +314,10 @@ impl Engine {
         // Guardrails, once per root request, before the route plan and any
         // admission: a refused input reserves nothing and reaches no provider.
         let op = guardrails::operation(protocol);
-        let checked = self.guard_chat(&principal, request, request_id, op, deadline);
-        let (request, unadmitted) = checked
-            .await
-            .inspect_err(|&e| telemetry.finish(telemetry::Outcome::Error, Some(e)))?;
-        // The workspace's output rules, from the policy the step just read
-        // (a cache hit): the delivered attempt's output is checked after it.
-        let output = self
-            .output_watch(&principal)
+        // The workspace's output rules come from the same policy: the
+        // delivered attempt's output is checked after it.
+        let checked = self.guard_generation(&principal, request, request_id, op, deadline);
+        let (request, unadmitted, output) = checked
             .await
             .inspect_err(|&e| telemetry.finish(telemetry::Outcome::Error, Some(e)))?;
         let plan = timeout_at(

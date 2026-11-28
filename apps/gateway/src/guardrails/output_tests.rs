@@ -189,13 +189,59 @@ fn output_past_the_cap_is_not_kept() {
         out.observe(&text(&chunk));
     }
     assert!(!out.overflowed());
-    let kept = out.len();
-    // The delta that does not fit whole is not kept, nor anything after it.
+    // Of the delta that does not fit, the part that fits is kept; nothing
+    // after it is.
     out.observe(&text(&chunk));
-    out.observe(&text("x"));
     assert!(out.overflowed());
-    assert_eq!(out.len(), kept);
-    assert!(out.len() <= cap);
+    assert_eq!(out.len(), cap);
+    out.observe(&text("x"));
+    assert_eq!(out.len(), cap);
+}
+
+#[test]
+fn a_piece_larger_than_the_cap_is_read_up_to_it() {
+    // One complete response far over the cap: the value in its first part
+    // is still found, and the cut falls on a character boundary.
+    let cap = MIN_MAX_OUTPUT_BYTES;
+    let secret = format!("{}_{}", "npm", "aB3dE5gH7jK9mN1pQ2rS4tU6vW8xY0zaB3dE");
+    let long = format!("{secret} {}", "é".repeat(cap));
+    let response = ChatResponse {
+        messages_content: None,
+        reasoning: None,
+        content: Some(long),
+        tool_calls: Vec::new(),
+        finish_reason: FinishReason::Stop,
+        usage: Usage::default(),
+    };
+    let out = OutputText::of_response(&response, cap);
+    assert!(out.overflowed());
+    assert!(out.len() <= cap && out.len() > cap - 2);
+    assert_eq!(counts(&out).0, 1);
+}
+
+#[test]
+fn translated_reasoning_is_read_only_when_the_client_is_shown_it() {
+    let value = "write to ana.lima@acme-corp.io";
+    for shown in [true, false] {
+        let mut out = OutputText::new(DEFAULT_MAX_OUTPUT_BYTES).reading_reasoning(shown);
+        out.observe(&ChatEvent::Reasoning(value.to_owned()));
+        assert_eq!(!out.is_empty(), shown);
+        let response = ChatResponse {
+            messages_content: None,
+            reasoning: Some(value.to_owned()),
+            content: None,
+            tool_calls: Vec::new(),
+            finish_reason: FinishReason::Stop,
+            usage: Usage::default(),
+        };
+        let mut out = OutputText::new(DEFAULT_MAX_OUTPUT_BYTES).reading_reasoning(shown);
+        out.read_response(&response);
+        assert_eq!(!out.is_empty(), shown);
+        // Native thinking blocks are what the client receives: always read.
+        let mut out = OutputText::new(DEFAULT_MAX_OUTPUT_BYTES).reading_reasoning(shown);
+        out.observe(&thinking(value));
+        assert!(!out.is_empty());
+    }
 }
 
 #[test]
@@ -206,7 +252,7 @@ fn the_cap_is_read_from_the_environment_within_its_range() {
         DEFAULT_MAX_OUTPUT_BYTES
     );
     assert_eq!(max_output_bytes(env(Some(" 65536 "))).unwrap(), 65_536);
-    for bad in ["0", "65535", "67108865", "4MiB", "-1", ""] {
+    for bad in ["0", "65535", "16777217", "4MiB", "-1", ""] {
         assert!(max_output_bytes(env(Some(bad))).is_err(), "{bad}");
     }
 }

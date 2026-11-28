@@ -1,6 +1,7 @@
 //! The output check of a generation request's delivered attempt
-//! (docs/guardrails-design.md §7 "Monitor"): its output text is collected as
-//! it is forwarded and scanned once, after the response ended.
+//! (docs/guardrails-design.md §7 "Monitor", §14 "Output monitor (#842)"): its
+//! output text is collected as it is forwarded and scanned once, after the
+//! response ended.
 //!
 //! - **Never in the response's way.** Collecting is a copy of each event's
 //!   text, taken after the event is validated and before it is yielded; the
@@ -9,36 +10,45 @@
 //!   copy: the stream's upstream, its settlement and its concurrency permit
 //!   are never held for them, so a client drop cancels the upstream exactly
 //!   as it does without output rules.
-//! - **Handed off on drop.** The check starts when its [`OutputCheck`] is
-//!   dropped: at `Done`, at the stream's first error, or when the client
-//!   drops the stream (what was received until then is scanned). A complete
-//!   response is handed off once settled.
+//! - **What the client receives.** Translated reasoning is read only when the
+//!   client is shown it (a Messages request that asked for thinking): other
+//!   protocols, and Messages without thinking, never forward it.
+//! - **Handed off once.** The check starts at `Done`, at the stream's first
+//!   error, when the client drops the stream (what was received until then
+//!   is scanned), or at the request's deadline, whichever comes first: a
+//!   client that stops reading never keeps the copy past the deadline. A
+//!   complete response is handed off once settled. An empty output that was
+//!   not cut is not checked.
 //! - **Bounded.** At most `OUTPUT_PENDING` checks per replica run or wait at
-//!   once; beyond them an output is not scanned or recorded, only counted.
-//!   A large scan, or one with custom patterns or personal data, takes one of
-//!   the `OUTPUT_SCANS` slots (never an input slot), waiting at most
-//!   `limits::WAIT`; without one every output rule records `skipped`. The
-//!   scan's custom patterns and personal data run within the decision budget
-//!   (250 ms), and the insert within `RECORD_DEADLINE`.
+//!   once; beyond them an output is not scanned or recorded, only counted. A
+//!   large scan, or one with custom patterns or personal data, takes an
+//!   output scan slot (never an input slot; local-layer rules in their own
+//!   pool, as on input), waiting at most `limits::WAIT`; without one every
+//!   output rule records `skipped`. Custom patterns and personal data scan
+//!   within the decision budget (250 ms). At most `OUTPUT_RECORDS` inserts
+//!   run at once (waiting at most `limits::WAIT`), each within
+//!   `RECORD_DEADLINE`, so output rows never take more of the database pool.
 //! - **Recorded, never refused.** Monitor never withholds output: the check
-//!   cannot fail or delay the request. A failed insert is a fixed-reason log
-//!   line and a metric. Checks still pending at shutdown or a crash are lost.
-//!   Rows do not count toward the key's bound of unadmitted recorded requests
-//!   (the request was admitted).
+//!   cannot fail or delay the request. An output that was not recorded is a
+//!   fixed-reason log line or a metric. Checks still pending at shutdown or a
+//!   crash are lost. Rows do not count toward the key's bound of unadmitted
+//!   recorded requests (the request was admitted).
 //! - **Memory only.** The text is never logged, stored, put in an error or a
 //!   metric label: what is recorded is the rule, the category, the kind and a
 //!   count.
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use uuid::Uuid;
 
 use super::guardrails::{GuardrailRecord, LARGE_INPUT, PERSONAL_INLINE, rows};
 use super::repository::InferenceRepository;
-use super::types::{ChatEvent, ChatResponse};
+use super::types::{ApiProtocol, ChatEvent, ChatResponse};
 use crate::auth::Principal;
 use crate::guardrails::enforce::{Decision, Policy};
-use crate::guardrails::limits::{self, OUTPUT_CHECKS, OUTPUT_SCANS};
+use crate::guardrails::limits::{
+    self, LOCAL_OUTPUT_SCANS, OUTPUT_CHECKS, OUTPUT_RECORDS, OUTPUT_SCANS,
+};
 use crate::guardrails::output::OutputText;
 
 /// The longest an output check's insert may take.
@@ -62,52 +72,18 @@ struct Facts {
     streamed: bool,
 }
 
-/// One delivered attempt's output check: collects its text, and is handed
-/// off to be scanned and recorded when dropped.
-pub(super) struct OutputCheck {
+/// What is handed off: the copy and the facts.
+struct Collected {
     text: OutputText,
-    facts: Option<Facts>,
+    facts: Facts,
 }
-
-impl OutputCheck {
-    pub(super) fn new(
-        watch: &OutputWatch,
-        repository: Arc<dyn InferenceRepository>,
-        principal: Principal,
-        request_id: Uuid,
-        operation: &'static str,
-        model: &str,
-        streamed: bool,
-    ) -> Self {
-        Self {
-            text: OutputText::new(watch.cap),
-            facts: Some(Facts {
-                repository,
-                policy: Arc::clone(&watch.policy),
-                principal,
-                request_id,
-                operation,
-                model: model.to_owned(),
-                streamed,
-            }),
-        }
-    }
-    /// Read a streamed event the client receives (never changed).
-    pub(super) fn observe(&mut self, event: &ChatEvent) {
-        self.text.observe(event);
-    }
-    /// Read a complete response the client receives.
-    pub(super) fn complete(mut self, response: &ChatResponse) {
-        self.text = OutputText::of_response(response, self.text.cap());
-    }
-}
-
-impl Drop for OutputCheck {
-    fn drop(&mut self) {
-        let Some(facts) = self.facts.take() else {
+impl Collected {
+    /// Start the check (once).
+    fn hand_off(mut self) {
+        if self.text.is_empty() && !self.text.overflowed() {
             return;
-        };
-        let text = std::mem::replace(&mut self.text, OutputText::new(0));
+        }
+        self.text.shrink();
         let Ok(pending) = OUTPUT_CHECKS.try_acquire() else {
             crate::metrics::METRICS.guardrail_output_unrecorded("busy");
             return;
@@ -118,9 +94,68 @@ impl Drop for OutputCheck {
         };
         runtime.spawn(async move {
             let _pending = pending;
-            check(facts, text).await;
+            check(self.facts, self.text).await;
         });
     }
+}
+
+/// One delivered attempt's output check: collects its text, and hands it
+/// off when dropped (or at the deadline, whichever comes first).
+pub(super) struct OutputCheck {
+    collected: Arc<Mutex<Option<Collected>>>,
+    deadline: Option<tokio::task::JoinHandle<()>>,
+}
+
+impl OutputCheck {
+    /// A check whose copy is handed off at `deadline` at the latest.
+    fn new(collected: Collected, deadline: Option<tokio::time::Instant>) -> Self {
+        let collected = Arc::new(Mutex::new(Some(collected)));
+        let deadline = deadline.map(|at| {
+            let weak = Arc::downgrade(&collected);
+            tokio::spawn(async move {
+                tokio::time::sleep_until(at).await;
+                if let Some(slot) = weak.upgrade() {
+                    let taken = lock(&slot).take();
+                    if let Some(collected) = taken {
+                        collected.hand_off();
+                    }
+                }
+            })
+        });
+        Self {
+            collected,
+            deadline,
+        }
+    }
+    /// Read a streamed event the client receives (never changed).
+    pub(super) fn observe(&mut self, event: &ChatEvent) {
+        if let Some(c) = lock(&self.collected).as_mut() {
+            c.text.observe(event);
+        }
+    }
+    /// Read a complete response the client receives, and hand it off.
+    pub(super) fn complete(self, response: &ChatResponse) {
+        if let Some(c) = lock(&self.collected).as_mut() {
+            c.text.read_response(response);
+        }
+    }
+}
+
+impl Drop for OutputCheck {
+    fn drop(&mut self) {
+        if let Some(task) = self.deadline.take() {
+            task.abort();
+        }
+        let taken = lock(&self.collected).take();
+        if let Some(collected) = taken {
+            collected.hand_off();
+        }
+    }
+}
+
+fn lock(slot: &Mutex<Option<Collected>>) -> std::sync::MutexGuard<'_, Option<Collected>> {
+    slot.lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
 /// Scan `text` under the output rules and record what they found.
@@ -130,7 +165,12 @@ async fn check(facts: Facts, text: OutputText) {
         || policy.output_has_custom()
         || (policy.output_has_personal() && text.len() > PERSONAL_INLINE);
     let decision = if large {
-        match OUTPUT_SCANS.acquire(facts.principal.workspace_id).await {
+        let slots = if policy.output_is_local() {
+            &LOCAL_OUTPUT_SCANS
+        } else {
+            &OUTPUT_SCANS
+        };
+        match slots.acquire(facts.principal.workspace_id).await {
             Ok(slot) => {
                 let scan = tokio::task::spawn_blocking(move || {
                     let _slot = slot;
@@ -161,6 +201,11 @@ async fn record(facts: &Facts, decision: &Decision) {
     if events.is_empty() {
         return;
     }
+    let Ok(Ok(_writing)) = tokio::time::timeout(limits::WAIT, OUTPUT_RECORDS.acquire()).await
+    else {
+        crate::metrics::METRICS.guardrail_output_unrecorded("busy");
+        return;
+    };
     let record = GuardrailRecord {
         root_request_id: facts.request_id,
         principal: facts.principal,
@@ -183,33 +228,40 @@ async fn record(facts: &Facts, decision: &Decision) {
 }
 
 impl super::Engine {
-    /// The workspace's output rules, when it has any (the policy is the one
-    /// the request's guardrail step read: a cache hit).
-    pub(super) async fn output_watch(
-        &self,
-        principal: &Principal,
-    ) -> Result<Option<OutputWatch>, super::error::InferenceError> {
-        let policy = self.repository.guardrails(principal.workspace_id).await?;
-        Ok(policy.watches_output().then(|| OutputWatch {
-            policy,
+    /// The output rules of `policy` (the one the request's guardrail step
+    /// read), when it has any.
+    pub(super) fn output_watch(&self, policy: &Arc<Policy>) -> Option<OutputWatch> {
+        policy.watches_output().then(|| OutputWatch {
+            policy: Arc::clone(policy),
             cap: self.limits.guardrail_max_output_bytes,
-        }))
+        })
     }
-    /// The output check of the attempt `scope` delivers.
+    /// The output check of the attempt `scope` delivers; a stream's is
+    /// handed off at the request's deadline at the latest.
     pub(super) fn output_check(
         &self,
         scope: &super::attempt::RequestScope<'_>,
     ) -> Option<OutputCheck> {
-        scope.output.map(|watch| {
-            OutputCheck::new(
-                watch,
-                self.repository.clone(),
-                scope.principal,
-                scope.request_id,
-                scope.operation,
-                &scope.request.model,
-                scope.streamed,
-            )
-        })
+        let watch = scope.output?;
+        // Translated reasoning reaches only a Messages client that asked
+        // for thinking (`protocols::messages`); no other protocol shows it.
+        let reasoning = scope.protocol == ApiProtocol::Messages
+            && crate::providers::messages::shows_thinking(scope.request);
+        let collected = Collected {
+            text: OutputText::new(watch.cap).reading_reasoning(reasoning),
+            facts: Facts {
+                repository: self.repository.clone(),
+                policy: Arc::clone(&watch.policy),
+                principal: scope.principal,
+                request_id: scope.request_id,
+                operation: scope.operation,
+                model: scope.request.model.clone(),
+                streamed: scope.streamed,
+            },
+        };
+        Some(OutputCheck::new(
+            collected,
+            scope.streamed.then_some(scope.deadline),
+        ))
     }
 }

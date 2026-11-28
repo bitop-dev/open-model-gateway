@@ -24,6 +24,14 @@ impl Policy {
     pub fn output_has_personal(&self) -> bool {
         self.output.iter().any(|r| r.personal)
     }
+    /// Whether a local layer's writer chose an output rule's custom patterns
+    /// or personal data (its scans use the local output slots).
+    pub fn output_is_local(&self) -> bool {
+        self.output
+            .iter()
+            .any(|r| r.local_custom || r.local_personal)
+    }
+
     /// The output rules' decision on what one attempt delivered.
     pub fn decide_output(&self, output: &OutputText) -> Decision {
         self.decide_output_with(output, &Budget::time(CUSTOM_BUDGET))
@@ -43,7 +51,15 @@ impl Policy {
             if output.overflowed() {
                 decision.events.push(r.event(r.first(), Action::Skipped, 1));
             }
-            let Some(detector) = r.detector.as_ref().filter(|_| !input.is_empty()) else {
+            if input.is_empty() {
+                continue;
+            }
+            // A stored pattern that no longer compiles: the rule could not
+            // run (recorded, never refused).
+            let Some(detector) = r.detector.as_ref() else {
+                decision
+                    .events
+                    .push(r.event(r.first(), Action::DetectorFailed, 1));
                 continue;
             };
             let Ok(inspected) = detector.inspect(&ctx, &input) else {

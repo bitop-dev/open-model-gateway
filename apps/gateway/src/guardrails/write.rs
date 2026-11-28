@@ -374,6 +374,11 @@ pub(crate) fn availability(r: &Rule) -> Result<(), Refusal> {
     if r.input_action == InputAction::Redact && !redacts_only_generation(r) {
         return Err(Refusal::RedactGenerationOnly);
     }
+    // Only generation has output checks: an output mode on a rule without
+    // it would be stored and never run.
+    if r.output_mode != OutputMode::Off && !r.workloads.contains(&Workload::Generation) {
+        return Err(Refusal::DetectorUnavailable);
+    }
     Ok(())
 }
 
@@ -488,6 +493,11 @@ pub fn validate(
                 }
                 if t.input_action == Some(InputAction::Redact) && !redacts_only_generation(base) {
                     return Err(Refusal::RedactGenerationOnly);
+                }
+                if t.output_mode.is_some_and(|m| m != OutputMode::Off)
+                    && !base.workloads.contains(&Workload::Generation)
+                {
+                    return Err(Refusal::DetectorUnavailable);
                 }
                 if t.threshold.is_some() && base.threshold.is_none() {
                     // A threshold for a rule whose detector does not score.

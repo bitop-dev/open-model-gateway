@@ -3,16 +3,18 @@
 //! events or its complete response so the output rules can read it.
 //!
 //! - **What is read.** The answer's text, the reasoning a Messages client
-//!   receives (translated `Reasoning`, native `thinking` blocks), and each
-//!   tool call's name and arguments. Signatures and redacted thinking are
-//!   opaque provider data, not text a model wrote, and are not read.
+//!   receives (native `thinking` blocks; translated `Reasoning` only when the
+//!   caller says the client is shown it), and each tool call's name and
+//!   arguments. Signatures and redacted thinking are opaque provider data,
+//!   not text a model wrote, and are not read.
 //! - **Joined.** The text deltas are appended in order, and each tool call's
 //!   argument deltas to that call's own arguments, so a value split across
 //!   any number of deltas is read whole, wherever the provider cut it.
 //! - **Capped.** At most `cap` bytes are kept in all
-//!   (`GATEWAY_GUARDRAIL_MAX_OUTPUT_BYTES`). A delta that does not fit whole
-//!   is not kept, nor is anything after it: the collector says it
-//!   `overflowed`, and the output past that point is unread.
+//!   (`GATEWAY_GUARDRAIL_MAX_OUTPUT_BYTES`). Of a piece that does not fit
+//!   whole, the part that fits is kept (cut at a character boundary); nothing
+//!   after it is: the collector says it `overflowed`, and the output past
+//!   that point is unread.
 //! - **Memory only.** The text lives as long as the attempt's output checks
 //!   and is dropped with them; nothing here is stored or logged.
 use std::collections::BTreeMap;
@@ -24,10 +26,10 @@ use crate::inference::types::{ChatEvent, ChatResponse};
 pub const DEFAULT_MAX_OUTPUT_BYTES: usize = 4 * 1024 * 1024;
 /// The accepted range of `GATEWAY_GUARDRAIL_MAX_OUTPUT_BYTES`.
 pub const MIN_MAX_OUTPUT_BYTES: usize = 64 * 1024;
-pub const MAX_MAX_OUTPUT_BYTES: usize = 64 * 1024 * 1024;
+pub const MAX_MAX_OUTPUT_BYTES: usize = 16 * 1024 * 1024;
 
 /// `GATEWAY_GUARDRAIL_MAX_OUTPUT_BYTES`: how much of an attempt's output the
-/// output rules read (64 KiB to 64 MiB; 4 MiB when unset).
+/// output rules read (64 KiB to 16 MiB; 4 MiB when unset).
 pub fn max_output_bytes(get: impl Fn(&str) -> Option<String>) -> anyhow::Result<usize> {
     const NAME: &str = "GATEWAY_GUARDRAIL_MAX_OUTPUT_BYTES";
     let Some(value) = get(NAME) else {
@@ -56,6 +58,8 @@ pub struct OutputText {
     cap: usize,
     bytes: usize,
     overflowed: bool,
+    /// Whether translated reasoning is read (the client is shown it).
+    reasoning_shown: bool,
     text: String,
     reasoning: String,
     /// By the call's index in the response.
@@ -68,19 +72,34 @@ impl OutputText {
             cap,
             bytes: 0,
             overflowed: false,
+            reasoning_shown: true,
             text: String::new(),
             reasoning: String::new(),
             calls: BTreeMap::new(),
         }
     }
 
+    /// Whether translated reasoning (`ChatEvent::Reasoning`,
+    /// `ChatResponse::reasoning`) is read: only when the client is shown it.
+    #[must_use]
+    pub fn reading_reasoning(mut self, shown: bool) -> Self {
+        self.reasoning_shown = shown;
+        self
+    }
+
     /// A complete response's text.
     pub fn of_response(response: &ChatResponse, cap: usize) -> Self {
         let mut out = Self::new(cap);
+        out.read_response(response);
+        out
+    }
+    /// Read a complete response's text.
+    pub fn read_response(&mut self, response: &ChatResponse) {
+        let out = self;
         if let Some(text) = &response.content {
             out.keep(Field::Text, text);
         }
-        if let Some(reasoning) = &response.reasoning {
+        if let Some(reasoning) = response.reasoning.as_ref().filter(|_| out.reasoning_shown) {
             out.keep(Field::Reasoning, reasoning);
         }
         // Native blocks repeat the canonical text; only their thinking is
@@ -94,7 +113,6 @@ impl OutputText {
             out.keep(Field::Name(index), &call.name);
             out.keep(Field::Arguments(index), &call.arguments);
         }
-        out
     }
 
     /// Read one stream event (as the client receives it: call this before
@@ -114,7 +132,10 @@ impl OutputText {
                     }
                 }
             }
-            ChatEvent::Reasoning(text) => self.keep(Field::Reasoning, text),
+            ChatEvent::Reasoning(text) if self.reasoning_shown => {
+                self.keep(Field::Reasoning, text);
+            }
+            ChatEvent::Reasoning(_) => {}
             // Native blocks travel with canonical deltas carrying their text
             // and tool arguments; their thinking is carried only here.
             ChatEvent::MessagesBlock(value) => {
@@ -133,13 +154,18 @@ impl OutputText {
         if self.overflowed || piece.is_empty() {
             return;
         }
-        match self.bytes.checked_add(piece.len()) {
-            Some(total) if total <= self.cap => self.bytes = total,
-            _ => {
-                self.overflowed = true;
-                return;
+        let room = self.cap.saturating_sub(self.bytes);
+        let piece = if piece.len() <= room {
+            piece
+        } else {
+            self.overflowed = true;
+            let mut end = room;
+            while !piece.is_char_boundary(end) {
+                end -= 1;
             }
-        }
+            &piece[..end]
+        };
+        self.bytes += piece.len();
         let target = match field {
             Field::Text => &mut self.text,
             Field::Reasoning => &mut self.reasoning,
@@ -147,6 +173,16 @@ impl OutputText {
             Field::Arguments(i) => &mut self.calls.entry(i).or_default().arguments,
         };
         target.push_str(piece);
+    }
+
+    /// Release the room the collection reserved beyond what it kept.
+    pub fn shrink(&mut self) {
+        self.text.shrink_to_fit();
+        self.reasoning.shrink_to_fit();
+        for call in self.calls.values_mut() {
+            call.name.shrink_to_fit();
+            call.arguments.shrink_to_fit();
+        }
     }
 
     /// Whether some output was past the cap (and is unread).

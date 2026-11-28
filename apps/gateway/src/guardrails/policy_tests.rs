@@ -937,4 +937,43 @@ fn output_monitor_is_accepted_and_never_loosened() {
         eff[0].rule.as_ref().unwrap().output_mode,
         OutputMode::Monitor
     );
+    // Only generation has output checks: an output mode on a rule without
+    // it is refused, never stored to do nothing.
+    let mut embeddings = secrets("monitor");
+    embeddings["workloads"] = json!(["embeddings"]);
+    embeddings["output"] = json!({"mode": "monitor"});
+    assert_eq!(
+        write(
+            Layer::TypeDefault,
+            None,
+            None,
+            body(Some(false), json!([embeddings]))
+        )
+        .unwrap_err(),
+        Refusal::DetectorUnavailable
+    );
+    let mut embeddings = secrets("monitor");
+    embeddings["workloads"] = json!(["embeddings"]);
+    let (_, rules) = write(
+        Layer::TypeDefault,
+        None,
+        None,
+        body(Some(false), json!([embeddings])),
+    )
+    .unwrap();
+    let only = set(Layer::TypeDefault, Some(false), rules);
+    let (target, _) = only_rule(&only);
+    assert_eq!(
+        write(
+            Layer::WorkspaceLocal,
+            Some(&only),
+            None,
+            body(
+                None,
+                json!([{"tightens": target, "output": {"mode": "monitor"}}])
+            ),
+        )
+        .unwrap_err(),
+        Refusal::DetectorUnavailable
+    );
 }

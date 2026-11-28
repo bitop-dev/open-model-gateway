@@ -147,13 +147,22 @@ pub static LOCAL_SCANS: LazyLock<Arc<ScanSlots>> =
 pub static SHARED_SCANS: LazyLock<Arc<ScanSlots>> =
     LazyLock::new(|| ScanSlots::new(SLOTS, SHARE, WAITERS, WAIT));
 
-/// Output scans (`inference::guardrails::check_output`), in their own pool
-/// so they never take an input scan's slot: a request's input check never
-/// waits for, or is refused because of, another request's output.
+/// Output scans (`inference::output_check`), in pools of their own so they
+/// never take an input scan's slot: a request's input check never waits for,
+/// or is refused because of, another request's output. As on input, a
+/// workspace holds at most `SHARE` slots and has at most `WAITERS` checks in
+/// the step (running or waiting) per pool, and output rules with local-layer
+/// (user-written) custom patterns or personal data use their own pool.
 pub static OUTPUT_SCANS: LazyLock<Arc<ScanSlots>> =
-    LazyLock::new(|| ScanSlots::new(OUTPUT_SLOTS, 1, 2, WAIT));
-/// Output scan slots per replica.
+    LazyLock::new(|| ScanSlots::new(OUTPUT_SLOTS, SHARE, WAITERS, WAIT));
+pub static LOCAL_OUTPUT_SCANS: LazyLock<Arc<ScanSlots>> =
+    LazyLock::new(|| ScanSlots::new(OUTPUT_SLOTS, SHARE, WAITERS, WAIT));
+/// Output scan slots per replica and pool.
 pub const OUTPUT_SLOTS: usize = 4;
+/// Inserts of output decisions a replica runs at once (each waits at most
+/// `WAIT` for its turn): output rows never take more than this many of the
+/// database pool's connections, which settlement and authentication share.
+pub static OUTPUT_RECORDS: Semaphore = Semaphore::const_new(2);
 /// Output checks a replica runs or waits for at once after their responses
 /// ended (each holds its attempt's collected output). Beyond them an output
 /// is neither scanned nor recorded, only counted

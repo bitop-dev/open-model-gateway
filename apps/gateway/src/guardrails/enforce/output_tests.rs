@@ -164,7 +164,7 @@ fn output_past_the_cap_is_skipped_once_per_rule_and_the_rest_still_counts() {
         tool_calls: Vec::new(),
     });
     out.observe(&ChatEvent::Delta {
-        text: Some("x".repeat(cap)),
+        text: Some(format!(" {}", "x".repeat(cap))),
         tool_calls: Vec::new(),
     });
     out.observe(&ChatEvent::Delta {

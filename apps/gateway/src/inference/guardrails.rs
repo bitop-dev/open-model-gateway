@@ -350,6 +350,29 @@ impl super::Engine {
         operation: &'static str,
         deadline: tokio::time::Instant,
     ) -> Result<(super::types::ChatRequest, Unadmitted), InferenceError> {
+        let (request, unadmitted, _) = self
+            .guard_generation(principal, request, request_id, operation, deadline)
+            .await?;
+        Ok((request, unadmitted))
+    }
+
+    /// As [`Engine::guard_chat`], with the workspace's output rules from the
+    /// same policy (one read for both stages), when it has any.
+    pub(super) async fn guard_generation(
+        &self,
+        principal: &Principal,
+        request: super::types::ChatRequest,
+        request_id: Uuid,
+        operation: &'static str,
+        deadline: tokio::time::Instant,
+    ) -> Result<
+        (
+            super::types::ChatRequest,
+            Unadmitted,
+            Option<super::output_check::OutputWatch>,
+        ),
+        InferenceError,
+    > {
         let model = request.model.clone();
         let facts = Guarded {
             request_id,
@@ -359,9 +382,14 @@ impl super::Engine {
             workload: Workload::Generation,
         };
         tokio::time::timeout_at(deadline, async {
-            let Some(policy) = self.guard_policy(principal, Workload::Generation).await? else {
-                return Ok((request, Unadmitted::new(None)));
-            };
+            let policy = self.repository.guardrails(principal.workspace_id).await?;
+            let output = self.output_watch(&policy);
+            if !policy.applies_to(Workload::Generation) {
+                return Ok((request, Unadmitted::new(None), output));
+            }
+            if self.per_key_bound {
+                throttled(principal)?;
+            }
             let input = Some(crate::guardrails::enforce::chat_inspection(&request));
             let mut decision = self
                 .decided(principal, &policy, Workload::Generation, input)
@@ -374,7 +402,7 @@ impl super::Engine {
                 request
             };
             let unadmitted = self.recorded(principal, facts, decision).await?;
-            Ok((request, unadmitted))
+            Ok((request, unadmitted, output))
         })
         .await
         .map_err(|_| InferenceError::Timeout)?
