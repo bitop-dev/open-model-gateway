@@ -599,3 +599,36 @@ fn a_last_message_of_tool_results_only_does_not_move_the_latest_turn() {
     );
     assert_eq!(texts(&r)[0], "my mail is [REDACTED:EMAIL_1], fill the form");
 }
+
+#[test]
+fn a_stored_redact_rule_on_another_workload_blocks_what_it_finds_there() {
+    // Never written through the API (`guardrail_redact_generation_only`),
+    // but no database constraint stops it: such a rule still runs, redacts
+    // generation requests, and refuses the other workload's value instead of
+    // sending it.
+    let mut r = rule(
+        &[Category::PersonalData],
+        &[Kind::Email],
+        InputAction::Redact,
+        RedactScope::UserText,
+    );
+    r.on_error = OnError::FailOpen;
+    r.workloads.insert(Workload::Embeddings);
+    let p = policy(vec![r]);
+    let inputs = ["write to ana.lima@acme-corp.io".to_owned()];
+    let d = p.decide(Workload::Embeddings, Some(&texts_inspection(&inputs)));
+    assert!(!d.redact);
+    assert_eq!(d.refusal.map(|r| r.kind), Some(RefusalKind::InputBlocked));
+    assert_eq!(actions(&d), vec![(Action::Blocked, 1)]);
+    assert!(d.events[0].refused && d.events[0].refuses);
+    // Nothing in it: the embeddings request goes on.
+    let clean = ["nothing to see".to_owned()];
+    let d = p.decide(Workload::Embeddings, Some(&texts_inspection(&clean)));
+    assert!(d.refusal.is_none() && d.events.is_empty());
+    // A generation request is redacted as before.
+    let mut req = request(vec![said(Role::User, "write to ana.lima@acme-corp.io")]);
+    let d = run(&p, &mut req);
+    assert!(d.refusal.is_none());
+    assert_eq!(actions(&d), vec![(Action::Redacted, 1)]);
+    assert_eq!(texts(&req), vec!["write to [REDACTED:EMAIL_1]"]);
+}

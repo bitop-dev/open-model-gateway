@@ -424,10 +424,17 @@ impl Policy {
                 failed(&mut decision, r, r.first(), RefusalKind::DetectorFailed);
                 continue;
             };
-            let blocking = r.action == InputAction::Block;
+            // Only a generation request is ever rewritten. A redact rule
+            // covers generation alone (the write side refuses any other
+            // workload; no database constraint does), so one that reaches
+            // another workload anyway blocks what it finds: its value is
+            // never sent as a Monitor rule's would be.
+            let redacting = r.action == InputAction::Redact && workload == Workload::Generation;
+            let blocking =
+                r.action == InputAction::Block || (r.action == InputAction::Redact && !redacting);
             // A redact rule enforces too: what it cannot read it cannot
             // redact, so `deny` refuses it as a Block rule does.
-            let enforcing = blocking || r.action == InputAction::Redact;
+            let enforcing = blocking || redacting;
             if let Some(input) = input {
                 let Ok(inspected) = detector.inspect(&ctx, input) else {
                     failed(&mut decision, r, r.first(), RefusalKind::DetectorFailed);
@@ -446,7 +453,7 @@ impl Policy {
                     // A redact rule's findings are monitored until the
                     // rewrite replaces them with what it did; on a request
                     // another rule refuses, nothing was sent, and they stay.
-                    decision.redact |= r.action == InputAction::Redact;
+                    decision.redact |= redacting;
                     let action = if blocking {
                         Action::Blocked
                     } else {

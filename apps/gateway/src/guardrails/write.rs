@@ -366,8 +366,23 @@ fn parse_tightening(e: &EntryIn) -> Result<Tightening, Refusal> {
     Ok(t)
 }
 
-/// The refusal of a rule this release cannot run (after the egress check).
+/// The refusal of a rule this release cannot write (after the egress
+/// check): one it cannot run, or a redact rule on a workload other than
+/// generation.
 pub(crate) fn availability(r: &Rule) -> Result<(), Refusal> {
+    runnable(r)?;
+    if r.input_action == InputAction::Redact && !redacts_only_generation(r) {
+        return Err(Refusal::RedactGenerationOnly);
+    }
+    Ok(())
+}
+
+/// The refusal of a rule this release cannot run. A stored redact rule that
+/// names another workload (never written through the API) still runs: it
+/// redacts generation requests and blocks what it finds in any other
+/// (`Policy::decide`), so it never falls to a `fail_open` that would send
+/// the request unscanned.
+pub(crate) fn runnable(r: &Rule) -> Result<(), Refusal> {
     needs(available::DETECTORS, &r.detector.kind)?;
     needs(available::PROTECTIONS, &r.protection)?;
     for c in &r.detector.categories {
@@ -378,11 +393,7 @@ pub(crate) fn availability(r: &Rule) -> Result<(), Refusal> {
     for w in &r.workloads {
         needs(available::WORKLOADS, w)?;
     }
-    needs(available::UNINSPECTABLE, &r.uninspectable)?;
-    if r.input_action == InputAction::Redact && !redacts_only_generation(r) {
-        return Err(Refusal::RedactGenerationOnly);
-    }
-    Ok(())
+    needs(available::UNINSPECTABLE, &r.uninspectable)
 }
 
 /// What a write is checked against.

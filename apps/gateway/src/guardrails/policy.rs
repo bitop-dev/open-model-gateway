@@ -368,7 +368,7 @@ pub fn compose(platform: Option<&RuleSet>, local: Option<&RuleSet>) -> Vec<Effec
         let rule = by.iter().fold(rule.clone(), |r, (_, t)| tighten(&r, t));
         let inactive = if egress_closed && rule.detector.kind.egress() != Egress::Local {
             Some(InactiveReason::EgressNotAllowed)
-        } else if super::write::availability(&rule).is_err() {
+        } else if super::write::runnable(&rule).is_err() {
             Some(InactiveReason::NotRunnable)
         } else {
             None
