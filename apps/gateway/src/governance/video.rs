@@ -64,13 +64,22 @@ fn flat(lines: &crate::billing::v3::PriceLines) -> bool {
         && size_rated(lines, None)
 }
 
+/// Whether `lines` mark every token meter not applicable, as a video's
+/// settlement needs: a video reports no tokens, and a settled charge records
+/// token counts, which it has (zero) only for meters not applicable. A price
+/// that charges tokens would keep every video's hold for good.
+fn tokens_inapplicable(lines: &crate::billing::v3::PriceLines) -> bool {
+    lines.input_tokens_inapplicable() && lines.not_applicable(Meter::OutputTokens)
+}
+
 /// Whether `price` values a video request naming `size` (or none) on a
 /// route accepting `sizes`, as settlement will bill it
 /// (`jobs::video::settlement`): a named size at its own lines or the lines
 /// without a size; with no size named, the size the server reports only
 /// where the price names it or rates every size alike, so each size the
 /// route lists must be named by the price, unless the price is flat, and a
-/// route without sizes needs a flat price.
+/// route without sizes needs a flat price. Its token lines must be not
+/// applicable ([`tokens_inapplicable`]).
 pub(super) fn video_priced(
     price: Option<&Price>,
     sizes: Option<&[String]>,
@@ -82,6 +91,9 @@ pub(super) fn video_priced(
     let Ok((lines, _)) = price.lines() else {
         return false;
     };
+    if !tokens_inapplicable(&lines) {
+        return false;
+    }
     match (size, sizes) {
         (Some(s), _) => size_rated(&lines, Some(s)),
         (None, Some(sizes)) => flat(&lines) || sizes.iter().all(|s| size_named(&lines, s)),
@@ -201,11 +213,35 @@ pub async fn video_route_priced(
     Ok(video_priced(price.as_ref(), sizes.as_deref(), size))
 }
 
+/// Whether the route's latest price is a v3 price that charges tokens (see
+/// [`tokens_inapplicable`]): what a refused video request is told to fix.
+pub async fn video_route_prices_tokens(
+    store: &Store,
+    deployment: Uuid,
+) -> Result<bool, InferenceError> {
+    let mut tx = crate::db::begin(&store.pool).await.map_err(begin_storage)?;
+    let price = latest_price(&mut tx, deployment).await?;
+    tx.commit().await.map_err(storage)?;
+    Ok(price
+        .filter(|p| p.pricing_version == 3)
+        .and_then(|p| p.lines().ok())
+        .is_some_and(|(lines, _)| !tokens_inapplicable(&lines)))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    fn price(lines: serde_json::Value) -> Price {
+    /// A v3 price of `lines`, every token meter they do not price not
+    /// applicable (as a video route's must be).
+    fn price(mut lines: serde_json::Value) -> Price {
+        if let Some(all) = lines.as_array_mut() {
+            for m in Meter::ALL.into_iter().filter(|m| m.is_token()) {
+                if !all.iter().any(|l| l["meter"] == m.as_str()) {
+                    all.push(serde_json::json!({"meter":m.as_str(),"not_applicable":true}));
+                }
+            }
+        }
         Price {
             id: Uuid::nil(),
             input_microusd_per_million: None,
@@ -233,6 +269,11 @@ mod tests {
         let sizes = vec!["1280x720".to_owned(), "720x1280".to_owned()];
         let default = price(serde_json::json!([line(None)]));
         let one = price(serde_json::json!([line(Some("1280x720"))]));
+        // A price charging tokens: a video's could never settle.
+        let tokens = price(
+            serde_json::json!([line(None), {"meter":"output_tokens","microusd_per_batch":"1","batch":1_000_000,"unit_label":"/M tokens","sku_label":"Output"}]),
+        );
+        assert!(!video_priced(Some(&tokens), None, None), "charges tokens");
         assert!(video_priced(Some(&default), None, None));
         assert!(video_priced(Some(&default), Some(&sizes), None));
         assert!(video_priced(Some(&default), Some(&sizes), Some("720x1280")));
@@ -462,6 +503,26 @@ mod db {
                 "flat and a tier",
                 Some((3, vec![video(None, None), video(None, Some(1000))])),
             ),
+            (
+                "flat, charging output tokens",
+                Some((
+                    3,
+                    vec![
+                        video(None, None),
+                        line(Meter::OutputTokens, "1000000", 1_000_000),
+                    ],
+                )),
+            ),
+            (
+                "flat, charging input tokens",
+                Some((
+                    3,
+                    vec![
+                        video(None, None),
+                        line(Meter::InputTokens, "1000000", 1_000_000),
+                    ],
+                )),
+            ),
         ];
         let shapes: [RouteShape; 6] = [
             ("no options", None, None),
@@ -485,9 +546,16 @@ mod db {
                             .bind(Uuid::new_v4()).bind(route).execute(&pool).await.unwrap();
                     }
                     Some((_, video_lines)) => {
+                        // The shape's own lines replace those meters' not
+                        // applicable lines.
+                        let own = |m: &Meter| {
+                            video_lines.iter().any(|l| {
+                                l["meter"] == m.as_str() && *m != Meter::OutputVideoSecondsMs
+                            })
+                        };
                         let mut lines: Vec<Value> = Meter::ALL
                             .into_iter()
-                            .filter(|m| *m != Meter::Requests)
+                            .filter(|m| *m != Meter::Requests && !own(m))
                             .map(na)
                             .collect();
                         lines.push(line(Meter::Requests, "0", 1));
