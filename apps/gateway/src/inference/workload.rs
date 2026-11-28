@@ -393,7 +393,7 @@ impl Engine {
     /// guardrails itself. It returns by `deadline` at the latest, settlement
     /// included.
     #[cfg_attr(
-        not(test),
+        not(all(test, feature = "integration-tests")),
         expect(
             dead_code,
             reason = "the System One detector (#843) is its first caller"
