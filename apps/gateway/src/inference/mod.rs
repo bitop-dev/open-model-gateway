@@ -11,6 +11,7 @@ use evidence::valid_usage;
 pub mod guardrails;
 mod hand_off;
 pub mod image_buffer;
+pub mod image_edits;
 pub mod images;
 pub mod json_weight;
 pub mod realtime;
