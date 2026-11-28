@@ -57,7 +57,9 @@ fn error_kind_of(error: InferenceError) -> telemetry::ErrorKind {
         InferenceError::Unauthenticated => ErrorKind::Unauthorized,
         InferenceError::ModelUnavailable => ErrorKind::NotFound,
         InferenceError::Unsupported => ErrorKind::Unsupported,
-        InferenceError::Configuration | InferenceError::PriceUnbounded => ErrorKind::Configuration,
+        InferenceError::Configuration
+        | InferenceError::PriceUnbounded
+        | InferenceError::ImageEditNotPriced => ErrorKind::Configuration,
         InferenceError::Busy
         | InferenceError::ScopeBusy
         | InferenceError::Overloaded

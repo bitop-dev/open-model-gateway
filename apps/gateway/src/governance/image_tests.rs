@@ -100,6 +100,7 @@ fn usage(input: u64, output: u64, images: u64, variant: &str) -> Usage {
         provider_cost_is_charge: false,
         reasoning_tokens: None,
         reported_model: None,
+        input_image_tokens: None,
     }
 }
 fn finished(id: Uuid, usage: Usage) -> ExecutionFinish {

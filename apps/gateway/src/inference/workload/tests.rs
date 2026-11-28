@@ -270,6 +270,7 @@ async fn rerank_admits_with_meter_ceiling_and_settles_usage() {
                 requests: Some(1),
                 ..Default::default()
             },
+            image_input: false,
         }
     );
     let finishes = repo.finishes.lock().unwrap();

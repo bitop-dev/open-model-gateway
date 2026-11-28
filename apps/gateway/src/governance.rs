@@ -281,10 +281,10 @@ pub use policy::BudgetPeriod;
 use policy::{Budget, POLICIES, Policy};
 #[cfg(test)]
 use pricing::cost;
-pub use pricing::price_meters;
 use pricing::{
     PRICE_COLUMNS, Price, checked_cost, latest_price, price_version, require_native_cache_price,
 };
+pub use pricing::{image_input_priced, price_meters};
 pub use reconcile::{ReconcilingActor, reconcile_expired, resolve_usage};
 use settlement::{
     billing_json, cache_bound_violated, ledger, meter_evidence, pinned_value, reservation,

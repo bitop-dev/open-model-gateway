@@ -264,6 +264,21 @@ pub fn price_meters(kind: WorkloadKind) -> Vec<billing::v3::Meter> {
         | WorkloadKind::Batches => Meter::ALL.to_vec(),
     }
 }
+/// The deployments among `deployments` whose latest price is a v3 price with
+/// a rated `input_image_tokens` line, read now. An image edit goes only to
+/// these. Without a lock: a price published after this read is pinned at
+/// admission, and an edit on a pinned price without the line is held
+/// unbounded and settles unknown, never at the text rate.
+pub async fn image_input_priced(
+    store: &crate::store::Store,
+    deployments: &[Uuid],
+) -> Result<Vec<Uuid>, InferenceError> {
+    sqlx::query_scalar("SELECT d.id FROM unnest($1::uuid[]) d(id) WHERE EXISTS(SELECT 1 FROM (SELECT p.pricing_version,p.price_lines FROM deployment_prices p WHERE p.deployment_id=d.id ORDER BY p.created_at DESC,p.id DESC LIMIT 1) latest WHERE latest.pricing_version=3 AND EXISTS(SELECT 1 FROM jsonb_array_elements(latest.price_lines) l WHERE l->>'meter'='input_image_tokens' AND l ? 'microusd_per_batch'))")
+        .bind(deployments)
+        .fetch_all(&store.pool)
+        .await
+        .map_err(storage)
+}
 /// The latest (immutable, append-only) price of a deployment.
 pub(super) async fn latest_price(
     tx: &mut Tx<'_>,

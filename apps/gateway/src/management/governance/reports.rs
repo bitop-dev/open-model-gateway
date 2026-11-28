@@ -687,6 +687,7 @@ pub(super) async fn reconcile(
         provider_cost_is_charge: false,
         reasoning_tokens: None,
         reported_model: None,
+        input_image_tokens: None,
     };
     // Operator evidence is client input, unlike provider settlement observations.
     crate::governance::validate_token_usage(usage).map_err(|_| invalid())?;

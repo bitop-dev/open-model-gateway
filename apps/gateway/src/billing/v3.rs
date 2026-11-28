@@ -667,6 +667,8 @@ pub fn cache_rates(lines: &PriceLines) -> CachePricing {
 }
 
 #[cfg(test)]
+mod image_tests;
+#[cfg(test)]
 mod tests {
     use super::*;
     use serde_json::json;

@@ -260,6 +260,13 @@ pub trait InferenceRepository: Send + Sync {
     ) -> Result<(), InferenceError> {
         Ok(())
     }
+    /// The routes among `deployments` whose latest price rates image input
+    /// tokens (a v3 `input_image_tokens` line with a rate): the only routes
+    /// an image edit may be sent to. Closed by default: a repository that
+    /// does not say prices none.
+    async fn image_input_priced(&self, _deployments: &[Uuid]) -> Result<Vec<Uuid>, InferenceError> {
+        Ok(Vec::new())
+    }
     /// `routing::record_probe_result`: the result of the attempt that holds
     /// the probe slot under `epoch`.
     async fn route_probe_result(
@@ -532,6 +539,9 @@ impl InferenceRepository for Store {
         error: Option<InferenceError>,
     ) -> Result<(), InferenceError> {
         crate::routing::record_result(self, deployment, error).await
+    }
+    async fn image_input_priced(&self, deployments: &[Uuid]) -> Result<Vec<Uuid>, InferenceError> {
+        crate::governance::image_input_priced(self, deployments).await
     }
     async fn route_probe_result(
         &self,

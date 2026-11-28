@@ -80,6 +80,7 @@ pub(super) fn charges_nothing(
                 variant,
                 audio: None,
                 video: true,
+                image_input: None,
             },
         )
         .and_then(|rated| {

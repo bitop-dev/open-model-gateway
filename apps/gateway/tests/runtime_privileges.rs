@@ -2942,6 +2942,7 @@ async fn realtime_accounting_runs_as_runtime(pool: &PgPool) {
                     requests: Some(1),
                     ..MeterUsage::default()
                 },
+                image_input: false,
             },
             960,
             &deployment,

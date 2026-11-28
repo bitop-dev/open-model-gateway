@@ -69,6 +69,7 @@ fn rerank_admission() -> WorkloadAdmission {
             requests: Some(1),
             ..MeterUsage::default()
         },
+        image_input: false,
     }
 }
 fn systemone_admission() -> WorkloadAdmission {

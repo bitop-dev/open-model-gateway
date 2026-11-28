@@ -419,6 +419,25 @@ impl Engine {
         if candidates.is_empty() {
             return Err(InferenceError::Unsupported);
         }
+        // An image edit goes only to routes whose latest price rates its
+        // image input tokens; with none, it is refused before anything is
+        // held or sent, naming the remedy.
+        let candidates = if admission.image_input {
+            let ids: Vec<Uuid> = candidates.iter().map(|d| d.id).collect();
+            let priced = timeout_at(deadline, self.repository.image_input_priced(&ids))
+                .await
+                .map_err(|_| InferenceError::Timeout)??;
+            let candidates: Vec<_> = candidates
+                .into_iter()
+                .filter(|d| priced.contains(&d.id))
+                .collect();
+            if candidates.is_empty() {
+                return Err(InferenceError::ImageEditNotPriced);
+            }
+            candidates
+        } else {
+            candidates
+        };
         // Guardrails, before the route plan and any admission (as for
         // generation): a refused input reserves nothing.
         let unadmitted = timeout_at(
