@@ -319,7 +319,7 @@ impl World {
     }
     /// What the request left in the execution, reservation and ledger rows.
     async fn accounting(&self, request: Uuid) -> Accounting {
-        let (state, finish, input, output, reservation, actual, id): (String, Option<String>, Option<i64>, Option<i64>, String, Option<i64>, Uuid) = sqlx::query_as(
+        let (state, finish, input, output, reservation, actual, id): Execution = sqlx::query_as(
             "SELECT e.state,e.finish_reason,e.input_tokens,e.output_tokens,r.state,r.actual_microusd,e.id FROM inference_executions e JOIN governance_reservations r ON r.execution_id=e.id WHERE e.root_request_id=$1",
         )
         .bind(request)
@@ -337,6 +337,16 @@ impl World {
     }
 }
 type Row = (String, String, Option<String>, i32, bool, bool);
+/// state, finish reason, input and output tokens, reservation state, actual cost, id.
+type Execution = (
+    String,
+    Option<String>,
+    Option<i64>,
+    Option<i64>,
+    String,
+    Option<i64>,
+    Uuid,
+);
 type Accounting = (
     String,
     Option<String>,

@@ -167,7 +167,7 @@ pub const OUTPUT_SLOTS: usize = 4;
 /// output is neither scanned nor recorded, only counted
 /// (`gateway_guardrail_output_unrecorded_total{reason="busy"}`).
 pub const OUTPUT_PENDING: usize = 64;
-pub const OUTPUT_PENDING_PER_WORKSPACE: usize = 8;
+pub const OUTPUT_PENDING_PER_WORKSPACE: usize = 4;
 pub static OUTPUT_CHECKS: LazyLock<PendingChecks> = LazyLock::new(|| PendingChecks {
     total: Semaphore::new(OUTPUT_PENDING),
     per_workspace: Mutex::new(HashMap::new()),
@@ -189,16 +189,20 @@ pub struct PendingCheck {
 impl PendingChecks {
     /// A place for a check of `workspace` now, or `None` (never waits).
     pub fn try_enter(&'static self, workspace: Uuid) -> Option<PendingCheck> {
-        let total = self.total.try_acquire().ok()?;
+        // The workspace's share first, so a workspace at its share never
+        // holds one of the replica's places, even for a moment.
         let mut map = self
             .per_workspace
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let n = map.entry(workspace).or_insert(0);
-        if *n >= self.max_per_workspace {
+        if map
+            .get(&workspace)
+            .is_some_and(|n| *n >= self.max_per_workspace)
+        {
             return None;
         }
-        *n += 1;
+        let total = self.total.try_acquire().ok()?;
+        *map.entry(workspace).or_insert(0) += 1;
         Some(PendingCheck {
             _total: total,
             workspace,

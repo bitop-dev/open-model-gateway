@@ -175,26 +175,14 @@ impl Engine {
                 telemetry.finish(telemetry::Outcome::Error, Some(error));
                 AttemptEnd::Return(Err(error))
             }
-            Ok(ProviderOutput::Complete(response)) if !streamed => {
-                let settled = settle_complete(&mut telemetry, &mut guard, span, response).await;
-                // Only a delivered response is checked, after it settled.
-                if let Ok(ProviderOutput::Complete(response)) = &settled
-                    && let Some(check) = self.output_check(scope)
-                {
-                    check.complete(response);
-                }
-                AttemptEnd::Return(settled)
-            }
+            Ok(ProviderOutput::Complete(response)) if !streamed => AttemptEnd::Return(
+                self.deliver_complete(scope, &mut telemetry, &mut guard, span, response)
+                    .await,
+            ),
             Ok(ProviderOutput::Stream(upstream)) if streamed => {
-                AttemptEnd::Return(Ok(ProviderOutput::Stream(track_stream(
-                    upstream,
-                    guard,
-                    telemetry,
-                    deadline,
-                    permit.clone(),
-                    span,
-                    self.output_check(scope),
-                ))))
+                AttemptEnd::Return(Ok(ProviderOutput::Stream(
+                    self.deliver_stream(scope, upstream, guard, telemetry, span),
+                )))
             }
             Ok(_) => AttemptEnd::Return(Err(settle_invalid_upstream(
                 &mut telemetry,
@@ -203,6 +191,48 @@ impl Engine {
             )
             .await)),
         }
+    }
+
+    /// The returned stream of an attempt: tracked, and read by the output
+    /// check as it is forwarded.
+    fn deliver_stream(
+        &self,
+        scope: &RequestScope<'_>,
+        upstream: types::EventStream,
+        guard: ExecutionGuard,
+        telemetry: RequestTelemetry,
+        span: AttemptSpan<'_>,
+    ) -> types::EventStream {
+        let check = self.output_check(scope);
+        let permit = scope.permit.clone();
+        track_stream(
+            upstream,
+            guard,
+            telemetry,
+            scope.deadline,
+            permit,
+            span,
+            check,
+        )
+    }
+
+    /// Settles a complete response and, once it is delivered, hands it to
+    /// the output check (only a settled response is checked).
+    async fn deliver_complete(
+        &self,
+        scope: &RequestScope<'_>,
+        telemetry: &mut RequestTelemetry,
+        guard: &mut ExecutionGuard,
+        span: AttemptSpan<'_>,
+        response: types::ChatResponse,
+    ) -> Result<ProviderOutput, InferenceError> {
+        let settled = settle_complete(telemetry, guard, span, response).await;
+        if let Ok(ProviderOutput::Complete(response)) = &settled
+            && let Some(check) = self.output_check(scope)
+        {
+            check.complete(response);
+        }
+        settled
     }
 
     /// Splits `deployments` into eligible candidates and refused routes.

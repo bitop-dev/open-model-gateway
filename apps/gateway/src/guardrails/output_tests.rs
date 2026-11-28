@@ -30,6 +30,9 @@ fn counts(out: &OutputText) -> (usize, Vec<(Kind, usize)>) {
     (secrets, kinds)
 }
 
+/// Makes one event from a piece of text.
+type Event = fn(&str) -> ChatEvent;
+
 fn text(piece: &str) -> ChatEvent {
     ChatEvent::Delta {
         text: Some(piece.to_owned()),
@@ -76,7 +79,7 @@ fn boundaries(s: &str) -> Vec<usize> {
 
 #[test]
 fn every_secret_is_found_once_wherever_the_stream_cuts_it() {
-    let event_kinds: [(&str, fn(&str) -> ChatEvent); 3] = [
+    let event_kinds: [(&str, Event); 3] = [
         ("text", text),
         ("tool arguments", |p| arguments(0, p)),
         ("thinking", thinking),

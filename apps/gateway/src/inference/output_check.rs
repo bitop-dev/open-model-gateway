@@ -229,7 +229,7 @@ async fn record(facts: &Facts, decision: &Decision) {
     if !matches!(written, Ok(Ok(()))) {
         crate::metrics::METRICS.guardrail_output_unrecorded("record_failed");
         tracing::warn!(
-            request_id = %facts.request_id,
+            workspace_id = %facts.principal.workspace_id,
             "guardrail output decisions were not recorded"
         );
     }
@@ -253,8 +253,7 @@ impl super::Engine {
         let watch = scope.output?;
         // Translated reasoning reaches only a Messages client that asked
         // for thinking (`protocols::messages`); no other protocol shows it.
-        let reasoning = scope.protocol == ApiProtocol::Messages
-            && crate::providers::messages::shows_thinking(scope.request);
+        let reasoning = scope.protocol == ApiProtocol::Messages && scope.request.shows_thinking();
         let collected = Collected {
             text: OutputText::new(watch.cap).reading_reasoning(reasoning),
             facts: Facts {
