@@ -1,8 +1,7 @@
 -- #51: PDF documents on Chat Completions and Responses are opt-in per route,
 -- as inline images are (0094). A deployment is one upstream route, so the
 -- operator who knows that its upstream model reads PDF documents (and how
--- it bills them) allows them here; candidates without it are skipped before
--- the route plan.
+-- it bills them) allows them here; a route without it never receives one.
 --
 -- A constant default makes this a catalog-only change (no table rewrite or
 -- scan); the deployment triggers already in place bump the catalog version

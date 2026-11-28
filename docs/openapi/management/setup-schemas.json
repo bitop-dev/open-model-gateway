@@ -934,7 +934,7 @@
             },
             "document_input": {
               "type": "boolean",
-              "description": "PDF document input on this route (#51; default false). Enable it only for an upstream model that reads PDF documents and bills them as input tokens: the admission hold covers the price's input token limit."
+              "description": "PDF document input on this route (#51; default false). Enable it only for an upstream model that reads PDF documents and bills them as input tokens. This release stores it and does not read it yet: no request carries a PDF document."
             }
           },
           "required": [

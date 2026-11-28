@@ -104,14 +104,20 @@ async fn a_route_s_document_input_is_set_at_creation_and_by_patch(pool: PgPool) 
     );
     // Only the object form sets it: the positional form keeps two items. A
     // null, a non-boolean and an unknown field are refused, nothing changed.
-    for body in [
-        json!([null, null, true]),
-        json!({"document_input":null}),
-        json!({"document_input":"yes"}),
-        json!({"document_input":true,"other":1}),
+    for (body, refused) in [
+        (json!([null, null, true]), StatusCode::UNPROCESSABLE_ENTITY),
+        (json!({"document_input":null}), StatusCode::BAD_REQUEST),
+        (
+            json!({"document_input":"yes"}),
+            StatusCode::UNPROCESSABLE_ENTITY,
+        ),
+        (
+            json!({"document_input":true,"other":1}),
+            StatusCode::UNPROCESSABLE_ENTITY,
+        ),
     ] {
         let (status, _) = call(&f.s, &f.admin, "PATCH", &path, body.clone()).await;
-        assert!(status.is_client_error(), "{body}");
+        assert_eq!(status, refused, "{body}");
     }
     assert_eq!(state(&pool, off).await, (false, false, false, 2, 2));
     // Platform Admins only.
@@ -154,4 +160,72 @@ async fn a_route_s_document_input_is_set_at_creation_and_by_patch(pool: PgPool) 
     .await;
     assert_eq!(status, StatusCode::OK, "{detail}");
     assert_eq!(detail["document_input"], true);
+}
+
+#[dbtest::test]
+async fn both_wire_forms_and_both_opt_ins_are_set_together_or_not_at_all(pool: PgPool) {
+    let f = fixture(&pool).await;
+    let m = model(&pool, "documents").await;
+    let p = connection(&pool).await;
+    let created = |body: Value| async {
+        let (status, body) =
+            call(&f.s, &f.admin, "POST", "/api/v1/platform/deployments", body).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        Uuid::parse_str(body["id"].as_str().unwrap()).unwrap()
+    };
+    // The positional form's sixth item is the document opt-in.
+    let positional = created(json!([m, p, "positional", true, false, true])).await;
+    assert_eq!(state(&pool, positional).await, (true, false, true, 1, 1));
+    // Both opt-ins at creation: each audited once.
+    let both = created(json!({"model_id":m,"provider_connection_id":p,"upstream_model":"both","enabled":false,"image_input":true,"document_input":true})).await;
+    assert_eq!(state(&pool, both).await, (false, true, true, 1, 1));
+    assert_eq!(audits(&pool, both).await, [json!({"document_input":true})]);
+    let images: i64 = sqlx::query_scalar("SELECT count(*) FROM audit_events WHERE resource_id=$1 AND action='deployment.image_input_changed'")
+        .bind(both)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(images, 1);
+    // One PATCH is one transaction: a refused video option undoes the
+    // opt-in sent with it, and its audit.
+    let path = format!("/api/v1/platform/deployments/{positional}");
+    let (status, _) = call(
+        &f.s,
+        &f.admin,
+        "PATCH",
+        &path,
+        json!({"document_input":false,"video":{"seconds":[0],"sizes":null}}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(state(&pool, positional).await, (true, false, true, 1, 1));
+    assert_eq!(
+        audits(&pool, positional).await,
+        [json!({"document_input":true})],
+        "only the creation's"
+    );
+    // With an enablement change, a non-admin is refused before anything.
+    for u in [&f.auditor, &f.owner] {
+        let (status, _) = call(
+            &f.s,
+            u,
+            "PATCH",
+            &path,
+            json!({"enabled":false,"document_input":false}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+    }
+    assert_eq!(state(&pool, positional).await, (true, false, true, 1, 1));
+    // `null` is absent: enablement alone, through its own path.
+    let (status, body) = call(
+        &f.s,
+        &f.admin,
+        "PATCH",
+        &path,
+        json!({"enabled":false,"document_input":null}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(state(&pool, positional).await, (false, false, true, 2, 2));
 }

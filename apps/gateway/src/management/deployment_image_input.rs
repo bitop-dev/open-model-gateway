@@ -156,7 +156,8 @@ impl OptIn {
         }
     }
 }
-/// Audits a route's opt-ins at its creation, like a later change of them.
+/// Audits the opt-ins a route is created with turned on, like a later
+/// change of them (one that starts off is not a change).
 pub(super) async fn audit_at_creation(
     tx: &mut Transaction<'_, Postgres>,
     u: &impl Actor,
