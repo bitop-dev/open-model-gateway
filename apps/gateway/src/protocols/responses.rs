@@ -416,10 +416,14 @@ pub async fn handle(
     // them as such (`file_input`).
     let references: Vec<super::file_input::Reference> = wire
         .file_parts()
-        .filter_map(|part| Some(part.get("file_id")?.as_str()?.to_owned()))
-        .map(|id| super::file_input::Reference {
+        .filter_map(|part| {
+            let images_only = part.get("type").and_then(Value::as_str) == Some("input_image");
+            Some((part.get("file_id")?.as_str()?.to_owned(), images_only))
+        })
+        .map(|(id, images_only)| super::file_input::Reference {
             id,
             field: FILE_ID_FIELD,
+            images_only,
         })
         .collect();
     let files = match files_context.resolve(&principal, &references).await {
@@ -427,9 +431,9 @@ pub async fn handle(
         Err(refused) => return refused.response(),
     };
     let permit = files.permit;
-    let from_files = files.data_bytes;
-    for (part, super::file_input::Resolved::Image(url)) in wire.file_parts().zip(files.contents) {
-        super::file_input::responses_image(part, url);
+    let from_files = (files.data_bytes, files.text_bytes);
+    for (part, resolved) in wire.file_parts().zip(files.contents) {
+        super::file_input::responses_part(part, resolved);
     }
 
     let after = engine.limits().request_timeout + crate::inference::SETTLEMENT_DEADLINE;
@@ -447,7 +451,7 @@ async fn respond(
     large: Option<Extension<crate::inference::image_buffer::LargeBody>>,
     weight: Option<Extension<crate::http::BodyWeight>>,
     wire: Request,
-    from_files: usize,
+    (from_files, file_text): (usize, usize),
 ) -> Response {
     let labels = client::current().with_body_session(client::openai_session(
         wire.metadata.as_ref(),
@@ -462,6 +466,10 @@ async fn respond(
         crate::metrics::METRICS.image_input_refused("too_large");
         return super::payload_too_large();
     }
+    // Referenced text counts in the body's structure estimate as its bytes.
+    let weight = weight.map(|Extension(crate::http::BodyWeight(w))| {
+        Extension(crate::http::BodyWeight(w.saturating_add(file_text)))
+    });
     if let Some(refused) = crate::http::inner_refusal("/v1/responses", weight, &request) {
         return refused;
     }
@@ -757,12 +765,12 @@ pub(crate) fn openapi_normalize(value: Value) -> Result<ChatRequest> {
     // No stored file can be read offline: each reference the handler would
     // resolve stands in as the inline image it becomes when its file holds one.
     for part in wire.file_parts() {
-        super::file_input::responses_image(
+        super::file_input::responses_part(
             part,
-            format!(
+            super::file_input::Resolved::Image(format!(
                 "data:image/png;base64,{}",
                 crate::inference::images::fixtures::PNG_1X1
-            ),
+            )),
         );
     }
 

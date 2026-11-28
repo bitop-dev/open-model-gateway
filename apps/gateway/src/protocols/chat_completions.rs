@@ -403,6 +403,7 @@ pub async fn handle(
         .map(|id| super::file_input::Reference {
             id,
             field: FILE_ID_FIELD,
+            images_only: false,
         })
         .collect();
     let files = match files_context.resolve(&principal, &references).await {
@@ -410,11 +411,19 @@ pub async fn handle(
         Err(refused) => return refused.response(),
     };
     let permit = files.permit;
-    let from_files = files.data_bytes;
-    for (part, super::file_input::Resolved::Image(url)) in wire.file_parts().zip(files.contents) {
-        part.kind = "image_url".to_owned();
+    let from_files = (files.data_bytes, files.text_bytes);
+    for (part, resolved) in wire.file_parts().zip(files.contents) {
         part.file = None;
-        part.image_url = Some(super::image_input::WireImageUrl { url, detail: None });
+        match resolved {
+            super::file_input::Resolved::Image(url) => {
+                part.kind = "image_url".to_owned();
+                part.image_url = Some(super::image_input::WireImageUrl { url, detail: None });
+            }
+            super::file_input::Resolved::Text(text) => {
+                part.kind = "text".to_owned();
+                part.text = Some(text);
+            }
+        }
     }
     let after = engine.limits().request_timeout + crate::inference::SETTLEMENT_DEADLINE;
     let response = respond(
@@ -431,7 +440,7 @@ async fn respond(
     large: Option<Extension<crate::inference::image_buffer::LargeBody>>,
     weight: Option<Extension<crate::http::BodyWeight>>,
     wire: Request,
-    from_files: usize,
+    (from_files, file_text): (usize, usize),
 ) -> Response {
     let labels = client::current().with_body_session(client::openai_session(
         wire.metadata.as_ref(),
@@ -450,6 +459,10 @@ async fn respond(
         crate::metrics::METRICS.image_input_refused("too_large");
         return super::payload_too_large();
     }
+    // Referenced text counts in the body's structure estimate as its bytes.
+    let weight = weight.map(|Extension(crate::http::BodyWeight(w))| {
+        Extension(crate::http::BodyWeight(w.saturating_add(file_text)))
+    });
     if let Some(refused) = crate::http::inner_refusal("/v1/chat/completions", weight, &request) {
         return refused;
     }

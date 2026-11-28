@@ -269,7 +269,7 @@ async fn purpose_size_type_count_and_inline_data_are_refused_by_name(pool: PgPoo
     let w = files_world(pool, ImageInputLimits::default()).await;
     let me = bearer(&w);
     let batch = upload(&w, &me, "batch", b"{\"custom_id\":\"a\"}\n").await;
-    let text = upload(&w, &me, "user_data", b"plain text, not an image").await;
+    let text = upload(&w, &me, "user_data", b"binary\0data, not text or an image").await;
     let big = upload(&w, &me, "user_data", &png(5 * MIB + 1, "big")).await;
     let image = upload(&w, &me, "vision", &png(256, "ok")).await;
     let code = |v: &Value| {
@@ -624,6 +624,7 @@ async fn a_revoked_key_reads_no_file_even_while_its_cache_entry_lives(pool: PgPo
     let reference = crate::protocols::file_input::Reference {
         id,
         field: "messages.content.file.file_id",
+        images_only: false,
     };
     let refused = crate::protocols::file_input::resolve(
         &w.f.store,
@@ -631,7 +632,7 @@ async fn a_revoked_key_reads_no_file_even_while_its_cache_entry_lives(pool: PgPo
         &buffer,
         &w.f.principal,
         std::slice::from_ref(&reference),
-        0,
+        (0, 0),
     )
     .await
     .err();
@@ -672,4 +673,167 @@ async fn a_large_body_and_its_references_that_can_never_fit_are_refused_for_good
         "{value}"
     );
     assert!(w.upstream.bodies.lock().unwrap().is_empty());
+}
+
+/// A blocking secrets rule as this workspace kind's default.
+async fn blocking_secrets_rule(w: &World) {
+    // The set and its rule in one transaction, as the guard requires.
+    let mut tx = w.f.store.pool.begin().await.unwrap();
+    let set = Uuid::now_v7();
+    sqlx::query("INSERT INTO guardrail_rule_sets(id,layer,kind,local_only,updated_by) VALUES($1,'type_default','personal',false,$2)")
+        .bind(set).bind(w.f.owner).execute(&mut *tx).await.unwrap();
+    sqlx::query("INSERT INTO guardrail_rules(id,rule_set_id,position,name,protection,detector_kind,categories,input_action,redact_scope,output_mode,on_error,workloads,uninspectable,patterns,kinds) VALUES($1,$2,0,'Rule','secrets','pattern','{secret}','block','user_text','off','fail_closed','{generation,embeddings}','deny','{}','{}')")
+        .bind(Uuid::now_v7()).bind(set).execute(&mut *tx).await.unwrap();
+    tx.commit().await.unwrap();
+}
+
+/// A gateway key's shape (never a real key), as the secrets detector finds it.
+fn secret() -> String {
+    let hex: String = "0123456789abcdef".chars().cycle().take(96).collect();
+    format!("{}_{}.{}", "omg", &hex[..32], &hex[32..])
+}
+
+#[dbtest::test]
+async fn a_referenced_text_file_reaches_the_upstream_as_its_text(pool: PgPool) {
+    let w = files_world(pool, ImageInputLimits::default()).await;
+    let me = bearer(&w);
+    let text = "Quarterly notes: line one.\nLine two, in UTF-8: \u{00e9}t\u{00e9}.";
+    let id = upload(&w, &me, "user_data", text.as_bytes()).await;
+    let (status, _, value) = chat(&w, &me, &chat_file(&id)).await;
+    assert_eq!(status, StatusCode::OK, "{value}");
+    let responses = json!({"model":"company/smart","input":[{"role":"user","content":[
+        {"type":"input_text","text":"summarize: "},
+        {"type":"input_file","file_id":id}]}]});
+    let (status, _, value) = call(
+        &w,
+        &me,
+        "POST",
+        "/v1/responses",
+        Body::from(responses.to_string()),
+        false,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{value}");
+    let bodies = w.upstream.bodies.lock().unwrap().clone();
+    // Chat joins adjacent text parts into one text, as it does for inline parts.
+    assert_eq!(
+        bodies[0]["messages"][0]["content"],
+        json!(format!("what is this?{text}"))
+    );
+    assert_eq!(
+        bodies[1]["input"][0]["content"],
+        json!(format!("summarize: {text}"))
+    );
+    for body in &bodies {
+        let wire = body.to_string();
+        assert!(
+            !wire.contains(&id) && !wire.contains("picture.png"),
+            "{wire}"
+        );
+    }
+}
+
+#[dbtest::test]
+async fn text_that_is_not_utf8_too_long_or_in_an_image_slot_is_refused_by_name(pool: PgPool) {
+    let w = files_world(pool, ImageInputLimits::default()).await;
+    let me = bearer(&w);
+    let latin1 = upload(&w, &me, "user_data", b"caf\xe9 au lait").await;
+    let long = upload(&w, &me, "user_data", "x".repeat(2 * MIB + 1).as_bytes()).await;
+    let half = upload(&w, &me, "user_data", "y".repeat(MIB + MIB / 2).as_bytes()).await;
+    let code = |v: &Value| v["error"]["code"].as_str().unwrap_or_default().to_owned();
+    let (status, _, value) = chat(&w, &me, &chat_file(&latin1)).await;
+    assert_eq!(
+        (status, code(&value)),
+        (StatusCode::BAD_REQUEST, "unsupported_file_type".into()),
+        "{value}"
+    );
+    let (status, _, value) = chat(&w, &me, &chat_file(&long)).await;
+    assert_eq!(
+        (status, code(&value)),
+        (StatusCode::PAYLOAD_TOO_LARGE, "file_too_large".into()),
+        "{value}"
+    );
+    // Two files of 1.5 MiB pass the 2 MiB of text a request holds.
+    let two = json!({"model":"company/smart","messages":[{"role":"user","content":[
+        {"type":"file","file":{"file_id":half}},{"type":"file","file":{"file_id":half}}]}]});
+    let (status, _, value) = chat(&w, &me, &two).await;
+    assert_eq!(
+        (status, code(&value)),
+        (StatusCode::PAYLOAD_TOO_LARGE, "file_too_large".into()),
+        "{value}"
+    );
+    // A Responses input_image takes only an image.
+    let image_slot = json!({"model":"company/smart","input":[{"role":"user","content":[{"type":"input_image","file_id":half}]}]});
+    let (status, _, value) = call(
+        &w,
+        &me,
+        "POST",
+        "/v1/responses",
+        Body::from(image_slot.to_string()),
+        false,
+    )
+    .await;
+    assert_eq!(
+        (status, code(&value)),
+        (StatusCode::BAD_REQUEST, "unsupported_file_type".into()),
+        "{value}"
+    );
+    assert!(w.upstream.bodies.lock().unwrap().is_empty());
+    assert_eq!(executions(&w).await, 0);
+}
+
+#[dbtest::test]
+async fn a_secret_in_a_referenced_text_file_is_blocked_as_inline_text_is(pool: PgPool) {
+    let w = files_world(pool, ImageInputLimits::default()).await;
+    let me = bearer(&w);
+    blocking_secrets_rule(&w).await;
+    let id = upload(
+        &w,
+        &me,
+        "user_data",
+        format!("deploy with {}", secret()).as_bytes(),
+    )
+    .await;
+    for (path, body) in [
+        ("/v1/chat/completions", chat_file(&id)),
+        (
+            "/v1/responses",
+            json!({"model":"company/smart","input":[{"role":"user","content":[{"type":"input_file","file_id":id}]}]}),
+        ),
+    ] {
+        let (status, _, value) =
+            call(&w, &me, "POST", path, Body::from(body.to_string()), false).await;
+        assert_eq!(
+            (status, value["error"]["code"].as_str()),
+            (StatusCode::BAD_REQUEST, Some("guardrail_input_blocked")),
+            "{path} {value}"
+        );
+        assert!(!value.to_string().contains(&secret()), "never echoed");
+    }
+    assert!(w.upstream.bodies.lock().unwrap().is_empty());
+    assert_eq!(executions(&w).await, 0);
+}
+
+#[dbtest::test]
+async fn a_referenced_text_file_reaches_no_log_table_metric_or_answer(pool: PgPool) {
+    let capture = crate::log_capture_test::Capture::start();
+    let w = files_world(pool, ImageInputLimits::default()).await;
+    let me = bearer(&w);
+    let text = format!("QwTextCanaryQ {}", "lorem ipsum dolor sit amet ".repeat(8));
+    let id = upload(&w, &me, "user_data", text.as_bytes()).await;
+    let mut answers = String::new();
+    for stream in [false, true] {
+        let mut body = chat_file(&id);
+        body["stream"] = json!(stream);
+        let (status, _, value) = chat(&w, &me, &body).await;
+        assert_eq!(status, StatusCode::OK);
+        answers.push_str(&value.to_string());
+    }
+    assert!(!answers.contains("TextCanary"), "{answers}");
+    assert!(
+        w.upstream.bodies.lock().unwrap()[0]
+            .to_string()
+            .contains("TextCanary")
+    );
+    assert_nowhere(&w, &text, &capture).await;
 }

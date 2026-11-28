@@ -20,8 +20,11 @@
 //! every file once all are read (a file deleted, expired or hidden meanwhile
 //! is `file_not_found`, never a partial body) and each file's type, decided
 //! from its bytes alone. An image becomes the request's inline image
-//! (`image_input::Images::take` checks it as one); bytes of any other type
-//! are refused naming the field.
+//! (`image_input::Images::take` checks it as one). UTF-8 text without NUL
+//! (never converted lossily) becomes a text part, as inline text it is
+//! inspected by guardrails and priced, and with the body's own text it is
+//! held to what a text body holds ([`TEXT_BYTES`]). Bytes of any other type,
+//! and text where only an image is taken, are refused naming the field.
 //!
 //! Nothing of a file reaches a log, a metric label, an error, a trace or the
 //! database: the bytes live in the request only, and errors carry fixed
@@ -51,6 +54,9 @@ use crate::{
 pub const MAX_FILES: usize = super::image_input::MAX_IMAGES;
 /// The largest file a request may reference: an image's decoded limit.
 pub const MAX_FILE_BYTES: u64 = super::image_input::MAX_DECODED_BYTES as u64;
+/// A text file, with the request's own text outside image data, at most
+/// what a text body holds.
+pub const TEXT_BYTES: usize = crate::inference::image_buffer::TEXT_BODY_BYTES;
 /// Purposes whose files a request may reference.
 pub const PURPOSES: [&str; 3] = ["user_data", "vision", "assistants"];
 /// A read that receives nothing for this long fails.
@@ -62,6 +68,8 @@ const READ_TOTAL: Duration = Duration::from_secs(30);
 pub struct Reference {
     pub id: String,
     pub field: &'static str,
+    /// Only an image may answer it (a Responses `input_image`).
+    pub images_only: bool,
 }
 
 /// Why a reference was refused. Each names the field, never the id.
@@ -73,6 +81,8 @@ pub enum Refusal {
     TooLarge(&'static str),
     /// The bytes are none of the types this request may carry.
     UnsupportedType(&'static str),
+    /// Referenced text, with the request's own text, past [`TEXT_BYTES`].
+    TextTooLarge(&'static str),
     /// More references than [`MAX_FILES`].
     TooMany(&'static str),
     /// The replica's large input buffer, or this key's share of it, is
@@ -117,7 +127,7 @@ impl Refusal {
                 StatusCode::BAD_REQUEST,
                 "invalid_request_error",
                 "unsupported_file_type",
-                "The referenced file is not a PNG, JPEG, WebP or GIF image",
+                "The referenced file is not a PNG, JPEG, WebP or GIF image, or UTF-8 text",
                 field,
             ),
             Self::TooMany(field) => {
@@ -137,6 +147,13 @@ impl Refusal {
                     .insert(header::RETRY_AFTER, HeaderValue::from(seconds.max(1)));
                 return response;
             }
+            Self::TextTooLarge(field) => (
+                StatusCode::PAYLOAD_TOO_LARGE,
+                "invalid_request_error",
+                "file_too_large",
+                "The referenced text, with the request's other text, is more than 2 MiB",
+                field,
+            ),
             Self::TooLargeTogether(field) => (
                 StatusCode::PAYLOAD_TOO_LARGE,
                 "invalid_request_error",
@@ -173,6 +190,8 @@ impl Refusal {
 pub enum Resolved {
     /// An image, as the data URL an inline image would carry.
     Image(String),
+    /// UTF-8 text, as the text part it becomes (the file's name is not sent).
+    Text(String),
 }
 
 /// A request's resolved references, in order, and the buffer share their
@@ -182,6 +201,8 @@ pub struct Files {
     pub permit: Option<BufferPermit>,
     /// Bytes of data URLs the files added to the request.
     pub data_bytes: usize,
+    /// Bytes of text the files added to the request.
+    pub text_bytes: usize,
 }
 
 /// The base64 length of `bytes` bytes, with the longest data URL prefix.
@@ -192,20 +213,22 @@ fn data_url_len(bytes: u64) -> usize {
 
 /// Resolves `references` for `principal` (see the module for the order).
 /// `body_mib` is what the request's own large body holds of the same key's
-/// share (`image_buffer::LargeBody`), 0 for a text body.
+/// share (`image_buffer::LargeBody`), 0 for a text body; `body_text` the
+/// bytes of its body outside image data (`http::TextBytes`).
 pub async fn resolve(
     store: &crate::store::Store,
     files: &FileStorage,
     buffer: &ImageBuffer,
     principal: &Principal,
     references: &[Reference],
-    body_mib: usize,
+    (body_mib, body_text): (usize, usize),
 ) -> Result<Files, Refusal> {
     if references.is_empty() {
         return Ok(Files {
             contents: Vec::new(),
             permit: None,
             data_bytes: 0,
+            text_bytes: 0,
         });
     }
     if let Some(extra) = references.get(MAX_FILES) {
@@ -270,23 +293,36 @@ pub async fn resolve(
         }
     }
     let mut contents = Vec::with_capacity(stored.len());
-    let mut data_bytes = 0usize;
-    for ((file, field), read) in stored.iter().zip(read_all) {
+    let (mut data_bytes, mut text_bytes) = (0usize, 0usize);
+    // `stored` and `read_all` follow `references` in order.
+    for ((reference, (file, field)), read) in references.iter().zip(&stored).zip(read_all) {
         let bytes = read?;
-        let Some(kind) = ImageType::ALL.into_iter().find(|t| t.matches(&bytes)) else {
-            return Err(Refusal::UnsupportedType(field));
-        };
-        let mut url = String::with_capacity(data_url_len(file.size_bytes));
-        url.push_str(kind.data_url_prefix());
-        base64::engine::general_purpose::STANDARD.encode_string(&bytes, &mut url);
-        drop(bytes);
-        data_bytes += url.len();
-        contents.push(Resolved::Image(url));
+        match kind_of(bytes, field)? {
+            Kind::Text(_) if reference.images_only => {
+                return Err(Refusal::UnsupportedType(field));
+            }
+            Kind::Image(kind, bytes) => {
+                let mut url = String::with_capacity(data_url_len(file.size_bytes));
+                url.push_str(kind.data_url_prefix());
+                base64::engine::general_purpose::STANDARD.encode_string(&bytes, &mut url);
+                data_bytes += url.len();
+                contents.push(Resolved::Image(url));
+            }
+            Kind::Text(text) => {
+                text_bytes += text.len();
+                // With the body's own text, no more than a text body holds.
+                if text_bytes.saturating_add(body_text) > TEXT_BYTES {
+                    return Err(Refusal::TextTooLarge(field));
+                }
+                contents.push(Resolved::Text(text));
+            }
+        }
     }
     Ok(Files {
         contents,
         permit: Some(permit),
         data_bytes,
+        text_bytes,
     })
 }
 
@@ -346,6 +382,28 @@ async fn live(store: &crate::store::Store, principal: &Principal) -> Result<bool
         .is_some();
     let _ = tx.rollback().await;
     Ok(valid)
+}
+
+/// What a file's bytes are: decided from the bytes alone.
+enum Kind {
+    Image(ImageType, Vec<u8>),
+    Text(String),
+}
+
+/// An image by its signature, else UTF-8 text without NUL (never converted
+/// lossily), else refused naming `field`.
+fn kind_of(bytes: Vec<u8>, field: &'static str) -> Result<Kind, Refusal> {
+    if let Some(kind) = ImageType::ALL.into_iter().find(|t| t.matches(&bytes)) {
+        return Ok(Kind::Image(kind, bytes));
+    }
+    if bytes.contains(&0) {
+        return Err(Refusal::UnsupportedType(field));
+    }
+    let text = String::from_utf8(bytes).map_err(|_| Refusal::UnsupportedType(field))?;
+    if text.len() > TEXT_BYTES {
+        return Err(Refusal::TextTooLarge(field));
+    }
+    Ok(Kind::Text(text))
 }
 
 /// The live Files API file `id` names in `workspace`, if this viewer may
@@ -440,6 +498,8 @@ pub struct Context {
     buffer: Option<ImageBuffer>,
     /// MiB the request's own large body holds of its key's share.
     body_mib: usize,
+    /// The request body's bytes outside image data.
+    body_text: usize,
 }
 
 impl axum::extract::FromRequestParts<crate::store::Store> for Context {
@@ -461,6 +521,10 @@ impl axum::extract::FromRequestParts<crate::store::Store> for Context {
                 .map_or(0, |large| {
                     large.0.div_ceil(crate::inference::image_buffer::MIB)
                 }),
+            body_text: parts
+                .extensions
+                .get::<crate::http::TextBytes>()
+                .map_or(TEXT_BYTES, |text| text.0),
         })
     }
 }
@@ -477,6 +541,7 @@ impl Context {
                 contents: Vec::new(),
                 permit: None,
                 data_bytes: 0,
+                text_bytes: 0,
             });
         }
         let Some(buffer) = self.buffer else {
@@ -493,7 +558,7 @@ impl Context {
             &buffer,
             principal,
             references,
-            self.body_mib,
+            (self.body_mib, self.body_text),
         )
         .await
     }
@@ -538,10 +603,18 @@ pub fn responses_references(
         .filter(|part| is_responses_reference(part))
 }
 
-/// A resolved Responses reference: the inline `input_image` with `url`,
-/// keeping an image's `detail`.
-pub fn responses_image(part: &mut serde_json::Value, url: String) {
+/// A resolved Responses reference: an image becomes the inline
+/// `input_image` with its data URL, keeping its `detail`; text becomes an
+/// `input_text` part.
+pub fn responses_part(part: &mut serde_json::Value, resolved: Resolved) {
     use serde_json::Value;
+    let url = match resolved {
+        Resolved::Image(url) => url,
+        Resolved::Text(text) => {
+            *part = serde_json::json!({"type":"input_text","text":text});
+            return;
+        }
+    };
     let detail = part.get_mut("detail").map(Value::take);
     let mut image = serde_json::Map::new();
     image.insert("type".to_owned(), Value::from("input_image"));
