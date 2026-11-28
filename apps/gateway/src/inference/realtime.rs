@@ -675,6 +675,7 @@ impl Engine {
                         streamed: true,
                         upstream_model: super::upstream_snapshot(&target.upstream_model),
                         client: labels.clone(),
+                        route_residency: plan.residency.clone(),
                     },
                     &WorkloadAdmission {
                         kind: WorkloadKind::Realtime,

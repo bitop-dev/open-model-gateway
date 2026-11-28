@@ -158,6 +158,13 @@ impl LineRepository {
 }
 #[async_trait]
 impl InferenceRepository for LineRepository {
+    async fn residency_admits(
+        &self,
+        deployment: Uuid,
+        planned: Option<&str>,
+    ) -> Result<bool, InferenceError> {
+        self.store.residency_admits(deployment, planned).await
+    }
     // A batch line runs under its workspace's guardrails like an
     // interactive request (blocked lines get the interactive error body).
     async fn guardrails(
