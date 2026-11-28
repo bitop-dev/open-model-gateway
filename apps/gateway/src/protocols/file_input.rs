@@ -259,7 +259,10 @@ pub enum Resolved {
 pub struct Files {
     pub contents: Vec<Resolved>,
     pub permit: Option<BufferPermit>,
-    /// Bytes of data URLs the files added to the request.
+    /// Bytes of image data URLs the files added to the request: what the
+    /// large-body check sets aside as image data that was never in the
+    /// body (`LargeBody::allows`). A document is not image data and is not
+    /// counted here.
     pub data_bytes: usize,
     /// Bytes of text the files added to the request.
     pub text_bytes: usize,
@@ -386,7 +389,6 @@ pub async fn resolve(
                 let decoded = bytes.len();
                 let prefix = crate::inference::types::DocumentInput::PREFIX;
                 let url = data_url(prefix, bytes).await?;
-                data_bytes += url.len();
                 contents.push(Resolved::Document(
                     crate::inference::types::DocumentInput::new(url, decoded, documents),
                 ));

@@ -1436,3 +1436,34 @@ async fn an_input_image_is_held_to_an_image_s_size_before_it_is_read(pool: PgPoo
         "{value}"
     );
 }
+
+#[dbtest::test]
+async fn a_large_image_body_takes_a_referenced_pdf_beside_its_images(pool: PgPool) {
+    let w = documents_world(pool, "openai").await;
+    let me = bearer(&w);
+    let id = upload(&w, &me, "user_data", &pdf(2 * MIB, "BesideImages")).await;
+    // A body made large by an inline image, with a PDF referenced beside
+    // it: the PDF was never in the body and is not set aside as its image
+    // data, so the body's own text is measured as it is.
+    let inline = png_url(3 * MIB, "inline");
+    let chat = json!({"model":"company/smart","max_tokens":16,"messages":[{"role":"user","content":[
+        {"type":"text","text":"compare"},
+        {"type":"image_url","image_url":{"url":inline}},
+        {"type":"file","file":{"file_id":id}}]}]});
+    let responses = json!({"model":"company/smart","input":[{"role":"user","content":[
+        {"type":"input_text","text":"compare"},
+        {"type":"input_image","image_url":inline},
+        {"type":"input_file","file_id":id}]}]});
+    for (path, body) in [("/v1/chat/completions", chat), ("/v1/responses", responses)] {
+        let (status, _, value, _) = super::image_input_http_tests::send(
+            &w,
+            path,
+            Some(&w.token),
+            serde_json::to_vec(&body).unwrap(),
+            true,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{path}: {value}");
+    }
+    assert_eq!(w.upstream.bodies.lock().unwrap().len(), 2);
+}
