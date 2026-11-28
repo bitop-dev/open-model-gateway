@@ -304,6 +304,8 @@ pub struct ImageBuffer {
     keys: Arc<Mutex<HashMap<Uuid, usize>>>,
     /// Each key's file reads in the current UTC minute.
     file_reads: Arc<crate::inference::count::Limiter<Uuid>>,
+    /// Each key's file lookups (references) in the current UTC minute.
+    file_lookups: Arc<crate::inference::count::Limiter<Uuid>>,
 }
 
 impl ImageBuffer {
@@ -322,6 +324,29 @@ impl ImageBuffer {
             in_use,
             keys: Arc::default(),
             file_reads: Arc::default(),
+            file_lookups: Arc::default(),
+        }
+    }
+    /// References one key may have looked up per UTC minute: four times its
+    /// reads, and never fewer than one request's [`MAX_FILES`](crate::protocols::file_input::MAX_FILES).
+    pub fn file_lookups_per_minute(&self) -> u32 {
+        self.limits
+            .file_reads_per_key_per_minute
+            .saturating_mul(4)
+            .max(crate::protocols::file_input::MAX_FILES as u32)
+    }
+    /// Admits `n` file lookups for `key` in this UTC minute, all or none, or
+    /// the seconds until the next minute.
+    pub fn admit_file_lookups(&self, key: Uuid, n: usize) -> Result<(), u32> {
+        let (minute, wait) = minute_and_wait();
+        let n = u32::try_from(n).unwrap_or(u32::MAX);
+        if self
+            .file_lookups
+            .admit_many(key, minute, self.file_lookups_per_minute(), n)
+        {
+            Ok(())
+        } else {
+            Err(wait)
         }
     }
     /// Admits `n` file reads for `key` in this UTC minute (a fixed window),
@@ -330,14 +355,11 @@ impl ImageBuffer {
     pub fn admit_file_reads(&self, key: Uuid, n: usize) -> Result<(), Option<u32>> {
         let limit = self.limits.file_reads_per_key_per_minute;
         let n = u32::try_from(n).ok().filter(|n| *n <= limit).ok_or(None)?;
-        let now = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map_or(0, |d| d.as_secs());
-        let minute = i64::try_from(now / 60).unwrap_or(i64::MAX);
+        let (minute, wait) = minute_and_wait();
         if self.file_reads.admit_many(key, minute, limit, n) {
             Ok(())
         } else {
-            Err(Some(u32::try_from(60 - now % 60).unwrap_or(60)))
+            Err(Some(wait))
         }
     }
 
@@ -413,6 +435,17 @@ impl ImageBuffer {
             Err(_) => Admission::Busy,
         }
     }
+}
+
+/// The current UTC minute, and the seconds until the next one.
+fn minute_and_wait() -> (i64, u32) {
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs());
+    (
+        i64::try_from(now / 60).unwrap_or(i64::MAX),
+        u32::try_from(60 - now % 60).unwrap_or(60),
+    )
 }
 
 /// Held by every test that sends large bodies through a router, so each can

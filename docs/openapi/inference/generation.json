@@ -224,7 +224,7 @@
             "status": 429,
             "envelope": "OpenAiErrorEnvelope",
             "code": "file_reads_rate_limited",
-            "trigger": "this API key's file reads in the current UTC minute on this replica (GATEWAY_FILE_INPUT_READS_PER_KEY_PER_MINUTE, default 120; a fixed window, charged all or nothing and only for reads that will happen) cannot take the request's files; nothing was read or sent; Retry-After until the next minute"
+            "trigger": "this API key's file lookups (four times its file reads per minute, at least 20, charged per reference before any query whether the ids name files or not) or file reads (GATEWAY_FILE_INPUT_READS_PER_KEY_PER_MINUTE, default 120, charged all or nothing once the buffer is taken) in the current UTC minute on this replica, a fixed window, cannot take the request's references; nothing was read or sent; Retry-After until the next minute"
           },
           {
             "status": 503,
@@ -564,7 +564,7 @@
             "status": 429,
             "envelope": "OpenAiErrorEnvelope",
             "code": "file_reads_rate_limited",
-            "trigger": "this API key's file reads in the current UTC minute on this replica (GATEWAY_FILE_INPUT_READS_PER_KEY_PER_MINUTE, default 120; a fixed window, charged all or nothing and only for reads that will happen) cannot take the request's files; nothing was read or sent; Retry-After until the next minute"
+            "trigger": "this API key's file lookups (four times its file reads per minute, at least 20, charged per reference before any query whether the ids name files or not) or file reads (GATEWAY_FILE_INPUT_READS_PER_KEY_PER_MINUTE, default 120, charged all or nothing once the buffer is taken) in the current UTC minute on this replica, a fixed window, cannot take the request's references; nothing was read or sent; Retry-After until the next minute"
           },
           {
             "status": 503,

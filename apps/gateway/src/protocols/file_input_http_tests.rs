@@ -673,3 +673,92 @@ async fn a_large_body_and_its_references_that_can_never_fit_are_refused_for_good
     );
     assert!(w.upstream.bodies.lock().unwrap().is_empty());
 }
+
+#[dbtest::test]
+async fn a_request_costs_three_queries_however_many_references_it_holds(pool: PgPool) {
+    let (w, _, rt) = wrapped_world(pool, Mode::Count).await;
+    let me = bearer(&w);
+    let id = upload(&w, &me, "vision", &png(256, "count")).await;
+    let files = crate::filestore::FileStorage::new(w.f.store.clone(), rt);
+    let buffer = crate::inference::image_buffer::ImageBuffer::new(ImageInputLimits::default());
+    let references = |id: &str| -> Vec<crate::protocols::file_input::Reference> {
+        (0..crate::protocols::file_input::MAX_FILES)
+            .map(|_| crate::protocols::file_input::Reference {
+                id: id.to_owned(),
+                field: "messages.content.file.file_id",
+            })
+            .collect()
+    };
+    let count = async |refs: Vec<crate::protocols::file_input::Reference>| {
+        crate::protocols::file_input::QUERIES
+            .scope(std::cell::Cell::new(0), async {
+                let outcome = crate::protocols::file_input::resolve(
+                    &w.f.store,
+                    &files,
+                    &buffer,
+                    &w.f.principal,
+                    &refs,
+                    0,
+                )
+                .await
+                .map(|_| ());
+                (
+                    outcome,
+                    crate::protocols::file_input::QUERIES.with(std::cell::Cell::get),
+                )
+            })
+            .await
+    };
+    // The live key, one lookup and one re-check after the reads.
+    assert_eq!(count(references(&id)).await, (Ok(()), 3));
+    // Missing and malformed ids: the live key and one lookup.
+    let missing = public_id(Uuid::new_v4());
+    let (outcome, queries) = count(references(&missing)).await;
+    assert!(matches!(
+        outcome,
+        Err(crate::protocols::file_input::Refusal::NotFound(_))
+    ));
+    assert_eq!(queries, 2);
+    let (_, queries) = count(references("file-xyz")).await;
+    assert_eq!(queries, 2);
+}
+
+#[dbtest::test]
+async fn lookups_are_bounded_per_key_the_same_for_files_that_exist_and_that_do_not(pool: PgPool) {
+    let limits = ImageInputLimits {
+        file_reads_per_key_per_minute: 5,
+        ..ImageInputLimits::default()
+    };
+    let mut w = files_world(pool, limits).await;
+    let first = bearer(&w);
+    let id = upload(&w, &first, "vision", &png(256, "bound")).await;
+    let second = format!(
+        "Bearer {}",
+        crate::inference::admission_validation_tests::issue_key(&mut w.f).await
+    );
+    let refs = |id: &str, n: usize| {
+        let parts: Vec<Value> = (0..n)
+            .map(|_| json!({"type":"file","file":{"file_id":id}}))
+            .collect();
+        json!({"model":"company/smart","messages":[{"role":"user","content":parts}]})
+    };
+    let missing = public_id(Uuid::new_v4());
+    // Each key spends the minute's 20 lookups: one on a file that exists
+    // (refused for more files than its 5 reads), one on ids that name none.
+    let (status, _, _) = chat(&w, &first, &refs(&id, 20)).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    let (status, _, _) = chat(&w, &second, &refs(&missing, 20)).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    // Then each is refused the same way, before any query.
+    let (a, a_retry, a_body) = chat(&w, &first, &refs(&id, 1)).await;
+    let (b, b_retry, b_body) = chat(&w, &second, &refs(&missing, 1)).await;
+    assert_eq!(
+        (a, &a_body),
+        (StatusCode::TOO_MANY_REQUESTS, &b_body),
+        "{a_body} {b_body}"
+    );
+    assert_eq!(b, StatusCode::TOO_MANY_REQUESTS);
+    assert_eq!(a_body["error"]["code"], "file_reads_rate_limited");
+    assert!(a_retry.is_some() && b_retry.is_some());
+    assert!(w.upstream.bodies.lock().unwrap().is_empty());
+}
