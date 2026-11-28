@@ -227,13 +227,18 @@ impl Engine {
         span: AttemptSpan<'_>,
         response: types::ChatResponse,
     ) -> Result<ProviderOutput, InferenceError> {
-        let settled = settle_complete(telemetry, guard, span, response).await;
-        if let Ok(ProviderOutput::Complete(response)) = &settled
+        let settled = settle_complete(telemetry, guard, span, response).await?;
+        // Under a block rule the settled (and charged) response is decided
+        // on before it is returned; a refusal withholds it.
+        if let ProviderOutput::Complete(response) = &settled
             && let Some(check) = self.output_check(scope)
+            && let Err(refused) = check.complete(response, scope.deadline).await
         {
-            check.complete(response);
+            telemetry.finish(telemetry::Outcome::Error, Some(refused));
+            return Err(refused);
         }
-        settled
+        telemetry.finish(telemetry::Outcome::Completed, None);
+        Ok(settled)
     }
 
     /// Splits `deployments` into eligible candidates and refused routes.
@@ -455,6 +460,22 @@ struct AttemptSpan<'a> {
 }
 
 impl AttemptSpan<'_> {
+    /// Settles a streamed attempt that ends in `error` (failed, with what the
+    /// provider reported) and returns the error the client sees: settlement's
+    /// own if it failed.
+    async fn fail(
+        self,
+        telemetry: &mut RequestTelemetry,
+        guard: &mut ExecutionGuard,
+        error: InferenceError,
+    ) -> InferenceError {
+        let settled = self
+            .settle(telemetry, guard, Outcome::Failed, Some(error))
+            .await;
+        let error = settled.err().unwrap_or(error);
+        telemetry.finish(telemetry::Outcome::Error, Some(error));
+        error
+    }
     async fn settle(
         self,
         telemetry: &mut RequestTelemetry,
@@ -495,10 +516,8 @@ async fn settle_complete(
         .settle(telemetry, guard, Outcome::Succeeded, None)
         .await;
     match settled {
-        Ok(()) => {
-            telemetry.finish(telemetry::Outcome::Completed, None);
-            Ok(ProviderOutput::Complete(response))
-        }
+        // Finished by the caller, once the response is delivered.
+        Ok(()) => Ok(ProviderOutput::Complete(response)),
         Err(error) => {
             telemetry.finish(telemetry::Outcome::Error, Some(error));
             Err(error)
@@ -592,13 +611,30 @@ fn track_stream(
             };
             match item {
                 Ok(ChatEvent::Done) => {
+                    // Held output is decided on after settlement (the
+                    // attempt is charged and no longer counts toward its
+                    // key's requests at once), then released or refused.
+                    let mut held = check.take_if(|c| c.holding());
                     drop(check.take());
                     let settled = AttemptSpan { number, wall_start, id, provider: &streaming_provider, streamed }.settle(&mut telemetry, &mut guard, Outcome::Succeeded, None).await;
+                    let (released, _reserved) = super::output_hold::conclude_settled(&settled, held.as_mut(), deadline).await;
+                    drop(held);
+                    // The held bytes (`_reserved`) stay reserved until the
+                    // released queue is forwarded.
                     match settled {
-                        Ok(()) => {
-                            telemetry.finish(telemetry::Outcome::Completed, None);
-                            yield Ok(ChatEvent::Done);
-                        }
+                        Ok(()) => match released {
+                            Some(Err(refused)) => {
+                                telemetry.finish(telemetry::Outcome::Error, Some(refused));
+                                yield Err(refused);
+                            }
+                            queued => {
+                                telemetry.finish(telemetry::Outcome::Completed, None);
+                                for event in queued.and_then(Result::ok).unwrap_or_default() {
+                                    yield Ok(event);
+                                }
+                                yield Ok(ChatEvent::Done);
+                            }
+                        },
                         Err(error) => {
                             telemetry.finish(telemetry::Outcome::Error, Some(error));
                             yield Err(error);
@@ -606,18 +642,35 @@ fn track_stream(
                     }
                     break;
                 }
-                Ok(event) => {
-                    if let Some(check) = &mut check {
-                        check.observe(&event);
+                Ok(event) => match check.as_mut() {
+                    Some(hold) if hold.holding() => match hold.hold(event) {
+                        super::output_hold::Step::Kept => {}
+                        super::output_hold::Step::Release(events) => {
+                            for event in events {
+                                yield Ok(event);
+                            }
+                        }
+                        // Cut like a cancelled stream: the upstream is
+                        // dropped and the attempt settles with what the
+                        // provider reported (the rest unknown, its hold kept).
+                        super::output_hold::Step::Stop(refused) => {
+                            upstream.close();
+                            let span = AttemptSpan { number, wall_start, id, provider: &streaming_provider, streamed };
+                            yield Err(span.fail(&mut telemetry, &mut guard, refused).await);
+                            break;
+                        }
+                    },
+                    watched => {
+                        if let Some(check) = watched {
+                            check.observe(&event);
+                        }
+                        yield Ok(event)
                     }
-                    yield Ok(event)
-                }
+                },
                 Err(error) => {
                     drop(check.take());
-                    let settled = AttemptSpan { number, wall_start, id, provider: &streaming_provider, streamed }.settle(&mut telemetry, &mut guard, Outcome::Failed, Some(error)).await;
-                    let error = settled.err().unwrap_or(error);
-                    telemetry.finish(telemetry::Outcome::Error, Some(error));
-                    yield Err(error);
+                    let span = AttemptSpan { number, wall_start, id, provider: &streaming_provider, streamed };
+                    yield Err(span.fail(&mut telemetry, &mut guard, error).await);
                     break;
                 }
             }

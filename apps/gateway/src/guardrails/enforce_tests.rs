@@ -155,7 +155,7 @@ fn a_rule_this_release_cannot_run_fails_under_its_on_error() {
     assert_eq!(d.events[0].action, Action::DetectorFailed);
     // Also when it enforces only on output (input off).
     let mut output_only = rule(&[Category::Secret], &[], InputAction::Off);
-    output_only.output_mode = OutputMode::Block;
+    output_only.output_mode = OutputMode::Stop;
     output_only.on_error = OnError::FailClosed;
     let d = policy(vec![output_only]).decide(Workload::Generation, Some(&text("hello")));
     assert_eq!(d.refusal.map(|r| r.kind), Some(RefusalKind::DetectorFailed));

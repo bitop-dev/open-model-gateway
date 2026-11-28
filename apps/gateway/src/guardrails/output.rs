@@ -49,6 +49,58 @@ pub fn max_output_bytes(get: impl Fn(&str) -> Option<String>) -> anyhow::Result<
     Ok(n)
 }
 
+/// The output checks' settings (`GATEWAY_GUARDRAIL_MAX_OUTPUT_BYTES`,
+/// `GATEWAY_GUARDRAIL_HELD_OUTPUT_BYTES`, and the insert bound taken from
+/// `GATEWAY_DATABASE_MAX_CONNECTIONS`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct OutputLimits {
+    /// How much of a delivered attempt's output the output rules read.
+    pub max_output_bytes: usize,
+    /// Output held until its check (block rules), per replica.
+    pub held_output_bytes: usize,
+    /// Inserts of output decisions run at once: one in ten database
+    /// connections, at least one.
+    pub records: usize,
+}
+impl Default for OutputLimits {
+    fn default() -> Self {
+        Self {
+            max_output_bytes: DEFAULT_MAX_OUTPUT_BYTES,
+            held_output_bytes: DEFAULT_HELD_OUTPUT_BYTES,
+            records: 1,
+        }
+    }
+}
+/// `GATEWAY_GUARDRAIL_HELD_OUTPUT_BYTES` when unset, and its range.
+pub const DEFAULT_HELD_OUTPUT_BYTES: usize = 256 * 1024 * 1024;
+pub const MIN_HELD_OUTPUT_BYTES: usize = 1024 * 1024;
+pub const MAX_HELD_OUTPUT_BYTES: usize = 16 * 1024 * 1024 * 1024;
+impl OutputLimits {
+    pub fn from_lookup(get: impl Fn(&str) -> Option<String>) -> anyhow::Result<Self> {
+        const HELD: &str = "GATEWAY_GUARDRAIL_HELD_OUTPUT_BYTES";
+        let held = match get(HELD) {
+            None => DEFAULT_HELD_OUTPUT_BYTES,
+            Some(v) => v
+                .trim()
+                .parse::<usize>()
+                .ok()
+                .filter(|n| (MIN_HELD_OUTPUT_BYTES..=MAX_HELD_OUTPUT_BYTES).contains(n))
+                .ok_or_else(|| {
+                    anyhow::anyhow!("{HELD} must be an integer from {MIN_HELD_OUTPUT_BYTES} to {MAX_HELD_OUTPUT_BYTES}")
+                })?,
+        };
+        // The pool size itself is validated where the pool is built.
+        let connections = get("GATEWAY_DATABASE_MAX_CONNECTIONS")
+            .and_then(|v| v.trim().parse::<usize>().ok())
+            .unwrap_or(10);
+        Ok(Self {
+            max_output_bytes: max_output_bytes(&get)?,
+            held_output_bytes: held,
+            records: (connections / 10).max(1),
+        })
+    }
+}
+
 /// One tool call's id, name and arguments, as received.
 #[derive(Default)]
 struct Call {

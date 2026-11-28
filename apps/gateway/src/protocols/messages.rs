@@ -541,6 +541,8 @@ fn error_body(e: InferenceError) -> Value {
                 r.kind,
                 crate::guardrails::enforce::RefusalKind::InputBlocked
                     | crate::guardrails::enforce::RefusalKind::NotSupported
+                    | crate::guardrails::enforce::RefusalKind::OutputBlocked
+                    | crate::guardrails::enforce::RefusalKind::OutputTooLarge
             ) =>
         {
             "invalid_request_error"

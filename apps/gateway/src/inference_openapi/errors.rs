@@ -58,11 +58,17 @@ pub(super) fn all() -> Vec<InferenceError> {
         InferenceError::GuardrailUnavailable,
         InferenceError::GuardrailThrottled(1),
     ]);
-    for kind in [
-        RefusalKind::InputBlocked,
-        RefusalKind::Unavailable,
-        RefusalKind::DetectorFailed,
-        RefusalKind::NotSupported,
+    // Input refusals, and the output's (#845: a block rule's, a fail-closed
+    // output rule's that could not check the response).
+    for (kind, output) in [
+        (RefusalKind::InputBlocked, false),
+        (RefusalKind::Unavailable, false),
+        (RefusalKind::DetectorFailed, false),
+        (RefusalKind::NotSupported, false),
+        (RefusalKind::OutputBlocked, true),
+        (RefusalKind::OutputTooLarge, true),
+        (RefusalKind::Unavailable, true),
+        (RefusalKind::DetectorFailed, true),
     ] {
         all.push(InferenceError::Guardrail(Refusal {
             kind,
@@ -71,6 +77,7 @@ pub(super) fn all() -> Vec<InferenceError> {
             category: Category::Secret,
             detector: DetectorKind::Pattern,
             scanned: true,
+            output,
         }));
     }
     for scope in [LimitScope::Workspace, LimitScope::ApiKey] {
@@ -380,8 +387,8 @@ pub(super) fn components() -> Result<Value> {
             "properties":{"type":{"$ref":"#/components/schemas/AnthropicErrorType"},"message":{"type":"string"},"guardrail":{"$ref":"#/components/schemas/GuardrailRefusal"}}}}}));
     schemas.insert("GuardrailRefusal".into(), json!({"type":"object","additionalProperties":false,
         "required":["policy_id","rule_id","stage","category","detector"],
-        "description":"The guardrail rule a request was refused by (#840): the rule set (policy) and rule ids, the stage, the category family and the detector; never matched text. Present exactly on guardrail refusals (on the Anthropic shape, the only way to tell them apart).",
-        "properties":{"policy_id":{"type":"string","format":"uuid"},"rule_id":{"type":"string","format":"uuid"},"stage":{"const":"input"},
+        "description":"The guardrail rule a request was refused by (#840), or whose response it withheld (#845): the rule set (policy) and rule ids, the stage, the category family and the detector; never matched text. Present exactly on guardrail refusals (on the Anthropic shape, the only way to tell them apart).",
+        "properties":{"policy_id":{"type":"string","format":"uuid"},"rule_id":{"type":"string","format":"uuid"},"stage":{"enum":["input","output"],"description":"input: the request was refused before anything was sent; output (#845): the delivered response was withheld after the attempt was settled and charged."},
             "category":{"enum":["secret","personal_data","moderation","prompt_injection","custom"]},
             "detector":{"enum":["pattern","systemone","llm_judge","external"]}}}));
 

@@ -1,14 +1,20 @@
-//! The output decision (docs/guardrails-design.md §7 "Monitor"): a
-//! workspace's output rules run on what one attempt delivered, once, after
-//! the response ended. Monitor never withholds output, so this decision
-//! never refuses and `on_error` has no effect on output: what a rule finds
-//! is recorded as `monitored`, output past the cap as `skipped` (once per
-//! rule), and a scan that could not finish as `detector_failed`.
+//! The output decision (docs/guardrails-design.md §7, §14 "Output monitor",
+//! "Output blocking"): a workspace's output rules run on what one attempt
+//! delivered, once, after the upstream ended. A monitor rule never withholds
+//! output and its `on_error` has no effect on it: what it finds is
+//! `monitored`, output past the cap `skipped` (once per rule), a scan that
+//! could not finish `detector_failed`. A block rule's output is held until
+//! this decision: what it finds is `blocked` and refuses the output, and
+//! under `fail_closed` output it could not check is refused too.
 use std::cell::{OnceCell, RefCell};
 use std::collections::HashMap;
 
-use super::{Action, Budget, CUSTOM_BUDGET, Decision, DetectContext, Event, Findings, Policy};
+use super::{
+    Action, Budget, CUSTOM_BUDGET, Decision, DetectContext, Event, Findings, Policy, RefusalKind,
+    mark_refused, refuse,
+};
 use crate::guardrails::output::OutputText;
+use crate::guardrails::policy::{OnError, OutputMode};
 
 impl Policy {
     /// Whether any rule checks generation output (otherwise no output is
@@ -32,13 +38,34 @@ impl Policy {
             .any(|r| r.local_custom || r.local_personal)
     }
 
-    /// The output rules' decision on what one attempt delivered.
+    /// Whether a rule withholds output until it is checked (`block`): the
+    /// engine then holds the delivered attempt's output (`output_hold`).
+    pub fn holds_output(&self) -> bool {
+        self.output.iter().any(enforces)
+    }
+    /// Whether a rule that holds output fails closed (then output it could
+    /// not check is withheld, else it is released and recorded).
+    pub fn holds_fail_closed(&self) -> bool {
+        self.output
+            .iter()
+            .any(|r| enforces(r) && r.on_error == OnError::FailClosed)
+    }
+
+    /// The output rules' decision on what one attempt delivered. A block
+    /// rule's finding refuses it (`guardrail_output_blocked`); a fail-closed
+    /// block rule that could not read all of it refuses it too (past the cap
+    /// `guardrail_output_too_large`, a spent budget `guardrail_unavailable`,
+    /// a pattern that no longer compiles `guardrail_detector_failed`); a
+    /// fail-open one records and lets it through. Monitor rules never refuse.
     pub fn decide_output(&self, output: &OutputText) -> Decision {
         self.decide_output_with(output, &Budget::time(CUSTOM_BUDGET))
     }
     /// As [`Policy::decide_output`], within `budget`.
     pub fn decide_output_with(&self, output: &OutputText, budget: &Budget) -> Decision {
-        let mut decision = Decision::default();
+        let mut decision = Decision {
+            output: true,
+            ..Decision::default()
+        };
         let input = output.inspection();
         let builtin: OnceCell<Findings> = OnceCell::new();
         let personal = RefCell::new(HashMap::new());
@@ -48,55 +75,153 @@ impl Policy {
             personal: &personal,
         };
         for r in &self.output {
+            let closed = enforces(r) && r.on_error == OnError::FailClosed;
             if output.overflowed() {
                 decision.events.push(r.event(r.first(), Action::Skipped, 1));
+                if closed {
+                    refuse(&mut decision, r, RefusalKind::OutputTooLarge, r.first());
+                }
             }
             if input.is_empty() {
                 continue;
             }
-            // A stored pattern that no longer compiles: the rule could not
-            // run (recorded, never refused).
-            let Some(detector) = r.detector.as_ref() else {
+            // A stored pattern that no longer compiles, or a detector that
+            // gave no verdict: the rule could not run.
+            let inspected = r
+                .detector
+                .as_ref()
+                .and_then(|d| d.inspect(&ctx, &input).ok());
+            let Some(inspected) = inspected else {
                 decision
                     .events
                     .push(r.event(r.first(), Action::DetectorFailed, 1));
-                continue;
-            };
-            let Ok(inspected) = detector.inspect(&ctx, &input) else {
-                decision
-                    .events
-                    .push(r.event(r.first(), Action::DetectorFailed, 1));
+                if closed {
+                    refuse(&mut decision, r, RefusalKind::DetectorFailed, r.first());
+                }
                 continue;
             };
             if let Some(category) = inspected.spent {
                 decision
                     .events
                     .push(r.event(category, Action::DetectorFailed, 1));
+                if closed {
+                    refuse(&mut decision, r, RefusalKind::Unavailable, category);
+                }
             }
             for (category, kind, count) in inspected.counts {
                 if count > 0 {
                     let count = u32::try_from(count).unwrap_or(u32::MAX).min(1_000_000);
+                    let action = if enforces(r) {
+                        Action::Blocked
+                    } else {
+                        Action::Monitored
+                    };
                     decision.events.push(Event {
                         kind,
-                        ..r.event(category, Action::Monitored, count)
+                        ..r.event(category, action, count)
                     });
+                    if enforces(r) {
+                        refuse(&mut decision, r, RefusalKind::OutputBlocked, category);
+                    }
                 }
             }
         }
+        mark_refused(&mut decision);
         decision
     }
-    /// The decision when the output could not be scanned (no output scan
-    /// slot in time): every output rule `skipped`.
+    /// The decision when the output could not be scanned now (no output
+    /// scan slot in time, no room in the held-output budget): a fail-closed
+    /// block rule withholds it (retryable `guardrail_unavailable`), every
+    /// other output rule records `skipped`.
     pub fn output_skipped(&self) -> Decision {
-        Decision {
-            events: self
-                .output
-                .iter()
-                .map(|r| r.event(r.first(), Action::Skipped, 1))
-                .collect(),
+        let mut decision = Decision {
+            output: true,
             ..Decision::default()
+        };
+        for r in &self.output {
+            if enforces(r) && r.on_error == OnError::FailClosed {
+                decision
+                    .events
+                    .push(r.event(r.first(), Action::DetectorFailed, 1));
+                refuse(&mut decision, r, RefusalKind::Unavailable, r.first());
+            } else {
+                decision.events.push(r.event(r.first(), Action::Skipped, 1));
+            }
         }
+        if let Some(refusal) = &mut decision.refusal {
+            refusal.scanned = false;
+        }
+        mark_refused(&mut decision);
+        decision
     }
+}
+
+impl Policy {
+    /// The decision on output past the per-attempt cap while it is held: a
+    /// fail-closed block rule stops it (`guardrail_output_too_large`), every
+    /// output rule records `skipped` (nothing is scanned: the stop does not
+    /// depend on what the output holds).
+    pub fn output_too_large(&self) -> Decision {
+        let mut decision = Decision {
+            output: true,
+            ..Decision::default()
+        };
+        for r in &self.output {
+            decision.events.push(r.event(r.first(), Action::Skipped, 1));
+            if enforces(r) && r.on_error == OnError::FailClosed {
+                refuse(&mut decision, r, RefusalKind::OutputTooLarge, r.first());
+            }
+        }
+        mark_refused(&mut decision);
+        decision
+    }
+    /// The decision on a request whose output this release never reads (a
+    /// native batch's results) under a block rule: refused
+    /// (`guardrail_not_supported`, run it in the gateway instead), whatever
+    /// the rule's `on_error`, as an enforcing input rule refuses one.
+    pub fn output_unread(&self) -> Option<Decision> {
+        let r = self.output.iter().find(|r| enforces(r))?;
+        let mut decision = Decision {
+            output: true,
+            ..Decision::default()
+        };
+        decision.events.push(r.event(r.first(), Action::Skipped, 1));
+        refuse(&mut decision, r, RefusalKind::NotSupported, r.first());
+        mark_refused(&mut decision);
+        Some(decision)
+    }
+    /// What a block rule records for output it let through unheld
+    /// (fail-open: no room in the held-output budget): `skipped`.
+    pub fn output_released(&self) -> Vec<Event> {
+        self.output
+            .iter()
+            .filter(|r| enforces(r))
+            .map(|r| r.event(r.first(), Action::Skipped, 1))
+            .collect()
+    }
+}
+
+impl Decision {
+    /// This decision on output that never reached the client (it dropped the
+    /// stream while the output was held, or the upstream failed): nothing
+    /// was enforced on it, so a block rule's findings are `monitored` and
+    /// nothing is refused.
+    pub fn undelivered(mut self) -> Self {
+        self.refusal = None;
+        for e in &mut self.events {
+            if e.action == Action::Blocked {
+                e.action = Action::Monitored;
+            }
+            e.refused = false;
+            e.refuses = false;
+        }
+        self
+    }
+}
+
+/// Whether an output rule enforces (withholds output) rather than monitors.
+fn enforces(r: &super::CompiledRule) -> bool {
+    r.output_mode >= OutputMode::Block
 }
 
 #[cfg(test)]

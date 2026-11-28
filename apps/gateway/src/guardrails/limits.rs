@@ -236,6 +236,106 @@ impl Drop for PendingCheck {
     }
 }
 
+/// Output held until its check (a block rule, #845), per replica: reserved
+/// in chunks of `HELD_CHUNK` as a held stream grows, the first before its
+/// attempt is sent. A workspace holds at most a quarter of the budget, and
+/// only a workspace that holds nothing yet may take the last eighth: one
+/// workspace at its share never stops another from reserving, and workspaces
+/// filling the rest still leave room for others to start.
+pub struct HeldOutput {
+    total: usize,
+    share: usize,
+    used: Mutex<(usize, HashMap<Uuid, usize>)>,
+}
+/// The reservation unit of held output.
+pub const HELD_CHUNK: usize = 64 * 1024;
+
+/// Bytes of the held-output budget one stream holds; released when dropped.
+pub struct HeldBytes {
+    budget: Arc<HeldOutput>,
+    workspace: Uuid,
+    bytes: usize,
+}
+
+impl HeldOutput {
+    pub fn new(total: usize) -> Arc<Self> {
+        Arc::new(Self {
+            total,
+            share: (total / 4).max(HELD_CHUNK),
+            used: Mutex::new((0, HashMap::new())),
+        })
+    }
+    /// `HELD_CHUNK` for a held stream of `workspace` now, or `None` (never
+    /// waits): the budget or the workspace's share is used.
+    pub fn reserve(self: &Arc<Self>, workspace: Uuid) -> Option<HeldBytes> {
+        let mut held = HeldBytes {
+            budget: Arc::clone(self),
+            workspace,
+            bytes: 0,
+        };
+        held.grow().then_some(held)
+    }
+    /// Bytes held now by `workspace` (tests).
+    #[cfg(test)]
+    pub fn held_by(&self, workspace: Uuid) -> usize {
+        self.used
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .1
+            .get(&workspace)
+            .copied()
+            .unwrap_or(0)
+    }
+}
+
+impl HeldBytes {
+    /// Bytes reserved.
+    pub fn bytes(&self) -> usize {
+        self.bytes
+    }
+    /// One more `HELD_CHUNK`; `false` when the budget or the workspace's
+    /// share has no room (nothing changes then).
+    pub fn grow(&mut self) -> bool {
+        let budget = &self.budget;
+        let mut used = budget
+            .used
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mine = used.1.get(&self.workspace).copied().unwrap_or(0);
+        let open = if mine == 0 {
+            budget.total
+        } else {
+            budget.total - budget.total / 8
+        };
+        if used.0 + HELD_CHUNK > open || mine + HELD_CHUNK > budget.share {
+            return false;
+        }
+        used.0 += HELD_CHUNK;
+        *used.1.entry(self.workspace).or_insert(0) += HELD_CHUNK;
+        self.bytes += HELD_CHUNK;
+        true
+    }
+}
+impl Drop for HeldBytes {
+    fn drop(&mut self) {
+        if self.bytes == 0 {
+            return;
+        }
+        let mut used = self
+            .budget
+            .used
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        used.0 -= self.bytes;
+        if let Some(mine) = used.1.get_mut(&self.workspace) {
+            *mine -= self.bytes;
+            if *mine == 0 {
+                used.1.remove(&self.workspace);
+            }
+        }
+    }
+}
+
 /// Keys tracked at once; a key beyond them is not throttled (memory stays
 /// bounded; the tracked set restarts every minute).
 pub const TRACKED_KEYS: usize = 65_536;

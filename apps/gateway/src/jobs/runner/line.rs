@@ -767,9 +767,12 @@ fn rescan_cause(e: InferenceError) -> Option<Rescan> {
     use crate::guardrails::enforce::{Refusal, RefusalKind};
     match e {
         InferenceError::GuardrailUnavailable => Some(Rescan::Busy),
+        // Only the input's: an output refusal comes after the provider did
+        // the work, and trying the line again would run it again.
         InferenceError::Guardrail(Refusal {
             kind: RefusalKind::Unavailable,
             scanned,
+            output: false,
             ..
         }) => Some(if scanned { Rescan::Spent } else { Rescan::Busy }),
         _ => None,
@@ -790,6 +793,7 @@ mod guardrail_busy_tests {
             category: Category::Custom,
             detector: DetectorKind::Pattern,
             scanned,
+            output: false,
         })
     }
 

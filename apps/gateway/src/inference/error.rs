@@ -177,6 +177,12 @@ impl InferenceError {
                 }
                 crate::guardrails::enforce::RefusalKind::NotSupported => "guardrail_not_supported",
                 crate::guardrails::enforce::RefusalKind::Unavailable => "guardrail_unavailable",
+                crate::guardrails::enforce::RefusalKind::OutputBlocked => {
+                    "guardrail_output_blocked"
+                }
+                crate::guardrails::enforce::RefusalKind::OutputTooLarge => {
+                    "guardrail_output_too_large"
+                }
             },
             Self::GuardrailUnavailable => "guardrail_unavailable",
             Self::GuardrailThrottled(_) => "guardrail_rate_limited",
@@ -272,8 +278,24 @@ impl InferenceError {
             Self::UpstreamUnavailable => "The provider is unavailable",
             Self::InvalidUpstream => "The provider returned an invalid or incomplete response",
             Self::Storage => "Inference accounting is unavailable",
+            Self::Guardrail(r) if r.output => match r.kind {
+                crate::guardrails::enforce::RefusalKind::DetectorFailed => {
+                    "A guardrail detector could not check the response and its rule fails closed; the response was withheld (the provider's work is charged); error.guardrail names the rule"
+                }
+                crate::guardrails::enforce::RefusalKind::Unavailable => {
+                    "A guardrail rule that holds the response could not check it now, so it was not delivered. Retry after the indicated delay"
+                }
+                crate::guardrails::enforce::RefusalKind::OutputTooLarge => {
+                    "The response is larger than a fail-closed guardrail rule checks; it was not delivered in full (the provider's work is charged); error.guardrail names the rule"
+                }
+                _ => {
+                    "The response was blocked by a guardrail policy (the provider's work is charged); error.guardrail names the rule and the category"
+                }
+            },
             Self::Guardrail(r) => match r.kind {
-                crate::guardrails::enforce::RefusalKind::InputBlocked => {
+                crate::guardrails::enforce::RefusalKind::InputBlocked
+                | crate::guardrails::enforce::RefusalKind::OutputBlocked
+                | crate::guardrails::enforce::RefusalKind::OutputTooLarge => {
                     "Blocked by a guardrail policy; error.guardrail names the rule and the category"
                 }
                 crate::guardrails::enforce::RefusalKind::DetectorFailed => {

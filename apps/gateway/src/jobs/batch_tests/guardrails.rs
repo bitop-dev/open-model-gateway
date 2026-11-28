@@ -76,6 +76,104 @@ async fn a_blocked_line_gets_the_interactive_error_body(pool: PgPool) {
     assert_eq!(recorded, ("blocked".into(), true));
 }
 
+/// #845: a gateway-run line under a block rule: its output, once the
+/// provider produced it, is checked before it is written; a blocked line gets
+/// the interactive error body, is settled and charged, and is never run again.
+#[dbtest::test]
+async fn a_line_whose_output_is_blocked_gets_the_interactive_error_body(pool: PgPool) {
+    let w = world_with(pool, false, false, 1, None).await;
+    let f = &w.f;
+    let set = output_block_rule(f, "[A-Za-z]").await;
+    let file = w
+        .upload(&f.principal, &[chat_line("a", "company/smart", "hello")])
+        .await;
+    let job = w
+        .create(f.principal, &file, BatchEndpoint::ChatCompletions, None)
+        .await
+        .unwrap();
+    let _ = Runner::new(w.jobs.clone()).run_next().await;
+    let job = w.reload(&job).await;
+    let errors = w.read(f.principal.workspace_id, job.error_file_id).await;
+    let blocked: Vec<&Value> = errors.iter().filter(|l| l["custom_id"] == "a").collect();
+    assert_eq!(blocked.len(), 1, "{errors:?}");
+    let response = &blocked[0]["response"];
+    assert_eq!(response["status_code"], 400);
+    assert_eq!(
+        response["body"]["error"]["code"],
+        "guardrail_output_blocked"
+    );
+    assert_eq!(response["body"]["error"]["guardrail"]["stage"], "output");
+    assert_eq!(
+        response["body"]["error"]["guardrail"]["policy_id"],
+        json!(set)
+    );
+    // Run once, settled as the provider reported it.
+    let attempts: Vec<String> = sqlx::query_scalar(
+        "SELECT e.state FROM batch_lines b JOIN inference_executions e ON e.root_request_id=b.execution_id OR e.id=b.execution_id WHERE b.job_id=$1",
+    )
+    .bind(job.id)
+    .fetch_all(&f.store.pool)
+    .await
+    .unwrap();
+    assert_eq!(attempts, ["succeeded"]);
+}
+
+/// #845: a native batch's results are never read, so a block rule refuses it
+/// at create time, whatever its `on_error` (run it in the gateway instead).
+#[dbtest::test]
+async fn a_native_batch_under_an_output_block_rule_is_refused(pool: PgPool) {
+    let w = world_with(pool, true, false, 1, None).await;
+    let f = &w.f;
+    output_block_rule(f, "NEVER-[0-9]{9}").await;
+    let file = w
+        .upload(&f.principal, &[chat_line("a", "company/smart", "hello")])
+        .await;
+    let refused = w
+        .create(f.principal, &file, BatchEndpoint::ChatCompletions, None)
+        .await;
+    assert!(
+        matches!(
+            refused,
+            Err(CreateError::Job(JobError::Inference(InferenceError::Guardrail(r))))
+                if r.kind == crate::guardrails::enforce::RefusalKind::NotSupported && r.output
+        ),
+        "a native batch is refused"
+    );
+    let recorded: (String, String, bool, bool) =
+        sqlx::query_as("SELECT stage,action,refused,refuses FROM guardrail_events")
+            .fetch_one(&f.store.pool)
+            .await
+            .unwrap();
+    assert_eq!(recorded, ("output".into(), "skipped".into(), true, true));
+    let job = w
+        .create(
+            f.principal,
+            &file,
+            BatchEndpoint::ChatCompletions,
+            Some(json!({"omg_mode": "gateway"})),
+        )
+        .await;
+    assert!(job.is_ok());
+}
+
+/// A type-default output block rule (input off) with one custom pattern;
+/// returns its rule set.
+async fn output_block_rule(f: &crate::governance::tests::db::Fixture, pattern: &str) -> Uuid {
+    let kind: String = sqlx::query_scalar("SELECT kind FROM workspaces WHERE id=$1")
+        .bind(f.principal.workspace_id)
+        .fetch_one(&f.store.pool)
+        .await
+        .unwrap();
+    let set = Uuid::now_v7();
+    let mut tx = f.store.pool.begin().await.unwrap();
+    sqlx::query("INSERT INTO guardrail_rule_sets(id,layer,kind,local_only,updated_by) VALUES($1,'type_default',$2,false,$3)")
+        .bind(set).bind(&kind).bind(f.owner).execute(&mut *tx).await.unwrap();
+    sqlx::query("INSERT INTO guardrail_rules(id,rule_set_id,position,name,protection,detector_kind,categories,input_action,redact_scope,output_mode,on_error,workloads,uninspectable,patterns) VALUES($1,$2,0,'Hold','custom','pattern','{custom}','off','user_text','block','fail_open','{generation}','deny',$3)")
+        .bind(Uuid::now_v7()).bind(set).bind(vec![pattern.to_owned()]).execute(&mut *tx).await.unwrap();
+    tx.commit().await.unwrap();
+    set
+}
+
 /// A native batch's lines go to the provider's batch API, which this release
 /// does not inspect: an enforcing rule refuses the batch before anything is
 /// reserved (gateway-run mode inspects each line instead).
