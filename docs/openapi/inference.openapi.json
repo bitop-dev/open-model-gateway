@@ -6108,6 +6108,90 @@
       "post_v1_filesResponse": {
         "$ref": "#/components/schemas/FileObject"
       },
+      "post_v1_images_editsRequest": {
+        "additionalProperties": false,
+        "oneOf": [
+          {
+            "required": [
+              "image"
+            ]
+          },
+          {
+            "required": [
+              "image[]"
+            ]
+          }
+        ],
+        "properties": {
+          "image": {
+            "format": "binary",
+            "type": "string"
+          },
+          "image[]": {
+            "items": {
+              "format": "binary",
+              "type": "string"
+            },
+            "maxItems": 16,
+            "minItems": 1,
+            "type": "array"
+          },
+          "mask": {
+            "format": "binary",
+            "type": "string"
+          },
+          "model": {
+            "description": "Public model name: at most 200 UTF-8 BYTES and not blank (providers/embeddings.rs validate, inference/workload_types.rs valid_model, inference/images.rs validate). Any other name, including one with control characters, is simply not a model: 404 model_not_found (inference/types.rs model_name_is_queryable).",
+            "maxLength": 200,
+            "pattern": "[^\\u0009-\\u000D\\u0020\\u0085\\u00A0\\u1680\\u2000-\\u200A\\u2028\\u2029\\u202F\\u205F\\u3000]",
+            "type": "string",
+            "x-omg-max-bytes": 200
+          },
+          "n": {
+            "description": "Images to return, 1 to 4 (default 1).",
+            "pattern": "^[1-4]$",
+            "type": "string"
+          },
+          "prompt": {
+            "description": "Non-blank, at most 32000 Unicode scalar values. Never logged.",
+            "maxLength": 32000,
+            "pattern": "[^\\u0009-\\u000D\\u0020\\u0085\\u00A0\\u1680\\u2000-\\u200A\\u2028\\u2029\\u202F\\u205F\\u3000]",
+            "type": "string"
+          },
+          "quality": {
+            "enum": [
+              "auto",
+              "low",
+              "medium",
+              "high"
+            ],
+            "type": "string"
+          },
+          "response_format": {
+            "description": "Only b64_json exists; url is 400 unsupported_capability.",
+            "enum": [
+              "b64_json"
+            ],
+            "type": "string"
+          },
+          "size": {
+            "description": "auto, a tier (512, 768, 1K, 1.5K, 2K, 4K; K case-insensitive) or WxH with each side 1 to 16384 and no leading zero (inference/images.rs ImageSize::parse). Whether a deployment serves it is decided per deployment.",
+            "pattern": "^(auto|512|768|1[kK]|1\\.5[kK]|2[kK]|4[kK]|([1-9][0-9]{0,3}|1[0-5][0-9]{3}|16[0-2][0-9]{2}|163[0-7][0-9]|1638[0-4])x([1-9][0-9]{0,3}|1[0-5][0-9]{3}|16[0-2][0-9]{2}|163[0-7][0-9]|1638[0-4]))$",
+            "type": "string"
+          },
+          "stream": {
+            "const": "false"
+          }
+        },
+        "required": [
+          "model",
+          "prompt"
+        ],
+        "type": "object"
+      },
+      "post_v1_images_editsResponse": {
+        "$ref": "#/components/schemas/post_v1_images_generationsResponse"
+      },
       "post_v1_images_generationsRequest": {
         "description": "Closed object {model, prompt, n?, size?, quality?, response_format?, seed?} (protocols/images.rs Request). Serde also accepts the positional struct array of the same fields (every field, null for an omitted optional one), which this schema lists as the second arm; official SDKs send the object. Unknown fields are refused with 400 invalid_request_error.",
         "oneOf": [
@@ -10606,6 +10690,181 @@
         },
         "x-omg-response-schema": {
           "$ref": "#/components/schemas/get_v1_files_by_id_contentResponse"
+        },
+        "x-omg-token-policy": "Denied"
+      }
+    },
+    "/v1/images/edits": {
+      "post": {
+        "description": "OpenAI-compatible multipart subset (protocols/image_edits.rs): one `image` or up to 16 `image[]` parts and an optional PNG `mask` of the first image's size; base64 images out, never URLs. OpenAI options outside the subset (background, input_fidelity, output_format, output_compression, partial_images, stream=true, moderation, user, safety_identifier, markup, complexity, frame_count, frame_duration_ms) are refused with 400 naming the field. Any other field is 400 invalid_request_error. The JSON body form is not accepted yet.",
+        "operationId": "post_v1_images_edits",
+        "parameters": [],
+        "requestBody": {
+          "content": {
+            "multipart/form-data": {
+              "encoding": {
+                "image": {
+                  "contentType": "image/png, image/jpeg, image/webp, application/octet-stream"
+                },
+                "image[]": {
+                  "contentType": "image/png, image/jpeg, image/webp, application/octet-stream"
+                },
+                "mask": {
+                  "contentType": "image/png, application/octet-stream"
+                },
+                "model": {
+                  "contentType": "text/plain"
+                },
+                "n": {
+                  "contentType": "text/plain"
+                },
+                "prompt": {
+                  "contentType": "text/plain"
+                },
+                "quality": {
+                  "contentType": "text/plain"
+                },
+                "response_format": {
+                  "contentType": "text/plain"
+                },
+                "size": {
+                  "contentType": "text/plain"
+                },
+                "stream": {
+                  "contentType": "text/plain"
+                }
+              },
+              "schema": {
+                "$ref": "#/components/schemas/post_v1_images_editsRequest"
+              }
+            }
+          },
+          "required": true,
+          "x-omg-no-boundary-vectors": "Multipart parsing is checked using real bounded MIME frames; JSON-derived vectors cannot represent part headers, framing, filenames or binary image magic."
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/post_v1_images_editsResponse"
+                }
+              }
+            },
+            "description": "The edited images and observed usage",
+            "headers": {
+              "cache-control": {
+                "$ref": "#/components/headers/NoStore"
+              },
+              "x-request-id": {
+                "$ref": "#/components/headers/RequestId"
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/OpenAiBadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/OpenAiUnauthorized"
+          },
+          "404": {
+            "$ref": "#/components/responses/OpenAiNotFound"
+          },
+          "413": {
+            "$ref": "#/components/responses/OpenAiPayloadTooLarge"
+          },
+          "429": {
+            "$ref": "#/components/responses/OpenAiTooManyRequests"
+          },
+          "502": {
+            "$ref": "#/components/responses/OpenAiBadGateway"
+          },
+          "503": {
+            "$ref": "#/components/responses/OpenAiUnavailable"
+          },
+          "504": {
+            "$ref": "#/components/responses/OpenAiGatewayTimeout"
+          },
+          "529": {
+            "$ref": "#/components/responses/OpenAiOverloaded"
+          }
+        },
+        "security": [
+          {
+            "inferenceKey": []
+          }
+        ],
+        "summary": "Edit images",
+        "x-omg-access": "InferenceKey",
+        "x-omg-limits": {
+          "body_bytes": {
+            "default": 20971520,
+            "env": "GATEWAY_MAX_BODY_BYTES_IMAGE_EDITS",
+            "max": "one key's share of GATEWAY_IMAGE_INPUT_BUFFER_BYTES (24 MiB by default)",
+            "min": 2097152,
+            "source": "apps/gateway/src/inference/image_edits.rs ImageEditLimits"
+          },
+          "response_bytes": {
+            "default": 20971520,
+            "env": "GATEWAY_MAX_RESPONSE_BYTES_IMAGES",
+            "max": 67108864,
+            "min": 1048576,
+            "source": "apps/gateway/src/inference/workload.rs WorkloadLimits"
+          }
+        },
+        "x-omg-multipart": {
+          "duplicate_fields": "reject except image[]",
+          "file": "image, image[] and mask are file parts (a filename is required and never forwarded, stored or logged). PNG, JPEG or WebP by magic bytes; a declared image Content-Type must match them (application/octet-stream or none leaves the bytes to decide); no side over 16384 pixels when the header states it. The mask is a PNG of the first image's dimensions when both headers state them. No per-image byte limit: the body cap and the image buffer bound them.",
+          "framing": "CRLF; no preamble or epilogue except final CRLF; no nested or encoded parts",
+          "max_field_bytes": 256,
+          "max_filename_bytes": 255,
+          "max_header_bytes": 8192,
+          "max_name_bytes": 64,
+          "max_parts": 40,
+          "max_prompt_bytes": 128000,
+          "part_headers": [
+            "Content-Disposition",
+            "Content-Type"
+          ],
+          "unknown_parts": "reject"
+        },
+        "x-omg-refusals": [
+          {
+            "code": "invalid_request_error",
+            "envelope": "OpenAiErrorEnvelope",
+            "status": 400,
+            "trigger": "An option outside the subset, a malformed or duplicate field, an image that is not PNG/JPEG/WebP or whose declared type does not match its bytes, both image and image[], more than 16 images, or a mask of another type or size: the message names the field."
+          },
+          {
+            "code": "unsupported_capability",
+            "envelope": "OpenAiErrorEnvelope",
+            "status": 400,
+            "trigger": "response_format=url, or no route of the model can edit (upstream model or size), before admission."
+          },
+          {
+            "code": "payload_too_large",
+            "envelope": "OpenAiErrorEnvelope",
+            "status": 413,
+            "trigger": "A declared length over the cap (the message names it), or a body without Content-Length past 2 MiB; nothing is read."
+          },
+          {
+            "code": "image_input_busy",
+            "envelope": "OpenAiErrorEnvelope",
+            "status": 503,
+            "trigger": "The replica's image buffer, or the key's share of it, is spent; Retry-After: 1, nothing is read."
+          },
+          {
+            "code": "request_timeout",
+            "envelope": "OpenAiErrorEnvelope",
+            "status": 408,
+            "trigger": "A large body that stalls more than 10 s, averages under 128 KiB/s, or takes over 180 s."
+          }
+        ],
+        "x-omg-request-schema": {
+          "$ref": "#/components/schemas/post_v1_images_editsRequest"
+        },
+        "x-omg-response-schema": {
+          "$ref": "#/components/schemas/post_v1_images_editsResponse"
         },
         "x-omg-token-policy": "Denied"
       }

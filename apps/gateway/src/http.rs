@@ -17,6 +17,7 @@ use tracing::Instrument;
 use uuid::Uuid;
 
 mod image_body_scan;
+mod image_edits_body;
 pub(crate) mod json_body;
 mod json_structure;
 pub use json_structure::BodyWeight;
@@ -79,7 +80,11 @@ fn build_router(
     identity: Option<IdentityState>,
 ) -> Router {
     let inference = inference_routes(&store);
-    let image_input = image_input_routes(&store, &engine);
+    // One image buffer for every large-body route, so a key's share
+    // covers its image input and image edit bodies together.
+    let buffer = crate::inference::image_buffer::ImageBuffer::new(engine.limits().image_input);
+    let image_input = image_input_routes(&store, &engine, buffer.clone());
+    let image_edits = image_edits_body::routes(&store, &engine, buffer);
     let workloads = workload_routes(&store, &engine);
     let jobs = job_routes(&store);
 
@@ -110,6 +115,7 @@ fn build_router(
     })
     .layer(RequestBodyLimitLayer::new(2 * 1024 * 1024))
     .merge(image_input)
+    .merge(image_edits)
     .merge(workloads)
     .merge(jobs)
     .merge(uploads)
@@ -149,12 +155,13 @@ fn inference_routes(store: &Store) -> Router<Store> {
 /// the shared 2 MiB limit within the replica's image input budget
 /// (`inference::image_buffer`). Authentication, then the client labels, run
 /// before the budget is consulted and before any body byte is read.
-fn image_input_routes(store: &Store, engine: &Engine) -> Router<Store> {
+fn image_input_routes(
+    store: &Store,
+    engine: &Engine,
+    buffer: crate::inference::image_buffer::ImageBuffer,
+) -> Router<Store> {
     let limits = engine.limits().image_input;
-    let buffer = (
-        crate::inference::image_buffer::ImageBuffer::new(limits),
-        engine.limits().request_timeout,
-    );
+    let buffer = (buffer, engine.limits().request_timeout);
     Router::new()
         .route("/v1/chat/completions", post(chat_completions::handle))
         .route("/v1/responses", post(responses::handle))

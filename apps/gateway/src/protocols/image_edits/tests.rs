@@ -210,3 +210,78 @@ fn malformed_requests_are_refused_with_the_field_named() {
         .is_err()
     );
 }
+
+fn raw(parts: &[&str]) -> Bytes {
+    let mut out = String::new();
+    for part in parts {
+        out.push_str(&format!("--{BOUNDARY}\r\n{part}\r\n"));
+    }
+    out.push_str(&format!("--{BOUNDARY}--\r\n"));
+    Bytes::from(out)
+}
+fn parse_raw(body: Bytes) -> Result<ImageEditRequest> {
+    parse_multipart(
+        &format!("multipart/form-data; boundary={BOUNDARY}"),
+        &body,
+        1 << 20,
+    )
+}
+
+#[test]
+fn framing_the_parser_will_not_take() {
+    let model = "Content-Disposition: form-data; name=\"model\"\r\n\r\nm";
+    // A field that declares a nested multipart (or any type but text).
+    for declared in [
+        "multipart/mixed; boundary=inner",
+        "image/png",
+        "application/json",
+    ] {
+        let prompt = format!(
+            "Content-Disposition: form-data; name=\"prompt\"\r\nContent-Type: {declared}\r\n\r\n--inner\r\n\r\nx\r\n--inner--"
+        );
+        assert_eq!(
+            parse_raw(raw(&[model, &prompt])).err(),
+            Some(InferenceError::InvalidField("prompt")),
+            "{declared}"
+        );
+    }
+    let text =
+        "Content-Disposition: form-data; name=\"prompt\"\r\nContent-Type: text/plain\r\n\r\np";
+    assert_eq!(
+        parse_raw(raw(&[model, text])).err(),
+        Some(InferenceError::InvalidField("image")),
+        "a text/plain field is read"
+    );
+    // A part header other than Content-Disposition/Content-Type, an
+    // oversized header block, and more parts than the bound.
+    let extra = "Content-Disposition: form-data; name=\"prompt\"\r\nX-Other: 1\r\n\r\np";
+    assert_eq!(
+        parse_raw(raw(&[model, extra])).err(),
+        Some(InferenceError::InvalidRequest)
+    );
+    let long = format!(
+        "Content-Disposition: form-data; name=\"prompt\"; filename=\"{}\"\r\n\r\np",
+        "a".repeat(9 * 1024)
+    );
+    assert_eq!(
+        parse_raw(raw(&[model, &long])).err(),
+        Some(InferenceError::InvalidRequest)
+    );
+    let many: Vec<String> = (0..=MAX_PARTS)
+        .map(|_| {
+            "Content-Disposition: form-data; name=\"image[]\"; filename=\"a.png\"\r\n\r\nx"
+                .to_owned()
+        })
+        .collect();
+    let many: Vec<&str> = many.iter().map(String::as_str).collect();
+    assert_eq!(
+        parse_raw(raw(&many)).err(),
+        Some(InferenceError::InvalidRequest)
+    );
+    // A preamble, or a body that does not end with the closing delimiter.
+    let mut preamble = b"preamble\r\n".to_vec();
+    preamble.extend_from_slice(&raw(&[model]));
+    assert!(parse_raw(Bytes::from(preamble)).is_err());
+    let cut = raw(&[model]);
+    assert!(parse_raw(cut.slice(..cut.len() - 4)).is_err());
+}

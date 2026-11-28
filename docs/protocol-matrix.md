@@ -326,6 +326,24 @@ Local profiles ([details](provider-adapters.md#local-rerank-and-system-one)): `o
 - **Admission:** the hold is `n` × the highest priced `output_images` variant, plus input tokens at the price's `input_token_limit` and output tokens at its `output_token_limit` (image tokens cannot be bounded by the request). Character/audio/search ceilings are 0. A possible meter without a price (for example no `output_images` line) is unbounded: budgeted admission is denied with `budget_exceeded`. At settlement, a billed variant without a matching or default line is unresolved.
 - Prompts and image bytes are never logged or stored.
 
+## Image edits
+
+`POST /v1/images/edits` (#50), the multipart form the official OpenAI SDKs send for `images.edit`. Use an inference key. Base64 images come back exactly as from [generation](#images): the same response, validation, response cap, metering and admission.
+
+| Adapter | Upstream | `size` | `quality` |
+| --- | --- | --- | --- |
+| `openai` | `POST /v1/images/edits`, `gpt-image-*` models only | `auto`, `1024x1024`, `1536x1024`, `1024x1536` | `auto/low/medium/high` |
+| Others | No | | |
+
+- **Request (`multipart/form-data`):** `model` and a nonblank `prompt` (at most 32,000 characters); one `image` file part, or one to 16 `image[]` file parts (not both); an optional `mask` file part; `n` (1–4, default 1), `size`, `quality`, `response_format` (`b64_json` only) and `stream` (`false` only). Each field at most once, `image[]` excepted.
+- **Images:** PNG, JPEG or WebP, identified by their magic bytes (GIF and anything else is refused); a part's declared image `Content-Type` must be the type its bytes are (`application/octet-stream`, as SDKs send for unnamed bytes, or none leaves the bytes to decide); no side over 16,384 pixels when the header states it. The `mask` is a PNG whose dimensions equal the first image's when both headers state them. There is no per-image byte limit (this endpoint takes photos): the body cap and the image buffer bound them. A client's filenames and part headers are never forwarded, stored or logged; the upstream form names its parts `image-<n>.<ext>` and `mask.png`.
+- **Refused before routing, with the field named (400):** the OpenAI options outside the subset (`background`, `input_fidelity`, `output_format`, `output_compression`, `partial_images`, `stream=true`, `moderation`, `user`, `safety_identifier`, `markup`, `complexity`, `frame_count`, `frame_duration_ms`), a malformed or repeated field, a field sent as a file or an image sent as a field, both `image` and `image[]`, more than 16 images, and an image or mask that fails the checks above. Any other field is 400 `invalid_request_error`, and so is a body that is not multipart (refused before it is read). `response_format=url` is 400 `unsupported_capability`. The JSON body form and `file_id` references are not accepted yet.
+- **Routes:** a route serves edits only when its adapter can edit for its upstream model and the request's size. Routes that cannot are skipped before the route plan, so failover never lands an edit on them; when none is left the request is refused with 400 `unsupported_capability` before admission, with nothing held.
+- **Body:** at most `GATEWAY_MAX_BODY_BYTES_IMAGE_EDITS` (default 20 MiB), checked from `Content-Length` after authentication and before a byte is read: over it is a permanent 413 `payload_too_large` naming the limit. A body above 2 MiB must declare its length and takes it from the replica's [image input buffer](operations.md#image-input-memory) and the key's share of it, both shared with the image input routes: 503 `image_input_busy` with `Retry-After: 1` while they are spent, 408 `request_timeout` for a body that stalls, and the share is back when the response ends, on every refusal, and when the client goes away. Without `Content-Length` a body is held to 2 MiB as it streams.
+- **Pricing:** an edit is the `images` workload and is held and settled as generation is. OpenAI reports image input tokens inside `input_tokens`, so they are valued at the price's input-token rate. OpenAI's image input rate is higher than its text input rate (gpt-image-1.5: $8 against $5 per million), so **an edit's charge is an underestimate** until prices can state an image input rate.
+- **Guardrails:** an edit is the `images` workload, whose content is never read: a Block rule naming `images` with `uninspectable: deny` refuses it before admission, with nothing sent.
+- Prompts, image bytes and filenames are never logged or stored.
+
 ## Audio transcriptions
 
 `POST /v1/audio/transcriptions`, an OpenAI-compatible `multipart/form-data` subset. Use an inference key (Bearer).

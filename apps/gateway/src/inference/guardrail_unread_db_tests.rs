@@ -86,6 +86,78 @@ async fn a_block_rule_naming_images_refuses_every_image_request_unless_it_lets_t
     );
 }
 
+/// An edit is the `images` workload: a rule naming it with
+/// `uninspectable: deny` refuses it unread, once, before admission and
+/// before its images go anywhere.
+#[dbtest::test]
+async fn a_block_rule_naming_images_refuses_every_image_edit(pool: PgPool) {
+    let w = world(pool, "'images'").await;
+    sqlx::query("UPDATE deployments SET upstream_model='gpt-image-1.5' WHERE enabled")
+        .execute(&w.f.store.pool)
+        .await
+        .unwrap();
+    type_default_on(&w, "block", "{secret}", &[], &[], "{images}", "deny").await;
+    let png = base64::engine::general_purpose::STANDARD
+        .decode(PNG.split_once(',').unwrap().1)
+        .unwrap();
+    let boundary = "omg-unread-edit";
+    let mut form = format!(
+        "--{boundary}\r\ncontent-disposition: form-data; name=\"model\"\r\n\r\ncompany/smart\r\n--{boundary}\r\ncontent-disposition: form-data; name=\"prompt\"\r\n\r\nadd a hat\r\n--{boundary}\r\ncontent-disposition: form-data; name=\"image\"; filename=\"a.png\"\r\ncontent-type: image/png\r\n\r\n"
+    )
+    .into_bytes();
+    form.extend_from_slice(&png);
+    form.extend_from_slice(format!("\r\n--{boundary}--\r\n").as_bytes());
+    let edit = async || {
+        let response = reqwest::Client::builder()
+            .no_proxy()
+            .build()
+            .unwrap()
+            .post(format!("{}/v1/images/edits", w.base))
+            .bearer_auth(&w.token)
+            .header(
+                "content-type",
+                format!("multipart/form-data; boundary={boundary}"),
+            )
+            .body(form.clone())
+            .send()
+            .await
+            .unwrap();
+        let status = response.status();
+        (
+            status,
+            response.json::<Value>().await.unwrap_or(Value::Null),
+        )
+    };
+    let (status, body) = edit().await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    assert_eq!(body["error"]["code"], "guardrail_not_supported");
+    assert_eq!(w.hits.load(Ordering::SeqCst), 0, "nothing was sent");
+    let admitted: i64 = sqlx::query_scalar("SELECT count(*) FROM inference_executions")
+        .fetch_one(&w.f.store.pool)
+        .await
+        .unwrap();
+    assert_eq!(admitted, 0, "nothing was admitted");
+    assert_eq!(
+        decisions(&w).await,
+        [("images".into(), "skipped".into(), true, Some(true))],
+        "one decision for the request"
+    );
+    type_default_on(&w, "block", "{secret}", &[], &[], "{images}", "allow").await;
+    let (_, body) = edit().await;
+    assert_ne!(body["error"]["code"], "guardrail_not_supported", "{body}");
+    // Past the guardrail step it is admitted and sent (this fixture's mock
+    // reads text bodies only, so it refuses the binary form it receives).
+    let admitted: i64 = sqlx::query_scalar("SELECT count(*) FROM inference_executions")
+        .fetch_one(&w.f.store.pool)
+        .await
+        .unwrap();
+    assert_eq!(admitted, 1, "admitted and sent: {body}");
+    assert_eq!(
+        decisions(&w).await[1..],
+        [("images".into(), "skipped".into(), false, Some(false))]
+    );
+}
+
 #[dbtest::test]
 async fn a_block_rule_naming_realtime_refuses_the_session_before_the_upgrade(pool: PgPool) {
     let w = world(pool, "'realtime'").await;

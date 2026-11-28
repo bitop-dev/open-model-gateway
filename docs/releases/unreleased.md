@@ -11,6 +11,8 @@ Notes for changes on `main` after [v0.20.0](v0.20.0.md). They become the next re
 
 ## Gateway behavior
 
+- **Image edits** (#50, part 1). `POST /v1/images/edits` takes the multipart form the official OpenAI SDKs send for `images.edit`: one `image` or up to 16 `image[]` parts (PNG, JPEG or WebP by their magic bytes), an optional PNG `mask`, `prompt`, `model`, `n`, `size` and `quality`, on OpenAI `gpt-image-*` routes. It answers base64 images as generation does. Options outside the subset are refused with 400 naming the field; routes that cannot edit are skipped before admission. The body is capped by the new `GATEWAY_MAX_BODY_BYTES_IMAGE_EDITS` (default 20 MiB, at most a key's share of the image input buffer; 413 naming the limit) and shares the image input buffer and each key's share with the image input routes (503 `image_input_busy`, 408 for a stalled body). An edit is the `images` workload for prices, holds and guardrails. **Known underestimate:** image input tokens are valued at the price's input-token rate, which for OpenAI is below its image input rate; an image input token rate follows. No migration or runtime grant change. [Image edits](../protocol-matrix.md#image-edits)
+
 - **Finished videos are stored in the gateway** (#52, part 1b). The poller stores each finished video once, encrypted, in the file store:
   - typed `video/mp4`, `video/webm` or `video/quicktime` as received, and any other label as `application/octet-stream`;
   - at most 512 MiB, abandoned after 60 s without data or 25 minutes in all;

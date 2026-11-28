@@ -2,25 +2,38 @@
 //! [`EDIT_MAX_IMAGES`] input images, an optional mask and a prompt in;
 //! base64 images out, exactly as image generation (`inference::images`).
 //!
-//! Input images are raw bytes the frontend has already checked (PNG, JPEG or
-//! WebP magic, at most `image_input::MAX_DECODED_BYTES` each, the header's
-//! dimensions when it states them). They are shared slices of the received
-//! body, so cloning a request for another attempt copies no image byte. The
+//! Input images are raw bytes the frontend has already checked: PNG, JPEG or
+//! WebP magic, and no side above [`EDIT_MAX_SIDE`] when the header states
+//! its dimensions. Their bytes are bounded together by the edits body cap
+//! ([`ImageEditLimits`]), the replica's image buffer and the key's share of
+//! it (`http::image_edits_body`), not per image: this endpoint takes photos.
+//! They are shared slices of the received body, so cloning a request for
+//! another attempt, or writing the upstream body, copies no image byte. The
 //! mask is a PNG whose dimensions, when both headers state them, equal the
 //! first image's. No `Debug` on any type that carries a prompt or an image.
+//!
+//! Pricing: the workload is `images`, held and settled as generation is.
+//! Providers count image input tokens in `input_tokens`, which the price's
+//! input rate values; where the provider's image input rate is higher, that
+//! is an underestimate until the price states an image input rate.
+use async_trait::async_trait;
 use axum::body::Bytes;
 
 use super::{
     error::InferenceError,
-    images::{IMAGE_MAX_N, IMAGE_MAX_PROMPT_CHARS, ImageQuality, ImageSize},
-    types::ImageType,
+    image_buffer::{ImageInputLimits, MIB, TEXT_BODY_BYTES},
+    images::{IMAGE_MAX_N, IMAGE_MAX_PROMPT_CHARS, ImageQuality, ImageResponse, ImageSize},
+    types::{ApiProtocol, Deployment, ImageType, Usage, WorkloadKind},
+    workload::{OutputReservation, Workload, WorkloadAdmission},
 };
-use crate::billing::MeterUsage;
+use crate::{billing::MeterUsage, providers::ProviderAdapter};
 
 type Result<T> = std::result::Result<T, InferenceError>;
 
 /// Input images per edit request (OpenAI's GPT image models accept 16).
 pub const EDIT_MAX_IMAGES: usize = 16;
+/// The largest side, in pixels, of an image whose header states it.
+pub const EDIT_MAX_SIDE: u32 = 16_384;
 
 /// One validated input image or mask.
 #[derive(Clone)]
@@ -30,15 +43,13 @@ pub struct EditImage {
     dimensions: Option<(u32, u32)>,
 }
 impl EditImage {
-    /// A PNG, JPEG or WebP image within the shared per-image byte limit,
-    /// identified by its magic bytes; `None` for anything else (GIF
+    /// A PNG, JPEG or WebP image identified by its magic bytes, with no
+    /// stated side above [`EDIT_MAX_SIDE`]; `None` for anything else (GIF
     /// included: no edit provider accepts it).
     pub(crate) fn new(bytes: Bytes) -> Option<Self> {
-        if bytes.is_empty() || bytes.len() > crate::protocols::image_input::MAX_DECODED_BYTES {
-            return None;
-        }
         let (media_type, dimensions) = crate::protocols::image_input::sniff_raw(&bytes)?;
-        (media_type != ImageType::Gif).then_some(Self {
+        let fits = dimensions.is_none_or(|(w, h)| w <= EDIT_MAX_SIDE && h <= EDIT_MAX_SIDE);
+        (media_type != ImageType::Gif && fits).then_some(Self {
             bytes,
             media_type,
             dimensions,
@@ -118,6 +129,97 @@ impl ImageEditRequest {
     }
 }
 
+/// `GATEWAY_MAX_BODY_BYTES_IMAGE_EDITS`: the largest edit body, images
+/// included. A large body holds its length of the replica's image buffer
+/// (one copy: the upstream body is written from its slices), so the cap may
+/// not exceed one key's share of the buffer: every body under the cap can
+/// be admitted, and one over it is refused for good (413), never as busy.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ImageEditLimits {
+    pub body_bytes: usize,
+}
+impl Default for ImageEditLimits {
+    fn default() -> Self {
+        Self {
+            body_bytes: 20 * MIB,
+        }
+    }
+}
+impl ImageEditLimits {
+    pub fn from_lookup(
+        lookup: impl Fn(&str) -> Option<String>,
+        image_input: &ImageInputLimits,
+    ) -> anyhow::Result<Self> {
+        const NAME: &str = "GATEWAY_MAX_BODY_BYTES_IMAGE_EDITS";
+        let body_bytes = match lookup(NAME) {
+            None => Self::default().body_bytes,
+            Some(v) => v
+                .trim()
+                .parse()
+                .map_err(|_| anyhow::anyhow!("{NAME} must be a whole number of bytes"))?,
+        };
+        let share = key_share_bytes(image_input);
+        anyhow::ensure!(
+            (TEXT_BODY_BYTES..=share).contains(&body_bytes),
+            "{NAME} must be between {TEXT_BODY_BYTES} (2 MiB) and {share} bytes, one key's share \
+             of GATEWAY_IMAGE_INPUT_BUFFER_BYTES"
+        );
+        Ok(Self { body_bytes })
+    }
+}
+/// One key's share of the image buffer in bytes, as
+/// `ImageBuffer::key_share` computes it in MiB from the same limits.
+fn key_share_bytes(limits: &ImageInputLimits) -> usize {
+    let total_mib = limits.buffer_bytes / MIB;
+    (total_mib / 2)
+        .max(limits.body_bytes.div_ceil(MIB))
+        .min(total_mib)
+        * MIB
+}
+
+#[async_trait]
+impl Workload for ImageEditRequest {
+    type Response = ImageResponse;
+    const PROTOCOL: ApiProtocol = ApiProtocol::Images;
+    // The `images` guardrail workload, whose content is never read: a rule
+    // that names it with `uninspectable: deny` refuses every edit before
+    // admission.
+    const GUARDRAIL: crate::guardrails::policy::Workload =
+        crate::guardrails::policy::Workload::Images;
+    fn model(&self) -> &str {
+        &self.model
+    }
+    fn validate(&self) -> Result<()> {
+        ImageEditRequest::validate(self)
+    }
+    fn admission(&self) -> WorkloadAdmission {
+        WorkloadAdmission {
+            kind: WorkloadKind::Images,
+            // As for generation: image output tokens cannot be bounded by
+            // the request, and the input (text and image tokens) is held at
+            // the price's input ceiling.
+            output: OutputReservation::PriceCeiling,
+            unit_ceilings: self.unit_ceilings(),
+        }
+    }
+    fn supported_by(&self, adapter: &dyn ProviderAdapter, target: &Deployment) -> bool {
+        adapter.supports_image_edit(target, self)
+    }
+    async fn dispatch(
+        self,
+        adapter: &dyn ProviderAdapter,
+        target: &Deployment,
+    ) -> Result<ImageResponse> {
+        adapter.execute_image_edits(target, self).await
+    }
+    fn usage(response: &ImageResponse) -> Usage {
+        response.usage
+    }
+    fn valid_response(&self, response: &ImageResponse) -> bool {
+        response.valid_for_ceilings(self.n, self.unit_ceilings())
+    }
+}
+
 #[cfg(test)]
 pub(crate) mod fixtures {
     use super::super::images::fixtures::{JPEG_1X1, PNG_1X1};
@@ -163,7 +265,7 @@ mod tests {
     }
 
     #[test]
-    fn images_are_png_jpeg_or_webp_within_the_shared_limit() {
+    fn images_are_png_jpeg_or_webp_within_the_side_limit() {
         assert_eq!(image(png()).media_type(), ImageType::Png);
         assert_eq!(image(png()).dimensions(), Some((1, 1)));
         assert_eq!(image(jpeg()).media_type(), ImageType::Jpeg);
@@ -172,14 +274,16 @@ mod tests {
                 .unwrap(),
         );
         assert_eq!(image(webp).media_type(), ImageType::Webp);
-        let limit = crate::protocols::image_input::MAX_DECODED_BYTES;
+        // No per-image byte limit: a photo larger than #24's chat limit is
+        // taken (the body cap and the buffer bound it).
         let mut big = png().to_vec();
-        big.resize(limit, 0);
-        assert!(EditImage::new(Bytes::from(big.clone())).is_some());
-        big.push(0);
+        big.resize(crate::protocols::image_input::MAX_DECODED_BYTES + 1, 0);
+        assert!(EditImage::new(Bytes::from(big)).is_some());
+        assert!(EditImage::new(png_sized(EDIT_MAX_SIDE, 1)).is_some());
         for bad in [
             Bytes::new(),
-            Bytes::from(big),
+            png_sized(EDIT_MAX_SIDE + 1, 1),
+            png_sized(1, EDIT_MAX_SIDE + 1),
             Bytes::from_static(b"GIF89a\x01\0\x01\0"),
             Bytes::from_static(b"<svg xmlns='http://www.w3.org/2000/svg'/>"),
             Bytes::from_static(b"not an image"),
@@ -301,5 +405,32 @@ mod tests {
             clone.images[0].bytes().as_ptr(),
             r.images[0].bytes().as_ptr()
         );
+    }
+
+    #[test]
+    fn the_body_cap_fits_one_keys_share() {
+        let input = ImageInputLimits::default();
+        assert_eq!(key_share_bytes(&input), 24 * MIB);
+        let read = |v: Option<&str>, input: &ImageInputLimits| {
+            ImageEditLimits::from_lookup(|_| v.map(str::to_owned), input)
+        };
+        assert_eq!(read(None, &input).unwrap().body_bytes, 20 * MIB);
+        assert_eq!(read(Some("25165824"), &input).unwrap().body_bytes, 24 * MIB);
+        for bad in ["25165825", "2097151", "-1", "lots"] {
+            assert!(read(Some(bad), &input).is_err(), "{bad}");
+        }
+        // A smaller buffer lowers the share, and the default must follow.
+        let small = ImageInputLimits {
+            buffer_bytes: 32 * MIB,
+            ..input
+        };
+        assert_eq!(key_share_bytes(&small), 20 * MIB);
+        assert!(read(None, &small).is_ok());
+        let smaller = ImageInputLimits {
+            buffer_bytes: 24 * MIB,
+            body_bytes: 4 * MIB,
+            ..input
+        };
+        assert!(read(None, &smaller).is_err());
     }
 }

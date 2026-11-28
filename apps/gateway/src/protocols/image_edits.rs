@@ -17,14 +17,25 @@
 //! never dropped; any other field is invalid. Image bytes stay slices of the
 //! received body. Filenames are read by the parser only to tell file parts
 //! from fields: never kept, logged or echoed, and neither is the prompt.
-use axum::body::Bytes;
+use axum::{
+    Extension, Json,
+    body::Bytes,
+    extract::rejection::BytesRejection,
+    http::{HeaderMap, StatusCode, header},
+    response::{IntoResponse, Response},
+};
 
 use super::audio::multipart;
-use crate::inference::{
-    error::InferenceError,
-    image_edits::{EDIT_MAX_IMAGES, EditImage, ImageEditRequest},
-    images::{IMAGE_MAX_PROMPT_CHARS, ImageQuality, ImageSize},
-    types::ImageType,
+use crate::{
+    auth::Principal,
+    http::RequestId,
+    inference::{
+        Engine,
+        error::InferenceError,
+        image_edits::{EDIT_MAX_IMAGES, EditImage, ImageEditRequest},
+        images::{IMAGE_MAX_PROMPT_CHARS, ImageQuality, ImageSize},
+        types::ImageType,
+    },
 };
 
 type Result<T> = std::result::Result<T, InferenceError>;
@@ -158,6 +169,15 @@ pub(crate) fn parse_multipart(
         if !seen.insert(field) {
             return Err(InferenceError::InvalidField(field));
         }
+        // A field is plain text: a part declaring another type (a nested
+        // multipart, an image) is not read as one.
+        if part
+            .content_type
+            .as_deref()
+            .is_some_and(|t| t != "text/plain")
+        {
+            return Err(InferenceError::InvalidField(field));
+        }
         let max = if field == "prompt" {
             MAX_PROMPT_BYTES
         } else {
@@ -198,6 +218,45 @@ pub(crate) fn parse_multipart(
     };
     request.validate()?;
     Ok(request)
+}
+
+pub async fn handle(
+    Extension(engine): Extension<Engine>,
+    Extension(principal): Extension<Principal>,
+    Extension(request_id): Extension<RequestId>,
+    headers: HeaderMap,
+    body: std::result::Result<Bytes, BytesRejection>,
+) -> Response {
+    let body = match body {
+        Ok(body) => body,
+        Err(e) if e.status() == StatusCode::PAYLOAD_TOO_LARGE => return super::payload_too_large(),
+        Err(_) => return error(InferenceError::InvalidRequest),
+    };
+    let Some(content_type) = headers
+        .get(header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+    else {
+        return error(InferenceError::InvalidRequest);
+    };
+    let cap = engine.limits().workloads.images_response_bytes;
+    let request = match parse_multipart(content_type, &body, cap) {
+        Ok(request) => request,
+        Err(e) => return error(e),
+    };
+    // The request's images are slices of `body`; dropping this handle
+    // leaves them as the only references.
+    drop(body);
+    match engine
+        .execute_workload(principal, request, request_id.0)
+        .await
+    {
+        Ok(response) => Json(super::images::render(response)).into_response(),
+        Err(e) => error(e),
+    }
+}
+
+fn error(e: InferenceError) -> Response {
+    super::workload_error(e, StatusCode::BAD_REQUEST)
 }
 
 #[cfg(test)]
