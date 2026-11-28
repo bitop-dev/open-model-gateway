@@ -190,15 +190,12 @@ fn malformed_requests_are_refused_with_the_field_named() {
         parts.push(P::File("image[]", None, png()));
     }
     assert_eq!(parse(&parts).err(), named("image"));
-    // Unknown fields and file parts are invalid, unnamed.
-    assert_eq!(
-        with(P::Field("provider", "x")),
-        Some(InferenceError::InvalidRequest)
-    );
-    assert_eq!(
-        with(P::File("model", None, png())),
-        Some(InferenceError::InvalidRequest)
-    );
+    // A field sent as a file is named; unknown parts are invalid, unnamed.
+    assert_eq!(with(P::File("model", None, png())), named("model"));
+    assert_eq!(with(P::File("n", None, png())), named("n"));
+    for unknown in [P::Field("provider", "x"), P::File("provider", None, png())] {
+        assert_eq!(with(unknown), Some(InferenceError::InvalidRequest));
+    }
     // Not multipart, or another boundary.
     assert!(parse_multipart("application/json", &body(&base()), 1 << 20).is_err());
     assert!(

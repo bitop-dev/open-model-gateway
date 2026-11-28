@@ -153,6 +153,10 @@ async fn a_block_rule_naming_images_refuses_every_image_edit(pool: PgPool) {
         .unwrap();
     assert_eq!(admitted, 1, "admitted and sent: {body}");
     assert_eq!(
+        body["error"]["code"], "upstream_rejected",
+        "the upstream answered"
+    );
+    assert_eq!(
         decisions(&w).await[1..],
         [("images".into(), "skipped".into(), false, Some(false))]
     );

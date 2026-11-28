@@ -3,14 +3,14 @@
 //! base64 images out, exactly as image generation (`inference::images`).
 //!
 //! Input images are raw bytes the frontend has already checked: PNG, JPEG or
-//! WebP magic, and no side above [`EDIT_MAX_SIDE`] when the header states
-//! its dimensions. Their bytes are bounded together by the edits body cap
+//! WebP magic, and a header that states dimensions with no side above
+//! [`EDIT_MAX_SIDE`] (an image whose header the gateway cannot read is
+//! refused, so these checks cannot be skipped). Their bytes are bounded together by the edits body cap
 //! ([`ImageEditLimits`]), the replica's image buffer and the key's share of
 //! it (`http::image_edits_body`), not per image: this endpoint takes photos.
 //! They are shared slices of the received body, so cloning a request for
 //! another attempt, or writing the upstream body, copies no image byte. The
-//! mask is a PNG whose dimensions, when both headers state them, equal the
-//! first image's. No `Debug` on any type that carries a prompt or an image.
+//! mask is a PNG of the first image's dimensions. No `Debug` on any type that carries a prompt or an image.
 //!
 //! Pricing: the workload is `images`, held and settled as generation is.
 //! Providers count image input tokens in `input_tokens`, which the price's
@@ -40,19 +40,19 @@ pub const EDIT_MAX_SIDE: u32 = 16_384;
 pub struct EditImage {
     bytes: Bytes,
     media_type: ImageType,
-    dimensions: Option<(u32, u32)>,
+    dimensions: (u32, u32),
 }
 impl EditImage {
-    /// A PNG, JPEG or WebP image identified by its magic bytes, with no
-    /// stated side above [`EDIT_MAX_SIDE`]; `None` for anything else (GIF
-    /// included: no edit provider accepts it).
+    /// A PNG, JPEG or WebP image identified by its magic bytes whose header
+    /// states its dimensions, no side above [`EDIT_MAX_SIDE`]; `None` for
+    /// anything else (GIF included: no edit provider accepts it).
     pub(crate) fn new(bytes: Bytes) -> Option<Self> {
         let (media_type, dimensions) = crate::protocols::image_input::sniff_raw(&bytes)?;
-        let fits = dimensions.is_none_or(|(w, h)| w <= EDIT_MAX_SIDE && h <= EDIT_MAX_SIDE);
-        (media_type != ImageType::Gif && fits).then_some(Self {
+        let (w, h) = dimensions?;
+        (media_type != ImageType::Gif && w <= EDIT_MAX_SIDE && h <= EDIT_MAX_SIDE).then_some(Self {
             bytes,
             media_type,
-            dimensions,
+            dimensions: (w, h),
         })
     }
     pub fn bytes(&self) -> &Bytes {
@@ -61,7 +61,7 @@ impl EditImage {
     pub fn media_type(&self) -> ImageType {
         self.media_type
     }
-    pub fn dimensions(&self) -> Option<(u32, u32)> {
+    pub fn dimensions(&self) -> (u32, u32) {
         self.dimensions
     }
 }
@@ -95,9 +95,7 @@ impl ImageEditRequest {
         }
         if let Some(mask) = &self.mask {
             let first = self.images[0].dimensions;
-            if mask.media_type != ImageType::Png
-                || matches!((mask.dimensions, first), (Some(m), Some(f)) if m != f)
-            {
+            if mask.media_type != ImageType::Png || mask.dimensions != first {
                 return Err(InferenceError::InvalidField("mask"));
             }
         }
@@ -119,21 +117,17 @@ impl ImageEditRequest {
             output_video_seconds_ms: None,
         }
     }
-    /// Bytes of input image data the request carries (images and mask).
-    pub fn image_bytes(&self) -> usize {
-        self.images
-            .iter()
-            .chain(&self.mask)
-            .map(|i| i.bytes.len())
-            .sum()
-    }
 }
 
 /// `GATEWAY_MAX_BODY_BYTES_IMAGE_EDITS`: the largest edit body, images
 /// included. A large body holds its length of the replica's image buffer
-/// (one copy: the upstream body is written from its slices), so the cap may
-/// not exceed one key's share of the buffer: every body under the cap can
-/// be admitted, and one over it is refused for good (413), never as busy.
+/// (one copy: the upstream body is written from its slices), so the cap is
+/// at most one key's share of the buffer, or the 2 MiB a body may send
+/// without the buffer when the share is smaller: every body under the cap
+/// can be admitted, and one over it is refused for good (413), never as
+/// busy. Unset, it is 20 MiB or that largest value, whichever is smaller,
+/// so a small (or zero) buffer never stops startup; a value set outside the
+/// range does.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ImageEditLimits {
     pub body_bytes: usize,
@@ -151,17 +145,17 @@ impl ImageEditLimits {
         image_input: &ImageInputLimits,
     ) -> anyhow::Result<Self> {
         const NAME: &str = "GATEWAY_MAX_BODY_BYTES_IMAGE_EDITS";
+        let largest = key_share_bytes(image_input).max(TEXT_BODY_BYTES);
         let body_bytes = match lookup(NAME) {
-            None => Self::default().body_bytes,
+            None => Self::default().body_bytes.min(largest),
             Some(v) => v
                 .trim()
                 .parse()
                 .map_err(|_| anyhow::anyhow!("{NAME} must be a whole number of bytes"))?,
         };
-        let share = key_share_bytes(image_input);
         anyhow::ensure!(
-            (TEXT_BODY_BYTES..=share).contains(&body_bytes),
-            "{NAME} must be between {TEXT_BODY_BYTES} (2 MiB) and {share} bytes, one key's share \
+            (TEXT_BODY_BYTES..=largest).contains(&body_bytes),
+            "{NAME} must be between {TEXT_BODY_BYTES} (2 MiB) and {largest} bytes, one key's share \
              of GATEWAY_IMAGE_INPUT_BUFFER_BYTES"
         );
         Ok(Self { body_bytes })
@@ -267,15 +261,15 @@ mod tests {
     #[test]
     fn images_are_png_jpeg_or_webp_within_the_side_limit() {
         assert_eq!(image(png()).media_type(), ImageType::Png);
-        assert_eq!(image(png()).dimensions(), Some((1, 1)));
+        assert_eq!(image(png()).dimensions(), (1, 1));
         assert_eq!(image(jpeg()).media_type(), ImageType::Jpeg);
         let webp = Bytes::from(
             super::super::images::decode_base64(super::super::images::fixtures::WEBP_PREFIX)
                 .unwrap(),
         );
         assert_eq!(image(webp).media_type(), ImageType::Webp);
-        // No per-image byte limit: a photo larger than #24's chat limit is
-        // taken (the body cap and the buffer bound it).
+        // No per-image byte limit: an image larger than the chat routes'
+        // per-image limit is taken (the body cap and the buffer bound it).
         let mut big = png().to_vec();
         big.resize(crate::protocols::image_input::MAX_DECODED_BYTES + 1, 0);
         assert!(EditImage::new(Bytes::from(big)).is_some());
@@ -363,14 +357,14 @@ mod tests {
                 .validate()
                 .is_ok()
         );
-        // An unstated dimension leaves the check to the provider.
-        let unsized_jpeg = Bytes::from_static(b"\xff\xd8\xff\xe0 no frame header");
-        assert_eq!(image(unsized_jpeg.clone()).dimensions(), None);
-        assert!(
-            with_mask(unsized_jpeg, png_sized(64, 32))
-                .validate()
-                .is_ok()
-        );
+        // A header that states no dimensions is refused, so neither the
+        // side nor the mask check can be skipped.
+        for no_size in [
+            Bytes::from_static(b"\xff\xd8\xff\xe0 no frame header"),
+            Bytes::from_static(b"\x89PNG\r\n\x1a\n"),
+        ] {
+            assert!(EditImage::new(no_size).is_none());
+        }
         // The JPEG fixture states 1x1, so a 64x32 mask does not fit it.
         assert_eq!(
             with_mask(jpeg(), png_sized(64, 32)).validate(),
@@ -388,7 +382,7 @@ mod tests {
     }
 
     #[test]
-    fn ceilings_match_generation_and_bytes_are_counted() {
+    fn ceilings_match_generation_and_clones_share_bytes() {
         let r = ImageEditRequest {
             n: 3,
             mask: Some(image(png())),
@@ -398,7 +392,6 @@ mod tests {
             r.unit_ceilings().counts(),
             [Some(3), Some(0), Some(0), Some(0), Some(0), Some(1), None]
         );
-        assert_eq!(r.image_bytes(), 2 * png().len());
         // A clone shares the image bytes rather than copying them.
         let clone = r.clone();
         assert_eq!(
@@ -426,11 +419,22 @@ mod tests {
         };
         assert_eq!(key_share_bytes(&small), 20 * MIB);
         assert!(read(None, &small).is_ok());
-        let smaller = ImageInputLimits {
-            buffer_bytes: 24 * MIB,
-            body_bytes: 4 * MIB,
+        // Smaller than the default cap: unset follows the share, set above
+        // it stops startup (the Spark demo's 12 MiB buffer, for one).
+        let demo = ImageInputLimits {
+            buffer_bytes: 12 * MIB,
             ..input
         };
-        assert!(read(None, &smaller).is_err());
+        assert_eq!(read(None, &demo).unwrap().body_bytes, 12 * MIB);
+        assert!(read(Some("20971520"), &demo).is_err());
+        // No buffer: only bodies a request may send without it.
+        for buffer_bytes in [0, MIB] {
+            let none = ImageInputLimits {
+                buffer_bytes,
+                ..input
+            };
+            assert_eq!(read(None, &none).unwrap().body_bytes, TEXT_BODY_BYTES);
+            assert!(read(Some("2097153"), &none).is_err());
+        }
     }
 }

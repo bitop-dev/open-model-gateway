@@ -15,7 +15,8 @@
 //! in full under the image routes' deadlines (408) and its share is kept
 //! until the response body ends or is dropped. The cap is at most one key's
 //! share (`ImageEditLimits`), so every body under it can be admitted. One
-//! copy of the body is held: the parsed request and the upstream body are
+//! copy of the body is held: it is read into a buffer of its declared
+//! length frame by frame, and the parsed request and the upstream body are
 //! slices of it.
 use std::time::Duration;
 
@@ -27,6 +28,8 @@ use axum::{
     response::{IntoResponse, Response},
     routing::post,
 };
+
+use bytes::{Bytes, BytesMut};
 
 use super::{Holding, authenticate_engine, client_labels, read_deadline};
 use crate::{
@@ -137,10 +140,10 @@ async fn image_edits_body(
         axum::body::Body::new(http_body_util::Limited::new(body, permit.length)),
         limits,
     ));
-    let bytes = match http_body_util::BodyExt::collect(body).await {
-        Ok(collected) => collected.to_bytes(),
+    let bytes = match read(body, permit.length).await {
+        Ok(bytes) => bytes,
         Err(error) => {
-            let response = crate::protocols::large_body_read_failed(&error);
+            let response = crate::protocols::large_body_read_failed(&*error);
             match response.status() {
                 StatusCode::REQUEST_TIMEOUT => METRICS.image_input_refused("timeout"),
                 StatusCode::PAYLOAD_TOO_LARGE => METRICS.image_input_refused("too_large"),
@@ -157,6 +160,19 @@ async fn image_edits_body(
                 _permit: permit,
             })
         })
+}
+
+/// The whole body, into one buffer of its declared length: each frame is
+/// copied in and dropped, so the body is never held twice (`length` is
+/// already bounded by the cap and reserved from the buffer).
+async fn read(mut body: axum::body::Body, length: usize) -> Result<Bytes, axum::BoxError> {
+    let mut bytes = BytesMut::with_capacity(length);
+    while let Some(frame) = http_body_util::BodyExt::frame(&mut body).await {
+        if let Ok(data) = frame?.into_data() {
+            bytes.extend_from_slice(&data);
+        }
+    }
+    Ok(bytes.freeze())
 }
 
 #[cfg(all(test, feature = "integration-tests"))]

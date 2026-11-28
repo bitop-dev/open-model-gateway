@@ -37,6 +37,7 @@ fn extension(kind: ImageType) -> &'static str {
         ImageType::Png => "png",
         ImageType::Jpeg => "jpg",
         ImageType::Webp => "webp",
+        // `EditImage` never holds a GIF; named for an exhaustive match.
         ImageType::Gif => "gif",
     }
 }

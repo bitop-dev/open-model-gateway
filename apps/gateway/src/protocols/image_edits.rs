@@ -63,6 +63,17 @@ const UNSUPPORTED: [&str; 12] = [
     "frame_duration_ms",
 ];
 
+/// The text fields of the subset.
+const FIELDS: [&str; 7] = [
+    "model",
+    "prompt",
+    "n",
+    "size",
+    "quality",
+    "response_format",
+    "stream",
+];
+
 /// How the request names its images: one `image`, or `image[]` parts.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum ImageField {
@@ -151,20 +162,20 @@ pub(crate) fn parse_multipart(
                 mask = Some(image_part(body, part, "mask")?);
                 continue;
             }
-            (_, true) => return Err(invalid),
+            // A field sent as a file is refused by its name; an unknown
+            // part is invalid either way.
+            (_, true) => {
+                return Err(FIELDS
+                    .into_iter()
+                    .find(|f| *f == name)
+                    .map_or(invalid, InferenceError::InvalidField));
+            }
             _ => {}
         }
         let field: &'static str = match name {
-            "model" => "model",
-            "prompt" => "prompt",
-            "n" => "n",
-            "size" => "size",
-            "quality" => "quality",
-            "response_format" => "response_format",
-            "stream" => "stream",
             "image" | "image[]" => return Err(InferenceError::InvalidField("image")),
             "mask" => return Err(InferenceError::InvalidField("mask")),
-            _ => return Err(invalid),
+            _ => FIELDS.into_iter().find(|f| *f == name).ok_or(invalid)?,
         };
         if !seen.insert(field) {
             return Err(InferenceError::InvalidField(field));
