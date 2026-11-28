@@ -857,6 +857,12 @@
                 "null"
               ]
             },
+            "document_input": {
+              "type": [
+                "boolean",
+                "null"
+              ]
+            },
             "video": {
               "oneOf": [
                 {
@@ -892,11 +898,12 @@
           "maxItems": 2,
           "items": false,
           "x-omg-object-only": [
+            "document_input",
             "video"
           ]
         }
       ],
-      "description": "Closed serde object, or the existing positional struct array `[enabled, image_input]` (the video options are set only in the object form). Handler semantic validation is additional: at least one of `enabled`, `image_input` and `video` must be set; `enabled` changes the route's enablement (with its revision and history), `image_input` its image-input opt-in (#24), `video` its video options (#52)."
+      "description": "Closed serde object, or the existing positional struct array `[enabled, image_input]` (`document_input` and the video options are set only in the object form). Handler semantic validation is additional: at least one of `enabled`, `image_input`, `document_input` and `video` must be set; `enabled` changes the route's enablement (with its revision and history), `image_input` its image-input opt-in (#24), `document_input` its PDF document opt-in (#51), `video` its video options (#52)."
     },
     "SetupDeploymentInput": {
       "oneOf": [
@@ -924,6 +931,10 @@
             "image_input": {
               "type": "boolean",
               "description": "Inline image input on this route (#24; default false). Enable it only for an upstream model that bills image input as input tokens: the admission hold covers the price's input token limit, and a model that also charges per image cannot be priced."
+            },
+            "document_input": {
+              "type": "boolean",
+              "description": "PDF document input on this route (#51; default false). Enable it only for an upstream model that reads PDF documents and bills them as input tokens. This release stores it and does not read it yet: no request carries a PDF document."
             }
           },
           "required": [
@@ -957,10 +968,13 @@
             },
             {
               "type": "boolean"
+            },
+            {
+              "type": "boolean"
             }
           ],
           "minItems": 4,
-          "maxItems": 5,
+          "maxItems": 6,
           "items": false
         }
       ],
@@ -1228,6 +1242,9 @@
         "image_input": {
           "type": "boolean"
         },
+        "document_input": {
+          "type": "boolean"
+        },
         "video": {
           "oneOf": [
             {
@@ -1271,6 +1288,7 @@
         "upstream_model",
         "enabled",
         "image_input",
+        "document_input",
         "video"
       ],
       "additionalProperties": false
@@ -6270,6 +6288,9 @@
         "image_input": {
           "type": "boolean"
         },
+        "document_input": {
+          "type": "boolean"
+        },
         "provider": {
           "type": "string"
         },
@@ -6402,6 +6423,7 @@
         "upstream_model",
         "enabled",
         "image_input",
+        "document_input",
         "video",
         "provider",
         "connection_enabled",
