@@ -171,8 +171,8 @@ async fn refused_requests_are_listed_as_blocked_with_logs_visibility(pool: PgPoo
     assert_eq!(
         totals["decisions_this_month"],
         json!([
-            {"action":"monitored","category":"personal_data","kind":null,"refuses":null,"decisions":2,"findings":8},
-            {"action":"monitored","category":"secret","kind":null,"refuses":null,"decisions":1,"findings":3}
+            {"stage":"input","action":"monitored","category":"personal_data","kind":null,"refuses":null,"decisions":2,"findings":8},
+            {"stage":"input","action":"monitored","category":"secret","kind":null,"refuses":null,"decisions":1,"findings":3}
         ])
     );
     assert!(!totals.to_string().contains("us_ssn"), "{totals}");
@@ -382,9 +382,9 @@ async fn not_readable_totals_tell_refusing_rules_from_ones_that_let_through(pool
     assert_eq!(
         totals(f.team).await,
         json!([
-            {"action":"blocked","category":"custom","kind":null,"refuses":null,"decisions":2,"findings":2},
-            {"action":"skipped","category":"secret","kind":null,"refuses":false,"decisions":2,"findings":0},
-            {"action":"skipped","category":"secret","kind":null,"refuses":true,"decisions":2,"findings":0}
+            {"stage":"input","action":"blocked","category":"custom","kind":null,"refuses":null,"decisions":2,"findings":2},
+            {"stage":"input","action":"skipped","category":"secret","kind":null,"refuses":false,"decisions":2,"findings":0},
+            {"stage":"input","action":"skipped","category":"secret","kind":null,"refuses":true,"decisions":2,"findings":0}
         ])
     );
     // A personal workspace: a platform personal-data rule blocked one
@@ -449,8 +449,8 @@ async fn not_readable_totals_tell_refusing_rules_from_ones_that_let_through(pool
     assert_eq!(
         totals(f.personal).await,
         json!([
-            {"action":"blocked","category":"personal_data","kind":null,"refuses":null,"decisions":1,"findings":2},
-            {"action":"skipped","category":"secret","kind":null,"refuses":true,"decisions":1,"findings":0}
+            {"stage":"input","action":"blocked","category":"personal_data","kind":null,"refuses":null,"decisions":1,"findings":2},
+            {"stage":"input","action":"skipped","category":"secret","kind":null,"refuses":true,"decisions":1,"findings":0}
         ])
     );
 }

@@ -45953,7 +45953,7 @@
         "additionalProperties": false,
         "properties": {
           "decisions_this_month": {
-            "description": "This month's guardrail decisions on the workspace (UTC month), per action, category and personal-data kind: totals only, never request detail, also for a personal workspace (per action and category only), but never of a personal workspace's local layer (#840, #841).",
+            "description": "This month's guardrail decisions on the workspace (UTC month), per stage, action, category and personal-data kind: totals only, never request detail, also for a personal workspace (per action and category only), but never of a personal workspace's local layer (#840, #841).",
             "items": {
               "additionalProperties": false,
               "properties": {
@@ -46004,7 +46004,7 @@
                   ]
                 },
                 "refuses": {
-                  "description": "Not readable (skipped) totals only: whether the decisions' rules refuse what they cannot read (a Block rule with uninspectable: deny) or let it through unread, each rule's own verdict whatever other rules did to the request; null for every other action, which is not split, and for decisions recorded before migration 0100 (#841).",
+                  "description": "Not readable (skipped) input totals only: whether the decisions' rules refuse what they cannot read (a Block rule with uninspectable: deny) or let it through unread, each rule's own verdict whatever other rules did to the request; null for every other action, which is not split, and for decisions recorded before migration 0100 (#841).",
                   "oneOf": [
                     {
                       "type": "boolean"
@@ -46012,6 +46012,13 @@
                     {
                       "type": "null"
                     }
+                  ]
+                },
+                "stage": {
+                  "description": "#842: input, or output for a decision on a delivered response (an output skipped is output past the size checked, a busy gateway, or a provider-run batch's results, which output rules do not read). Input and output decisions are totalled apart.",
+                  "enum": [
+                    "input",
+                    "output"
                   ]
                 }
               },
@@ -46021,7 +46028,8 @@
                 "decisions",
                 "findings",
                 "kind",
-                "refuses"
+                "refuses",
+                "stage"
               ],
               "type": "object"
             },
@@ -50509,7 +50517,7 @@
         "additionalProperties": false,
         "properties": {
           "decisions_this_month": {
-            "description": "This month's guardrail decisions on the workspace (UTC month), per action, category and personal-data kind: totals only, never request detail, also for a personal workspace (per action and category only), but never of a personal workspace's local layer (#840, #841).",
+            "description": "This month's guardrail decisions on the workspace (UTC month), per stage, action, category and personal-data kind: totals only, never request detail, also for a personal workspace (per action and category only), but never of a personal workspace's local layer (#840, #841).",
             "items": {
               "additionalProperties": false,
               "properties": {
@@ -50560,7 +50568,7 @@
                   ]
                 },
                 "refuses": {
-                  "description": "Not readable (skipped) totals only: whether the decisions' rules refuse what they cannot read (a Block rule with uninspectable: deny) or let it through unread, each rule's own verdict whatever other rules did to the request; null for every other action, which is not split, and for decisions recorded before migration 0100 (#841).",
+                  "description": "Not readable (skipped) input totals only: whether the decisions' rules refuse what they cannot read (a Block rule with uninspectable: deny) or let it through unread, each rule's own verdict whatever other rules did to the request; null for every other action, which is not split, and for decisions recorded before migration 0100 (#841).",
                   "oneOf": [
                     {
                       "type": "boolean"
@@ -50568,6 +50576,13 @@
                     {
                       "type": "null"
                     }
+                  ]
+                },
+                "stage": {
+                  "description": "#842: input, or output for a decision on a delivered response (an output skipped is output past the size checked, a busy gateway, or a provider-run batch's results, which output rules do not read). Input and output decisions are totalled apart.",
+                  "enum": [
+                    "input",
+                    "output"
                   ]
                 }
               },
@@ -50577,7 +50592,8 @@
                 "decisions",
                 "findings",
                 "kind",
-                "refuses"
+                "refuses",
+                "stage"
               ],
               "type": "object"
             },
@@ -59445,7 +59461,7 @@
         "additionalProperties": false,
         "properties": {
           "decisions_this_month": {
-            "description": "This month's guardrail decisions on the workspace (UTC month), per action, category and personal-data kind: totals only, never request detail, also for a personal workspace (per action and category only), but never of a personal workspace's local layer (#840, #841).",
+            "description": "This month's guardrail decisions on the workspace (UTC month), per stage, action, category and personal-data kind: totals only, never request detail, also for a personal workspace (per action and category only), but never of a personal workspace's local layer (#840, #841).",
             "items": {
               "additionalProperties": false,
               "properties": {
@@ -59496,7 +59512,7 @@
                   ]
                 },
                 "refuses": {
-                  "description": "Not readable (skipped) totals only: whether the decisions' rules refuse what they cannot read (a Block rule with uninspectable: deny) or let it through unread, each rule's own verdict whatever other rules did to the request; null for every other action, which is not split, and for decisions recorded before migration 0100 (#841).",
+                  "description": "Not readable (skipped) input totals only: whether the decisions' rules refuse what they cannot read (a Block rule with uninspectable: deny) or let it through unread, each rule's own verdict whatever other rules did to the request; null for every other action, which is not split, and for decisions recorded before migration 0100 (#841).",
                   "oneOf": [
                     {
                       "type": "boolean"
@@ -59504,6 +59520,13 @@
                     {
                       "type": "null"
                     }
+                  ]
+                },
+                "stage": {
+                  "description": "#842: input, or output for a decision on a delivered response (an output skipped is output past the size checked, a busy gateway, or a provider-run batch's results, which output rules do not read). Input and output decisions are totalled apart.",
+                  "enum": [
+                    "input",
+                    "output"
                   ]
                 }
               },
@@ -59513,7 +59536,8 @@
                 "decisions",
                 "findings",
                 "kind",
-                "refuses"
+                "refuses",
+                "stage"
               ],
               "type": "object"
             },

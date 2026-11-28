@@ -110,6 +110,8 @@ inference/request_telemetry.rs :: impl RequestTelemetry::finish :: span attribut
 inference/request_telemetry.rs :: impl RequestTelemetry::finish :: span attribute :: span . attribute (telemetry :: Attribute :: Streamed (self . streamed))
 inference/guardrails.rs :: count :: metrics call :: crate :: metrics :: METRICS . guardrail_decision (stage , event . detector . as_str () , event . category . as_str () , event . action . as_str ())
 inference/guardrails.rs :: impl Engine::redacted :: metrics call :: crate :: metrics :: METRICS . guardrail_unscanned ("no_slot")
+inference/guardrails.rs :: impl Store::record_unread_output :: metrics call :: crate :: metrics :: METRICS . guardrail_output_unrecorded ("record_failed")
+inference/guardrails.rs :: impl Store::record_unread_output :: metrics call :: crate :: metrics :: METRICS . guardrail_output_unrecorded ("record_failed")
 inference/guardrails.rs :: no_slot :: metrics call :: crate :: metrics :: METRICS . guardrail_unscanned ("no_slot")
 inference/guardrails.rs :: throttled :: metrics call :: crate :: metrics :: METRICS . guardrail_unscanned ("rate_limited")
 inference/guardrails.rs :: timed :: metrics call :: crate :: metrics :: METRICS . guardrail_detector_seconds ("pattern" , started . elapsed ())
@@ -154,6 +156,7 @@ metrics.rs :: bounded :: statement 2 :: if ! clean { return "other" . into () ; 
 metrics.rs :: bounded :: statement 3 :: let mut seen = seen . lock () . unwrap_or_else (| e | e . into_inner ()) ;
 metrics.rs :: bounded :: statement 4 :: if seen . contains (value) || seen . len () < MAX_DYNAMIC_VALUES { seen . insert (value . to_owned ()) ; value . to_owned () } else { "other" . into () }
 metrics.rs :: capacity_denied :: metrics call :: METRICS . observe_capacity_denial ()
+metrics.rs :: guardrail_capacity_denied :: metrics call :: METRICS . observe_guardrail_capacity_denial ()
 metrics.rs :: denial_scope :: statement 1 :: use crate :: inference :: error :: LimitScope ;
 metrics.rs :: denial_scope :: statement 2 :: let scope = | s : LimitScope | match s { LimitScope :: Workspace => "workspace" , LimitScope :: ApiKey => "api_key" } ;
 metrics.rs :: denial_scope :: statement 3 :: match error { InferenceError :: Busy => Some ("policy") , InferenceError :: BudgetExceeded (s) | InferenceError :: UnresolvedUsage (s) | InferenceError :: TokenReservationExceedsLimit (s) | InferenceError :: JobLimitExceeded (s) => Some (scope (s)) , _ => None }
@@ -167,6 +170,7 @@ metrics/admission.rs :: impl Metrics::observe_accounting_failure :: family :: se
 metrics/admission.rs :: impl Metrics::observe_admission_error :: family :: self . denials . get_or_create (& [("code" , error . code () . to_owned ()) , ("scope" , scope . to_owned ())]) :: scope from Some (scope) = denial_scope (error)
 metrics/admission.rs :: impl Metrics::observe_admission_shed :: family :: self . denials . get_or_create (& [("code" , InferenceError :: ScopeBusy . code () . to_owned ()) , ("scope" , "scope_lock" . to_owned ())])
 metrics/admission.rs :: impl Metrics::observe_capacity_denial :: family :: self . denials . get_or_create (& [("code" , InferenceError :: Busy . code () . to_owned ()) , ("scope" , "gateway_capacity" . to_owned ())])
+metrics/admission.rs :: impl Metrics::observe_guardrail_capacity_denial :: family :: self . denials . get_or_create (& [("code" , InferenceError :: Busy . code () . to_owned ()) , ("scope" , "guardrail_capacity" . to_owned ())])
 metrics/admission.rs :: impl Metrics::observe_deadlock_retry :: family :: self . deadlock_retries . get_or_create (& [("path" , path . to_owned ())])
 metrics/admission.rs :: impl Metrics::observe_settlement :: family :: self . settlements . get_or_create (& [("outcome" , settlement . as_str () . to_owned ())])
 metrics/admission.rs :: impl Metrics::scope_lock_wait :: family :: self . scope_lock_waiting . get_or_create (& [("path" , path . to_owned ())])
