@@ -15,6 +15,7 @@ impl SecretResolver for Resolver {
 pub(super) fn target() -> Deployment {
     Deployment {
         image_input: false,
+        document_input: false,
         id: uuid::Uuid::new_v4(),
         provider: "anthropic".into(),
         upstream_model: "private-model".into(),

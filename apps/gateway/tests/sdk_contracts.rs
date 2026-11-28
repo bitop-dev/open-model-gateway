@@ -19,6 +19,7 @@ impl ProviderAdapter for Fixture {
     fn capabilities(&self) -> Capabilities {
         Capabilities {
             image_input: true,
+            document_input: false,
             text_chat: true,
             streaming: true,
             tools: true,

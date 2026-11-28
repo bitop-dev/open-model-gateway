@@ -42,6 +42,9 @@ pub struct Request {
     /// Client labels only (session id source for Logs); not forwarded upstream.
     user: Option<String>,
     metadata: Option<client::OpenAiMetadata>,
+    /// Referenced PDF documents (`file_input`), set by the handler.
+    #[serde(skip)]
+    documents: super::file_input::Documents,
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -125,6 +128,7 @@ fn content(
     role: Role,
     wire: super::image_input::WireContent,
     images: &mut super::image_input::Images,
+    documents: &mut super::file_input::Documents,
 ) -> Result<Content, InferenceError> {
     use super::image_input::WireContent;
     let parts = match wire {
@@ -134,6 +138,10 @@ fn content(
     };
     let mut out: Vec<Part> = Vec::new();
     for part in parts {
+        if let Some(document) = documents.take(&part.kind, role) {
+            out.push(document?);
+            continue;
+        }
         // A file that reached here was not resolved (inline data, a
         // reference outside a user message or in a batch line) and an audio
         // part is not taken: each is refused by name, whatever the part's
@@ -187,6 +195,7 @@ fn content(
 fn message(
     message: WireMessage,
     images: &mut super::image_input::Images,
+    documents: &mut super::file_input::Documents,
 ) -> Result<Message, InferenceError> {
     let invalid = InferenceError::InvalidRequest;
     if message.role != Role::Assistant && matches!(message.refusal, NoRefusal::Null) {
@@ -228,7 +237,7 @@ fn message(
     let role = message.role;
     let content = message
         .content
-        .map(|wire| content(role, wire, images))
+        .map(|wire| content(role, wire, images, documents))
         .transpose()?;
     Ok(Message {
         role,
@@ -324,15 +333,17 @@ impl Request {
         Ok(())
     }
 
-    fn normalize(self) -> Result<ChatRequest, InferenceError> {
+    fn normalize(mut self) -> Result<ChatRequest, InferenceError> {
         self.check_bounds()?;
         // One maximum for the upstream request and the admission reservation.
         let max_output_tokens = self.max_completion_tokens.or(self.max_tokens);
         let mut messages = Vec::new();
         let mut images = super::image_input::Images::default();
+        let mut documents = std::mem::take(&mut self.documents);
         for wire in self.messages {
-            messages.push(message(wire, &mut images)?);
+            messages.push(message(wire, &mut images, &mut documents)?);
         }
+        documents.finished()?;
         let mut names = std::collections::BTreeSet::new();
         let tools = function_tools(self.tools, &mut names)?;
         let tool_choice = tool_choice(self.tool_choice, &tools, &names)?;
@@ -412,6 +423,7 @@ pub async fn handle(
     };
     let permit = files.permit;
     let from_files = (files.data_bytes, files.text_bytes);
+    let mut documents = super::file_input::Documents::default();
     for (part, resolved) in wire.file_parts().zip(files.contents) {
         part.file = None;
         match resolved {
@@ -423,8 +435,13 @@ pub async fn handle(
                 part.kind = "text".to_owned();
                 part.text = Some(text);
             }
+            super::file_input::Resolved::Document(document) => {
+                part.kind = super::file_input::document_part().to_owned();
+                documents.push(document);
+            }
         }
     }
+    wire.documents = documents;
     let after = engine.limits().request_timeout + crate::inference::SETTLEMENT_DEADLINE;
     let response = respond(
         engine, principal, request_id, large, weight, wire, from_files,

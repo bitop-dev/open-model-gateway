@@ -15,6 +15,13 @@ use crate::jobs::types::{
 };
 
 const BASE: &str = "https://api.openai.com/v1";
+/// OpenAI's file input guide: at most 32 MB of file content per request
+/// (the page limit is not checked: the gateway does not read a PDF's pages).
+const DOCUMENTS: super::image_body::DocumentLimits = super::image_body::DocumentLimits {
+    per_document: usize::MAX,
+    count: usize::MAX,
+    total: 32_000_000,
+};
 #[cfg(test)]
 const BODY_LIMIT: usize = 4 * 1024 * 1024;
 const SSE_LIMIT: usize = 1024 * 1024;
@@ -70,6 +77,7 @@ impl ProviderAdapter for OpenAiAdapter {
             streaming: true,
             tools: true,
             image_input: true,
+            document_input: true,
         }
     }
 
@@ -82,7 +90,8 @@ impl ProviderAdapter for OpenAiAdapter {
     }
 
     fn validate_chat_request(&self, request: &ChatRequest) -> Result<()> {
-        super::messages::validate(request, super::messages::ProviderClass::OpenAi)
+        super::messages::validate(request, super::messages::ProviderClass::OpenAi)?;
+        super::image_body::check_documents(request, &DOCUMENTS)
     }
 
     async fn connect_realtime(

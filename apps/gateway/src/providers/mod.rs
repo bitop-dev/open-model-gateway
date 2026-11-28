@@ -147,7 +147,8 @@ pub trait ProviderAdapter: Send + Sync {
     /// `protocol`: the adapter takes the request, and a request with an
     /// image goes only to a route whose operator allows image input (0094),
     /// unless it is a Messages request to an adapter that forwards its native
-    /// envelope. The engine's route filter and every batch planning check
+    /// envelope, and one with a document only to a route whose operator
+    /// allows documents (0102). The engine's route filter and every batch planning check
     /// call this one method, so a batch line is never planned or priced on a
     /// route the engine would skip at run time. Adapters do not override it:
     /// their own refusals belong in `supports_chat_request` and
@@ -162,6 +163,7 @@ pub trait ProviderAdapter: Send + Sync {
             && (deployment.image_input
                 || (protocol == ApiProtocol::Messages && self.forwards_native_messages())
                 || !request.has_images())
+            && (deployment.document_input || !request.has_documents())
     }
     // Non-generation workloads (see `inference::workload`). Each is gated by
     // `supports_protocol` and defaults to an explicit `Unsupported`. Dropping

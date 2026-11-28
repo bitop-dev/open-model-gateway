@@ -230,6 +230,7 @@ impl ProviderAdapter for Fake {
         let script = self.script.lock().unwrap();
         Capabilities {
             image_input: script.image_input,
+            document_input: false,
             text_chat: true,
             streaming: false,
             tools: script.accept_tools,

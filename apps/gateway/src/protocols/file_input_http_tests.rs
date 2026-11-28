@@ -1111,3 +1111,255 @@ async fn a_redact_rule_replaces_a_value_in_a_referenced_text_file_as_in_inline_t
         assert!(!body.to_string().contains("alice@"), "{body}");
     }
 }
+
+/// A PDF of `bytes` bytes (its header, then filler that spells `marker`).
+fn pdf(bytes: usize, marker: &str) -> Vec<u8> {
+    let mut out = b"%PDF-1.7\n".to_vec();
+    while out.len() < bytes {
+        out.extend_from_slice(marker.as_bytes());
+    }
+    out.truncate(bytes.max(9));
+    out
+}
+
+fn b64(bytes: &[u8]) -> String {
+    base64::engine::general_purpose::STANDARD.encode(bytes)
+}
+
+async fn allow_documents(w: &World, allowed: bool) {
+    sqlx::query("UPDATE deployments SET document_input=$2 WHERE id=$1")
+        .bind(w.deployment)
+        .bind(allowed)
+        .execute(&w.f.store.pool)
+        .await
+        .unwrap();
+}
+
+/// [`files_world`] whose route is on `provider` and allows documents.
+async fn documents_world(pool: PgPool, provider: &str) -> World {
+    let mut w = super::image_input_http_tests::world_at(
+        pool,
+        ImageInputLimits::default(),
+        true,
+        provider,
+        None,
+    )
+    .await;
+    allow_images(&w, true).await;
+    allow_documents(&w, true).await;
+    sqlx::query(
+        "UPDATE installation_settings SET file_batch_enabled=true,file_user_files_enabled=true",
+    )
+    .execute(&w.f.store.pool)
+    .await
+    .unwrap();
+    w.router = w
+        .router
+        .clone()
+        .layer(Extension(FileStoreRuntime::memory()));
+    w
+}
+
+/// A Chat body with text, then each of `ids` as a `file` part.
+fn chat_files(ids: &[&str]) -> Value {
+    let mut parts = vec![json!({"type":"text","text":"what is this?"})];
+    parts.extend(
+        ids.iter()
+            .map(|id| json!({"type":"file","file":{"file_id":id}})),
+    );
+    json!({"model":"company/smart","max_tokens":16,"messages":[{"role":"user","content":parts}]})
+}
+
+/// Sends a PDF referenced by `file_id` through Chat Completions (and, on
+/// OpenAI, Responses) and returns the upstream bodies, checked for the
+/// file's id and name.
+async fn sent_document(pool: PgPool, provider: &str, bytes: &[u8]) -> Vec<Value> {
+    let w = documents_world(pool, provider).await;
+    let me = bearer(&w);
+    let id = upload(&w, &me, "user_data", bytes).await;
+    let (status, _, value) = chat(&w, &me, &chat_files(&[&id])).await;
+    assert_eq!(status, StatusCode::OK, "{provider}: {value}");
+    if provider == "openai" {
+        let body = json!({"model":"company/smart","input":[{"role":"user","content":[
+            {"type":"input_text","text":"summarize"},
+            {"type":"input_file","file_id":id}]}]});
+        let (status, _, value) = call(
+            &w,
+            &me,
+            "POST",
+            "/v1/responses",
+            Body::from(body.to_string()),
+            false,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{value}");
+    }
+    let bodies = w.upstream.bodies.lock().unwrap().clone();
+    for body in &bodies {
+        let wire = body.to_string();
+        assert!(
+            !wire.contains(&id) && !wire.contains("picture.png"),
+            "{wire}"
+        );
+    }
+    bodies
+}
+
+#[dbtest::test]
+async fn a_referenced_pdf_reaches_openai_as_a_file_part_and_an_input_file(pool: PgPool) {
+    let bytes = pdf(4096, "OpenAiDocument");
+    let bodies = sent_document(pool, "openai", &bytes).await;
+    let url = format!("data:application/pdf;base64,{}", b64(&bytes));
+    assert_eq!(
+        bodies[0]["messages"][0]["content"],
+        json!([{"type":"text","text":"what is this?"},
+            {"type":"file","file":{"filename":"document-1.pdf","file_data":url}}])
+    );
+    assert_eq!(
+        bodies[1]["input"][0]["content"],
+        json!([{"type":"input_text","text":"summarize"},
+            {"type":"input_file","filename":"document-1.pdf","file_data":url}])
+    );
+}
+
+#[dbtest::test]
+async fn a_referenced_pdf_reaches_anthropic_as_a_document_block(pool: PgPool) {
+    let bytes = pdf(4096, "AnthropicDocument");
+    let bodies = sent_document(pool, "anthropic", &bytes).await;
+    assert_eq!(
+        bodies[0]["messages"][0]["content"],
+        json!([{"type":"text","text":"what is this?"},
+            {"type":"document","source":{"type":"base64","media_type":"application/pdf","data":b64(&bytes)}}])
+    );
+}
+
+#[dbtest::test]
+async fn a_referenced_pdf_reaches_bedrock_as_a_named_document_block(pool: PgPool) {
+    let bytes = pdf(4096, "BedrockDocument");
+    let bodies = sent_document(pool, "bedrock", &bytes).await;
+    let content = &bodies[0]["messages"][0]["content"];
+    assert_eq!(content[0], json!({"text":"what is this?"}), "{content}");
+    assert_eq!(
+        content[1],
+        json!({"document":{"format":"pdf","name":"document-1","source":{"bytes":b64(&bytes)}}})
+    );
+}
+
+#[dbtest::test]
+async fn a_pdf_is_refused_by_name_where_it_cannot_go(pool: PgPool) {
+    let w = documents_world(pool, "bedrock").await;
+    let me = bearer(&w);
+    let id = upload(&w, &me, "user_data", &pdf(2048, "Refused")).await;
+    // Converse takes a document only beside text in its message.
+    let alone = json!({"model":"company/smart","max_tokens":16,"messages":[{"role":"user","content":[
+        {"type":"file","file":{"file_id":id}}]}]});
+    let (status, _, value) = chat(&w, &me, &alone).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{value}");
+    assert!(
+        value["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("document"),
+        "{value}"
+    );
+    // Six documents: one more than a request may carry.
+    let six: Vec<&str> = std::iter::repeat_n(id.as_str(), 6).collect();
+    let (status, _, value) = chat(&w, &me, &chat_files(&six)).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{value}");
+    // Only an image answers a Responses `input_image`.
+    let image = json!({"model":"company/smart","input":[{"role":"user","content":[
+        {"type":"input_image","file_id":id}]}]});
+    let (status, _, value) = call(
+        &w,
+        &me,
+        "POST",
+        "/v1/responses",
+        Body::from(image.to_string()),
+        false,
+    )
+    .await;
+    assert_eq!(
+        (status, value["error"]["code"].as_str()),
+        (StatusCode::BAD_REQUEST, Some("unsupported_file_type")),
+        "{value}"
+    );
+    // A route that does not allow documents is not a candidate.
+    allow_documents(&w, false).await;
+    tokio::time::sleep(std::time::Duration::from_millis(1500)).await;
+    let (status, _, value) = chat(&w, &me, &chat_files(&[&id])).await;
+    assert_eq!(status, StatusCode::NOT_IMPLEMENTED, "{value}");
+    assert_eq!(value["error"]["code"], "unsupported_capability");
+    assert!(w.upstream.bodies.lock().unwrap().is_empty());
+    assert_eq!(executions(&w).await, 0);
+}
+
+#[dbtest::test]
+async fn a_pdf_is_held_to_its_own_size_and_an_image_to_an_image_s(pool: PgPool) {
+    let w = documents_world(pool, "openai").await;
+    let me = bearer(&w);
+    // An image over 5 MiB but within a PDF's 10 MiB: read, then refused.
+    let big_image = upload(&w, &me, "vision", &png(5 * MIB + 1, "BigImage")).await;
+    let (status, _, value) = chat(&w, &me, &chat_files(&[&big_image])).await;
+    assert_eq!(
+        (status, value["error"]["code"].as_str()),
+        (StatusCode::PAYLOAD_TOO_LARGE, Some("file_too_large")),
+        "{value}"
+    );
+    // A PDF over 10 MiB: refused before it is read.
+    let big_pdf = upload(&w, &me, "user_data", &pdf(10 * MIB + 1, "BigPdf")).await;
+    let (status, _, value) = chat(&w, &me, &chat_files(&[&big_pdf])).await;
+    assert_eq!(
+        (status, value["error"]["code"].as_str()),
+        (StatusCode::PAYLOAD_TOO_LARGE, Some("file_too_large")),
+        "{value}"
+    );
+    // A PDF of 6 MiB passes.
+    let pdf6 = upload(&w, &me, "user_data", &pdf(6 * MIB, "MidPdf")).await;
+    let (status, _, value) = chat(&w, &me, &chat_files(&[&pdf6])).await;
+    assert_eq!(status, StatusCode::OK, "{value}");
+    assert_eq!(w.upstream.bodies.lock().unwrap().len(), 1);
+}
+
+#[dbtest::test]
+async fn an_enforcing_rule_refuses_a_pdf_it_cannot_read(pool: PgPool) {
+    let w = documents_world(pool, "openai").await;
+    let me = bearer(&w);
+    blocking_secrets_rule(&w).await;
+    let id = upload(&w, &me, "user_data", &pdf(2048, "Unread")).await;
+    let (status, _, value) = chat(&w, &me, &chat_files(&[&id])).await;
+    assert_eq!(
+        (status, value["error"]["code"].as_str()),
+        (StatusCode::BAD_REQUEST, Some("guardrail_not_supported")),
+        "{value}"
+    );
+    assert!(w.upstream.bodies.lock().unwrap().is_empty());
+}
+
+#[dbtest::test]
+async fn a_referenced_pdf_reaches_no_log_table_metric_or_answer(pool: PgPool) {
+    let capture = crate::log_capture_test::Capture::start();
+    let w = documents_world(pool, "openai").await;
+    let me = bearer(&w);
+    let bytes = pdf(4096, "PdfCanaryText");
+    let id = upload(&w, &me, "user_data", &bytes).await;
+    let (status, _, value) = chat(&w, &me, &chat_files(&[&id])).await;
+    assert_eq!(status, StatusCode::OK, "{value}");
+    assert!(!value.to_string().contains("PdfCanary"));
+    // The upstream got it; nothing else of the gateway holds its base64.
+    let data = b64(&bytes);
+    assert!(
+        w.upstream.bodies.lock().unwrap()[0]
+            .to_string()
+            .contains(&data)
+    );
+    assert_nowhere(&w, &data, &capture).await;
+}
+
+#[test]
+fn a_client_cannot_write_a_document_part() {
+    let forged = json!({"model":"m","messages":[{"role":"user","content":[
+        {"type": crate::protocols::file_input::document_part()}]}]});
+    // The marked type is per process; a body naming one has no document
+    // behind it and is refused.
+    assert!(crate::protocols::chat_completions::openapi_normalize(forged).is_err());
+}

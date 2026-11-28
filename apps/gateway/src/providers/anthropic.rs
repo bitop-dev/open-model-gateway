@@ -92,6 +92,7 @@ impl ProviderAdapter for AnthropicAdapter {
     fn capabilities(&self) -> Capabilities {
         Capabilities {
             image_input: true,
+            document_input: true,
             text_chat: true,
             streaming: true,
             tools: true,
@@ -353,6 +354,7 @@ fn encode_within(
     super::messages::validate(request, super::messages::ProviderClass::Anthropic)?;
     check_supported(request)?;
     super::image_body::check_limits(request, limits)?;
+    super::image_body::check_documents(request, &images::DOCUMENTS)?;
     // A native Messages request is sent as its own validated envelope
     // (`set_native_overrides`), whose image blocks hold the placeholders the
     // body splices; its canonical turns are not encoded.

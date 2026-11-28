@@ -27,8 +27,10 @@
 //! (`image_input::Images::take` checks it as one). UTF-8 text without NUL
 //! (never converted lossily) becomes a text part, as inline text it is
 //! inspected by guardrails and priced, and with the body's own text it is
-//! held to what a text body holds ([`TEXT_BYTES`]). Bytes of any other type,
-//! and text where only an image is taken, are refused naming the field.
+//! held to what a text body holds ([`TEXT_BYTES`]). A PDF (`%PDF-`) becomes
+//! a document part, at most [`MAX_DOCUMENTS`] per request, for routes that
+//! allow documents (0102). Bytes of any other type, and anything but an
+//! image where only an image is taken, are refused naming the field.
 //!
 //! Nothing of a file reaches a log, a metric label, an error, a trace or the
 //! database: the bytes live in the request only, and errors carry fixed
@@ -56,8 +58,12 @@ use crate::{
 
 /// File references per request (as many as inline images).
 pub const MAX_FILES: usize = super::image_input::MAX_IMAGES;
-/// The largest file a request may reference: an image's decoded limit.
-pub const MAX_FILE_BYTES: u64 = super::image_input::MAX_DECODED_BYTES as u64;
+/// The largest file a request may reference: a PDF document's limit.
+pub const MAX_FILE_BYTES: u64 = 10 * 1024 * 1024;
+/// The largest image a request may reference: an inline image's limit.
+pub const MAX_IMAGE_BYTES: usize = super::image_input::MAX_DECODED_BYTES;
+/// PDF documents per request.
+pub const MAX_DOCUMENTS: usize = 5;
 /// A text file, with the request's own text outside image data, at most
 /// what a text body holds.
 pub const TEXT_BYTES: usize = crate::inference::image_buffer::TEXT_BODY_BYTES;
@@ -67,6 +73,54 @@ pub const PURPOSES: [&str; 3] = ["user_data", "vision", "assistants"];
 const READ_IDLE: Duration = Duration::from_secs(10);
 /// Every read of one request, in all.
 const READ_TOTAL: Duration = Duration::from_secs(30);
+
+/// The part type a resolved document's part is given before normalization
+/// takes it: drawn once per process from the OS generator and never sent or
+/// shown, so no client can write one. Normalization gives each such part
+/// the request's next document ([`Documents::take`]).
+static DOCUMENT_PART: std::sync::LazyLock<String> =
+    std::sync::LazyLock::new(|| format!("omg-document-{}", uuid::Uuid::new_v4().simple()));
+
+/// The part type for a resolved document's part (see [`DOCUMENT_PART`]).
+pub fn document_part() -> &'static str {
+    &DOCUMENT_PART
+}
+
+/// The documents a request's references resolved to, in order, until
+/// normalization takes them. Set by the handler only (never deserialized).
+#[derive(Default)]
+pub struct Documents(std::collections::VecDeque<crate::inference::types::DocumentInput>);
+impl Documents {
+    pub fn push(&mut self, document: crate::inference::types::DocumentInput) {
+        self.0.push_back(document);
+    }
+    /// `None` for a part of any other `kind`; else the next document, as the
+    /// part of a user message (a marked part elsewhere, or one more than
+    /// was resolved, cannot be made by a client and is refused).
+    pub fn take(
+        &mut self,
+        kind: &str,
+        role: crate::inference::types::Role,
+    ) -> Option<Result<crate::inference::types::Part, InferenceError>> {
+        if kind != DOCUMENT_PART.as_str() {
+            return None;
+        }
+        Some(match (role, self.0.pop_front()) {
+            (crate::inference::types::Role::User, Some(document)) => {
+                Ok(crate::inference::types::Part::Document(document))
+            }
+            _ => Err(InferenceError::InvalidRequest),
+        })
+    }
+    /// Every resolved document was taken.
+    pub fn finished(&self) -> Result<(), InferenceError> {
+        if self.0.is_empty() {
+            Ok(())
+        } else {
+            Err(InferenceError::InvalidRequest)
+        }
+    }
+}
 
 /// One `file_id` of a request and the field that names it in a refusal.
 pub struct Reference {
@@ -124,14 +178,14 @@ impl Refusal {
                 StatusCode::PAYLOAD_TOO_LARGE,
                 "invalid_request_error",
                 "file_too_large",
-                "The referenced file is larger than a request may carry (5 MiB)",
+                "The referenced file is larger than a request may carry (5 MiB for an image, 10 MiB for a PDF)",
                 field,
             ),
             Self::UnsupportedType(field) => (
                 StatusCode::BAD_REQUEST,
                 "invalid_request_error",
                 "unsupported_file_type",
-                "The referenced file is not a PNG, JPEG, WebP or GIF image, or UTF-8 text",
+                "The referenced file is not a PNG, JPEG, WebP or GIF image, a PDF document or UTF-8 text",
                 field,
             ),
             Self::TooMany(field) => {
@@ -196,6 +250,8 @@ pub enum Resolved {
     Image(String),
     /// UTF-8 text, as the text part it becomes (the file's name is not sent).
     Text(String),
+    /// A PDF document (the file's name is not sent).
+    Document(crate::inference::types::DocumentInput),
 }
 
 /// A request's resolved references, in order, and the buffer share their
@@ -213,6 +269,7 @@ pub struct Files {
 fn data_url_len(bytes: u64) -> usize {
     usize::try_from(bytes.div_ceil(3) * 4).unwrap_or(usize::MAX)
         + crate::inference::image_buffer::LONGEST_IMAGE_PREFIX
+            .max(crate::inference::types::DocumentInput::PREFIX.len())
 }
 
 /// Resolves `references` for `principal` (see the module for the order).
@@ -301,24 +358,31 @@ pub async fn resolve(
         }
     }
     let mut contents = Vec::with_capacity(stored.len());
-    let (mut data_bytes, mut text_bytes) = (0usize, 0usize);
+    let (mut data_bytes, mut text_bytes, mut documents) = (0usize, 0usize, 0usize);
     // `stored` and `read_all` follow `references` in order.
-    for ((reference, (file, field)), read) in references.iter().zip(&stored).zip(read_all) {
+    for ((reference, (_, field)), read) in references.iter().zip(&stored).zip(read_all) {
         let bytes = read?;
         match kind_of(bytes, field, reference.images_only)? {
             Kind::Image(kind, bytes) => {
-                // Encoding is CPU work: off the async workers.
-                let capacity = data_url_len(file.size_bytes);
-                let url = tokio::task::spawn_blocking(move || {
-                    let mut url = String::with_capacity(capacity);
-                    url.push_str(kind.data_url_prefix());
-                    base64::engine::general_purpose::STANDARD.encode_string(&bytes, &mut url);
-                    url
-                })
-                .await
-                .map_err(|_| storage_failed("encode"))?;
+                if bytes.len() > MAX_IMAGE_BYTES {
+                    return Err(Refusal::TooLarge(field));
+                }
+                let url = data_url(kind.data_url_prefix(), bytes).await?;
                 data_bytes += url.len();
                 contents.push(Resolved::Image(url));
+            }
+            Kind::Pdf(bytes) => {
+                documents += 1;
+                if documents > MAX_DOCUMENTS {
+                    return Err(Refusal::TooMany(field));
+                }
+                let decoded = bytes.len();
+                let prefix = crate::inference::types::DocumentInput::PREFIX;
+                let url = data_url(prefix, bytes).await?;
+                data_bytes += url.len();
+                contents.push(Resolved::Document(
+                    crate::inference::types::DocumentInput::new(url, decoded, documents),
+                ));
             }
             Kind::Text(text) => {
                 // As the text will be written upstream: its escaped length.
@@ -337,6 +401,20 @@ pub async fn resolve(
         data_bytes,
         text_bytes,
     })
+}
+
+/// `bytes` as a base64 data URL after `prefix`; encoding is CPU work, so
+/// it runs off the async workers.
+async fn data_url(prefix: &'static str, bytes: Vec<u8>) -> Result<String, Refusal> {
+    let capacity = prefix.len() + bytes.len().div_ceil(3) * 4;
+    tokio::task::spawn_blocking(move || {
+        let mut url = String::with_capacity(capacity);
+        url.push_str(prefix);
+        base64::engine::general_purpose::STANDARD.encode_string(&bytes, &mut url);
+        url
+    })
+    .await
+    .map_err(|_| storage_failed("encode"))
 }
 
 /// The buffer share `stored`'s bytes and their base64 need, and the key's
@@ -401,16 +479,24 @@ async fn live(store: &crate::store::Store, principal: &Principal) -> Result<bool
 /// What a file's bytes are: decided from the bytes alone.
 enum Kind {
     Image(ImageType, Vec<u8>),
+    Pdf(Vec<u8>),
     Text(String),
 }
 
-/// An image by its signature, else (unless `images_only`) UTF-8 text
-/// without NUL (never converted lossily), else refused naming `field`.
+/// An image by its signature, else (unless `images_only`) a PDF by its
+/// header at the first byte, else UTF-8 text without NUL (never converted
+/// lossily), else refused naming `field`.
 fn kind_of(bytes: Vec<u8>, field: &'static str, images_only: bool) -> Result<Kind, Refusal> {
     if let Some(kind) = ImageType::ALL.into_iter().find(|t| t.matches(&bytes)) {
         return Ok(Kind::Image(kind, bytes));
     }
-    if images_only || bytes.contains(&0) {
+    if images_only {
+        return Err(Refusal::UnsupportedType(field));
+    }
+    if bytes.starts_with(b"%PDF-") {
+        return Ok(Kind::Pdf(bytes));
+    }
+    if bytes.contains(&0) {
         return Err(Refusal::UnsupportedType(field));
     }
     let text = String::from_utf8(bytes).map_err(|_| Refusal::UnsupportedType(field))?;
@@ -659,13 +745,19 @@ pub fn responses_references(
 
 /// A resolved Responses reference: an image becomes the inline
 /// `input_image` with its data URL, keeping its `detail`; text becomes an
-/// `input_text` part.
-pub fn responses_part(part: &mut serde_json::Value, resolved: Resolved) {
+/// `input_text` part; a document becomes a marked part and joins
+/// `documents`.
+pub fn responses_part(part: &mut serde_json::Value, resolved: Resolved, documents: &mut Documents) {
     use serde_json::Value;
     let url = match resolved {
         Resolved::Image(url) => url,
         Resolved::Text(text) => {
             *part = serde_json::json!({"type":"input_text","text":text});
+            return;
+        }
+        Resolved::Document(document) => {
+            *part = serde_json::json!({"type": document_part()});
+            documents.push(document);
             return;
         }
     };

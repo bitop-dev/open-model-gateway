@@ -181,7 +181,7 @@ pub(super) fn encode_native_line(
         // Messages line with images is not encoded for this native batch; a
         // line is serialized without `image_body`'s splice, so an image here
         // could only leave a placeholder in the file. Refused, never written.
-        (BatchRequest::Chat(r), true) if r.has_images() => {
+        (BatchRequest::Chat(r), true) if r.has_images() || r.has_documents() => {
             return Err(InferenceError::InvalidField("image"));
         }
         (BatchRequest::Chat(r), true) if !r.stream => super::encode_chat(&target.upstream_model, r),
