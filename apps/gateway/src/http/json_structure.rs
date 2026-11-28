@@ -49,6 +49,12 @@ pub(super) fn family(path: &str) -> Option<&'static str> {
 #[derive(Clone, Copy)]
 pub struct BodyWeight(pub usize);
 
+/// The bytes of a measured body outside its image data (the whole of a
+/// text body): what the 2 MiB text limit counts, and what referenced text
+/// files add to (`protocols::file_input`).
+#[derive(Clone, Copy)]
+pub struct TextBytes(pub usize);
+
 /// The refusal of a request of `path` whose body, with the JSON documents
 /// its strings hold (`json_weight::inner_documents`: tool calls'
 /// `arguments`, which adapters and guardrails parse), would parse into more
@@ -149,8 +155,15 @@ pub(super) async fn measured(parts: Parts, body: Body, limit: usize) -> Measured
         return Measured::Refused(response);
     }
     let mut parts = parts;
-    parts.extensions.insert(BodyWeight(weight));
+    record(&mut parts, weight, bytes.len());
     Measured::Run(Request::from_parts(parts, Body::from(bytes)))
+}
+
+/// Records a measured body's structure estimate and its bytes outside
+/// image data for the handler ([`BodyWeight`], [`TextBytes`]).
+pub(super) fn record(parts: &mut Parts, weight: usize, text: usize) {
+    parts.extensions.insert(BodyWeight(weight));
+    parts.extensions.insert(TextBytes(text));
 }
 
 /// Whether the body is a multipart form (file uploads, transcriptions and

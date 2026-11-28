@@ -269,7 +269,7 @@ async fn purpose_size_type_count_and_inline_data_are_refused_by_name(pool: PgPoo
     let w = files_world(pool, ImageInputLimits::default()).await;
     let me = bearer(&w);
     let batch = upload(&w, &me, "batch", b"{\"custom_id\":\"a\"}\n").await;
-    let text = upload(&w, &me, "user_data", b"plain text, not an image").await;
+    let text = upload(&w, &me, "user_data", b"binary\0data, not text or an image").await;
     let big = upload(&w, &me, "user_data", &png(5 * MIB + 1, "big")).await;
     let image = upload(&w, &me, "vision", &png(256, "ok")).await;
     let code = |v: &Value| {
@@ -624,6 +624,7 @@ async fn a_revoked_key_reads_no_file_even_while_its_cache_entry_lives(pool: PgPo
     let reference = crate::protocols::file_input::Reference {
         id,
         field: "messages.content.file.file_id",
+        images_only: false,
     };
     let refused = crate::protocols::file_input::resolve(
         &w.f.store,
@@ -631,7 +632,7 @@ async fn a_revoked_key_reads_no_file_even_while_its_cache_entry_lives(pool: PgPo
         &buffer,
         &w.f.principal,
         std::slice::from_ref(&reference),
-        0,
+        (0, 0),
     )
     .await
     .err();
@@ -674,6 +675,306 @@ async fn a_large_body_and_its_references_that_can_never_fit_are_refused_for_good
     assert!(w.upstream.bodies.lock().unwrap().is_empty());
 }
 
+/// A blocking secrets rule as this workspace kind's default.
+async fn blocking_secrets_rule(w: &World) {
+    // The set and its rule in one transaction, as the guard requires.
+    let mut tx = w.f.store.pool.begin().await.unwrap();
+    let set = Uuid::now_v7();
+    sqlx::query("INSERT INTO guardrail_rule_sets(id,layer,kind,local_only,updated_by) VALUES($1,'type_default','personal',false,$2)")
+        .bind(set).bind(w.f.owner).execute(&mut *tx).await.unwrap();
+    sqlx::query("INSERT INTO guardrail_rules(id,rule_set_id,position,name,protection,detector_kind,categories,input_action,redact_scope,output_mode,on_error,workloads,uninspectable,patterns,kinds) VALUES($1,$2,0,'Rule','secrets','pattern','{secret}','block','user_text','off','fail_closed','{generation,embeddings}','deny','{}','{}')")
+        .bind(Uuid::now_v7()).bind(set).execute(&mut *tx).await.unwrap();
+    tx.commit().await.unwrap();
+}
+
+/// A gateway key's shape (never a real key), as the secrets detector finds it.
+fn secret() -> String {
+    let hex: String = "0123456789abcdef".chars().cycle().take(96).collect();
+    format!("{}_{}.{}", "omg", &hex[..32], &hex[32..])
+}
+
+#[dbtest::test]
+async fn a_referenced_text_file_reaches_the_upstream_as_its_text(pool: PgPool) {
+    let w = files_world(pool, ImageInputLimits::default()).await;
+    let me = bearer(&w);
+    let text = "Quarterly notes: line one.\nLine two, in UTF-8: \u{00e9}t\u{00e9}.";
+    let id = upload(&w, &me, "user_data", text.as_bytes()).await;
+    let (status, _, value) = chat(&w, &me, &chat_file(&id)).await;
+    assert_eq!(status, StatusCode::OK, "{value}");
+    let responses = json!({"model":"company/smart","input":[{"role":"user","content":[
+        {"type":"input_text","text":"summarize: "},
+        {"type":"input_file","file_id":id}]}]});
+    let (status, _, value) = call(
+        &w,
+        &me,
+        "POST",
+        "/v1/responses",
+        Body::from(responses.to_string()),
+        false,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{value}");
+    let bodies = w.upstream.bodies.lock().unwrap().clone();
+    // Chat joins adjacent text parts into one text, as it does for inline parts.
+    assert_eq!(
+        bodies[0]["messages"][0]["content"],
+        json!(format!("what is this?{text}"))
+    );
+    assert_eq!(
+        bodies[1]["input"][0]["content"],
+        json!(format!("summarize: {text}"))
+    );
+    for body in &bodies {
+        let wire = body.to_string();
+        assert!(
+            !wire.contains(&id) && !wire.contains("picture.png"),
+            "{wire}"
+        );
+    }
+}
+
+#[dbtest::test]
+async fn text_that_is_not_utf8_too_long_or_in_an_image_slot_is_refused_by_name(pool: PgPool) {
+    let w = files_world(pool, ImageInputLimits::default()).await;
+    let me = bearer(&w);
+    let latin1 = upload(&w, &me, "user_data", b"caf\xe9 au lait").await;
+    let long = upload(&w, &me, "user_data", "x".repeat(2 * MIB + 1).as_bytes()).await;
+    let half = upload(&w, &me, "user_data", "y".repeat(MIB + MIB / 2).as_bytes()).await;
+    let code = |v: &Value| v["error"]["code"].as_str().unwrap_or_default().to_owned();
+    let (status, _, value) = chat(&w, &me, &chat_file(&latin1)).await;
+    assert_eq!(
+        (status, code(&value)),
+        (StatusCode::BAD_REQUEST, "unsupported_file_type".into()),
+        "{value}"
+    );
+    let (status, _, value) = chat(&w, &me, &chat_file(&long)).await;
+    assert_eq!(
+        (status, code(&value)),
+        (StatusCode::PAYLOAD_TOO_LARGE, "file_too_large".into()),
+        "{value}"
+    );
+    // Two files of 1.5 MiB pass the 2 MiB of text a request holds.
+    let two = json!({"model":"company/smart","messages":[{"role":"user","content":[
+        {"type":"file","file":{"file_id":half}},{"type":"file","file":{"file_id":half}}]}]});
+    let (status, _, value) = chat(&w, &me, &two).await;
+    assert_eq!(
+        (status, code(&value)),
+        (StatusCode::PAYLOAD_TOO_LARGE, "file_too_large".into()),
+        "{value}"
+    );
+    // A Responses input_image takes only an image.
+    let image_slot = json!({"model":"company/smart","input":[{"role":"user","content":[{"type":"input_image","file_id":half}]}]});
+    let (status, _, value) = call(
+        &w,
+        &me,
+        "POST",
+        "/v1/responses",
+        Body::from(image_slot.to_string()),
+        false,
+    )
+    .await;
+    assert_eq!(
+        (status, code(&value)),
+        (StatusCode::BAD_REQUEST, "unsupported_file_type".into()),
+        "{value}"
+    );
+    assert!(w.upstream.bodies.lock().unwrap().is_empty());
+    assert_eq!(executions(&w).await, 0);
+}
+
+#[dbtest::test]
+async fn a_secret_in_a_referenced_text_file_is_blocked_as_inline_text_is(pool: PgPool) {
+    let w = files_world(pool, ImageInputLimits::default()).await;
+    let me = bearer(&w);
+    blocking_secrets_rule(&w).await;
+    let id = upload(
+        &w,
+        &me,
+        "user_data",
+        format!("deploy with {}", secret()).as_bytes(),
+    )
+    .await;
+    for (path, body) in [
+        ("/v1/chat/completions", chat_file(&id)),
+        (
+            "/v1/responses",
+            json!({"model":"company/smart","input":[{"role":"user","content":[{"type":"input_file","file_id":id}]}]}),
+        ),
+    ] {
+        let (status, _, value) =
+            call(&w, &me, "POST", path, Body::from(body.to_string()), false).await;
+        assert_eq!(
+            (status, value["error"]["code"].as_str()),
+            (StatusCode::BAD_REQUEST, Some("guardrail_input_blocked")),
+            "{path} {value}"
+        );
+        assert!(!value.to_string().contains(&secret()), "never echoed");
+    }
+    assert!(w.upstream.bodies.lock().unwrap().is_empty());
+    assert_eq!(executions(&w).await, 0);
+}
+
+#[dbtest::test]
+async fn a_referenced_text_file_reaches_no_log_table_metric_or_answer(pool: PgPool) {
+    let capture = crate::log_capture_test::Capture::start();
+    let w = files_world(pool, ImageInputLimits::default()).await;
+    let me = bearer(&w);
+    // The canary fills the window `assert_nowhere` looks for (40..80).
+    let text = format!(
+        "{}QwTextCanaryQ{}",
+        "a".repeat(40),
+        "QwTextCanaryQ".repeat(6)
+    );
+    let id = upload(&w, &me, "user_data", text.as_bytes()).await;
+    let big = upload(
+        &w,
+        &me,
+        "user_data",
+        format!("QwTextCanaryQ{}", "b".repeat(2 * MIB)).as_bytes(),
+    )
+    .await;
+    let mut answers = String::new();
+    for stream in [false, true] {
+        let mut body = chat_file(&id);
+        body["stream"] = json!(stream);
+        let (status, _, value) = chat(&w, &me, &body).await;
+        assert_eq!(status, StatusCode::OK);
+        answers.push_str(&value.to_string());
+    }
+    let responses = json!({"model":"company/smart","input":[{"role":"user","content":[{"type":"input_file","file_id":id}]}]});
+    let (status, _, value) = call(
+        &w,
+        &me,
+        "POST",
+        "/v1/responses",
+        Body::from(responses.to_string()),
+        false,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{value}");
+    answers.push_str(&value.to_string());
+    // Refused (over 2 MiB, and text in an image slot): the answers say nothing of it.
+    let (status, _, value) = chat(&w, &me, &chat_file(&big)).await;
+    assert_eq!(status, StatusCode::PAYLOAD_TOO_LARGE);
+    answers.push_str(&value.to_string());
+    let image_slot = json!({"model":"company/smart","input":[{"role":"user","content":[{"type":"input_image","file_id":id}]}]});
+    let (status, _, value) = call(
+        &w,
+        &me,
+        "POST",
+        "/v1/responses",
+        Body::from(image_slot.to_string()),
+        false,
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    answers.push_str(&value.to_string());
+    assert!(!answers.contains("TextCanary"), "{answers}");
+    assert!(
+        w.upstream.bodies.lock().unwrap()[0]
+            .to_string()
+            .contains("TextCanary")
+    );
+    assert_nowhere(&w, &text, &capture).await;
+}
+
+#[dbtest::test]
+async fn referenced_text_counts_with_the_request_own_text_and_at_its_escaped_length(pool: PgPool) {
+    let w = files_world(pool, ImageInputLimits::default()).await;
+    let me = bearer(&w);
+    let code = |v: &Value| v["error"]["code"].as_str().unwrap_or_default().to_owned();
+    // 1.5 MiB of inline text and a 0.6 MiB file pass 2 MiB together.
+    let file = upload(&w, &me, "user_data", "f".repeat(600 * 1024).as_bytes()).await;
+    let body = json!({"model":"company/smart","messages":[{"role":"user","content":[
+        {"type":"text","text":"t".repeat(MIB + MIB / 2)},{"type":"file","file":{"file_id":file}}]}]});
+    let (status, _, value) = chat(&w, &me, &body).await;
+    assert_eq!(
+        (status, code(&value)),
+        (StatusCode::PAYLOAD_TOO_LARGE, "file_too_large".into()),
+        "{value}"
+    );
+    // 512 KiB of control characters is 3 MiB once escaped upstream.
+    let controls = upload(&w, &me, "user_data", &vec![1u8; 512 * 1024]).await;
+    let (status, _, value) = chat(&w, &me, &chat_file(&controls)).await;
+    assert_eq!(
+        (status, code(&value)),
+        (StatusCode::PAYLOAD_TOO_LARGE, "file_too_large".into()),
+        "{value}"
+    );
+    assert!(w.upstream.bodies.lock().unwrap().is_empty());
+}
+
+#[dbtest::test]
+async fn a_large_body_cannot_carry_text_past_the_limit_beside_a_referenced_text_file(pool: PgPool) {
+    let w = files_world(pool, ImageInputLimits::default()).await;
+    let me = bearer(&w);
+    let file = upload(&w, &me, "user_data", "z".repeat(2 * MIB - 1024).as_bytes()).await;
+    // A text part that looks like image data to the pre-parse scan, a real
+    // image so the body may be large, and the text file.
+    let fake = format!("data:image/png;base64,{}", "A".repeat(2 * MIB - 200 * 1024));
+    let body = json!({"model":"company/smart","max_tokens":16,"messages":[{"role":"user","content":[
+        {"type":"text","text":fake},
+        {"type":"image_url","image_url":{"url":png_url(300 * 1024, "real")}},
+        {"type":"file","file":{"file_id":file}}]}]});
+    let (status, _, value, _) = super::image_input_http_tests::send(
+        &w,
+        "/v1/chat/completions",
+        Some(&w.token),
+        serde_json::to_vec(&body).unwrap(),
+        true,
+    )
+    .await;
+    assert_eq!(status, StatusCode::PAYLOAD_TOO_LARGE, "{value}");
+    assert!(w.upstream.bodies.lock().unwrap().is_empty());
+}
+
+#[dbtest::test]
+async fn a_request_without_its_text_measure_takes_no_referenced_text(pool: PgPool) {
+    let (w, _, rt) = wrapped_world(pool, Mode::Count).await;
+    let me = bearer(&w);
+    let id = upload(&w, &me, "user_data", b"hi").await;
+    let files = crate::filestore::FileStorage::new(w.f.store.clone(), rt);
+    let buffer = crate::inference::image_buffer::ImageBuffer::new(ImageInputLimits::default());
+    let reference = crate::protocols::file_input::Reference {
+        id,
+        field: "messages.content.file.file_id",
+        images_only: false,
+    };
+    // `Context` defaults a missing measure to the whole text limit.
+    let refused = crate::protocols::file_input::resolve(
+        &w.f.store,
+        &files,
+        &buffer,
+        &w.f.principal,
+        std::slice::from_ref(&reference),
+        (0, crate::protocols::file_input::TEXT_BYTES - 1),
+    )
+    .await
+    .err();
+    assert_eq!(
+        refused,
+        Some(crate::protocols::file_input::Refusal::TextTooLarge(
+            "messages.content.file.file_id"
+        ))
+    );
+}
+
+#[test]
+fn text_is_counted_as_it_is_written_in_json() {
+    use crate::protocols::file_input::escaped_len;
+    assert_eq!(escaped_len("abc"), 3);
+    assert_eq!(escaped_len("\"\\\n\t\r"), 10);
+    assert_eq!(escaped_len("\u{1}\u{1f}"), 12);
+    assert_eq!(escaped_len("é€😀"), 2 + 3 + 4);
+    for text in ["abc", "\"q\"", "line\nbreak", "\u{1}\u{7f}é€😀\\"] {
+        assert_eq!(
+            escaped_len(text) + 2,
+            serde_json::to_string(text).unwrap().len(),
+            "{text:?}"
+        );
+    }
+}
+
 #[dbtest::test]
 async fn a_request_costs_three_queries_however_many_references_it_holds(pool: PgPool) {
     let (w, _, rt) = wrapped_world(pool, Mode::Count).await;
@@ -686,6 +987,7 @@ async fn a_request_costs_three_queries_however_many_references_it_holds(pool: Pg
             .map(|_| crate::protocols::file_input::Reference {
                 id: id.to_owned(),
                 field: "messages.content.file.file_id",
+                images_only: false,
             })
             .collect()
     };
@@ -698,7 +1000,7 @@ async fn a_request_costs_three_queries_however_many_references_it_holds(pool: Pg
                     &buffer,
                     &w.f.principal,
                     &refs,
-                    0,
+                    (0, 0),
                 )
                 .await
                 .map(|_| ());
@@ -761,4 +1063,51 @@ async fn lookups_are_bounded_per_key_the_same_for_files_that_exist_and_that_do_n
     assert_eq!(a_body["error"]["code"], "file_reads_rate_limited");
     assert!(a_retry.is_some() && b_retry.is_some());
     assert!(w.upstream.bodies.lock().unwrap().is_empty());
+}
+
+/// A redact rule for email addresses as this workspace kind's default.
+async fn redacting_email_rule(w: &World) {
+    let mut tx = w.f.store.pool.begin().await.unwrap();
+    let set = Uuid::now_v7();
+    sqlx::query("INSERT INTO guardrail_rule_sets(id,layer,kind,local_only,updated_by) VALUES($1,'type_default','personal',false,$2)")
+        .bind(set).bind(w.f.owner).execute(&mut *tx).await.unwrap();
+    sqlx::query("INSERT INTO guardrail_rules(id,rule_set_id,position,name,protection,detector_kind,categories,input_action,redact_scope,output_mode,on_error,workloads,uninspectable,patterns,kinds) VALUES($1,$2,0,'Rule','personal_data','pattern','{personal_data}','redact','user_text','off','fail_open','{generation}','deny','{}','{email}')")
+        .bind(Uuid::now_v7()).bind(set).execute(&mut *tx).await.unwrap();
+    tx.commit().await.unwrap();
+}
+
+#[dbtest::test]
+async fn a_redact_rule_replaces_a_value_in_a_referenced_text_file_as_in_inline_text(pool: PgPool) {
+    let w = files_world(pool, ImageInputLimits::default()).await;
+    let me = bearer(&w);
+    redacting_email_rule(&w).await;
+    let id = upload(&w, &me, "user_data", b"write to alice@acme-corp.io today").await;
+    let (status, _, value) = chat(&w, &me, &chat_file(&id)).await;
+    assert_eq!(status, StatusCode::OK, "{value}");
+    let responses = json!({"model":"company/smart","input":[{"role":"user","content":[
+        {"type":"input_text","text":"summarize: "},
+        {"type":"input_file","file_id":id}]}]});
+    let (status, _, value) = call(
+        &w,
+        &me,
+        "POST",
+        "/v1/responses",
+        Body::from(responses.to_string()),
+        false,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{value}");
+    let bodies = w.upstream.bodies.lock().unwrap().clone();
+    assert_eq!(bodies.len(), 2);
+    assert_eq!(
+        bodies[0]["messages"][0]["content"],
+        json!("what is this?write to [REDACTED:EMAIL_1] today")
+    );
+    assert_eq!(
+        bodies[1]["input"][0]["content"],
+        json!("summarize: write to [REDACTED:EMAIL_1] today")
+    );
+    for body in &bodies {
+        assert!(!body.to_string().contains("alice@"), "{body}");
+    }
 }
