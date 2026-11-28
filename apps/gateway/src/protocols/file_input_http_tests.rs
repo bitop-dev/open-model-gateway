@@ -819,8 +819,20 @@ async fn a_referenced_text_file_reaches_no_log_table_metric_or_answer(pool: PgPo
     let capture = crate::log_capture_test::Capture::start();
     let w = files_world(pool, ImageInputLimits::default()).await;
     let me = bearer(&w);
-    let text = format!("QwTextCanaryQ {}", "lorem ipsum dolor sit amet ".repeat(8));
+    // The canary fills the window `assert_nowhere` looks for (40..80).
+    let text = format!(
+        "{}QwTextCanaryQ{}",
+        "a".repeat(40),
+        "QwTextCanaryQ".repeat(6)
+    );
     let id = upload(&w, &me, "user_data", text.as_bytes()).await;
+    let big = upload(
+        &w,
+        &me,
+        "user_data",
+        format!("QwTextCanaryQ{}", "b".repeat(2 * MIB)).as_bytes(),
+    )
+    .await;
     let mut answers = String::new();
     for stream in [false, true] {
         let mut body = chat_file(&id);
@@ -829,6 +841,34 @@ async fn a_referenced_text_file_reaches_no_log_table_metric_or_answer(pool: PgPo
         assert_eq!(status, StatusCode::OK);
         answers.push_str(&value.to_string());
     }
+    let responses = json!({"model":"company/smart","input":[{"role":"user","content":[{"type":"input_file","file_id":id}]}]});
+    let (status, _, value) = call(
+        &w,
+        &me,
+        "POST",
+        "/v1/responses",
+        Body::from(responses.to_string()),
+        false,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{value}");
+    answers.push_str(&value.to_string());
+    // Refused (over 2 MiB, and text in an image slot): the answers say nothing of it.
+    let (status, _, value) = chat(&w, &me, &chat_file(&big)).await;
+    assert_eq!(status, StatusCode::PAYLOAD_TOO_LARGE);
+    answers.push_str(&value.to_string());
+    let image_slot = json!({"model":"company/smart","input":[{"role":"user","content":[{"type":"input_image","file_id":id}]}]});
+    let (status, _, value) = call(
+        &w,
+        &me,
+        "POST",
+        "/v1/responses",
+        Body::from(image_slot.to_string()),
+        false,
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    answers.push_str(&value.to_string());
     assert!(!answers.contains("TextCanary"), "{answers}");
     assert!(
         w.upstream.bodies.lock().unwrap()[0]
@@ -836,4 +876,101 @@ async fn a_referenced_text_file_reaches_no_log_table_metric_or_answer(pool: PgPo
             .contains("TextCanary")
     );
     assert_nowhere(&w, &text, &capture).await;
+}
+
+#[dbtest::test]
+async fn referenced_text_counts_with_the_request_own_text_and_at_its_escaped_length(pool: PgPool) {
+    let w = files_world(pool, ImageInputLimits::default()).await;
+    let me = bearer(&w);
+    let code = |v: &Value| v["error"]["code"].as_str().unwrap_or_default().to_owned();
+    // 1.5 MiB of inline text and a 0.6 MiB file pass 2 MiB together.
+    let file = upload(&w, &me, "user_data", "f".repeat(600 * 1024).as_bytes()).await;
+    let body = json!({"model":"company/smart","messages":[{"role":"user","content":[
+        {"type":"text","text":"t".repeat(MIB + MIB / 2)},{"type":"file","file":{"file_id":file}}]}]});
+    let (status, _, value) = chat(&w, &me, &body).await;
+    assert_eq!(
+        (status, code(&value)),
+        (StatusCode::PAYLOAD_TOO_LARGE, "file_too_large".into()),
+        "{value}"
+    );
+    // 512 KiB of control characters is 3 MiB once escaped upstream.
+    let controls = upload(&w, &me, "user_data", &vec![1u8; 512 * 1024]).await;
+    let (status, _, value) = chat(&w, &me, &chat_file(&controls)).await;
+    assert_eq!(
+        (status, code(&value)),
+        (StatusCode::PAYLOAD_TOO_LARGE, "file_too_large".into()),
+        "{value}"
+    );
+    assert!(w.upstream.bodies.lock().unwrap().is_empty());
+}
+
+#[dbtest::test]
+async fn a_large_body_cannot_carry_text_past_the_limit_beside_a_referenced_text_file(pool: PgPool) {
+    let w = files_world(pool, ImageInputLimits::default()).await;
+    let me = bearer(&w);
+    let file = upload(&w, &me, "user_data", "z".repeat(2 * MIB - 1024).as_bytes()).await;
+    // A text part that looks like image data to the pre-parse scan, a real
+    // image so the body may be large, and the text file.
+    let fake = format!("data:image/png;base64,{}", "A".repeat(2 * MIB - 200 * 1024));
+    let body = json!({"model":"company/smart","max_tokens":16,"messages":[{"role":"user","content":[
+        {"type":"text","text":fake},
+        {"type":"image_url","image_url":{"url":png_url(300 * 1024, "real")}},
+        {"type":"file","file":{"file_id":file}}]}]});
+    let (status, _, value, _) = super::image_input_http_tests::send(
+        &w,
+        "/v1/chat/completions",
+        Some(&w.token),
+        serde_json::to_vec(&body).unwrap(),
+        true,
+    )
+    .await;
+    assert_eq!(status, StatusCode::PAYLOAD_TOO_LARGE, "{value}");
+    assert!(w.upstream.bodies.lock().unwrap().is_empty());
+}
+
+#[dbtest::test]
+async fn a_request_without_its_text_measure_takes_no_referenced_text(pool: PgPool) {
+    let (w, _, rt) = wrapped_world(pool, Mode::Count).await;
+    let me = bearer(&w);
+    let id = upload(&w, &me, "user_data", b"hi").await;
+    let files = crate::filestore::FileStorage::new(w.f.store.clone(), rt);
+    let buffer = crate::inference::image_buffer::ImageBuffer::new(ImageInputLimits::default());
+    let reference = crate::protocols::file_input::Reference {
+        id,
+        field: "messages.content.file.file_id",
+        images_only: false,
+    };
+    // `Context` defaults a missing measure to the whole text limit.
+    let refused = crate::protocols::file_input::resolve(
+        &w.f.store,
+        &files,
+        &buffer,
+        &w.f.principal,
+        std::slice::from_ref(&reference),
+        (0, crate::protocols::file_input::TEXT_BYTES - 1),
+    )
+    .await
+    .err();
+    assert_eq!(
+        refused,
+        Some(crate::protocols::file_input::Refusal::TextTooLarge(
+            "messages.content.file.file_id"
+        ))
+    );
+}
+
+#[test]
+fn text_is_counted_as_it_is_written_in_json() {
+    use crate::protocols::file_input::escaped_len;
+    assert_eq!(escaped_len("abc"), 3);
+    assert_eq!(escaped_len("\"\\\n\t\r"), 10);
+    assert_eq!(escaped_len("\u{1}\u{1f}"), 12);
+    assert_eq!(escaped_len("é€😀"), 2 + 3 + 4);
+    for text in ["abc", "\"q\"", "line\nbreak", "\u{1}\u{7f}é€😀\\"] {
+        assert_eq!(
+            escaped_len(text) + 2,
+            serde_json::to_string(text).unwrap().len(),
+            "{text:?}"
+        );
+    }
 }

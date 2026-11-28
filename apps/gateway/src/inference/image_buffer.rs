@@ -205,8 +205,14 @@ impl LargeBody {
     /// data is set aside.
     ///
     /// `from_files` bytes of image data came from referenced files
-    /// (`protocols::file_input`), not from this body.
-    pub fn allows(self, request: &crate::inference::types::ChatRequest, from_files: usize) -> bool {
+    /// (`protocols::file_input`), not from this body; `file_text` bytes of
+    /// text did too, and count as the body's text does.
+    pub fn allows(
+        self,
+        request: &crate::inference::types::ChatRequest,
+        from_files: usize,
+        file_text: usize,
+    ) -> bool {
         let images: usize = request
             .messages
             .iter()
@@ -215,7 +221,7 @@ impl LargeBody {
             .map(|image| image.data_url().len())
             .sum::<usize>()
             .saturating_sub(from_files);
-        images > 0 && self.0.saturating_sub(images) <= TEXT_BODY_BYTES
+        images > 0 && self.0.saturating_sub(images).saturating_add(file_text) <= TEXT_BODY_BYTES
     }
 }
 

@@ -455,7 +455,7 @@ async fn respond(
         Err(error) => return error_response(error),
     };
     // Only image data may take a body past the shared text limit.
-    if large.is_some_and(|Extension(large)| !large.allows(&request, from_files)) {
+    if large.is_some_and(|Extension(large)| !large.allows(&request, from_files, file_text)) {
         crate::metrics::METRICS.image_input_refused("too_large");
         return super::payload_too_large();
     }

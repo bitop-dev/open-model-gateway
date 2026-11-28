@@ -297,10 +297,7 @@ pub async fn resolve(
     // `stored` and `read_all` follow `references` in order.
     for ((reference, (file, field)), read) in references.iter().zip(&stored).zip(read_all) {
         let bytes = read?;
-        match kind_of(bytes, field)? {
-            Kind::Text(_) if reference.images_only => {
-                return Err(Refusal::UnsupportedType(field));
-            }
+        match kind_of(bytes, field, reference.images_only)? {
             Kind::Image(kind, bytes) => {
                 let mut url = String::with_capacity(data_url_len(file.size_bytes));
                 url.push_str(kind.data_url_prefix());
@@ -309,7 +306,8 @@ pub async fn resolve(
                 contents.push(Resolved::Image(url));
             }
             Kind::Text(text) => {
-                text_bytes += text.len();
+                // As the text will be written upstream: its escaped length.
+                text_bytes += escaped_len(&text);
                 // With the body's own text, no more than a text body holds.
                 if text_bytes.saturating_add(body_text) > TEXT_BYTES {
                     return Err(Refusal::TextTooLarge(field));
@@ -390,20 +388,32 @@ enum Kind {
     Text(String),
 }
 
-/// An image by its signature, else UTF-8 text without NUL (never converted
-/// lossily), else refused naming `field`.
-fn kind_of(bytes: Vec<u8>, field: &'static str) -> Result<Kind, Refusal> {
+/// An image by its signature, else (unless `images_only`) UTF-8 text
+/// without NUL (never converted lossily), else refused naming `field`.
+fn kind_of(bytes: Vec<u8>, field: &'static str, images_only: bool) -> Result<Kind, Refusal> {
     if let Some(kind) = ImageType::ALL.into_iter().find(|t| t.matches(&bytes)) {
         return Ok(Kind::Image(kind, bytes));
     }
-    if bytes.contains(&0) {
+    if images_only || bytes.contains(&0) {
         return Err(Refusal::UnsupportedType(field));
     }
     let text = String::from_utf8(bytes).map_err(|_| Refusal::UnsupportedType(field))?;
-    if text.len() > TEXT_BYTES {
+    if escaped_len(&text) > TEXT_BYTES {
         return Err(Refusal::TextTooLarge(field));
     }
     Ok(Kind::Text(text))
+}
+
+/// The length of `text` as a JSON string's contents: what it costs in the
+/// upstream body, as inline text costs its escaped bytes in the request's.
+pub(crate) fn escaped_len(text: &str) -> usize {
+    text.chars()
+        .map(|c| match c {
+            '"' | '\\' | '\n' | '\r' | '\t' | '\u{8}' | '\u{c}' => 2,
+            c if (c as u32) < 0x20 => 6,
+            c => c.len_utf8(),
+        })
+        .fold(0, usize::saturating_add)
 }
 
 /// The live Files API file `id` names in `workspace`, if this viewer may
