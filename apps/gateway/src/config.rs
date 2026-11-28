@@ -662,6 +662,12 @@ fn inference_limits_from_env() -> Result<crate::inference::EngineLimits> {
         image_input: crate::inference::image_buffer::ImageInputLimits::from_lookup(|name| {
             std::env::var(name).ok()
         })?,
+        guardrail_concurrency: count_limit(
+            |name| std::env::var(name),
+            "GATEWAY_GUARDRAIL_MAX_CONCURRENT",
+            crate::inference::GUARDRAIL_CONCURRENCY as u32,
+            10_000,
+        )? as usize,
     })
 }
 

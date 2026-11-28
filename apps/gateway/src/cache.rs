@@ -5,7 +5,7 @@
 //! | Cache | Key | Topics | Used by |
 //! |---|---|---|---|
 //! | `keys` | SHA-256 of the presented token | keys, access | inference/workload authentication only |
-//! | `candidates` | workspace, key, public model | catalog, access, keys | candidate deployments (`InferenceRepository::deployments`) |
+//! | `candidates` | workspace, key, public model, purpose | catalog, access, keys | candidate deployments (`InferenceRepository::deployments`) |
 //! | `routes` | workspace, public model | catalog, access | routing policy and per-deployment routing rows |
 //! | `guardrails` | workspace | guardrails, access | compiled effective guardrail policy (`InferenceRepository::guardrails`); a stale entry whose rule-set revisions are unchanged is revalidated with one read, not recompiled |
 //! | `health` | deployment | TTL 1 s | passive circuit state for planning |
@@ -214,7 +214,10 @@ const GUARDRAIL_TOPICS: &[Topic] = &[Topic::Guardrails, Topic::Access];
 pub struct Caches {
     pub versions: Arc<ConfigVersions>,
     pub(crate) keys: VersionedCache<[u8; 32], KeyEntry>,
-    pub(crate) candidates: VersionedCache<(Uuid, Uuid, String), Arc<Vec<Deployment>>>,
+    /// Keyed by workspace, key, public model and whether the lookup is a
+    /// guardrail detector call's (`inference::repository::Purpose`), whose
+    /// candidates ignore the key's model restriction.
+    pub(crate) candidates: VersionedCache<(Uuid, Uuid, String, bool), Arc<Vec<Deployment>>>,
     pub(crate) routes: VersionedCache<(Uuid, String), Arc<RouteSnapshot>>,
     /// Compiled effective guardrail rules per workspace (empty ones too).
     pub(crate) guardrails: VersionedCache<Uuid, Arc<crate::inference::guardrails::CachedPolicy>>,
@@ -272,7 +275,7 @@ impl Caches {
         self.keys
             .remove_where(|_, entry| entry.principal.key_id == key_id);
         self.candidates
-            .remove_where(|(_, key, _), _| *key == key_id);
+            .remove_where(|(_, key, _, _), _| *key == key_id);
     }
 
     /// Fresh health entries of `ids`; the rest must be read.

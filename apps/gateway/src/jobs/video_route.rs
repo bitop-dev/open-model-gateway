@@ -152,7 +152,11 @@ impl Jobs {
     ) -> JobResult<Vec<Deployment>> {
         let deployments = if live {
             self.store
-                .live_deployments(principal, &request.model)
+                .live_deployments(
+                    principal,
+                    &request.model,
+                    crate::inference::repository::Purpose::Client,
+                )
                 .await?
         } else {
             self.store.deployments(principal, &request.model).await?

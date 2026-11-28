@@ -37,6 +37,7 @@ impl Engine {
             streamed,
             upstream_model: upstream_snapshot(&deployment.upstream_model),
             client: labels.clone(),
+            guardrail_parent: None,
         };
         let admission_future = timeout_at(
             deadline,

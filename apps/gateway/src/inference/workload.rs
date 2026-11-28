@@ -368,9 +368,56 @@ impl Engine {
     /// Execute one non-generation workload with per-attempt admission and
     /// explicit failover. Unsupported model/protocol pairs fail before any
     /// admission or dispatch.
-    #[cfg_attr(not(test), expect(clippy::too_many_lines, reason = "#499"))]
     pub async fn execute_workload<W: Workload>(
         &self,
+        principal: Principal,
+        request: W,
+        request_id: Uuid,
+    ) -> Result<W::Response, InferenceError> {
+        let call = Call {
+            capacity: self.capacity.clone(),
+            guardrail_parent: None,
+            deadline: Instant::now() + self.limits.request_timeout,
+        };
+        self.run_workload(call, principal, request, request_id)
+            .await
+    }
+
+    /// A guardrail detector call for the client request `parent` (#843): one
+    /// workload request of its own root request (a fresh `root_request_id`),
+    /// billed to the same principal and counted against every limit that
+    /// applies to it. It differs from a client's request in three ways only:
+    /// it takes a permit of the guardrail pool, never the engine's (the
+    /// parent holds one of those); its candidates and admission leave out
+    /// the key's model restriction (`Purpose::Guardrail`); and it runs no
+    /// guardrails itself. It ends by `deadline` at the latest.
+    #[cfg_attr(
+        not(test),
+        expect(
+            dead_code,
+            reason = "the System One detector (#843) is its first caller"
+        )
+    )]
+    pub(crate) async fn detect<W: Workload>(
+        &self,
+        principal: Principal,
+        parent: Uuid,
+        request: W,
+        deadline: Instant,
+    ) -> Result<W::Response, InferenceError> {
+        let call = Call {
+            capacity: self.guardrail_capacity.clone(),
+            guardrail_parent: Some(parent),
+            deadline: deadline.min(Instant::now() + self.limits.request_timeout),
+        };
+        self.run_workload(call, principal, request, Uuid::now_v7())
+            .await
+    }
+
+    #[cfg_attr(not(test), expect(clippy::too_many_lines, reason = "#499"))]
+    async fn run_workload<W: Workload>(
+        &self,
+        call: Call,
         principal: Principal,
         request: W,
         request_id: Uuid,
@@ -382,19 +429,22 @@ impl Engine {
         }
         let input_only = admission.output == OutputReservation::None;
         let permit = Arc::new(Mutex::new(Some(
-            self.capacity
+            call.capacity
                 .clone()
                 .try_acquire_owned()
                 .map_err(|_| crate::metrics::capacity_denied())?,
         )));
-        let deadline = Instant::now() + self.limits.request_timeout;
+        let deadline = call.deadline;
         let labels = super::client::current();
-        let deployments = timeout_at(
-            deadline,
-            self.repository.deployments(&principal, request.model()),
-        )
-        .await
-        .map_err(|_| InferenceError::Timeout)??;
+        let deployments = match call.guardrail_parent {
+            None => self.repository.deployments(&principal, request.model()),
+            Some(_) => self
+                .repository
+                .guardrail_deployments(&principal, request.model()),
+        };
+        let deployments = timeout_at(deadline, deployments)
+            .await
+            .map_err(|_| InferenceError::Timeout)??;
         if deployments.is_empty() {
             return Err(InferenceError::ModelUnavailable);
         }
@@ -413,23 +463,28 @@ impl Engine {
             return Err(InferenceError::Unsupported);
         }
         // Guardrails, before the route plan and any admission (as for
-        // generation): a refused input reserves nothing.
-        let unadmitted = timeout_at(
-            deadline,
-            self.guard_input(
-                &principal,
-                super::guardrails::Guarded {
-                    request_id,
-                    operation: W::GUARDRAIL.as_str(),
-                    model: request.model(),
-                    streamed: W::STREAMED,
-                    workload: W::GUARDRAIL,
-                },
-                || request.inspection(),
-            ),
-        )
-        .await
-        .map_err(|_| InferenceError::Timeout)??;
+        // generation): a refused input reserves nothing. A detector call runs
+        // none: it is the guardrails' own work.
+        let unadmitted = if call.guardrail_parent.is_some() {
+            super::guardrails::Unadmitted::none()
+        } else {
+            timeout_at(
+                deadline,
+                self.guard_input(
+                    &principal,
+                    super::guardrails::Guarded {
+                        request_id,
+                        operation: W::GUARDRAIL.as_str(),
+                        model: request.model(),
+                        streamed: W::STREAMED,
+                        workload: W::GUARDRAIL,
+                    },
+                    || request.inspection(),
+                ),
+            )
+            .await
+            .map_err(|_| InferenceError::Timeout)??
+        };
         let plan = timeout_at(
             deadline,
             self.repository.route_plan_probing(
@@ -489,6 +544,7 @@ impl Engine {
                         streamed: W::STREAMED,
                         upstream_model: super::upstream_snapshot(&target.upstream_model),
                         client: labels.clone(),
+                        guardrail_parent: call.guardrail_parent,
                     },
                     &admission,
                     lease_seconds,
@@ -600,3 +656,12 @@ impl Engine {
 
 #[cfg(test)]
 mod tests;
+
+/// How one workload request runs: the pool it takes a permit of, whether it
+/// is a guardrail detector call (and for which client request), and its
+/// deadline.
+struct Call {
+    capacity: Arc<tokio::sync::Semaphore>,
+    guardrail_parent: Option<Uuid>,
+    deadline: Instant,
+}

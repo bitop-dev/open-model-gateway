@@ -259,6 +259,7 @@ impl Jobs {
                 .map(|(d, _)| d.upstream_model.clone())
                 .filter(|m| (1..=512).contains(&m.chars().count())),
             client: crate::inference::client::current(),
+            guardrail_parent: None,
         };
         // The window plus finalization (26 h for the default 24 h window).
         let poll_window =

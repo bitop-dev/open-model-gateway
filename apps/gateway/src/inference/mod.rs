@@ -83,7 +83,14 @@ pub struct EngineLimits {
     /// generation's `max_concurrent` (`count`).
     pub count_concurrency: usize,
     pub image_input: image_buffer::ImageInputLimits,
+    /// Guardrail detector calls this process runs at once, from a pool
+    /// separate from `max_concurrent` (`Engine::detect`): the client request
+    /// a detector inspects already holds a permit of that one.
+    pub guardrail_concurrency: usize,
 }
+/// Default of [`EngineLimits::guardrail_concurrency`]
+/// (`GATEWAY_GUARDRAIL_MAX_CONCURRENT`).
+pub const GUARDRAIL_CONCURRENCY: usize = 32;
 impl Default for EngineLimits {
     fn default() -> Self {
         Self {
@@ -95,6 +102,7 @@ impl Default for EngineLimits {
             counts_per_connection_per_minute: count::COUNTS_PER_CONNECTION_PER_MINUTE,
             count_concurrency: count::COUNT_CONCURRENCY,
             image_input: image_buffer::ImageInputLimits::default(),
+            guardrail_concurrency: GUARDRAIL_CONCURRENCY,
         }
     }
 }
@@ -104,6 +112,8 @@ pub struct Engine {
     repository: Arc<dyn InferenceRepository>,
     registry: ProviderRegistry,
     capacity: Arc<Semaphore>,
+    /// Guardrail detector calls' own pool ([`EngineLimits::guardrail_concurrency`]).
+    guardrail_capacity: Arc<Semaphore>,
     limits: EngineLimits,
     /// Realtime session limits (`Engine::with_realtime_limits`).
     realtime: realtime::RealtimeLimits,
@@ -183,13 +193,16 @@ impl Engine {
                 && limits.counts_per_key_per_minute > 0
                 && limits.counts_per_connection_per_minute > 0
                 && limits.count_concurrency > 0
-                && limits.count_concurrency <= Semaphore::MAX_PERMITS,
+                && limits.count_concurrency <= Semaphore::MAX_PERMITS
+                && limits.guardrail_concurrency > 0
+                && limits.guardrail_concurrency <= Semaphore::MAX_PERMITS,
             "invalid inference limits"
         );
         Ok(Self {
             repository,
             registry,
             capacity: Arc::new(Semaphore::new(limits.max_concurrent)),
+            guardrail_capacity: Arc::new(Semaphore::new(limits.guardrail_concurrency)),
             limits,
             realtime: realtime::RealtimeLimits::default(),
             recorder: None,
@@ -228,6 +241,7 @@ impl Engine {
             capacity: Arc::new(Semaphore::new(
                 max_concurrent.clamp(1, Semaphore::MAX_PERMITS),
             )),
+            guardrail_capacity: self.guardrail_capacity.clone(),
             limits: self.limits,
             realtime: self.realtime,
             // Background work (gateway-run batch lines) is out of scope for
@@ -739,6 +753,8 @@ impl Drop for ExecutionGuard {
 pub(crate) mod admission_validation_tests;
 #[cfg(all(test, feature = "integration-tests"))]
 mod count_db_tests;
+#[cfg(all(test, feature = "integration-tests"))]
+mod detector_call_tests;
 #[cfg(all(test, feature = "integration-tests"))]
 mod drain_e2e_tests;
 #[cfg(all(test, feature = "integration-tests"))]

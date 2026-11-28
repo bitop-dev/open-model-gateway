@@ -205,6 +205,7 @@ mod fixtures {
                 streamed: false,
                 upstream_model: None,
                 client: Default::default(),
+                guardrail_parent: None,
             })
             .await
             .unwrap();

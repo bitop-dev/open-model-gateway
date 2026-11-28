@@ -201,6 +201,7 @@ async fn shared_global_deployment_requires_each_workspace_grant_and_uses_pinned_
         streamed: false,
         upstream_model: None,
         client: Default::default(),
+        guardrail_parent: None,
     };
     let request = ChatRequest {
         messages_options: None,

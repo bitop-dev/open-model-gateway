@@ -675,6 +675,7 @@ impl Engine {
                         streamed: true,
                         upstream_model: super::upstream_snapshot(&target.upstream_model),
                         client: labels.clone(),
+                        guardrail_parent: None,
                     },
                     &WorkloadAdmission {
                         kind: WorkloadKind::Realtime,

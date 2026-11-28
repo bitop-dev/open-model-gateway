@@ -59,6 +59,7 @@ Notes for changes on `main` after [v0.20.0](v0.20.0.md). They become the next re
   - Reapply the runtime grants: `UPDATE(output_pending, output_failure)` on `async_jobs`.
   - Turn on video outputs if videos are to be created (see above).
   - Run migration 0101 (below).
+- **#843:** run migration 0103 (below).
 
 ### Migrations
 
@@ -69,3 +70,10 @@ Notes for changes on `main` after [v0.20.0](v0.20.0.md). They become the next re
 - It changes no row and adds no constraint and no grant.
 - Building it holds a SHARE lock on `async_jobs` (reads go on, writes wait) for one scan of the table. Drain the gateway first, as for any migration ([upgrade procedure](../operations.md#upgrade-and-migration-procedure)).
 - `lock_timeout` is 10 s, for this migration only; on a timeout it rolls back and can be rerun.
+
+**Migration 0103** (#843) adds `inference_executions.guardrail_parent_request_id` (`uuid`, nullable, no default: no rewrite) and the partial index `inference_executions_guardrail_parent` on it, `WHERE guardrail_parent_request_id IS NOT NULL`.
+- It links a guardrail detector call (a model rule's call to its detector model, its own root request) to the client request it inspected. It is NULL on every client request and every earlier row.
+- It is not a foreign key: the client request may never have an execution row (refused by its guardrails, or by its own admission after the detector ran).
+- It needs no grant change: the runtime role inserts execution rows, and has no `UPDATE` on this column, so a link is never changed (`verify-privileges.sql` checks it).
+- Building the index holds a SHARE lock on each `inference_executions` partition for one scan. Drain the gateway first, as for any migration ([upgrade procedure](../operations.md#upgrade-and-migration-procedure)). `lock_timeout` is 10 s, for this migration only; on a timeout it rolls back and can be rerun.
+- **New setting:** `GATEWAY_GUARDRAIL_MAX_CONCURRENT` (default 32, per replica), the pool detector calls run from, separate from `GATEWAY_MAX_CONCURRENT_REQUESTS` ([operations](../operations.md)). No rule uses a detector model yet.

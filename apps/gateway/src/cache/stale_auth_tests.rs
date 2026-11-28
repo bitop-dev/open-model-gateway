@@ -263,7 +263,7 @@ async fn send(
 }
 
 /// A candidate-cache entry: (workspace, key, model) and its deployments.
-type Candidates = ((Uuid, Uuid, String), Arc<Vec<Deployment>>);
+type Candidates = ((Uuid, Uuid, String, bool), Arc<Vec<Deployment>>);
 /// What B cached for the key while it was valid.
 struct Warm {
     hash: [u8; 32],
@@ -280,7 +280,7 @@ async fn warm(b: &Store, token: &str) -> Warm {
     for (model, _) in MODELS {
         let list = b.deployments(&p, model).await.unwrap();
         assert_eq!(list.len(), 1, "{model}");
-        let key = (p.workspace_id, p.key_id, model.to_owned());
+        let key = (p.workspace_id, p.key_id, model.to_owned(), false);
         assert!(matches!(
             b.caches.candidates.get(&b.caches.versions, &key),
             Lookup::Hit(_)

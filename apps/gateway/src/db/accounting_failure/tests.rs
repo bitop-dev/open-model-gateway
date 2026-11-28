@@ -564,6 +564,7 @@ async fn a_pool_statement_without_a_connection_is_recorded_as_a_failed_start() {
         streamed: false,
         upstream_model: None,
         client: Default::default(),
+        guardrail_parent: None,
     };
     let handle = Handle::new();
     diagnostics::scope(handle.clone(), async {

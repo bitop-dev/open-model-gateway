@@ -501,6 +501,7 @@ impl Jobs {
             streamed: false,
             upstream_model,
             client: crate::inference::client::current(),
+            guardrail_parent: None,
         };
         match video {
             Some(check) => {
