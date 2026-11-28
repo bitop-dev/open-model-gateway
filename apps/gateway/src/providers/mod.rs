@@ -180,6 +180,23 @@ pub trait ProviderAdapter: Send + Sync {
     ) -> Result<ImageResponse, InferenceError> {
         Err(InferenceError::Unsupported)
     }
+    /// Deployment-aware image edit support (`inference::image_edits`), evaluated
+    /// before admission: a route whose adapter or upstream model cannot edit
+    /// is never admitted or chosen for an edit.
+    fn supports_image_edit(
+        &self,
+        _target: &Deployment,
+        _request: &crate::inference::image_edits::ImageEditRequest,
+    ) -> bool {
+        false
+    }
+    async fn execute_image_edits(
+        &self,
+        _target: &Deployment,
+        _request: crate::inference::image_edits::ImageEditRequest,
+    ) -> Result<ImageResponse, InferenceError> {
+        Err(InferenceError::Unsupported)
+    }
     /// Request-specific transcription support (e.g. `prompt`), evaluated
     /// before admission. Adapters opt in.
     fn supports_transcription_request(

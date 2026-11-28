@@ -234,6 +234,22 @@ impl ProviderAdapter for OpenAiAdapter {
         images::execute(self, target, request).await
     }
 
+    fn supports_image_edit(
+        &self,
+        target: &Deployment,
+        request: &crate::inference::image_edits::ImageEditRequest,
+    ) -> bool {
+        images::edits::supports(target, request)
+    }
+
+    async fn execute_image_edits(
+        &self,
+        target: &Deployment,
+        request: crate::inference::image_edits::ImageEditRequest,
+    ) -> Result<ImageResponse> {
+        images::edits::execute(self, target, request).await
+    }
+
     async fn execute_protocol(
         &self,
         target: &Deployment,

@@ -119,6 +119,26 @@ pub(super) async fn execute(
     if !supports(target, &request) {
         return Err(InferenceError::Unsupported);
     }
+    let auth = authorization(adapter, target)?;
+    let response = adapter
+        .client
+        .post(format!("{}/images/generations", adapter.base))
+        .header(header::AUTHORIZATION, auth)
+        .json(&encode(&target.upstream_model, &request))
+        .send()
+        .await
+        .map_err(transport_error)?;
+    respond(
+        response,
+        request.n,
+        request.size,
+        request.max_response_bytes,
+    )
+    .await
+}
+
+/// The fixed-origin checks of an image route, and its bearer credential.
+fn authorization(adapter: &OpenAiAdapter, target: &Deployment) -> Result<header::HeaderValue> {
     if target.provider != "openai"
         || target.credential_ref == "none"
         || target
@@ -133,16 +153,19 @@ pub(super) async fn execute(
     let mut auth = header::HeaderValue::from_str(&format!("Bearer {}", secret.expose()))
         .map_err(|_| InferenceError::Configuration)?;
     auth.set_sensitive(true);
-    let response = adapter
-        .client
-        .post(format!("{}/images/generations", adapter.base))
-        .header(header::AUTHORIZATION, auth)
-        .json(&encode(&target.upstream_model, &request))
-        .send()
-        .await
-        .map_err(transport_error)?;
+    Ok(auth)
+}
+
+/// An image response (generation or edit) that asked for `n` images of
+/// `size`, read under its own cap.
+async fn respond(
+    response: reqwest::Response,
+    n: u32,
+    size: Option<ImageSize>,
+    max_response_bytes: usize,
+) -> Result<ImageResponse> {
     check_status(response.status())?;
-    let bytes = images::read_bounded(response, request.max_response_bytes).await?;
+    let bytes = images::read_bounded(response, max_response_bytes).await?;
     let value: Value = crate::providers::framing::json(&bytes)?;
     drop(bytes);
     if !value.is_object() {
@@ -173,11 +196,13 @@ pub(super) async fn execute(
     let variant = value["size"]
         .as_str()
         .and_then(ImageSize::parse)
-        .or(request.size)
+        .or(size)
         .filter(|s| matches!(s, ImageSize::Pixels { .. }) && supported_size(*s))
         .map(ImageSize::to_wire);
-    images::decode(&value, &request, usage, variant.as_deref(), format)
+    images::decode_n(&value, n, usage, variant.as_deref(), format)
 }
+
+pub(super) mod edits;
 
 #[cfg(test)]
 mod tests;

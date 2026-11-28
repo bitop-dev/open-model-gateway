@@ -11,6 +11,7 @@ use evidence::valid_usage;
 pub mod guardrails;
 mod hand_off;
 pub mod image_buffer;
+pub mod image_edits;
 pub mod images;
 pub mod json_weight;
 mod output_check;
@@ -84,6 +85,8 @@ pub struct EngineLimits {
     /// generation's `max_concurrent` (`count`).
     pub count_concurrency: usize,
     pub image_input: image_buffer::ImageInputLimits,
+    /// `POST /v1/images/edits` (`image_edits::ImageEditLimits`).
+    pub image_edits: image_edits::ImageEditLimits,
     /// How much of a delivered attempt's output the output rules read
     /// (`GATEWAY_GUARDRAIL_MAX_OUTPUT_BYTES`).
     pub guardrail_max_output_bytes: usize,
@@ -102,6 +105,7 @@ impl Default for EngineLimits {
             counts_per_connection_per_minute: count::COUNTS_PER_CONNECTION_PER_MINUTE,
             count_concurrency: count::COUNT_CONCURRENCY,
             image_input: image_buffer::ImageInputLimits::default(),
+            image_edits: image_edits::ImageEditLimits::default(),
             guardrail_max_output_bytes: crate::guardrails::output::DEFAULT_MAX_OUTPUT_BYTES,
             guardrail_output_records: 1,
         }
