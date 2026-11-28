@@ -37,6 +37,7 @@ impl Engine {
             streamed,
             upstream_model: upstream_snapshot(&deployment.upstream_model),
             client: labels.clone(),
+            route_residency: scope.plan.residency.clone(),
             guardrail_parent: None,
         };
         let admission_future = timeout_at(
@@ -177,17 +178,13 @@ impl Engine {
                 AttemptEnd::Return(Err(error))
             }
             Ok(ProviderOutput::Complete(response)) if !streamed => AttemptEnd::Return(
-                settle_complete(&mut telemetry, &mut guard, span, response).await,
+                self.deliver_complete(scope, &mut telemetry, &mut guard, span, response)
+                    .await,
             ),
             Ok(ProviderOutput::Stream(upstream)) if streamed => {
-                AttemptEnd::Return(Ok(ProviderOutput::Stream(track_stream(
-                    upstream,
-                    guard,
-                    telemetry,
-                    deadline,
-                    permit.clone(),
-                    span,
-                ))))
+                AttemptEnd::Return(Ok(ProviderOutput::Stream(
+                    self.deliver_stream(scope, upstream, guard, telemetry, span),
+                )))
             }
             Ok(_) => AttemptEnd::Return(Err(settle_invalid_upstream(
                 &mut telemetry,
@@ -196,6 +193,48 @@ impl Engine {
             )
             .await)),
         }
+    }
+
+    /// The returned stream of an attempt: tracked, and read by the output
+    /// check as it is forwarded.
+    fn deliver_stream(
+        &self,
+        scope: &RequestScope<'_>,
+        upstream: types::EventStream,
+        guard: ExecutionGuard,
+        telemetry: RequestTelemetry,
+        span: AttemptSpan<'_>,
+    ) -> types::EventStream {
+        let check = self.output_check(scope);
+        let permit = scope.permit.clone();
+        track_stream(
+            upstream,
+            guard,
+            telemetry,
+            scope.deadline,
+            permit,
+            span,
+            check,
+        )
+    }
+
+    /// Settles a complete response and, once it is delivered, hands it to
+    /// the output check (only a settled response is checked).
+    async fn deliver_complete(
+        &self,
+        scope: &RequestScope<'_>,
+        telemetry: &mut RequestTelemetry,
+        guard: &mut ExecutionGuard,
+        span: AttemptSpan<'_>,
+        response: types::ChatResponse,
+    ) -> Result<ProviderOutput, InferenceError> {
+        let settled = settle_complete(telemetry, guard, span, response).await;
+        if let Ok(ProviderOutput::Complete(response)) = &settled
+            && let Some(check) = self.output_check(scope)
+        {
+            check.complete(response);
+        }
+        settled
     }
 
     /// Splits `deployments` into eligible candidates and refused routes.
@@ -313,6 +352,10 @@ pub(super) struct RequestScope<'a> {
     pub(super) plan: &'a crate::routing::RoutePlan,
     pub(super) protocol: ApiProtocol,
     pub(super) streamed: bool,
+    /// The workspace's output rules, when it has any.
+    pub(super) output: Option<&'a super::output_check::OutputWatch>,
+    /// `guardrail_events.operation` of the request.
+    pub(super) operation: &'static str,
 }
 
 /// How one attempt ended: failed with a failover allowed (the request's
@@ -495,6 +538,7 @@ fn track_stream(
     deadline: Instant,
     permit: SharedPermit,
     span: AttemptSpan<'_>,
+    check: Option<super::output_check::OutputCheck>,
 ) -> types::EventStream {
     // From here on the caller holds a response stream: a failure is never a
     // rejection before processing (see `AttemptTelemetry::stream_returned`).
@@ -513,6 +557,10 @@ fn track_stream(
         // own Drop.
         let mut guard = guard;
         let mut telemetry = telemetry;
+        // The output check reads each event the client receives and starts
+        // when it is dropped: at `Done`, at the first error, or with this
+        // stream (a client drop), never holding the upstream or the permit.
+        let mut check = check;
         let mut finished_choice = false;
         let mut reported_usage = false;
         loop {
@@ -545,6 +593,7 @@ fn track_stream(
             };
             match item {
                 Ok(ChatEvent::Done) => {
+                    drop(check.take());
                     let settled = AttemptSpan { number, wall_start, id, provider: &streaming_provider, streamed }.settle(&mut telemetry, &mut guard, Outcome::Succeeded, None).await;
                     match settled {
                         Ok(()) => {
@@ -558,8 +607,14 @@ fn track_stream(
                     }
                     break;
                 }
-                Ok(event) => yield Ok(event),
+                Ok(event) => {
+                    if let Some(check) = &mut check {
+                        check.observe(&event);
+                    }
+                    yield Ok(event)
+                }
                 Err(error) => {
+                    drop(check.take());
                     let settled = AttemptSpan { number, wall_start, id, provider: &streaming_provider, streamed }.settle(&mut telemetry, &mut guard, Outcome::Failed, Some(error)).await;
                     let error = settled.err().unwrap_or(error);
                     telemetry.finish(telemetry::Outcome::Error, Some(error));

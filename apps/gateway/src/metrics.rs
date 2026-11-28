@@ -56,6 +56,11 @@ struct GuardrailMetrics {
     /// Requests the step refused without a scan (and so without a decision
     /// row): `rate_limited` (the key's bound) or `no_slot`.
     unscanned: Family<L1, Counter>,
+    /// Output checks whose decisions were not recorded: `busy` (the
+    /// replica's bound of pending checks), `no_slot` (no output scan slot in
+    /// time; the rules recorded `skipped`), `record_failed`, `no_runtime`, `late` (a stream forwarded an event after
+    /// its copy was handed off at the deadline).
+    output_unrecorded: Family<L1, Counter>,
 }
 
 /// Distinct values admitted per dynamic label before folding into `other`.

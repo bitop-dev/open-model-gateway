@@ -170,7 +170,9 @@ pub mod available {
         InputAction::Redact,
         InputAction::Block,
     ];
-    pub const OUTPUT_MODES: &[OutputMode] = &[OutputMode::Off];
+    /// Output rules run on generation output only, after the response
+    /// (#842); stop and block are #845.
+    pub const OUTPUT_MODES: &[OutputMode] = &[OutputMode::Off, OutputMode::Monitor];
     pub const WORKLOADS: &[Workload] = &[
         Workload::Generation,
         Workload::Embeddings,

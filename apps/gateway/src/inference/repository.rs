@@ -20,6 +20,10 @@ pub struct ExecutionStart {
     pub upstream_model: Option<String>,
     /// Optional client labels of the root request (see `inference::client`).
     pub client: super::client::ClientMetadata,
+    /// The residency the request's plan was made for
+    /// (`routing::RoutePlan::residency`): admission refuses the attempt when
+    /// its route no longer carries it. Admission input only, never stored.
+    pub route_residency: Option<String>,
     /// The client request a guardrail detector call inspects (its
     /// `root_request_id`): `Some` only for a call the engine makes itself
     /// (`Engine::detect`), never from a client's request. Such an attempt is
@@ -157,6 +161,16 @@ pub struct ExecutionFinish {
 
 #[async_trait]
 pub trait InferenceRepository: Send + Sync {
+    /// Whether `deployment` still has the residency a request sending to it
+    /// was planned for (`governance::route_residency_admits`), for a path that
+    /// sends without an admission (a provider token count). Required, with no
+    /// default: a repository that omitted it would send past a residency
+    /// change.
+    async fn residency_admits(
+        &self,
+        deployment: Uuid,
+        planned: Option<&str>,
+    ) -> Result<bool, InferenceError>;
     /// The workspace's compiled guardrail policy (an empty one when no rule
     /// applies). Required, with no default: a repository that omitted it
     /// would run requests without their guardrails.
@@ -412,6 +426,13 @@ pub trait InferenceRepository: Send + Sync {
 
 #[async_trait]
 impl InferenceRepository for Store {
+    async fn residency_admits(
+        &self,
+        deployment: Uuid,
+        planned: Option<&str>,
+    ) -> Result<bool, InferenceError> {
+        crate::governance::route_residency_admits(self, deployment, planned).await
+    }
     async fn guardrails(
         &self,
         workspace_id: Uuid,

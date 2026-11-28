@@ -179,11 +179,7 @@ pub(crate) fn validate(request: &ChatRequest, class: ProviderClass) -> Result<()
 /// without `display:"omitted"`. Otherwise it is withheld, as a native route
 /// would never return it; its tokens stay in the reported output count.
 pub(crate) fn shows_thinking(request: &ChatRequest) -> bool {
-    request
-        .messages_options
-        .as_ref()
-        .and_then(|o| o.thinking.as_ref())
-        .is_some_and(|t| t["type"] != "disabled" && t["display"] != "omitted")
+    request.shows_thinking()
 }
 
 /// Withholds unrequested reasoning from a complete reply (gateway-run batch

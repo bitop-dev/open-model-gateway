@@ -48,7 +48,7 @@ and the held amount for pending or unknown rows ([`ELSE coalesce(r.held_microusd
 | lease extended | [`fn accept_job`](../../apps/gateway/src/governance/jobs.rs#L22) for video, with its job row and before the provider call since #662 (a batch has its final lease from admission) | [`SET lease_expires_at=greatest(lease_expires_at,$2) WHERE execution_id=$1 AND state='pending'`](../../apps/gateway/src/governance/jobs.rs#L32) |
 
 The request thread awaits admission, then runs [`let output = call_upstream(`](../../apps/gateway/src/inference/attempt.rs#L139) under the request deadline.
-It settles the outcome ([`settle_complete(&mut telemetry, &mut guard, span, response)`](../../apps/gateway/src/inference/attempt.rs#L172), [`ProviderOutput::Stream(track_stream(`](../../apps/gateway/src/inference/attempt.rs#L175)).
+It settles the outcome ([`settle_complete(telemetry, guard, span, response)`](../../apps/gateway/src/inference/attempt.rs#L229), [`self.deliver_stream(scope, upstream, guard, telemetry, span)`](../../apps/gateway/src/inference/attempt.rs#L184), which tracks the stream with [`fn track_stream(`](../../apps/gateway/src/inference/attempt.rs#L532)).
 `ExecutionGuard` marks settlement started ([`self.finished = true`](../../apps/gateway/src/inference/mod.rs#L480)) and calls
 [`fn settle_to_completion`](../../apps/gateway/src/inference/attempt.rs#L583) with
 [`SETTLEMENT_DEADLINE: Duration = Duration::from_secs(3)`](../../apps/gateway/src/inference/mod.rs#L394).
@@ -111,7 +111,7 @@ wide runs dominate).
 
 | # | Invariant (AGENTS.md sentence) | TLC name | Code that is meant to guarantee it |
 |---|---|---|---|
-| 1 | "Every actual upstream attempt needs its own durable reservation" | `OwnReservation` | `admit_unobserved` commits ([`tx.commit().await`](../../apps/gateway/src/governance.rs#L471)) before `call_upstream`; new execution id per attempt |
+| 1 | "Every actual upstream attempt needs its own durable reservation" | `OwnReservation` | `admit_unobserved` commits ([`tx.commit().await`](../../apps/gateway/src/governance.rs#L568)) before `call_upstream`; new execution id per attempt |
 | 2 | "Never delete unknown reservations"; a hold is never released before settlement or reconciliation (request path) | `UnknownRetainsHold`, `HoldNeverReleased` (action) | `reconcile_batch` only flips state; the settlement UPDATE keeps or raises `held`; docs/governance.md "Cancellation, reconciliation and retention" |
 | 3 | Settlement exactly once; no un-settling | `SettleOnce`, `LedgerConsistent`, `SettledTerminal` (action) | row lock + the state reads/predicates in section 1; ledger UNIQUE; `finished` flag in `ExecutionGuard` |
 | 4 | "Never treat unknown usage as zero" | `SettledMatchesTruth` | `finish_unobserved` ([`record.outcome == Outcome::Succeeded && input.is_some() && output.is_some()`](../../apps/gateway/src/governance/settlement.rs#L680)), `free_rejection` |

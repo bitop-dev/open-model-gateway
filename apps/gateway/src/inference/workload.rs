@@ -567,6 +567,7 @@ impl Engine {
                         streamed: W::STREAMED,
                         upstream_model: super::upstream_snapshot(&target.upstream_model),
                         client: labels.clone(),
+                        route_residency: plan.residency.clone(),
                         guardrail_parent: call.guardrail_parent,
                     },
                     &admission,

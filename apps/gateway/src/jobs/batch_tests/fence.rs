@@ -768,6 +768,7 @@ async fn a_stale_claim_admits_no_line(pool: PgPool) {
                     streamed: false,
                     upstream_model: Some(deployment.upstream_model.clone()),
                     client: Default::default(),
+                    route_residency: None,
                     guardrail_parent: None,
                 },
                 &WorkloadAdmission {
