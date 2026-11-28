@@ -18,7 +18,7 @@ use uuid::Uuid;
 
 use super::detector::{Budget, DetectContext, Detector, Findings, Inspection, Part};
 use super::policy::{
-    Category, DetectorKind, EffectiveRule, InactiveReason, InputAction, Layer, OnError,
+    Category, DetectorKind, EffectiveRule, InactiveReason, InputAction, Kind, Layer, OnError,
     Uninspectable, Workload,
 };
 use super::secrets::PatternDetector;
@@ -45,6 +45,10 @@ pub struct CompiledRule {
     /// The rule has custom patterns from a local layer (user-written).
     local_custom: bool,
     custom: bool,
+    /// The rule looks for personal data (its scan's cost is the input's,
+    /// like custom patterns'); `local_personal` when a local layer wrote it.
+    personal: bool,
+    local_personal: bool,
 }
 
 /// A workspace's effective input rules. Empty when nothing applies, which is
@@ -88,6 +92,7 @@ impl Policy {
                     Some(shared) => shared.clone().map(|d| d as std::sync::Arc<dyn Detector>),
                     None => PatternDetector::within(
                         &categories,
+                        &rule.detector.kinds.iter().copied().collect::<Vec<_>>(),
                         &rule.detector.patterns,
                         super::patterns::Limit::of(e.layer),
                     )
@@ -96,6 +101,7 @@ impl Policy {
                 _ => None,
             };
             let custom = !rule.detector.patterns.is_empty();
+            let personal = !rule.detector.kinds.is_empty();
             rules.push(CompiledRule {
                 id: e.id,
                 rule_set_id: e.rule_set_id,
@@ -111,6 +117,8 @@ impl Policy {
                 detector,
                 local_custom: custom && e.layer == Layer::WorkspaceLocal,
                 custom,
+                personal,
+                local_personal: personal && e.layer == Layer::WorkspaceLocal,
             });
         }
         Self { rules }
@@ -138,6 +146,15 @@ impl Policy {
     pub fn has_local_custom(&self) -> bool {
         self.rules.iter().any(|r| r.local_custom)
     }
+    /// Whether any rule looks for personal data.
+    pub fn has_personal(&self) -> bool {
+        self.rules.iter().any(|r| r.personal)
+    }
+    /// Whether a local layer's writer chose a personal-data rule (its scans
+    /// use the local slots, as local custom patterns do).
+    pub fn has_local_personal(&self) -> bool {
+        self.rules.iter().any(|r| r.local_personal)
+    }
 }
 
 /// Tests: for listed rules, whether each of their next decisions has its
@@ -158,8 +175,9 @@ pub const CUSTOM_BUDGET: std::time::Duration = if cfg!(test) {
 };
 
 /// The workloads whose input this release inspects (also through
-/// `/v1/messages/count_tokens` and gateway-run batch lines). A rule that
-/// names another workload does not cover it yet.
+/// `/v1/messages/count_tokens` and gateway-run batch lines). A rule may also
+/// name images, transcription and realtime, which are never read: it decides
+/// on them unread (`uninspectable`). Other workloads cannot be named.
 pub const INSPECTED_WORKLOADS: [&str; 2] = ["generation", "embeddings"];
 
 /// What a decision records (`guardrail_events.action`).
@@ -191,10 +209,16 @@ pub struct Event {
     pub layer: Layer,
     pub detector: DetectorKind,
     pub category: Category,
+    /// The personal-data kind of a personal-data finding; `None` otherwise.
+    pub kind: Option<Kind>,
     pub action: Action,
     pub count: u32,
     /// The decision the client was refused with.
     pub refused: bool,
+    /// This rule's own verdict: the decision refuses its request, whether
+    /// or not it is the one the client was refused with (several rules, or
+    /// a finding and unreadable content, can each refuse one request).
+    pub refuses: bool,
     /// The rule was a platform rule a local tightening made stricter.
     pub tightened: bool,
 }
@@ -269,9 +293,11 @@ impl CompiledRule {
             layer: self.layer,
             detector: self.kind,
             category,
+            kind: None,
             action,
             count,
             refused: false,
+            refuses: false,
             tightened: self.tightened,
         }
     }
@@ -292,6 +318,24 @@ fn refuse(d: &mut Decision, r: &CompiledRule, kind: RefusalKind, category: Categ
     };
     if d.refusal.is_none_or(|c| rank(kind) < rank(c.kind)) {
         d.refusal = Some(refusal);
+    }
+    // The refusing decision was just recorded.
+    let action = refusing_action(kind);
+    if let Some(e) = d
+        .events
+        .iter_mut()
+        .rev()
+        .find(|e| e.rule_id == r.id && e.category == category && e.action == action)
+    {
+        e.refuses = true;
+    }
+}
+/// The action a refusal of `kind` records.
+fn refusing_action(kind: RefusalKind) -> Action {
+    match kind {
+        RefusalKind::InputBlocked => Action::Blocked,
+        RefusalKind::NotSupported => Action::Skipped,
+        RefusalKind::DetectorFailed | RefusalKind::Unavailable => Action::DetectorFailed,
     }
 }
 
@@ -330,6 +374,14 @@ impl Policy {
                 .unwrap_or(false)
         })
     }
+    /// The decision on a request whose text this release could read but
+    /// does not (a native batch, sent to the provider's own batch API): an
+    /// enforcing rule refuses it whatever its `uninspectable`, since letting
+    /// it through would pass text the rule checks everywhere else (the
+    /// client can run the batch in the gateway, which reads each line).
+    pub fn decide_unread(&self, workload: Workload) -> Decision {
+        self.decide_in(workload, None, &Budget::time(CUSTOM_BUDGET), true)
+    }
     /// As [`Policy::decide`], within `budget`.
     pub fn decide_with(
         &self,
@@ -337,11 +389,24 @@ impl Policy {
         input: Option<&Inspection<'_>>,
         budget: &Budget,
     ) -> Decision {
+        self.decide_in(workload, input, budget, false)
+    }
+    /// `readable_text`: the content is text the rule could read, sent
+    /// unread (`decide_unread`), so `uninspectable: allow` does not pass it.
+    fn decide_in(
+        &self,
+        workload: Workload,
+        input: Option<&Inspection<'_>>,
+        budget: &Budget,
+        readable_text: bool,
+    ) -> Decision {
         let mut decision = Decision::default();
         let builtin: OnceCell<Findings> = OnceCell::new();
+        let personal = std::cell::RefCell::new(std::collections::HashMap::new());
         let ctx = DetectContext {
             budget,
             builtin: &builtin,
+            personal: &personal,
         };
         for r in self
             .rules
@@ -358,12 +423,13 @@ impl Policy {
                     failed(&mut decision, r, r.first(), RefusalKind::DetectorFailed);
                     continue;
                 };
-                if !inspected.complete {
-                    // The budget ran out: the custom patterns gave no verdict
-                    // now (what they found until then still counts below).
-                    failed(&mut decision, r, Category::Custom, RefusalKind::Unavailable);
+                if let Some(category) = inspected.spent {
+                    // The budget ran out: the custom patterns or the
+                    // personal-data scan gave no verdict now (what they
+                    // found until then still counts below).
+                    failed(&mut decision, r, category, RefusalKind::Unavailable);
                 }
-                for (category, count) in inspected.counts {
+                for (category, kind, count) in inspected.counts {
                     if count == 0 {
                         continue;
                     }
@@ -373,7 +439,10 @@ impl Policy {
                         Action::Monitored
                     };
                     let count = u32::try_from(count).unwrap_or(u32::MAX).min(1_000_000);
-                    decision.events.push(r.event(category, action, count));
+                    decision.events.push(Event {
+                        kind,
+                        ..r.event(category, action, count)
+                    });
                     if blocking {
                         refuse(&mut decision, r, RefusalKind::InputBlocked, category);
                     }
@@ -382,7 +451,7 @@ impl Policy {
             if input.is_none_or(|i| i.uninspectable) {
                 // Nothing was found: the rule could not read the request.
                 decision.events.push(r.event(r.first(), Action::Skipped, 1));
-                if blocking && r.uninspectable == Uninspectable::Deny {
+                if blocking && (r.uninspectable == Uninspectable::Deny || readable_text) {
                     refuse(&mut decision, r, RefusalKind::NotSupported, r.first());
                 }
             }
@@ -419,11 +488,7 @@ impl Policy {
 /// Mark the event the request was refused with.
 fn mark_refused(decision: &mut Decision) {
     if let Some(r) = decision.refusal {
-        let action = match r.kind {
-            RefusalKind::InputBlocked => Action::Blocked,
-            RefusalKind::NotSupported => Action::Skipped,
-            RefusalKind::DetectorFailed | RefusalKind::Unavailable => Action::DetectorFailed,
-        };
+        let action = refusing_action(r.kind);
         if let Some(e) = decision
             .events
             .iter_mut()

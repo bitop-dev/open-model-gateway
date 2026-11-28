@@ -26,17 +26,26 @@ fn inference_openapi_batch_endpoint_is_closed() {
 }
 
 #[test]
-fn inference_openapi_video_create_is_refusal_only() {
+fn inference_openapi_video_create_documents_success_and_refusals() {
     let doc = generated();
-    let responses = &doc["paths"]["/v1/videos"]["post"]["responses"];
-    assert!(
-        responses.get("200").is_none(),
-        "video creation promises success"
-    );
-    assert_eq!(responses["400"]["x-omg-positive-kind"], "refusal");
+    let post = &doc["paths"]["/v1/videos"]["post"];
+    assert!(post["responses"].get("200").is_some(), "a created video");
+    let codes: Vec<_> = post["x-omg-refusals"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|r| r["code"].as_str().unwrap())
+        .collect();
     assert_eq!(
-        doc["paths"]["/v1/videos"]["post"]["x-omg-refusals"][0]["code"],
-        "unsupported_capability"
+        codes,
+        [
+            "unsupported_capability",
+            "unsupported_video_parameter",
+            "video_price_missing",
+            "video_price_charges_tokens",
+            "video_storage_unavailable",
+            "storage_quota_exceeded"
+        ]
     );
 }
 
@@ -592,7 +601,7 @@ mod legacy {
         body::{Body, Bytes},
         http::{Request, StatusCode},
     };
-    use serde_json::json;
+    use serde_json::{Value, json};
     use sqlx::PgPool;
     use std::sync::Arc;
     use tower::ServiceExt;
@@ -616,6 +625,16 @@ mod legacy {
         ) -> Result<ProviderOutput, InferenceError> {
             Err(InferenceError::Unsupported)
         }
+        fn supports_video_request(&self, d: &Deployment, r: &VideoRequest) -> bool {
+            self.0.supports_video_request(d, r)
+        }
+        async fn create_video(
+            &self,
+            d: &Deployment,
+            r: VideoRequest,
+        ) -> Result<UpstreamVideo, InferenceError> {
+            self.0.create_video(d, r).await
+        }
         async fn retrieve_video(
             &self,
             d: &Deployment,
@@ -627,7 +646,7 @@ mod legacy {
             &self,
             d: &Deployment,
             id: &UpstreamId,
-        ) -> Result<(), InferenceError> {
+        ) -> Result<crate::jobs::types::VideoDeletion, InferenceError> {
             self.0.delete_video(d, id).await
         }
         async fn video_content(
@@ -652,7 +671,7 @@ mod legacy {
         let f = fixture(pool).await;
         video_setup(&f).await;
         let fake = Fake::default();
-        let jobs = jobs(&f, &fake, false);
+        let jobs = jobs(&f, &fake, false).await;
         // Create historical rows through the existing test-only provider, not
         // through the refusal-only public create operation.
         fake.push_video(upstream_video(JobState::Completed, Some(8)));
@@ -662,8 +681,13 @@ mod legacy {
             .unwrap();
         let id = client_id("video_", job.id);
         fake.push_video(upstream_video(JobState::Queued, Some(8)));
+        // Named no size: none is recorded (or sent), and it reads `null`.
+        let no_size = crate::jobs::types::VideoRequest {
+            size: None,
+            ..video_request()
+        };
         let queued = jobs
-            .create_video(f.principal, video_request(), uuid::Uuid::new_v4())
+            .create_video(f.principal, no_size, uuid::Uuid::new_v4())
             .await
             .unwrap();
         let queued_id = client_id("video_", queued.id);
@@ -680,11 +704,44 @@ mod legacy {
             .await
             .unwrap();
         let failed_id = client_id("video_", failed.id);
+        // A completed video whose output was given up for good, and one
+        // completed before the gateway stored outputs (written as such a
+        // row was: never awaiting an output).
+        fake.push_video(upstream_video(JobState::Completed, Some(8)));
+        let given_up = jobs
+            .create_video(f.principal, video_request(), uuid::Uuid::new_v4())
+            .await
+            .unwrap();
+        sqlx::query(
+            "UPDATE async_jobs SET output_pending=false,output_failure='too_large' WHERE id=$1",
+        )
+        .bind(given_up.id)
+        .execute(&f.store.pool)
+        .await
+        .unwrap();
+        let given_up_id = client_id("video_", given_up.id);
+        let old = uuid::Uuid::new_v4();
+        sqlx::query("INSERT INTO inference_executions(id,workspace_id,api_key_id,deployment_id,public_model,provider,streamed,state,root_request_id,started_at,completed_at,input_tokens,output_tokens) VALUES($1,$2,$3,$4,'company/smart',$5,false,'succeeded',$1,now(),now(),0,0)")
+            .bind(old).bind(f.principal.workspace_id).bind(f.principal.key_id).bind(f.deployment).bind(&job.provider)
+            .execute(&f.store.pool).await.unwrap();
+        sqlx::query("INSERT INTO async_jobs(id,kind,workspace_id,api_key_id,deployment_id,execution_id,public_model,provider,upstream_id,state,upstream_status,poll_deadline_at,video_seconds,video_size,completed_at,settled_at) VALUES($1,'video',$2,$3,$4,$1,'company/smart',$5,'video_before_storage','completed','completed',now()+interval '1 hour',8,'720x1280',now(),now())")
+            .bind(old).bind(f.principal.workspace_id).bind(f.principal.key_id).bind(f.deployment).bind(&job.provider)
+            .execute(&f.store.pool).await.unwrap();
+        let old_id = client_id("video_", old);
+        // The poller stores the completed video's output (its content is
+        // then served from the gateway's copy).
+        sqlx::query("UPDATE async_jobs SET next_poll_at=now() WHERE id=$1")
+            .bind(job.id)
+            .execute(&f.store.pool)
+            .await
+            .unwrap();
+        jobs.poll_once().await.unwrap();
         let mut registry = ProviderRegistry::default();
         registry.register(Arc::new(Legacy(fake.clone()))).unwrap();
         let engine =
             Engine::new(Arc::new(f.store.clone()), registry, EngineLimits::default()).unwrap();
-        let app = crate::http::router_with_engine(f.store.clone(), None, engine);
+        let app = crate::http::router_with_engine(f.store.clone(), None, engine)
+            .layer(axum::Extension(crate::jobs::db_tests::test_files().await));
         let key = bearer(&f, f.principal.workspace_id).await;
         let send = async |method: &str, path: String| {
             capture(
@@ -719,6 +776,19 @@ mod legacy {
         let c = send("GET", format!("/v1/videos/{failed_id}")).await;
         assert_eq!(c.status, StatusCode::OK, "failed legacy read status");
         fixtures.observe(&c);
+        for (id, reason) in [
+            (&given_up_id, json!("too_large")),
+            (&old_id, json!("completed_before_storage")),
+        ] {
+            let c = send("GET", format!("/v1/videos/{id}")).await;
+            assert_eq!(c.status, StatusCode::OK, "unavailable read status");
+            fixtures.observe(&c);
+            let c = send("GET", format!("/v1/videos/{id}/content")).await;
+            assert_eq!(c.status, StatusCode::GONE, "unavailable content status");
+            let body: Value = serde_json::from_slice(&c.bytes).unwrap();
+            assert_eq!(body["error"]["reason"], reason);
+            fixtures.observe(&c);
+        }
         for variant in ["video", "thumbnail", "spritesheet"] {
             let c = send("GET", format!("/v1/videos/{id}/content?variant={variant}")).await;
             assert_eq!(c.status, StatusCode::OK, "legacy content status");
@@ -756,8 +826,37 @@ mod legacy {
         let c = send("DELETE", format!("/v1/videos/{id}")).await;
         assert_eq!(c.status, StatusCode::OK, "legacy delete status");
         fixtures.observe(&c);
-        // Public create is exercised with the actual registry, which has no
-        // video provider, rather than the historical read fixture above.
+        // Creates on a route that serves them: the created video (the fake
+        // answers each with its next observation, the last one queued).
+        for body in [
+            json!({"model":"company/smart","prompt":"a calm lake","seconds":"8","size":"720x1280"}),
+            json!({"model":"company/smart","prompt":"a calm lake","seconds":"8"}),
+        ] {
+            fake.push_video(upstream_video(JobState::Queued, Some(8)));
+            let created = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .method("POST")
+                        .uri("/v1/videos")
+                        .header("authorization", &key)
+                        .header("content-type", "application/json")
+                        .body(Body::from(body.to_string()))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            let c = capture("POST", "/v1/videos", created).await;
+            assert_eq!(
+                c.status,
+                StatusCode::OK,
+                "video create status: {}",
+                String::from_utf8_lossy(&c.bytes)
+            );
+            fixtures.observe(&c);
+        }
+        // Refusals are exercised with the actual registry, which has no
+        // video provider, rather than the read fixture above.
         let refusal = crate::http::router(f.store.clone())
             .oneshot(
                 Request::builder()
@@ -1007,7 +1106,8 @@ fn inference_openapi_followup_video_multipart_matches_json_bounds() {
         "valid video multipart fields rejected"
     );
     for (field, value) in [
-        ("seconds", json!("5")),
+        ("seconds", json!("0")),
+        ("seconds", json!("3601")),
         ("size", json!("auto")),
         ("model", json!("m".repeat(201))),
         ("prompt", json!("p".repeat(32769))),

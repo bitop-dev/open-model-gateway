@@ -62,18 +62,17 @@ async fn running_gateway_accepted_video_failure_and_refusals(pool: PgPool) {
     use crate::jobs::db_tests::{self, Fake, upstream_video, video_setup};
     let f = fixture(pool).await;
     video_setup(&f).await;
-    price(&f, true).await;
+    free_video_price(&f).await;
     let fake = Fake::default();
     fake.push_video(upstream_video(JobState::Queued, Some(8)));
     fake.push_video(upstream_video(JobState::Failed, None));
     let mut registry = ProviderRegistry::default();
     registry.register(Arc::new(fake)).unwrap();
     let engine = Engine::new(Arc::new(f.store.clone()), registry, EngineLimits::default()).unwrap();
-    let gateway = Server::start(crate::http::router_with_engine(
-        f.store.clone(),
-        None,
-        engine,
-    ))
+    let gateway = Server::start(
+        crate::http::router_with_engine(f.store.clone(), None, engine)
+            .layer(axum::Extension(db_tests::test_files().await)),
+    )
     .await;
     let auth = db_tests::bearer(&f, f.principal.workspace_id).await;
     let theirs = db_tests::bearer(&f, f.team.workspace_id).await;

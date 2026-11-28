@@ -18,7 +18,10 @@ export type Workload = "generation" | "embeddings" | "rerank" | "systemone" | "a
 export type InactiveReason = "egress_not_allowed" | "tightened_rule_missing" | "not_runnable";
 export type Egress = "local" | "model" | "service";
 
-export type Detector = { kind: "pattern" | "systemone" | "llm_judge" | "external"; categories: Category[]; patterns?: string[]; pattern_count?: number; egress?: Egress };
+/** #841: the personal-data kinds a personal-data rule looks for (it names at least one). */
+export type Kind = "email" | "phone" | "card" | "iban" | "us_ssn" | "ip";
+export const kinds: Kind[] = ["email", "phone", "card", "iban", "us_ssn", "ip"];
+export type Detector = { kind: "pattern" | "systemone" | "llm_judge" | "external"; categories: Category[]; patterns?: string[]; pattern_count?: number; kinds?: Kind[]; egress?: Egress };
 /** A stored rule of a layer. */
 export type StoredRule = {
   id: string; name: string; protection: Protection; detector: Detector;
@@ -26,7 +29,7 @@ export type StoredRule = {
   workloads?: Workload[]; uninspectable?: "allow" | "deny"; threshold?: number | null; timeout_ms?: number | null;
 };
 /** A local layer's entry that makes a platform rule stricter. */
-export type Tightening = { id: string; tightens: string; input?: { action?: InputAction }; output?: { mode: string }; on_error?: "fail_open" | "fail_closed"; threshold?: number | null };
+export type Tightening = { id: string; tightens: string; input?: { action?: InputAction }; output?: { mode: string }; on_error?: "fail_open" | "fail_closed"; threshold?: number | null; /** Only ever deny: allow is never stricter (#841). */ uninspectable?: "deny" };
 export type Entry = StoredRule | Tightening;
 export type RuleSet = { id: string; layer: Layer; revision: number; local_only: boolean | null; rules: Entry[] };
 /** An effective entry: a rule as it runs (tightened), with its provenance. */
@@ -39,7 +42,7 @@ export type WorkspaceGuardrails = {
   platform: { source: "type_default" | "workspace_override"; rule_set: RuleSet | null }; egress: { local_only: boolean };
   local: RuleSet | null; effective: EffectiveEntry[];
 };
-export type DecisionTotal = { action: string; category: Category; decisions: number; findings: number };
+export type DecisionTotal = { action: string; category: Category; kind?: Kind | null; /** Not readable (skipped) totals only: whether their rules refuse what they can't read, or let it through unread; null otherwise. */ refuses?: boolean | null; decisions: number; findings: number };
 export type PlatformWorkspaceGuardrails = Omit<WorkspaceGuardrails, "can_edit" | "effective"> & {
   type_default: RuleSet | null; override: RuleSet | null; local_visible: boolean; effective: EffectiveEntry[] | null; decisions_this_month: DecisionTotal[];
 };
@@ -58,7 +61,21 @@ export const actionLabels: Record<InputAction, string> = { off: "Off", monitor: 
 export const actionHelp: Record<InputAction, string> = { off: "Not checked on input.", monitor: "Recorded; the request goes on.", redact: "Matches are replaced before sending.", block: "The request is refused before anything is sent." };
 export const protectionLabels: Record<Protection, string> = { secrets: "Secrets", personal_data: "Personal data", moderation: "Moderation", output_dlp: "Output DLP", prompt_injection: "Prompt injection", custom: "Custom patterns" };
 export const sourceLabels: Record<Layer, string> = { type_default: "Workspace-type default", workspace_override: "Platform override", workspace_local: "This workspace" };
-export const workloadLabels: Partial<Record<Workload, string>> = { generation: "Generation", embeddings: "Embeddings" };
+export const workloadLabels: Partial<Record<Workload, string>> = { generation: "Generation", embeddings: "Embeddings", images: "Image generation", audio_transcriptions: "Transcription", realtime: "Realtime" };
+/** Workloads a rule may name whose content this release never reads (#841): a rule decides on them unread. */
+export const unreadWorkloads: Workload[] = ["images", "audio_transcriptions", "realtime"];
+const workloadNoun = (w: Workload) => workloadLabels[w]?.toLowerCase() ?? w.replace(/_/g, " ");
+/**
+ * What a Block rule naming never-read workloads does to all of them, said
+ * before it is saved: with `deny` it refuses every request of each, so a
+ * type default written that way switches the workload off for every
+ * workspace of the kind (`audience`). `undefined` when it refuses none.
+ */
+export function refusesWhole(v: { action?: string; uninspectable?: string; workloads?: Workload[] }, audience: string): string | undefined {
+  const unread = (v.workloads ?? []).filter(w => unreadWorkloads.includes(w));
+  if (v.action !== "block" || (v.uninspectable ?? "deny") !== "deny" || unread.length === 0) return undefined;
+  return `This refuses all ${list(unread.map(workloadNoun))} requests for ${audience}: their content is never read, so a Block rule that refuses what it can't read refuses every one.`;
+}
 export const inactiveLabels: Record<InactiveReason, string> = { egress_not_allowed: "Off: would send text out of the gateway", tightened_rule_missing: "Off: its platform rule was removed", not_runnable: "Needs a later release" };
 /** Strictness of input actions, for the tighten-only choices. */
 const strictness: InputAction[] = ["off", "monitor", "redact", "block"];
@@ -74,16 +91,26 @@ export function inspectionSentence(e: Partial<StoredRule>): string {
   if (e.input?.action === "off") return "Off: checks nothing on input.";
   const count = e.detector?.pattern_count ?? e.detector?.patterns?.length ?? 0, looks = looksFor(e);
   const secrets = "secrets (keys, tokens, private keys, connection strings)", custom = `matches of ${count === 1 ? "1 custom pattern" : `${count} custom patterns`}`;
-  const what = looks === "both" ? `${secrets} and ${custom}` : looks === "custom" ? custom : secrets;
-  const where = list((e.workloads ?? ["generation", "embeddings"]).map(w => workloadLabels[w]?.toLowerCase() ?? w.replace(/_/g, " ")));
-  const how = e.input?.action === "block" ? "and refuses a request that has one" : e.input?.action === "monitor" ? "and records what it finds; the request goes on" : "";
-  const unreadable = e.input?.action === "block" ? " It also refuses a request it can't read (one with an image, audio or a document that isn't plain text), and a native batch when it is created." : "";
+  const personal = `personal data: ${list((e.detector?.kinds ?? []).map(kindNoun))}`;
+  // Every category the rule checks (a rule written through the API may have several).
+  const cats = e.detector?.categories ?? [];
+  const parts = cats.length ? [...(cats.includes("personal_data") ? [personal] : []), ...(cats.includes("secret") ? [secrets] : []), ...(cats.includes("custom") ? [custom] : [])] : [];
+  const what = parts.length ? list(parts) : looks === "personal" ? personal : looks === "both" ? `${secrets} and ${custom}` : looks === "custom" ? custom : secrets;
+  const workloads = e.workloads ?? ["generation", "embeddings"], block = e.input?.action === "block", allow = e.uninspectable === "allow";
+  const read = workloads.filter(w => !unreadWorkloads.includes(w)), unread = workloads.filter(w => unreadWorkloads.includes(w));
+  const how = block ? "and refuses a request that has one" : e.input?.action === "monitor" ? "and records what it finds; the request goes on" : "";
+  const looking = read.length ? `Looks for ${what} in the input of ${list(read.map(workloadNoun))} requests${how ? ` ${how}` : ""}.` : "";
+  // Content it can't read: an image, audio or a document beside text, a native batch.
+  const unreadable = !read.length ? "" : block && !allow ? " It also refuses a request it can't read (one with an image, audio or a document that isn't plain text), and a native batch when it is created."
+    : block ? " A request with an image, audio or a document that isn't plain text goes on with its text checked, recorded as not readable. It still refuses a native batch when it is created: its lines are text a batch run in the gateway reads." : "";
+  // Workloads whose content is never read.
+  const never = !unread.length ? "" : ` ${list(unread.map(workloadNoun)).replace(/^./, c => c.toUpperCase())} requests are never read: ${block && !allow ? "it refuses every one" : block ? "it lets them through unread and records each as not readable" : "it records each as not readable; they go on"}.`;
   const egress = e.detector?.egress && e.detector.egress !== "local" ? "Text is sent out of the gateway to be checked." : "Checked inside the gateway; nothing is sent anywhere else.";
   // `on_error` covers only a rule that can't run at all (`onErrorHelp`).
   const failure = e.on_error === "fail_closed" ? " If the rule can't run, the request is refused." : e.on_error === "fail_open" ? " If the rule can't run, the request goes on and that is recorded." : "";
-  return `Looks for ${what} in the input of ${where} requests${how ? ` ${how}` : ""}.${unreadable}${failure} ${egress}`;
+  return `${looking}${unreadable}${never}${failure} ${egress}`.trim();
 }
-export const inspectedSentence = (workloads: Workload[]) => `Guardrails check the input of ${list(workloads.map(w => workloadLabels[w]?.toLowerCase() ?? w))} requests (also token counts and gateway-run batch lines). Other workloads are not checked yet, and response text is never checked in this release. A Block rule also refuses a request it can't read (one with an image, audio or a document that isn't plain text) and a native batch when it is created. When the gateway is too busy to check a request, or a custom pattern takes too long on it, the request is refused with a 503 under any rule, Monitor included: nothing goes on unchecked.`;
+export const inspectedSentence = (workloads: Workload[]) => `Guardrails check the input of ${list(workloads.map(w => workloadLabels[w]?.toLowerCase() ?? w))} requests (also token counts and gateway-run batch lines). A rule may also name image generation, transcription and realtime, whose content is never read; other workloads (speech, rerank, video) are not checked. Response text is never checked in this release. A Block rule refuses a request it can't read (one with an image, audio or a document that isn't plain text, or any request of a workload that is never read) unless it lets such content through unread, recorded as not readable, and refuses a native batch when it is created whatever it says: a batch run in the gateway has each line checked. When the gateway is too busy to check a request, or a custom pattern takes too long on it, the request is refused with a 503 under any rule, Monitor included: nothing goes on unchecked.`;
 /**
  * What a rule's `on_error` covers (enforce.rs `failed`, design §4): only a
  * rule that can't run at all. A busy gateway or a spent check budget refuses
@@ -92,12 +119,27 @@ export const inspectedSentence = (workloads: Workload[]) => `Guardrails check th
  */
 export const onErrorHelp = "Applies only when the rule can't run at all: a stored pattern that no longer compiles, or a rule that needs a later release. A request is never let through unchecked: when the gateway is too busy to check it, or a custom pattern takes too long on it, it is refused with a 503 under any rule, Monitor included.";
 /** What a rule looks for, from its detector's categories (a rule written through the API may have both). */
-export type LooksFor = "secrets" | "custom" | "both";
+export type LooksFor = "secrets" | "custom" | "both" | "personal";
 export function looksFor(e: Partial<StoredRule>): LooksFor {
+  if ((e.detector?.categories ?? []).includes("personal_data") || e.protection === "personal_data") return "personal";
   const c = e.detector?.categories ?? [], secret = c.includes("secret"), custom = c.includes("custom");
   return secret && custom ? "both" : custom ? "custom" : secret ? "secrets" : e.protection === "custom" ? "custom" : "secrets";
 }
-export const looksForLabels: Record<LooksFor, string> = { secrets: "Secrets", custom: "Custom patterns", both: "Secrets and custom patterns" };
+export const looksForLabels: Record<LooksFor, string> = { secrets: "Secrets", custom: "Custom patterns", both: "Secrets and custom patterns", personal: "Personal data" };
+/** Each kind as a noun phrase (rule sentences) and what it matches (the rule dialog), as the gateway's kind table says (`guardrails::personal::KINDS`). */
+export const kindNouns: Record<Kind, string> = { email: "email addresses", phone: "phone numbers", card: "payment card numbers", iban: "IBANs", us_ssn: "US Social Security numbers", ip: "public IP addresses" };
+export const personalKindLabels: Record<Kind, string> = { email: "Email", phone: "Phone", card: "Payment card", iban: "IBAN", us_ssn: "US SSN", ip: "IP address" };
+/** A kind's label, or the kind itself when this dashboard does not know it (a newer server). */
+export const kindLabel = (k: string) => (personalKindLabels as Record<string, string | undefined>)[k] ?? k;
+const kindNoun = (k: string) => (kindNouns as Record<string, string | undefined>)[k] ?? k;
+export const kindMatches: Record<Kind, string> = {
+  email: "Email addresses (local parts in Latin, Greek or Cyrillic letters), except at reserved example domains (example.com, .test, .invalid, .localhost), file names (logo@2x.png) and SSH remotes (git@host:org/repo, host:repo.git).",
+  phone: "Phone numbers in international form (+ or 00, then 8 to 15 digits) or North American form with dashes, dots or parentheses ((415) 555-2671, 415-555-2671, 1-415-555-2671); fictional 555-01xx numbers and dates after a + (+2026-11-27) excepted. National formats outside North America are not covered.",
+  card: "Payment card numbers of the major networks (Visa, Mastercard, Maestro, American Express, Discover, JCB, Diners Club, UnionPay, Mir): 13 to 19 digits, whole or in groups, with a valid check digit (Luhn).",
+  iban: "International bank account numbers (IBAN), in either case, with the length of their country and a valid check (mod 97).",
+  us_ssn: "US Social Security numbers written with dashes (123-45-6789), within the issued ranges. Other countries' identifiers are not built in: use a custom pattern.",
+  ip: "Public IP addresses (IPv4, IPv6 and IPv4 written as IPv6) only: never loopback, private, link-local, shared, multicast, reserved or documentation addresses.",
+};
 
 const present = <T,>(key: string, value: T | null | undefined) => value === null || value === undefined ? {} : { [key]: value };
 /**
@@ -107,11 +149,11 @@ const present = <T,>(key: string, value: T | null | undefined) => value === null
  * value.
  */
 export function toInput(e: Entry): Record<string, unknown> {
-  if (isTightening(e)) return { id: e.id, tightens: e.tightens, ...(e.input?.action ? { input: { action: e.input.action } } : {}), ...present("output", e.output), ...present("on_error", e.on_error), ...present("threshold", e.threshold) };
+  if (isTightening(e)) return { id: e.id, tightens: e.tightens, ...(e.input?.action ? { input: { action: e.input.action } } : {}), ...present("output", e.output), ...present("on_error", e.on_error), ...present("threshold", e.threshold), ...present("uninspectable", e.uninspectable) };
   const rule = e as StoredRule;
   return {
     id: rule.id, name: rule.name, protection: rule.protection,
-    detector: { kind: rule.detector.kind, categories: rule.detector.categories, ...(rule.detector.patterns?.length ? { patterns: rule.detector.patterns } : {}) },
+    detector: { kind: rule.detector.kind, categories: rule.detector.categories, ...(rule.detector.patterns?.length ? { patterns: rule.detector.patterns } : {}), ...(rule.detector.kinds?.length ? { kinds: rule.detector.kinds } : {}) },
     input: { action: rule.input.action, ...present("redact_scope", rule.input.redact_scope) }, ...present("output", rule.output), ...present("on_error", rule.on_error), ...present("workloads", rule.workloads),
     ...present("uninspectable", rule.uninspectable), ...present("threshold", rule.threshold), ...present("timeout_ms", rule.timeout_ms),
   };
@@ -130,14 +172,23 @@ export function ruleInput(v: Record<string, string | undefined>, base?: Record<s
   // categories independently, and a rebuilt detector could drop either.
   // Stored patterns are compared as the dialog shows them (trimmed, one per
   // line), so a pattern stored through the API with spaces is kept as stored.
-  const stored = base?.detector as { categories?: Category[]; patterns?: string[] } | undefined;
+  const stored = base?.detector as { categories?: Category[]; patterns?: string[]; kinds?: Kind[] } | undefined;
+  const chosen = looks === "personal" && v.kinds ? (parseCheckboxValues(v.kinds) as Kind[]) : [];
+  const ordered = kinds.filter(k => chosen.includes(k));
   const same = !!stored && looksFor({ detector: stored as Detector, protection: base?.protection as Protection }) === looks
-    && (looks === "secrets" || JSON.stringify((stored.patterns ?? []).map(p => p.trim()).filter(Boolean)) === JSON.stringify(patterns));
-  const detector = same ? stored : { kind: "pattern", categories: looks === "both" ? ["secret", "custom"] : [looks === "custom" ? "custom" : "secret"], ...(looks !== "secrets" ? { patterns } : {}) };
-  const protection = same ? base!.protection : looks === "secrets" ? "secrets" : looks === "custom" ? "custom" : (base?.protection ?? "custom");
+    && (looks === "personal" ? JSON.stringify(kinds.filter(k => (stored.kinds ?? []).includes(k))) === JSON.stringify(ordered)
+      : looks === "secrets" || JSON.stringify((stored.patterns ?? []).map(p => p.trim()).filter(Boolean)) === JSON.stringify(patterns));
+  // A personal-data rule written through the API with other categories too
+  // keeps them: only its kinds change.
+  const detector = same ? stored
+    : looks === "personal" ? { ...(stored?.categories?.includes("personal_data") ? stored : { kind: "pattern", categories: ["personal_data"] }), kinds: ordered }
+      : { kind: "pattern", categories: looks === "both" ? ["secret", "custom"] : [looks === "custom" ? "custom" : "secret"], ...(looks !== "secrets" ? { patterns } : {}) };
+  const protection = same ? base!.protection : looks === "personal" ? (stored?.categories?.includes("personal_data") ? base!.protection : "personal_data") : looks === "secrets" ? "secrets" : looks === "custom" ? "custom" : (base?.protection ?? "custom");
   return {
     ...kept, name: (v.name ?? "").trim(), protection, detector,
     input: { ...(base?.input as object | undefined), action: v.action }, ...(v.on_error ? { on_error: v.on_error } : {}), ...(workloads.length ? { workloads } : {}),
+    // A new rule leaves out the default (deny); an edited one sends what is chosen.
+    ...(v.uninspectable && (base || v.uninspectable !== "deny") ? { uninspectable: v.uninspectable } : {}),
   };
 }
 
@@ -159,6 +210,8 @@ export function stricterPart(t: Record<string, unknown>, base: StoredRule): Reco
     ...(onError !== undefined && base.on_error !== undefined && errorRank(onError) >= errorRank(base.on_error) ? { on_error: onError } : {}),
     // A threshold for a rule that does not score is refused (`write.rs`).
     ...(threshold !== undefined && base.threshold !== null && base.threshold !== undefined && threshold <= base.threshold ? { threshold } : {}),
+    // deny is never weaker than the rule's value; allow is never sent.
+    ...(t.uninspectable === "deny" ? { uninspectable: "deny" } : {}),
   };
   return Object.keys(keep).length ? { ...(t.id ? { id: t.id } : {}), tightens: t.tightens, ...keep } : null;
 }

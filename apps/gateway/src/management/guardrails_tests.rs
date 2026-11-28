@@ -899,3 +899,220 @@ async fn of_two_writes_built_from_one_revision_one_lands(pool: PgPool) {
         );
     }
 }
+
+/// #841: a personal-data rule is written with the kinds it looks for and
+/// read back with them (labels, for every reader); one that names none, or
+/// names kinds on another category, is refused.
+#[dbtest::test]
+async fn a_personal_data_rule_is_written_and_read_with_its_kinds(pool: PgPool) {
+    let f = fixture(&pool).await;
+    let personal = |kinds: Value| json!({"name":"Personal data","protection":"personal_data","detector":{"kind":"pattern","categories":["personal_data"],"kinds":kinds},"input":{"action":"block"}});
+    let (status, v) = put(
+        &f.s,
+        &f.admin,
+        TYPE_TEAM,
+        json!({"local_only":false,"rules":[personal(json!(["card","us_ssn"]))]}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{v}");
+    assert_eq!(
+        v["rule_set"]["rules"][0]["detector"]["kinds"],
+        json!(["card", "us_ssn"])
+    );
+    let (status, read) = call(&f.s, &f.member, "GET", &local(f.team), Value::Null).await;
+    assert_eq!(status, StatusCode::OK, "{read}");
+    assert_eq!(
+        read["effective"][0]["detector"]["kinds"],
+        json!(["card", "us_ssn"])
+    );
+    for bad in [
+        personal(json!([])),
+        personal(json!(["card", "card"])),
+        personal(json!(["passport"])),
+        json!({"name":"Secrets","protection":"secrets","detector":{"kind":"pattern","categories":["secret"],"kinds":["email"]},"input":{"action":"block"}}),
+    ] {
+        let (status, v) = put(
+            &f.s,
+            &f.admin,
+            TYPE_TEAM,
+            json!({"local_only":false,"rules":[bad.clone()]}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{bad}: {v}");
+    }
+    // Redaction is not available in this release, for personal data too.
+    let mut redact = personal(json!(["email"]));
+    redact["input"]["action"] = json!("redact");
+    let (status, v) = put(
+        &f.s,
+        &f.admin,
+        TYPE_TEAM,
+        json!({"local_only":false,"rules":[redact]}),
+    )
+    .await;
+    assert_eq!(
+        (status, reason(&v)),
+        (StatusCode::BAD_REQUEST, "guardrail_detector_unavailable"),
+        "{v}"
+    );
+    // A tightening names only what it tightens: never kinds, which would
+    // change what the platform rule looks for.
+    let (status, platform) = put(
+        &f.s,
+        &f.admin,
+        TYPE_TEAM,
+        json!({"local_only":false,"rules":[personal(json!(["card"]))]}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{platform}");
+    let target = platform["rule_set"]["rules"][0]["id"].clone();
+    assert!(target.is_string(), "{platform}");
+    for tightening in [
+        json!({"tightens":target,"kinds":["email"]}),
+        json!({"tightens":target,"detector":{"kind":"pattern","categories":["personal_data"],"kinds":["email"]}}),
+    ] {
+        let (status, v) = put(
+            &f.s,
+            &f.owner,
+            &local(f.team),
+            json!({"rules":[tightening.clone()]}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{tightening}: {v}");
+    }
+    // The same tightening without kinds is accepted.
+    let (status, v) = put(
+        &f.s,
+        &f.owner,
+        &local(f.team),
+        json!({"rules":[{"tightens":target,"input":{"action":"block"}}]}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{v}");
+    // A rule may look for personal data and secrets at once (through the
+    // API): it keeps both, with its kinds.
+    let both = json!({"name":"Both","protection":"personal_data","detector":{"kind":"pattern","categories":["personal_data","secret"],"kinds":["email"]},"input":{"action":"block"}});
+    let (status, v) = put(
+        &f.s,
+        &f.admin,
+        TYPE_TEAM,
+        json!({"local_only":false,"rules":[both]}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{v}");
+    let detector = &v["rule_set"]["rules"][0]["detector"];
+    assert_eq!(
+        detector["categories"],
+        json!(["secret", "personal_data"]),
+        "{v}"
+    );
+    assert_eq!(detector["kinds"], json!(["email"]), "{v}");
+}
+
+/// #841: `allow` is the weaker value of `uninspectable`. A local layer may
+/// move a platform rule from `allow` to `deny` and the rule runs with
+/// `deny`; `allow` on a tightening is refused as a loosening.
+#[dbtest::test]
+async fn a_local_layer_may_refuse_what_a_platform_rule_lets_through_unread(pool: PgPool) {
+    let f = fixture(&pool).await;
+    let mut lets = secrets("block");
+    lets["uninspectable"] = json!("allow");
+    lets["workloads"] = json!(["generation", "images"]);
+    let (status, platform) = put(
+        &f.s,
+        &f.admin,
+        TYPE_TEAM,
+        json!({"local_only":false,"rules":[lets]}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{platform}");
+    let target = platform["rule_set"]["rules"][0]["id"].clone();
+    assert_eq!(platform["rule_set"]["rules"][0]["uninspectable"], "allow");
+    let (status, body) = put(
+        &f.s,
+        &f.owner,
+        &local(f.team),
+        json!({"rules":[{"tightens":target,"uninspectable":"allow"}]}),
+    )
+    .await;
+    assert_eq!(
+        (status, reason(&body)),
+        (StatusCode::FORBIDDEN, "guardrail_loosen_not_allowed")
+    );
+    let (status, body) = put(
+        &f.s,
+        &f.owner,
+        &local(f.team),
+        json!({"rules":[{"tightens":target,"uninspectable":"deny"}]}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["local"]["rules"][0]["uninspectable"], "deny");
+    assert_eq!(body["effective"][0]["uninspectable"], "deny", "{body}");
+    // Audited: a rule's uninspectable and workloads (naming a never-read
+    // workload with Block switches it off), a tightening's uninspectable.
+    let audits: Vec<Value> = sqlx::query_scalar("SELECT metadata FROM audit_events WHERE action='guardrail_policy.updated' ORDER BY created_at")
+        .fetch_all(&pool).await.unwrap();
+    let platform_audit = &audits[audits.len() - 2]["rules"][0];
+    assert_eq!(platform_audit["uninspectable"], "allow", "{audits:?}");
+    assert_eq!(platform_audit["workloads"], json!(["generation", "images"]));
+    let local_audit = &audits[audits.len() - 1]["rules"][0];
+    assert_eq!(local_audit["tightens"], target);
+    assert_eq!(local_audit["uninspectable"], "deny", "{audits:?}");
+    // A platform rule that already refuses it: deny again is accepted and
+    // changes nothing; allow is refused.
+    let (_, platform) = put(
+        &f.s,
+        &f.admin,
+        TYPE_TEAM,
+        json!({"local_only":false,"rules":[secrets("block")]}),
+    )
+    .await;
+    let strict = platform["rule_set"]["rules"][0]["id"].clone();
+    let (status, body) = put(
+        &f.s,
+        &f.owner,
+        &local(f.team),
+        json!({"rules":[{"tightens":strict,"uninspectable":"allow"}]}),
+    )
+    .await;
+    assert_eq!(
+        (status, reason(&body)),
+        (StatusCode::FORBIDDEN, "guardrail_loosen_not_allowed")
+    );
+    let (status, body) = put(
+        &f.s,
+        &f.owner,
+        &local(f.team),
+        json!({"rules":[{"tightens":strict,"uninspectable":"deny"}]}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["effective"][0]["uninspectable"], "deny");
+    // The database refuses a direct write of allow on a tightening.
+    let set: Uuid = sqlx::query_scalar(
+        "SELECT id FROM guardrail_rule_sets WHERE layer='workspace_local' AND workspace_id=$1",
+    )
+    .bind(f.team)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    let mut tx = pool.begin().await.unwrap();
+    sqlx::query("UPDATE guardrail_rule_sets SET revision=revision+1,updated_by=$2 WHERE id=$1")
+        .bind(set)
+        .bind(f.owner.user_id)
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    let err = sqlx::query("INSERT INTO guardrail_rules(id,rule_set_id,position,tightens_rule_id,uninspectable) VALUES($1,$2,10,$3,'allow')")
+        .bind(Uuid::now_v7())
+        .bind(set)
+        .bind(Uuid::parse_str(strict.as_str().unwrap()).unwrap())
+        .execute(&mut *tx)
+        .await
+        .unwrap_err();
+    assert_eq!(
+        err.as_database_error().and_then(|e| e.constraint()),
+        Some("guardrail_rules_tightening")
+    );
+}

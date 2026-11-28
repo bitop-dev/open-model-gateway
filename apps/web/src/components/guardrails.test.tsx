@@ -9,8 +9,8 @@ import { DashboardNavigationProvider } from "./navigation-link";
 import { AdminGuardrails, WorkspaceGuardrailsAdmin, WorkspaceGuardrailsTab } from "../pages/guardrails";
 import { GuardrailDecisions } from "../pages/request-detail";
 import {
-  guardrailsPath, inspectedSentence, inspectionSentence, platformGuardrailsPath, ruleInput, stricterActions, stricterPart, toInput, typeDefaultPath,
-  type EffectiveEntry, type PlatformWorkspaceGuardrails, type RuleSet, type StoredRule, type TypeDefault, type WorkspaceGuardrails,
+  guardrailsPath, inspectedSentence, inspectionSentence, platformGuardrailsPath, refusesWhole, ruleInput, stricterActions, stricterPart, toInput, typeDefaultPath,
+  type EffectiveEntry, type Kind, type Workload, type PlatformWorkspaceGuardrails, type RuleSet, type StoredRule, type TypeDefault, type WorkspaceGuardrails,
 } from "../lib/guardrails";
 import { attemptFilters, logsSearch, requestFilters, requestQuery } from "../lib/requests";
 import { dashboardHref, parseDashboardLocation } from "../lib/locations";
@@ -89,7 +89,7 @@ describe("Workspace › Settings › Guardrails", () => {
     expect(html).toContain("This workspace&#x27;s rules");
     expect(html).toContain("Add rule");
     // Other workloads and response text are said to be unchecked.
-    expect(html).toContain("Other workloads are not checked yet");
+    expect(html).toContain("A rule may also name image generation, transcription and realtime, whose content is never read");
   });
   it("shows members the rules and a count of patterns, never an editor", () => {
     const counted: StoredRule = { ...codes, detector: { kind: "pattern", categories: ["custom"], pattern_count: 1, egress: "local" } };
@@ -353,6 +353,95 @@ describe("Admin › Guardrails: every platform write names the layer as loaded",
   });
 });
 
+describe("Personal data (#841)", () => {
+  const personal: StoredRule = { ...secrets, id: "r-pd", name: "Personal data", protection: "personal_data", detector: { kind: "pattern", categories: ["personal_data"], kinds: ["email", "ip"], pattern_count: 0, egress: "local" }, input: { action: "block", redact_scope: "user_text" }, on_error: "fail_closed" };
+  it("says which kinds a rule looks for, and sends them back", () => {
+    expect(inspectionSentence(personal)).toContain("Looks for personal data: email addresses and public IP addresses in the input");
+    // A rule written through the API with another category too says both.
+    expect(inspectionSentence({ ...personal, detector: { ...personal.detector, categories: ["personal_data", "secret"] } })).toContain("personal data: email addresses and public IP addresses and secrets (keys");
+    expect(toInput(personal)).toMatchObject({ protection: "personal_data", detector: { kind: "pattern", categories: ["personal_data"], kinds: ["email", "ip"] } });
+  });
+  it("adds a personal-data rule with only the kinds ticked, none to begin with", async () => {
+    const fetch = serve({ [guardrailsPath(team.id)]: () => view() });
+    const user = mount(<WorkspaceGuardrailsTab workspace={team} />);
+    await user.click(await screen.findByRole("button", { name: "Add rule" }));
+    await user.type(screen.getByLabelText("Name"), "No cards");
+    await user.selectOptions(screen.getByLabelText("Looks for"), "personal");
+    const boxes = screen.getAllByRole("checkbox").filter(b => /^(Email|Phone|Payment card|IBAN|US SSN|IP address):/.test(b.getAttribute("aria-label") ?? b.closest("label")?.textContent ?? ""));
+    expect(boxes).toHaveLength(6);
+    expect(boxes.every(b => b.getAttribute("aria-checked") === "false")).toBe(true);
+    expect(screen.getByText(/Public IP addresses .*only: never loopback/)).toBeTruthy();
+    // Nothing ticked: nothing to look for, so the dialog refuses.
+    await user.click(screen.getByRole("button", { name: "Add rule" }));
+    expect(writes(fetch)).toHaveLength(0);
+    await user.click(screen.getByRole("checkbox", { name: /^Payment card:/ }));
+    await user.selectOptions(screen.getByLabelText("On input"), "block");
+    await user.click(screen.getByRole("button", { name: "Add rule" }));
+    await waitFor(() => expect(writes(fetch)).toHaveLength(1));
+    expect(writes(fetch)[0]![2].rules[1]).toEqual({ name: "No cards", protection: "personal_data", detector: { kind: "pattern", categories: ["personal_data"], kinds: ["card"] }, input: { action: "block" }, workloads: ["generation", "embeddings"] });
+  });
+  it("shows a decision's kind", () => {
+    const html = markup(<GuardrailDecisions decisions={[{ rule_set_id: "set-p", rule_id: "11111111-2222-4333-8444-555555555555", revision: 3, layer: "type_default", stage: "input", detector: "pattern", category: "personal_data", kind: "card", action: "blocked", count: 1, refused: true, created_at: "2026-11-26T00:00:00Z" }]} />);
+    expect(html).toContain("Personal data · Payment card");
+  });
+  it("names a kind this dashboard does not know by its value, never \"undefined\"", async () => {
+    const newer = { ...personal, detector: { ...personal.detector, kinds: ["email", "passport"] as Kind[] } };
+    expect(inspectionSentence(newer)).toContain("personal data: email addresses and passport in the input");
+    const html = markup(<GuardrailDecisions decisions={[{ rule_set_id: "set-p", rule_id: "11111111-2222-4333-8444-555555555555", revision: 3, layer: "type_default", stage: "input", detector: "pattern", category: "personal_data", kind: "passport", action: "monitored", count: 1, refused: false, created_at: "2026-11-26T00:00:00Z" }]} />);
+    expect(html).toContain("Personal data · passport");
+    serve({ [platformGuardrailsPath(team.id)]: () => platformView({ decisions_this_month: [{ action: "monitored", category: "personal_data", kind: "passport" as Kind, decisions: 2, findings: 3 }] }) });
+    mount(<WorkspaceGuardrailsAdmin id={team.id} writable />);
+    const table = await screen.findByRole("table", { name: "Guardrail decisions this month" });
+    expect(table.textContent).toContain("passport");
+    expect(table.textContent).not.toContain("undefined");
+  });
+  const local = (rule: StoredRule) => view({ local: { ...localSet, rules: [rule] }, effective: [effective(rule, "workspace_local", "set-l")] });
+  it("renames a personal-data rule and changes its kinds", async () => {
+    const fetch = serve({ [guardrailsPath(team.id)]: () => local(personal) });
+    const user = mount(<WorkspaceGuardrailsTab workspace={team} />);
+    await user.click(await screen.findByRole("button", { name: "Edit Personal data" }));
+    expect((screen.getByLabelText("Looks for") as HTMLSelectElement).value).toBe("personal");
+    expect(screen.getByRole("checkbox", { name: /^Email:/ }).getAttribute("aria-checked")).toBe("true");
+    expect(screen.getByRole("checkbox", { name: /^IP address:/ }).getAttribute("aria-checked")).toBe("true");
+    await user.clear(screen.getByLabelText("Name"));
+    await user.type(screen.getByLabelText("Name"), "No cards or mail");
+    await user.click(screen.getByRole("checkbox", { name: /^IP address:/ }));
+    await user.click(screen.getByRole("checkbox", { name: /^Payment card:/ }));
+    await user.click(screen.getByRole("button", { name: "Save rule" }));
+    await waitFor(() => expect(writes(fetch)).toHaveLength(1));
+    const sent = writes(fetch)[0]![2].rules[0];
+    expect(sent).toMatchObject({ id: "r-pd", name: "No cards or mail", protection: "personal_data", input: { action: "block" } });
+    expect(sent.detector.categories).toEqual(["personal_data"]);
+    expect([...sent.detector.kinds].sort()).toEqual(["card", "email"]);
+  });
+  it("turns a personal-data rule into a secrets rule without its kinds", async () => {
+    const fetch = serve({ [guardrailsPath(team.id)]: () => local(personal) });
+    const user = mount(<WorkspaceGuardrailsTab workspace={team} />);
+    await user.click(await screen.findByRole("button", { name: "Edit Personal data" }));
+    await user.selectOptions(screen.getByLabelText("Looks for"), "secrets");
+    await user.click(screen.getByRole("button", { name: "Save rule" }));
+    await waitFor(() => expect(writes(fetch)).toHaveLength(1));
+    const sent = writes(fetch)[0]![2].rules[0];
+    expect(sent.protection).toBe("secrets");
+    expect(sent.detector).toEqual({ kind: "pattern", categories: ["secret"] });
+  });
+  it("turns a secrets rule into a personal-data rule only with a kind ticked", async () => {
+    const fetch = serve({ [guardrailsPath(team.id)]: () => local(secrets) });
+    const user = mount(<WorkspaceGuardrailsTab workspace={team} />);
+    await user.click(await screen.findByRole("button", { name: "Edit Secrets" }));
+    await user.selectOptions(screen.getByLabelText("Looks for"), "personal");
+    expect(screen.getAllByRole("checkbox").filter(b => /^(Email|Phone|Payment card|IBAN|US SSN|IP address):/.test(b.getAttribute("aria-label") ?? b.closest("label")?.textContent ?? "")).every(b => b.getAttribute("aria-checked") === "false")).toBe(true);
+    await user.click(screen.getByRole("button", { name: "Save rule" }));
+    expect(writes(fetch)).toHaveLength(0);
+    await user.click(screen.getByRole("checkbox", { name: /^Phone:/ }));
+    await user.click(screen.getByRole("button", { name: "Save rule" }));
+    await waitFor(() => expect(writes(fetch)).toHaveLength(1));
+    const sent = writes(fetch)[0]![2].rules[0];
+    expect(sent.protection).toBe("personal_data");
+    expect(sent.detector).toEqual({ kind: "pattern", categories: ["personal_data"], kinds: ["phone"] });
+  });
+});
+
 describe("Logs: guardrail filters and decisions", () => {
   it("keeps the guardrail filter in the URL and across the log tabs", () => {
     const search = { page: "requests" as const, ws: team.id, status: "blocked", guardrail: "refused" as const };
@@ -378,5 +467,92 @@ describe("Logs: guardrail filters and decisions", () => {
     expect(html).toContain("Refused the request");
     expect(html).toContain("Custom patterns");
     expect(html).toContain("Workspace&#x27;s own rule");
+  });
+});
+
+describe("What a rule can't read (#841)", () => {
+  const images: StoredRule = { ...codes, id: "r-img", name: "No images", workloads: ["images"], uninspectable: "deny" };
+  it("says a Block rule naming a never-read workload refuses every request of it, or lets them through under allow", () => {
+    expect(inspectionSentence(images)).toBe("Image generation requests are never read: it refuses every one. If the rule can't run, the request is refused. Checked inside the gateway; nothing is sent anywhere else.");
+    expect(inspectionSentence({ ...images, uninspectable: "allow" })).toContain("Image generation requests are never read: it lets them through unread and records each as not readable.");
+    const both = { ...codes, workloads: ["generation", "realtime"] as Workload[], uninspectable: "allow" as const };
+    expect(inspectionSentence(both)).toContain("in the input of generation requests and refuses a request that has one. A request with an image, audio or a document that isn't plain text goes on with its text checked, recorded as not readable. It still refuses a native batch when it is created");
+    expect(inspectionSentence(both)).toContain("Realtime requests are never read: it lets them through unread");
+    expect(refusesWhole({ action: "block", workloads: ["images", "realtime"] }, "every team workspace")).toBe("This refuses all image generation and realtime requests for every team workspace: their content is never read, so a Block rule that refuses what it can't read refuses every one.");
+    expect(refusesWhole({ action: "block", uninspectable: "allow", workloads: ["images"] }, "x")).toBeUndefined();
+    expect(refusesWhole({ action: "monitor", workloads: ["images"] }, "x")).toBeUndefined();
+  });
+  it("warns before a type default's Block rule switches image generation off for every workspace of the kind", async () => {
+    const data: TypeDefault = { kind: "team", rule_set: platformSet, inspected_workloads: ["generation", "embeddings"] };
+    const fetch = serve({ [typeDefaultPath("team")]: () => data });
+    const user = mount(<AdminGuardrails session={admin} tab="team" onTabChange={() => {}} />);
+    await user.click(await screen.findByRole("button", { name: "Add rule" }));
+    await user.type(screen.getByLabelText("Name"), "No images");
+    await user.selectOptions(screen.getByLabelText("On input"), "block");
+    await user.click(screen.getByRole("checkbox", { name: /^Image generation/ }));
+    expect(screen.getByRole("dialog").textContent).toContain("This refuses all image generation requests for every team workspace without a platform override");
+    // Letting what it can't read through: no warning, and the choice is sent.
+    await user.selectOptions(screen.getByLabelText("What it can't read"), "allow");
+    expect(screen.getByRole("dialog").textContent).not.toContain("This refuses all image generation requests");
+    await user.click(screen.getByRole("button", { name: "Add rule" }));
+    await waitFor(() => expect(writes(fetch)).toHaveLength(1));
+    expect(writes(fetch)[0]![2].rules[1]).toMatchObject({ name: "No images", input: { action: "block" }, uninspectable: "allow", workloads: ["generation", "embeddings", "images"] });
+  });
+  it("tightens a platform rule that lets unreadable content through to refuse it", async () => {
+    const lets: StoredRule = { ...codes, id: "r-lets", name: "Lets through", uninspectable: "allow" };
+    const fetch = serve({ [guardrailsPath(team.id)]: () => view({ platform: { source: "type_default", rule_set: { ...platformSet, rules: [lets] } }, local: { ...localSet, rules: [] }, effective: [effective(lets, "type_default", "set-p")] }) });
+    const user = mount(<WorkspaceGuardrailsTab workspace={team} />);
+    await user.click(await screen.findByRole("button", { name: "Tighten Lets through" }));
+    expect((screen.getByLabelText("What it can't read") as HTMLSelectElement).value).toBe("deny");
+    await user.click(screen.getByRole("button", { name: "Tighten" }));
+    await waitFor(() => expect(writes(fetch)).toHaveLength(1));
+    expect(writes(fetch)[0]![2].rules).toEqual([{ tightens: "r-lets", uninspectable: "deny" }]);
+    // A tightening keeps deny against its platform rule; allow is never sent.
+    expect(stricterPart({ tightens: "r-lets", uninspectable: "deny" }, lets)).toEqual({ tightens: "r-lets", uninspectable: "deny" });
+    expect(stricterPart({ tightens: "r-lets", uninspectable: "allow" }, lets)).toBeNull();
+  });
+  it("never sends a tightening that changes nothing, and warns before one switches a workload off", async () => {
+    // A Monitor platform rule that lets unreadable content through and names image generation.
+    const watch: StoredRule = { ...secrets, id: "r-watch", name: "Watches", uninspectable: "allow", workloads: ["generation", "images"] };
+    const fetch = serve({ [guardrailsPath(team.id)]: () => view({ platform: { source: "type_default", rule_set: { ...platformSet, rules: [watch] } }, local: { ...localSet, rules: [] }, effective: [effective(watch, "type_default", "set-p")] }) });
+    const user = mount(<WorkspaceGuardrailsTab workspace={team} />);
+    await user.click(await screen.findByRole("button", { name: "Tighten Watches" }));
+    // Only Block refuses, so a rule that does not block is tightened to Block: there is no "keep".
+    const action = screen.getByLabelText("On input") as HTMLSelectElement;
+    expect([...action.options].filter(o => o.value).map(o => o.value)).toEqual(["block"]);
+    expect([...action.options].some(o => /Keep/.test(o.textContent ?? ""))).toBe(false);
+    // Blocking and refusing what it can't read switches image generation off here: said before saving.
+    expect(screen.getByRole("dialog").textContent).toContain("This refuses all image generation requests for this workspace");
+    await user.selectOptions(screen.getByLabelText("What it can't read"), "");
+    expect(screen.getByRole("dialog").textContent).not.toContain("This refuses all image generation requests");
+    await user.click(screen.getByRole("button", { name: "Tighten" }));
+    await waitFor(() => expect(writes(fetch)).toHaveLength(1));
+    expect(writes(fetch)[0]![2].rules).toEqual([{ tightens: "r-watch", input: { action: "block" } }]);
+  });
+  it("tightens a Block rule only by refusing what it can't read, with no empty choice", async () => {
+    const lets: StoredRule = { ...codes, id: "r-lets", name: "Lets through", uninspectable: "allow" };
+    serve({ [guardrailsPath(team.id)]: () => view({ platform: { source: "type_default", rule_set: { ...platformSet, rules: [lets] } }, local: { ...localSet, rules: [] }, effective: [effective(lets, "type_default", "set-p")] }) });
+    const user = mount(<WorkspaceGuardrailsTab workspace={team} />);
+    await user.click(await screen.findByRole("button", { name: "Tighten Lets through" }));
+    expect(screen.queryByLabelText("On input")).toBeNull();
+    const choices = [...(screen.getByLabelText("What it can't read") as HTMLSelectElement).options];
+    expect(choices.filter(o => o.value).map(o => o.value)).toEqual(["deny"]);
+    expect(choices.some(o => /Keep/.test(o.textContent ?? ""))).toBe(false);
+  });
+  it("counts not readable requests refused apart from those let through, and the request page says which", async () => {
+    serve({ [platformGuardrailsPath(team.id)]: () => platformView({ decisions_this_month: [{ action: "skipped", category: "secret", refuses: true, decisions: 2, findings: 0 }, { action: "skipped", category: "secret", refuses: false, decisions: 5, findings: 0 }] }) });
+    mount(<WorkspaceGuardrailsAdmin id={team.id} writable />);
+    const table = await screen.findByRole("table", { name: "Guardrail decisions this month" });
+    expect(table.textContent).toContain("Not readable · refused");
+    expect(table.textContent).toContain("Not readable · let through");
+    expect(screen.getByText(/rules that refuse what they can't read apart from rules that let it through unread/)).toBeTruthy();
+    const html = markup(<GuardrailDecisions decisions={[{ rule_set_id: "set-p", rule_id: "11111111-2222-4333-8444-555555555555", revision: 3, layer: "type_default", stage: "input", detector: "pattern", category: "secret", kind: null, action: "skipped", count: 1, refused: false, created_at: "2026-11-26T00:00:00Z" }]} />);
+    expect(html).toContain("Let through unread");
+    // On a request another decision refused, a skip let nothing through.
+    const refused = markup(<GuardrailDecisions decisions={[
+      { rule_set_id: "set-p", rule_id: "11111111-2222-4333-8444-555555555555", revision: 3, layer: "type_default", stage: "input", detector: "pattern", category: "secret", kind: null, action: "blocked", count: 1, refused: true, created_at: "2026-11-26T00:00:00Z" },
+      { rule_set_id: "set-p", rule_id: "11111111-2222-4333-8444-555555555555", revision: 3, layer: "type_default", stage: "input", detector: "pattern", category: "secret", kind: null, action: "skipped", count: 1, refused: false, created_at: "2026-11-26T00:00:00Z" }]} />);
+    expect(refused).toContain("Refused the request");
+    expect(refused).not.toContain("Let through unread");
   });
 });

@@ -66,6 +66,17 @@ names!(Category {
     PromptInjection = "prompt_injection",
     Custom = "custom",
 });
+// The personal-data kinds a rule of category `personal_data` looks for
+// (`super::personal::KINDS` says what each matches). A rule names its kinds
+// explicitly, so adding a kind never changes what an existing rule looks for.
+names!(Kind {
+    Email = "email",
+    Phone = "phone",
+    Card = "card",
+    Iban = "iban",
+    UsSsn = "us_ssn",
+    Ip = "ip",
+});
 // Ordered weakest to strictest.
 names!(InputAction {
     Off = "off",
@@ -135,21 +146,34 @@ impl DetectorKind {
     }
 }
 
-/// What this release can enforce (phase 1, #840): the pattern detector, on
-/// input only, for secrets and custom patterns, with monitor and block, for
-/// generation and embeddings, refusing uninspectable content. A rule that needs
-/// more is refused on write (`guardrail_detector_unavailable`), never stored and
-/// ignored.
+/// What this release can enforce: the pattern detector, on input only, for
+/// secrets, personal data (#841) and custom patterns, with monitor and block.
+/// Generation and embeddings are read; images, transcription and realtime are
+/// never read, so a rule naming them decides on content it cannot inspect
+/// (`uninspectable`: refuse it, or let it through recorded as skipped). A
+/// rule that needs more is refused on write (`guardrail_detector_unavailable`),
+/// never stored and ignored.
 pub mod available {
     use super::*;
     pub const DETECTORS: &[DetectorKind] = &[DetectorKind::Pattern];
-    pub const PROTECTIONS: &[Protection] = &[Protection::Secrets, Protection::Custom];
-    pub const CATEGORIES: &[Category] = &[Category::Secret, Category::Custom];
+    pub const PROTECTIONS: &[Protection] = &[
+        Protection::Secrets,
+        Protection::PersonalData,
+        Protection::Custom,
+    ];
+    pub const CATEGORIES: &[Category] =
+        &[Category::Secret, Category::PersonalData, Category::Custom];
     pub const INPUT_ACTIONS: &[InputAction] =
         &[InputAction::Off, InputAction::Monitor, InputAction::Block];
     pub const OUTPUT_MODES: &[OutputMode] = &[OutputMode::Off];
-    pub const WORKLOADS: &[Workload] = &[Workload::Generation, Workload::Embeddings];
-    pub const UNINSPECTABLE: &[Uninspectable] = &[Uninspectable::Deny];
+    pub const WORKLOADS: &[Workload] = &[
+        Workload::Generation,
+        Workload::Embeddings,
+        Workload::Images,
+        Workload::AudioTranscriptions,
+        Workload::Realtime,
+    ];
+    pub const UNINSPECTABLE: &[Uninspectable] = &[Uninspectable::Allow, Uninspectable::Deny];
 }
 
 /// A threshold in thousandths (0..=1000), for detectors that score.
@@ -161,6 +185,8 @@ pub struct Detector {
     pub categories: BTreeSet<Category>,
     /// Custom patterns (category `custom` only): configuration, never matched text.
     pub patterns: Vec<String>,
+    /// Personal-data kinds (category `personal_data` only, at least one).
+    pub kinds: BTreeSet<Kind>,
     /// A later phase's detector model or service.
     pub reference: Option<String>,
 }
@@ -187,6 +213,8 @@ pub struct Tightening {
     pub output_mode: Option<OutputMode>,
     pub on_error: Option<OnError>,
     pub threshold: Option<Threshold>,
+    /// Only `deny`: `allow` is never stricter than a platform rule's value.
+    pub uninspectable: Option<Uninspectable>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -241,6 +269,9 @@ pub fn tighten(base: &Rule, t: &Tightening) -> Rule {
     }
     if let (Some(a), Some(b)) = (t.threshold, r.threshold) {
         r.threshold = Some(a.min(b));
+    }
+    if let Some(u) = t.uninspectable {
+        r.uninspectable = r.uninspectable.max(u);
     }
     r
 }

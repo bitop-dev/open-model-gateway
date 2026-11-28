@@ -6858,6 +6858,7 @@
                 "items": {
                   "enum": [
                     "secret",
+                    "personal_data",
                     "custom"
                   ]
                 },
@@ -6869,6 +6870,21 @@
                 "enum": [
                   "pattern"
                 ]
+              },
+              "kinds": {
+                "description": "Required for the personal_data category, with at least one kind, each once; empty or absent for other categories. There is no all-kinds value, so a later kind never changes an existing rule.",
+                "items": {
+                  "enum": [
+                    "email",
+                    "phone",
+                    "card",
+                    "iban",
+                    "us_ssn",
+                    "ip"
+                  ]
+                },
+                "type": "array",
+                "uniqueItems": true
               },
               "patterns": {
                 "items": {
@@ -6946,6 +6962,7 @@
           "protection": {
             "enum": [
               "secrets",
+              "personal_data",
               "custom"
             ]
           },
@@ -6956,7 +6973,9 @@
             "type": "null"
           },
           "uninspectable": {
+            "description": "What an enforcing rule does with content it cannot read: deny refuses the request (guardrail_not_supported); allow lets it through recorded as skipped. Under allow the text beside an image in a generation request is still checked; an image prompt, an audio file and a realtime session are not read at all (the images, transcription and realtime workloads are never read). A native batch is refused by an enforcing rule under either value: its lines are text a gateway-run batch reads (#841). Default deny.",
             "enum": [
+              "allow",
               "deny"
             ]
           },
@@ -6964,7 +6983,10 @@
             "items": {
               "enum": [
                 "generation",
-                "embeddings"
+                "embeddings",
+                "images",
+                "audio_transcriptions",
+                "realtime"
               ]
             },
             "minItems": 1,
@@ -6982,7 +7004,7 @@
       },
       "GuardrailTighteningInput": {
         "additionalProperties": false,
-        "description": "A tightening entry (local layers only). Rules the schema cannot state: tightens names a rule of the workspace's current platform layer, once; at least one of input.action, output.mode and on_error is given; each is at least as strict as the platform rule's (guardrail_loosen_not_allowed).",
+        "description": "A tightening entry (local layers only). Rules the schema cannot state: tightens names a rule of the workspace's current platform layer, once; at least one of input.action, output.mode, on_error and uninspectable is given; each is at least as strict as the platform rule's (guardrail_loosen_not_allowed). uninspectable is only ever deny: allow is the weaker value, so a tightening that names it is refused as a loosening (403 guardrail_loosen_not_allowed), whatever the platform rule says (#841).",
         "properties": {
           "id": {
             "$ref": "#/components/schemas/IdentityUuid"
@@ -7024,6 +7046,11 @@
           },
           "tightens": {
             "$ref": "#/components/schemas/IdentityUuid"
+          },
+          "uninspectable": {
+            "enum": [
+              "deny"
+            ]
           }
         },
         "required": [
@@ -21739,6 +21766,24 @@
               "external"
             ]
           },
+          "kind": {
+            "description": "#841: the personal-data kind of a personal_data decision that found something (a fixed label, never matched text); null for other categories and for skipped or failed decisions.",
+            "oneOf": [
+              {
+                "enum": [
+                  "email",
+                  "phone",
+                  "card",
+                  "iban",
+                  "us_ssn",
+                  "ip"
+                ]
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
           "layer": {
             "enum": [
               "type_default",
@@ -21774,6 +21819,7 @@
           "stage",
           "detector",
           "category",
+          "kind",
           "action",
           "count",
           "refused",
@@ -24113,6 +24159,36 @@
                       "video"
                     ]
                   },
+                  "output_expired": {
+                    "description": "Video jobs: the finished video was stored and its copy is gone (removed by the video retention, or with the job's delete).",
+                    "type": "boolean"
+                  },
+                  "output_failure": {
+                    "description": "Video jobs (0097): why the finished video's output will never be stored (the job stays completed and charged); null otherwise.",
+                    "enum": [
+                      "empty_output",
+                      "too_large",
+                      "upstream_refused",
+                      "storage_disabled",
+                      "download_failed",
+                      "route_unavailable",
+                      "storage_failed",
+                      "upstream_id_reused",
+                      null
+                    ],
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  },
+                  "output_pending": {
+                    "description": "Video jobs: the video is completed and its output is awaited (stored by the poller, or given up with output_failure). False for a video completed before the gateway stored outputs, and for batches.",
+                    "type": "boolean"
+                  },
+                  "output_stored": {
+                    "description": "Video jobs: whether the finished video's stored copy is live in the gateway's file store (false once deleted or removed by retention; always false for batches).",
+                    "type": "boolean"
+                  },
                   "poll_deadline_at": {
                     "$ref": "#/components/schemas/IdentityTime"
                   },
@@ -24225,6 +24301,10 @@
                   "settled_at",
                   "video_seconds",
                   "video_size",
+                  "output_stored",
+                  "output_expired",
+                  "output_pending",
+                  "output_failure",
                   "batch_endpoint",
                   "request_counts"
                 ],
@@ -25625,6 +25705,36 @@
                       "video"
                     ]
                   },
+                  "output_expired": {
+                    "description": "Video jobs: the finished video was stored and its copy is gone (removed by the video retention, or with the job's delete).",
+                    "type": "boolean"
+                  },
+                  "output_failure": {
+                    "description": "Video jobs (0097): why the finished video's output will never be stored (the job stays completed and charged); null otherwise.",
+                    "enum": [
+                      "empty_output",
+                      "too_large",
+                      "upstream_refused",
+                      "storage_disabled",
+                      "download_failed",
+                      "route_unavailable",
+                      "storage_failed",
+                      "upstream_id_reused",
+                      null
+                    ],
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  },
+                  "output_pending": {
+                    "description": "Video jobs: the video is completed and its output is awaited (stored by the poller, or given up with output_failure). False for a video completed before the gateway stored outputs, and for batches.",
+                    "type": "boolean"
+                  },
+                  "output_stored": {
+                    "description": "Video jobs: whether the finished video's stored copy is live in the gateway's file store (false once deleted or removed by retention; always false for batches).",
+                    "type": "boolean"
+                  },
                   "poll_deadline_at": {
                     "$ref": "#/components/schemas/IdentityTime"
                   },
@@ -25737,6 +25847,10 @@
                   "settled_at",
                   "video_seconds",
                   "video_size",
+                  "output_stored",
+                  "output_expired",
+                  "output_pending",
+                  "output_failure",
                   "batch_endpoint",
                   "request_counts"
                 ],
@@ -43986,6 +44100,11 @@
           "unsupported_routes": {
             "minimum": 0,
             "type": "integer"
+          },
+          "video_routes_not_set_up": {
+            "description": "Video models: enabled routes whose profile serves video but that have no video options or no video-seconds rate yet, so they serve nothing (not counted in serving_routes).",
+            "minimum": 0,
+            "type": "integer"
           }
         },
         "required": [
@@ -43999,6 +44118,7 @@
           "catalogs",
           "direct_workspaces",
           "unsupported_profiles",
+          "video_routes_not_set_up",
           "type_tokens_per_minute",
           "connections"
         ],
@@ -45786,7 +45906,7 @@
         "additionalProperties": false,
         "properties": {
           "decisions_this_month": {
-            "description": "This month's guardrail decisions on the workspace (UTC month), per action and category: totals only, never request detail, also for a personal workspace, but never of a personal workspace's local layer (#840).",
+            "description": "This month's guardrail decisions on the workspace (UTC month), per action, category and personal-data kind: totals only, never request detail, also for a personal workspace (per action and category only), but never of a personal workspace's local layer (#840, #841).",
             "items": {
               "additionalProperties": false,
               "properties": {
@@ -45817,18 +45937,48 @@
                   "description": "Distinct matches of the decisions that found something (0 for skipped or failed rules).",
                   "minimum": 0,
                   "type": "integer"
+                },
+                "kind": {
+                  "description": "#841: the personal-data kind of a personal_data total that found something; null for other categories, for skipped or failed decisions, and for every total of a personal workspace (whose totals are per action and category only).",
+                  "oneOf": [
+                    {
+                      "enum": [
+                        "email",
+                        "phone",
+                        "card",
+                        "iban",
+                        "us_ssn",
+                        "ip"
+                      ]
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
+                "refuses": {
+                  "description": "Not readable (skipped) totals only: whether the decisions' rules refuse what they cannot read (a Block rule with uninspectable: deny) or let it through unread, each rule's own verdict whatever other rules did to the request; null for every other action, which is not split, and for decisions recorded before migration 0100 (#841).",
+                  "oneOf": [
+                    {
+                      "type": "boolean"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
                 }
               },
               "required": [
                 "action",
                 "category",
                 "decisions",
-                "findings"
+                "findings",
+                "kind",
+                "refuses"
               ],
               "type": "object"
             },
-            "type": "array",
-            "x-omg-may-be-empty": "No guardrail decision this month."
+            "type": "array"
           },
           "effective": {
             "anyOf": [
@@ -45873,6 +46023,23 @@
                             "llm_judge",
                             "external"
                           ]
+                        },
+                        "kinds": {
+                          "description": "#841: the personal-data kinds a personal_data rule looks for (at least one, each once); absent for other rules.",
+                          "items": {
+                            "enum": [
+                              "email",
+                              "phone",
+                              "card",
+                              "iban",
+                              "us_ssn",
+                              "ip"
+                            ]
+                          },
+                          "maxItems": 6,
+                          "minItems": 1,
+                          "type": "array",
+                          "uniqueItems": true
                         },
                         "pattern_count": {
                           "maximum": 50,
@@ -46158,6 +46325,23 @@
                                     "external"
                                   ]
                                 },
+                                "kinds": {
+                                  "description": "#841: the personal-data kinds a personal_data rule looks for (at least one, each once); absent for other rules.",
+                                  "items": {
+                                    "enum": [
+                                      "email",
+                                      "phone",
+                                      "card",
+                                      "iban",
+                                      "us_ssn",
+                                      "ip"
+                                    ]
+                                  },
+                                  "maxItems": 6,
+                                  "minItems": 1,
+                                  "type": "array",
+                                  "uniqueItems": true
+                                },
                                 "pattern_count": {
                                   "maximum": 50,
                                   "minimum": 0,
@@ -46364,6 +46548,11 @@
                             },
                             "tightens": {
                               "$ref": "#/components/schemas/IdentityUuid"
+                            },
+                            "uninspectable": {
+                              "enum": [
+                                "deny"
+                              ]
                             }
                           },
                           "required": [
@@ -46453,6 +46642,23 @@
                                     "llm_judge",
                                     "external"
                                   ]
+                                },
+                                "kinds": {
+                                  "description": "#841: the personal-data kinds a personal_data rule looks for (at least one, each once); absent for other rules.",
+                                  "items": {
+                                    "enum": [
+                                      "email",
+                                      "phone",
+                                      "card",
+                                      "iban",
+                                      "us_ssn",
+                                      "ip"
+                                    ]
+                                  },
+                                  "maxItems": 6,
+                                  "minItems": 1,
+                                  "type": "array",
+                                  "uniqueItems": true
                                 },
                                 "pattern_count": {
                                   "maximum": 50,
@@ -46687,6 +46893,23 @@
                                 "llm_judge",
                                 "external"
                               ]
+                            },
+                            "kinds": {
+                              "description": "#841: the personal-data kinds a personal_data rule looks for (at least one, each once); absent for other rules.",
+                              "items": {
+                                "enum": [
+                                  "email",
+                                  "phone",
+                                  "card",
+                                  "iban",
+                                  "us_ssn",
+                                  "ip"
+                                ]
+                              },
+                              "maxItems": 6,
+                              "minItems": 1,
+                              "type": "array",
+                              "uniqueItems": true
                             },
                             "pattern_count": {
                               "maximum": 50,
@@ -49978,6 +50201,23 @@
                                 "external"
                               ]
                             },
+                            "kinds": {
+                              "description": "#841: the personal-data kinds a personal_data rule looks for (at least one, each once); absent for other rules.",
+                              "items": {
+                                "enum": [
+                                  "email",
+                                  "phone",
+                                  "card",
+                                  "iban",
+                                  "us_ssn",
+                                  "ip"
+                                ]
+                              },
+                              "maxItems": 6,
+                              "minItems": 1,
+                              "type": "array",
+                              "uniqueItems": true
+                            },
                             "pattern_count": {
                               "maximum": 50,
                               "minimum": 0,
@@ -50222,7 +50462,7 @@
         "additionalProperties": false,
         "properties": {
           "decisions_this_month": {
-            "description": "This month's guardrail decisions on the workspace (UTC month), per action and category: totals only, never request detail, also for a personal workspace, but never of a personal workspace's local layer (#840).",
+            "description": "This month's guardrail decisions on the workspace (UTC month), per action, category and personal-data kind: totals only, never request detail, also for a personal workspace (per action and category only), but never of a personal workspace's local layer (#840, #841).",
             "items": {
               "additionalProperties": false,
               "properties": {
@@ -50253,18 +50493,48 @@
                   "description": "Distinct matches of the decisions that found something (0 for skipped or failed rules).",
                   "minimum": 0,
                   "type": "integer"
+                },
+                "kind": {
+                  "description": "#841: the personal-data kind of a personal_data total that found something; null for other categories, for skipped or failed decisions, and for every total of a personal workspace (whose totals are per action and category only).",
+                  "oneOf": [
+                    {
+                      "enum": [
+                        "email",
+                        "phone",
+                        "card",
+                        "iban",
+                        "us_ssn",
+                        "ip"
+                      ]
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
+                "refuses": {
+                  "description": "Not readable (skipped) totals only: whether the decisions' rules refuse what they cannot read (a Block rule with uninspectable: deny) or let it through unread, each rule's own verdict whatever other rules did to the request; null for every other action, which is not split, and for decisions recorded before migration 0100 (#841).",
+                  "oneOf": [
+                    {
+                      "type": "boolean"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
                 }
               },
               "required": [
                 "action",
                 "category",
                 "decisions",
-                "findings"
+                "findings",
+                "kind",
+                "refuses"
               ],
               "type": "object"
             },
-            "type": "array",
-            "x-omg-may-be-empty": "No guardrail decision this month."
+            "type": "array"
           },
           "effective": {
             "anyOf": [
@@ -50309,6 +50579,23 @@
                             "llm_judge",
                             "external"
                           ]
+                        },
+                        "kinds": {
+                          "description": "#841: the personal-data kinds a personal_data rule looks for (at least one, each once); absent for other rules.",
+                          "items": {
+                            "enum": [
+                              "email",
+                              "phone",
+                              "card",
+                              "iban",
+                              "us_ssn",
+                              "ip"
+                            ]
+                          },
+                          "maxItems": 6,
+                          "minItems": 1,
+                          "type": "array",
+                          "uniqueItems": true
                         },
                         "pattern_count": {
                           "maximum": 50,
@@ -50594,6 +50881,23 @@
                                     "external"
                                   ]
                                 },
+                                "kinds": {
+                                  "description": "#841: the personal-data kinds a personal_data rule looks for (at least one, each once); absent for other rules.",
+                                  "items": {
+                                    "enum": [
+                                      "email",
+                                      "phone",
+                                      "card",
+                                      "iban",
+                                      "us_ssn",
+                                      "ip"
+                                    ]
+                                  },
+                                  "maxItems": 6,
+                                  "minItems": 1,
+                                  "type": "array",
+                                  "uniqueItems": true
+                                },
                                 "pattern_count": {
                                   "maximum": 50,
                                   "minimum": 0,
@@ -50800,6 +51104,11 @@
                             },
                             "tightens": {
                               "$ref": "#/components/schemas/IdentityUuid"
+                            },
+                            "uninspectable": {
+                              "enum": [
+                                "deny"
+                              ]
                             }
                           },
                           "required": [
@@ -50883,6 +51192,23 @@
                                 "llm_judge",
                                 "external"
                               ]
+                            },
+                            "kinds": {
+                              "description": "#841: the personal-data kinds a personal_data rule looks for (at least one, each once); absent for other rules.",
+                              "items": {
+                                "enum": [
+                                  "email",
+                                  "phone",
+                                  "card",
+                                  "iban",
+                                  "us_ssn",
+                                  "ip"
+                                ]
+                              },
+                              "maxItems": 6,
+                              "minItems": 1,
+                              "type": "array",
+                              "uniqueItems": true
                             },
                             "pattern_count": {
                               "maximum": 50,
@@ -51113,6 +51439,23 @@
                                     "llm_judge",
                                     "external"
                                   ]
+                                },
+                                "kinds": {
+                                  "description": "#841: the personal-data kinds a personal_data rule looks for (at least one, each once); absent for other rules.",
+                                  "items": {
+                                    "enum": [
+                                      "email",
+                                      "phone",
+                                      "card",
+                                      "iban",
+                                      "us_ssn",
+                                      "ip"
+                                    ]
+                                  },
+                                  "maxItems": 6,
+                                  "minItems": 1,
+                                  "type": "array",
+                                  "uniqueItems": true
                                 },
                                 "pattern_count": {
                                   "maximum": 50,
@@ -51350,6 +51693,23 @@
                                 "llm_judge",
                                 "external"
                               ]
+                            },
+                            "kinds": {
+                              "description": "#841: the personal-data kinds a personal_data rule looks for (at least one, each once); absent for other rules.",
+                              "items": {
+                                "enum": [
+                                  "email",
+                                  "phone",
+                                  "card",
+                                  "iban",
+                                  "us_ssn",
+                                  "ip"
+                                ]
+                              },
+                              "maxItems": 6,
+                              "minItems": 1,
+                              "type": "array",
+                              "uniqueItems": true
                             },
                             "pattern_count": {
                               "maximum": 50,
@@ -51842,6 +52202,23 @@
                         "external"
                       ]
                     },
+                    "kinds": {
+                      "description": "#841: the personal-data kinds a personal_data rule looks for (at least one, each once); absent for other rules.",
+                      "items": {
+                        "enum": [
+                          "email",
+                          "phone",
+                          "card",
+                          "iban",
+                          "us_ssn",
+                          "ip"
+                        ]
+                      },
+                      "maxItems": 6,
+                      "minItems": 1,
+                      "type": "array",
+                      "uniqueItems": true
+                    },
                     "pattern_count": {
                       "maximum": 50,
                       "minimum": 0,
@@ -52124,6 +52501,23 @@
                                     "external"
                                   ]
                                 },
+                                "kinds": {
+                                  "description": "#841: the personal-data kinds a personal_data rule looks for (at least one, each once); absent for other rules.",
+                                  "items": {
+                                    "enum": [
+                                      "email",
+                                      "phone",
+                                      "card",
+                                      "iban",
+                                      "us_ssn",
+                                      "ip"
+                                    ]
+                                  },
+                                  "maxItems": 6,
+                                  "minItems": 1,
+                                  "type": "array",
+                                  "uniqueItems": true
+                                },
                                 "pattern_count": {
                                   "maximum": 50,
                                   "minimum": 0,
@@ -52330,6 +52724,11 @@
                             },
                             "tightens": {
                               "$ref": "#/components/schemas/IdentityUuid"
+                            },
+                            "uninspectable": {
+                              "enum": [
+                                "deny"
+                              ]
                             }
                           },
                           "required": [
@@ -52419,6 +52818,23 @@
                                     "llm_judge",
                                     "external"
                                   ]
+                                },
+                                "kinds": {
+                                  "description": "#841: the personal-data kinds a personal_data rule looks for (at least one, each once); absent for other rules.",
+                                  "items": {
+                                    "enum": [
+                                      "email",
+                                      "phone",
+                                      "card",
+                                      "iban",
+                                      "us_ssn",
+                                      "ip"
+                                    ]
+                                  },
+                                  "maxItems": 6,
+                                  "minItems": 1,
+                                  "type": "array",
+                                  "uniqueItems": true
                                 },
                                 "pattern_count": {
                                   "maximum": 50,
@@ -58333,6 +58749,23 @@
                             "external"
                           ]
                         },
+                        "kinds": {
+                          "description": "#841: the personal-data kinds a personal_data rule looks for (at least one, each once); absent for other rules.",
+                          "items": {
+                            "enum": [
+                              "email",
+                              "phone",
+                              "card",
+                              "iban",
+                              "us_ssn",
+                              "ip"
+                            ]
+                          },
+                          "maxItems": 6,
+                          "minItems": 1,
+                          "type": "array",
+                          "uniqueItems": true
+                        },
                         "pattern_count": {
                           "maximum": 50,
                           "minimum": 0,
@@ -58947,7 +59380,7 @@
         "additionalProperties": false,
         "properties": {
           "decisions_this_month": {
-            "description": "This month's guardrail decisions on the workspace (UTC month), per action and category: totals only, never request detail, also for a personal workspace, but never of a personal workspace's local layer (#840).",
+            "description": "This month's guardrail decisions on the workspace (UTC month), per action, category and personal-data kind: totals only, never request detail, also for a personal workspace (per action and category only), but never of a personal workspace's local layer (#840, #841).",
             "items": {
               "additionalProperties": false,
               "properties": {
@@ -58978,18 +59411,48 @@
                   "description": "Distinct matches of the decisions that found something (0 for skipped or failed rules).",
                   "minimum": 0,
                   "type": "integer"
+                },
+                "kind": {
+                  "description": "#841: the personal-data kind of a personal_data total that found something; null for other categories, for skipped or failed decisions, and for every total of a personal workspace (whose totals are per action and category only).",
+                  "oneOf": [
+                    {
+                      "enum": [
+                        "email",
+                        "phone",
+                        "card",
+                        "iban",
+                        "us_ssn",
+                        "ip"
+                      ]
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
+                "refuses": {
+                  "description": "Not readable (skipped) totals only: whether the decisions' rules refuse what they cannot read (a Block rule with uninspectable: deny) or let it through unread, each rule's own verdict whatever other rules did to the request; null for every other action, which is not split, and for decisions recorded before migration 0100 (#841).",
+                  "oneOf": [
+                    {
+                      "type": "boolean"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
                 }
               },
               "required": [
                 "action",
                 "category",
                 "decisions",
-                "findings"
+                "findings",
+                "kind",
+                "refuses"
               ],
               "type": "object"
             },
-            "type": "array",
-            "x-omg-may-be-empty": "No guardrail decision this month."
+            "type": "array"
           },
           "effective": {
             "anyOf": [
@@ -59034,6 +59497,23 @@
                             "llm_judge",
                             "external"
                           ]
+                        },
+                        "kinds": {
+                          "description": "#841: the personal-data kinds a personal_data rule looks for (at least one, each once); absent for other rules.",
+                          "items": {
+                            "enum": [
+                              "email",
+                              "phone",
+                              "card",
+                              "iban",
+                              "us_ssn",
+                              "ip"
+                            ]
+                          },
+                          "maxItems": 6,
+                          "minItems": 1,
+                          "type": "array",
+                          "uniqueItems": true
                         },
                         "pattern_count": {
                           "maximum": 50,
@@ -59319,6 +59799,23 @@
                                     "external"
                                   ]
                                 },
+                                "kinds": {
+                                  "description": "#841: the personal-data kinds a personal_data rule looks for (at least one, each once); absent for other rules.",
+                                  "items": {
+                                    "enum": [
+                                      "email",
+                                      "phone",
+                                      "card",
+                                      "iban",
+                                      "us_ssn",
+                                      "ip"
+                                    ]
+                                  },
+                                  "maxItems": 6,
+                                  "minItems": 1,
+                                  "type": "array",
+                                  "uniqueItems": true
+                                },
                                 "pattern_count": {
                                   "maximum": 50,
                                   "minimum": 0,
@@ -59525,6 +60022,11 @@
                             },
                             "tightens": {
                               "$ref": "#/components/schemas/IdentityUuid"
+                            },
+                            "uninspectable": {
+                              "enum": [
+                                "deny"
+                              ]
                             }
                           },
                           "required": [
@@ -59603,6 +60105,23 @@
                             "llm_judge",
                             "external"
                           ]
+                        },
+                        "kinds": {
+                          "description": "#841: the personal-data kinds a personal_data rule looks for (at least one, each once); absent for other rules.",
+                          "items": {
+                            "enum": [
+                              "email",
+                              "phone",
+                              "card",
+                              "iban",
+                              "us_ssn",
+                              "ip"
+                            ]
+                          },
+                          "maxItems": 6,
+                          "minItems": 1,
+                          "type": "array",
+                          "uniqueItems": true
                         },
                         "pattern_count": {
                           "maximum": 50,
@@ -59823,6 +60342,23 @@
                                 "llm_judge",
                                 "external"
                               ]
+                            },
+                            "kinds": {
+                              "description": "#841: the personal-data kinds a personal_data rule looks for (at least one, each once); absent for other rules.",
+                              "items": {
+                                "enum": [
+                                  "email",
+                                  "phone",
+                                  "card",
+                                  "iban",
+                                  "us_ssn",
+                                  "ip"
+                                ]
+                              },
+                              "maxItems": 6,
+                              "minItems": 1,
+                              "type": "array",
+                              "uniqueItems": true
                             },
                             "pattern_count": {
                               "maximum": 50,
@@ -60055,6 +60591,23 @@
                                 "llm_judge",
                                 "external"
                               ]
+                            },
+                            "kinds": {
+                              "description": "#841: the personal-data kinds a personal_data rule looks for (at least one, each once); absent for other rules.",
+                              "items": {
+                                "enum": [
+                                  "email",
+                                  "phone",
+                                  "card",
+                                  "iban",
+                                  "us_ssn",
+                                  "ip"
+                                ]
+                              },
+                              "maxItems": 6,
+                              "minItems": 1,
+                              "type": "array",
+                              "uniqueItems": true
                             },
                             "pattern_count": {
                               "maximum": 50,
@@ -60654,6 +61207,23 @@
                         "external"
                       ]
                     },
+                    "kinds": {
+                      "description": "#841: the personal-data kinds a personal_data rule looks for (at least one, each once); absent for other rules.",
+                      "items": {
+                        "enum": [
+                          "email",
+                          "phone",
+                          "card",
+                          "iban",
+                          "us_ssn",
+                          "ip"
+                        ]
+                      },
+                      "maxItems": 6,
+                      "minItems": 1,
+                      "type": "array",
+                      "uniqueItems": true
+                    },
                     "pattern_count": {
                       "maximum": 50,
                       "minimum": 0,
@@ -60932,6 +61502,23 @@
                                 "external"
                               ]
                             },
+                            "kinds": {
+                              "description": "#841: the personal-data kinds a personal_data rule looks for (at least one, each once); absent for other rules.",
+                              "items": {
+                                "enum": [
+                                  "email",
+                                  "phone",
+                                  "card",
+                                  "iban",
+                                  "us_ssn",
+                                  "ip"
+                                ]
+                              },
+                              "maxItems": 6,
+                              "minItems": 1,
+                              "type": "array",
+                              "uniqueItems": true
+                            },
                             "pattern_count": {
                               "maximum": 50,
                               "minimum": 0,
@@ -61138,6 +61725,11 @@
                         },
                         "tightens": {
                           "$ref": "#/components/schemas/IdentityUuid"
+                        },
+                        "uninspectable": {
+                          "enum": [
+                            "deny"
+                          ]
                         }
                       },
                       "required": [
@@ -61225,6 +61817,23 @@
                                     "llm_judge",
                                     "external"
                                   ]
+                                },
+                                "kinds": {
+                                  "description": "#841: the personal-data kinds a personal_data rule looks for (at least one, each once); absent for other rules.",
+                                  "items": {
+                                    "enum": [
+                                      "email",
+                                      "phone",
+                                      "card",
+                                      "iban",
+                                      "us_ssn",
+                                      "ip"
+                                    ]
+                                  },
+                                  "maxItems": 6,
+                                  "minItems": 1,
+                                  "type": "array",
+                                  "uniqueItems": true
                                 },
                                 "pattern_count": {
                                   "maximum": 50,
@@ -61671,7 +62280,7 @@
   "info": {
     "description": "Complete contract (#81): every management operation documents its request and response schemas and is validated against the real handlers. Access extensions are minimum boundaries, not complete authority. Live owner, role, membership, personal-workspace and object-visibility checks remain authoritative. Personal details are owner-only; platform totals do not grant personal detail access. Shared members see their own activity unless an administrator or the object's visibility permits more; ownership checks can hide objects with 404. Auditor platform authority is read-only, independent User/membership entitlements remain usable. Credential families are exclusive, duplicate Authorization headers are refused, inference keys never authorize management, undeclared routes fail closed, and write scopes do not imply read scopes. BrowserAdminOnly includes Platform Admin even on GET. HEAD implicitly follows GET unless separately declared; no synthetic HEAD operations are listed. A new route without a completed fragment is an explicit, counted placeholder that fails the gate (x-omg-request-schema and x-omg-response-schema are never permissive acceptance schemas). No universally enveloped error response is promised. Exception: pagination offset query parameters accept bare -0 as zero through signed-integer parsing; fraction and exponent spellings remain refused. Request integers must be JSON integer literals without a fraction, exponent or -0. Spec-following JSON Schema validators are more permissive than the server for these encodings.",
     "title": "Open Model Gateway management API",
-    "version": "0.19.0"
+    "version": "0.20.0"
   },
   "jsonSchemaDialect": "https://spec.openapis.org/oas/3.1/dialect/base",
   "openapi": "3.1.0",
@@ -88272,7 +88881,7 @@
         "x-omg-token-policy": "Scope"
       },
       "put": {
-        "description": "#840: replace the workspace's local layer (full set): rules of its own, and tightening entries ({tightens: <platform rule id>} with only input.action, output.mode, on_error or threshold) that make a platform rule stricter. Composition takes the stricter value of each field, so an entry never weakens the current platform rule. Shared owners/admins and a personal workspace's owner; browser only. local_only is a platform field (400). Input rules are enforced by the engine for generation and embeddings (enforced is true); output is not inspected in this release.",
+        "description": "#840: replace the workspace's local layer (full set): rules of its own, and tightening entries ({tightens: <platform rule id>} with only input.action, output.mode, on_error, threshold or uninspectable, the last only as deny: allow on a tightening is 403 guardrail_loosen_not_allowed, #841) that make a platform rule stricter. Composition takes the stricter value of each field, so an entry never weakens the current platform rule. Shared owners/admins and a personal workspace's owner; browser only. local_only is a platform field (400). Input rules are enforced by the engine for generation and embeddings (enforced is true); output is not inspected in this release.",
         "operationId": "put_api_v1_workspaces_by_ws_guardrails",
         "parameters": [
           {

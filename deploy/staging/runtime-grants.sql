@@ -243,11 +243,15 @@ GRANT EXECUTE ON FUNCTION public.omg_access_review_start_scheduled(uuid,uuid,uui
 -- removed. The pattern check runs inside the rules' CHECK constraint.
 GRANT SELECT ON public.guardrail_rule_sets,public.guardrail_rules TO gateway_runtime;
 GRANT INSERT(id,layer,kind,workspace_id,local_only,updated_by),UPDATE(revision,local_only,updated_by),DELETE ON public.guardrail_rule_sets TO gateway_runtime;
-GRANT INSERT(id,rule_set_id,position,tightens_rule_id,name,protection,detector_kind,detector_ref,categories,input_action,redact_scope,output_mode,threshold,on_error,timeout_ms,workloads,uninspectable,patterns),DELETE ON public.guardrail_rules TO gateway_runtime;
+-- #841 (0099): a personal-data rule's kinds are written with the rule.
+GRANT INSERT(id,rule_set_id,position,tightens_rule_id,name,protection,detector_kind,detector_ref,categories,input_action,redact_scope,output_mode,threshold,on_error,timeout_ms,workloads,uninspectable,patterns,kinds),DELETE ON public.guardrail_rules TO gateway_runtime;
 GRANT EXECUTE ON FUNCTION public.guardrail_patterns_valid(text[]) TO gateway_runtime;
+-- #841 (0099): the kinds CHECK of guardrail_rules runs as the writer.
+GRANT EXECUTE ON FUNCTION public.guardrail_kinds_valid(text[]) TO gateway_runtime;
 -- Guardrail decisions (0095): appended by the engine, read by Logs; never
 -- changed or removed (append-only history, archived by the owner).
-GRANT SELECT,INSERT(id,root_request_id,workspace_id,api_key_id,operation,model,streamed,stage,rule_set_id,rule_id,revision,layer,detector_kind,category,action,count,refused,tightened,omitted) ON public.guardrail_events TO gateway_runtime;
+-- #841 (0099): a personal-data decision's kind (a fixed label) is appended with it.
+GRANT SELECT,INSERT(id,root_request_id,workspace_id,api_key_id,operation,model,streamed,stage,rule_set_id,rule_id,revision,layer,detector_kind,category,action,count,refused,tightened,omitted,kind,refuses) ON public.guardrail_events TO gateway_runtime;
 -- Installation spend rules (0026) edit their period and reference amount.
 GRANT UPDATE(name,enabled,budget_layers,thresholds,spike_factor_percent,min_spend_microusd,
  window_minutes,error_rate_percent,min_requests,consecutive_failures,provider_connection_id,
@@ -460,6 +464,11 @@ GRANT UPDATE(paused_reason,checked_at,live_in_flight,metrics_checked_at,metrics_
 GRANT SELECT,INSERT,DELETE ON public.batch_route_waits TO gateway_runtime;
 GRANT UPDATE(waiting_lines,reason,ready,last_claim_at,updated_at) ON public.batch_route_waits TO gateway_runtime;
 GRANT UPDATE(last_waited_at) ON public.async_jobs TO gateway_runtime;
+-- #52 (0098): a video's stored output. The poller marks a completed video
+-- as awaiting its output when the provider reports it, and clears the mark
+-- when it stores it (`output_file_id`, above) or gives it up for good
+-- (`output_failure`, written once: trigger); a delete clears it too.
+GRANT UPDATE(output_pending,output_failure) ON public.async_jobs TO gateway_runtime;
 -- Installation logo (0023). The settings row references the current branding
 -- file (a live, committed installation branding object; trigger) with its
 -- dimensions; uploads/removals go through the reviewed stored_files grants.
