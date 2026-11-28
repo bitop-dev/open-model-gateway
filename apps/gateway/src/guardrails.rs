@@ -18,5 +18,6 @@ pub mod policy;
 pub mod secrets;
 pub mod shared;
 pub mod stored;
+pub mod systemone;
 pub mod view;
 pub mod write;

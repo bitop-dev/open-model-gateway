@@ -63,6 +63,7 @@ pub(super) fn all() -> Vec<InferenceError> {
         RefusalKind::Unavailable,
         RefusalKind::DetectorFailed,
         RefusalKind::NotSupported,
+        RefusalKind::InputTooLarge,
     ] {
         all.push(InferenceError::Guardrail(Refusal {
             kind,

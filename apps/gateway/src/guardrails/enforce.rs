@@ -42,8 +42,11 @@ pub struct CompiledRule {
     /// outcome may be an owner-made choice.
     tightened: bool,
     /// `None`: a rule this release cannot run (a later release's detector,
-    /// or a pattern that no longer compiles).
+    /// or a pattern that no longer compiles), or a model rule (`model`).
     detector: Option<std::sync::Arc<dyn Detector>>,
+    /// A System One rule this release runs: it is judged by its detector
+    /// model, after the pattern rules (`Engine::judged`).
+    pub model: Option<super::systemone::ModelRule>,
     /// The rule has custom patterns from a local layer (user-written).
     local_custom: bool,
     custom: bool,
@@ -111,6 +114,20 @@ impl Policy {
                 },
                 _ => None,
             };
+            let model = match (rule.detector.kind, &rule.detector.reference) {
+                (DetectorKind::Systemone, Some(model)) if runnable => {
+                    Some(super::systemone::ModelRule {
+                        model: model.clone(),
+                        threshold: rule
+                            .threshold
+                            .unwrap_or(super::systemone::DEFAULT_THRESHOLD),
+                        timeout_ms: rule
+                            .timeout_ms
+                            .unwrap_or(super::systemone::DEFAULT_TIMEOUT_MS),
+                    })
+                }
+                _ => None,
+            };
             let custom = !rule.detector.patterns.is_empty();
             let personal = !rule.detector.kinds.is_empty();
             let compiled = CompiledRule {
@@ -127,6 +144,7 @@ impl Policy {
                 redact_scope: rule.redact_scope,
                 tightened: !e.tightened_by.is_empty(),
                 detector,
+                model,
                 local_custom: custom && e.layer == Layer::WorkspaceLocal,
                 custom,
                 personal,
@@ -153,7 +171,14 @@ impl Policy {
     pub fn runnable(&self, rule: Uuid) -> bool {
         self.rules
             .iter()
-            .any(|r| r.id == rule && r.detector.is_some())
+            .any(|r| r.id == rule && (r.detector.is_some() || r.model.is_some()))
+    }
+    /// The System One rules that apply to `workload`, which a detector model
+    /// judges after the pattern rules.
+    pub fn model_rules(&self, workload: Workload) -> impl Iterator<Item = &CompiledRule> {
+        self.rules
+            .iter()
+            .filter(move |r| r.model.is_some() && r.workloads.contains(&workload))
     }
     /// Whether any rule scans custom patterns.
     pub fn has_custom(&self) -> bool {
@@ -257,6 +282,10 @@ pub enum RefusalKind {
     /// An enforcing rule cannot read some of the request (400
     /// `guardrail_not_supported`).
     NotSupported,
+    /// A fail-closed model rule's new content is above what one detector call
+    /// sends (`systemone::MAX_INPUT_BYTES`; 400 `guardrail_input_too_large`,
+    /// not retryable).
+    InputTooLarge,
 }
 
 /// The refusal a client sees: the rule set (policy), the rule, the category
@@ -304,6 +333,7 @@ fn rank(kind: RefusalKind) -> u8 {
         RefusalKind::Unavailable => 1,
         RefusalKind::DetectorFailed => 2,
         RefusalKind::NotSupported => 3,
+        RefusalKind::InputTooLarge => 4,
     }
 }
 
@@ -358,7 +388,9 @@ fn refusing_action(kind: RefusalKind) -> Action {
     match kind {
         RefusalKind::InputBlocked => Action::Blocked,
         RefusalKind::NotSupported => Action::Skipped,
-        RefusalKind::DetectorFailed | RefusalKind::Unavailable => Action::DetectorFailed,
+        RefusalKind::DetectorFailed | RefusalKind::Unavailable | RefusalKind::InputTooLarge => {
+            Action::DetectorFailed
+        }
     }
 }
 
@@ -436,10 +468,10 @@ impl Policy {
             .iter()
             .filter(|r| r.workloads.contains(&workload))
         {
-            let Some(detector) = &r.detector else {
+            if r.detector.is_none() && r.model.is_none() {
                 failed(&mut decision, r, r.first(), RefusalKind::DetectorFailed);
                 continue;
-            };
+            }
             // Only a generation request is ever rewritten. A redact rule
             // covers generation alone (the write side refuses any other
             // workload; no database constraint does), so one that reaches
@@ -451,7 +483,9 @@ impl Policy {
             // A redact rule enforces too: what it cannot read it cannot
             // redact, so `deny` refuses it as a Block rule does.
             let enforcing = blocking || redacting;
-            if let Some(input) = input {
+            // A model rule's verdict on the text comes later (`judge`); what
+            // it cannot read is decided here, as for every rule.
+            if let (Some(input), Some(detector)) = (input, &r.detector) {
                 let Ok(inspected) = detector.inspect(&ctx, input) else {
                     failed(&mut decision, r, r.first(), RefusalKind::DetectorFailed);
                     continue;
@@ -507,7 +541,7 @@ impl Policy {
             .iter()
             .filter(|r| r.workloads.contains(&workload))
         {
-            let kind = if r.detector.is_some() {
+            let kind = if r.detector.is_some() || r.model.is_some() {
                 RefusalKind::Unavailable
             } else {
                 RefusalKind::DetectorFailed
@@ -520,6 +554,86 @@ impl Policy {
         mark_refused(&mut decision);
         decision
     }
+}
+
+impl Decision {
+    /// Record a model rule's verdict, as `decide` records a pattern rule's:
+    /// each category found is monitored or blocked (one value: a model
+    /// answers whether, not how many); a failure records `detector_failed`
+    /// and refuses only under a fail-closed rule.
+    pub fn judge(&mut self, r: &CompiledRule, found: &[Category], failure: Option<RefusalKind>) {
+        if let Some(kind) = failure {
+            self.events
+                .push(r.event(r.first(), Action::DetectorFailed, 1));
+            if r.on_error == OnError::FailClosed {
+                refuse(self, r, kind, r.first());
+            }
+        }
+        let blocking = r.action == InputAction::Block;
+        for category in found {
+            let action = if blocking {
+                Action::Blocked
+            } else {
+                Action::Monitored
+            };
+            self.events.push(r.event(*category, action, 1));
+            if blocking {
+                refuse(self, r, RefusalKind::InputBlocked, *category);
+            }
+        }
+        mark_refused(self);
+    }
+    /// Record a model rule whose detector call admission refused (a budget,
+    /// unresolved usage, a token reservation): `detector_failed`, and whether
+    /// the rule fails closed, in which case the request is answered with
+    /// that denial unchanged (design §4), not a guardrail refusal.
+    pub fn judge_denied(&mut self, r: &CompiledRule) -> bool {
+        self.events
+            .push(r.event(r.first(), Action::DetectorFailed, 1));
+        r.on_error == OnError::FailClosed
+    }
+}
+
+/// The text a model rule judges in a generation request: its new content,
+/// what follows the last assistant turn (design §13.6), the user's and the
+/// tools' text, not the system prompt or earlier turns. Image parts are not
+/// text; what cannot be read is decided by `decide` (`uninspectable`).
+pub fn new_content(request: &ChatRequest) -> String {
+    let start = request
+        .messages
+        .iter()
+        .rposition(|m| m.role == Role::Assistant)
+        .map_or(0, |i| i + 1);
+    let mut texts: Vec<&str> = Vec::new();
+    for m in &request.messages[start..] {
+        if !matches!(m.role, Role::User | Role::Tool) {
+            continue;
+        }
+        match &m.content {
+            Some(crate::inference::types::Content::Text(text)) => texts.push(text),
+            Some(crate::inference::types::Content::Parts(parts)) => {
+                for p in parts {
+                    if let crate::inference::types::Part::Text(text) = p {
+                        texts.push(text);
+                    }
+                }
+            }
+            None => {}
+        }
+    }
+    texts.join("\n\n")
+}
+
+/// The text a model rule judges in a request of another workload: every
+/// content segment of its inspection (it has no turns: all of it is new).
+pub fn inspected_text(input: &Inspection<'_>) -> String {
+    input
+        .segments
+        .iter()
+        .filter(|s| s.part == super::detector::Part::Content)
+        .map(|s| s.text.as_ref())
+        .collect::<Vec<_>>()
+        .join("\n\n")
 }
 
 /// Mark the event the request was refused with.

@@ -1,0 +1,77 @@
+//! A workspace's share of the guardrail detector pool (#843): one workspace
+//! holds at most a quarter of `GATEWAY_GUARDRAIL_MAX_CONCURRENT` (at least
+//! one) of detector calls at once, so a busy workspace whose fail-closed
+//! rules fill its share is `Busy` itself, while every other workspace's
+//! detector calls still run, as the guardrail scan slots and output checks
+//! bound a workspace.
+use std::{
+    collections::HashMap,
+    sync::{Arc, Mutex},
+};
+
+use uuid::Uuid;
+
+/// The detector calls each workspace holds now.
+pub(crate) struct Shares {
+    share: usize,
+    held: Mutex<HashMap<Uuid, usize>>,
+}
+impl Shares {
+    /// The shares of a pool of `pool` permits.
+    pub(crate) fn new(pool: usize) -> Arc<Self> {
+        Arc::new(Self {
+            share: (pool / 4).max(1),
+            held: Mutex::new(HashMap::new()),
+        })
+    }
+    /// One more detector call for `workspace`, unless it holds its share.
+    pub(crate) fn take(self: &Arc<Self>, workspace: Uuid) -> Option<Share> {
+        let mut held = self.held.lock().unwrap_or_else(|e| e.into_inner());
+        let n = held.entry(workspace).or_insert(0);
+        if *n >= self.share {
+            return None;
+        }
+        *n += 1;
+        Some(Share {
+            shares: Arc::clone(self),
+            workspace,
+        })
+    }
+}
+
+/// A detector call's place in its workspace's share, given back on drop.
+pub(crate) struct Share {
+    shares: Arc<Shares>,
+    workspace: Uuid,
+}
+impl Drop for Share {
+    fn drop(&mut self) {
+        let mut held = self.shares.held.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(n) = held.get_mut(&self.workspace) {
+            *n -= 1;
+            if *n == 0 {
+                held.remove(&self.workspace);
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_workspace_holds_a_quarter_of_the_pool_at_most() {
+        let shares = Shares::new(8);
+        let (a, b) = (Uuid::now_v7(), Uuid::now_v7());
+        let first = shares.take(a).unwrap();
+        let second = shares.take(a).unwrap();
+        assert!(shares.take(a).is_none(), "a is at its share of 2");
+        assert!(shares.take(b).is_some(), "b still has its own");
+        drop(first);
+        assert!(shares.take(a).is_some(), "given back on drop");
+        drop(second);
+        assert_eq!(Shares::new(1).share, 1, "at least one");
+        assert_eq!(Shares::new(32).share, 8);
+    }
+}

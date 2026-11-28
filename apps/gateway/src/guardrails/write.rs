@@ -388,6 +388,9 @@ pub(crate) fn availability(r: &Rule) -> Result<(), Refusal> {
 /// (`Policy::decide`), so it never falls to a `fail_open` that would send
 /// the request unscanned.
 pub(crate) fn runnable(r: &Rule) -> Result<(), Refusal> {
+    if r.detector.kind == super::policy::DetectorKind::Systemone {
+        return systemone_runnable(r);
+    }
     needs(available::DETECTORS, &r.detector.kind)?;
     needs(available::PROTECTIONS, &r.protection)?;
     for c in &r.detector.categories {
@@ -395,6 +398,31 @@ pub(crate) fn runnable(r: &Rule) -> Result<(), Refusal> {
     }
     needs(available::INPUT_ACTIONS, &r.input_action)?;
     needs(available::OUTPUT_MODES, &r.output_mode)?;
+    for w in &r.workloads {
+        needs(available::WORKLOADS, w)?;
+    }
+    needs(available::UNINSPECTABLE, &r.uninspectable)
+}
+
+/// Whether this release runs a stored System One rule: one naming its
+/// detector model, looking only for the categories its fixed questions
+/// cover, monitoring or blocking input. No write sends a detector model yet,
+/// so a System One rule written through the API is never runnable.
+fn systemone_runnable(r: &Rule) -> Result<(), Refusal> {
+    use super::policy::{OutputMode, available::systemone};
+    if r.detector.reference.is_none()
+        || r.detector.categories.is_empty()
+        || !r.detector.patterns.is_empty()
+        || !r.detector.kinds.is_empty()
+    {
+        return Err(Refusal::DetectorUnavailable);
+    }
+    needs(systemone::PROTECTIONS, &r.protection)?;
+    for c in &r.detector.categories {
+        needs(systemone::CATEGORIES, c)?;
+    }
+    needs(systemone::INPUT_ACTIONS, &r.input_action)?;
+    needs(&[OutputMode::Off], &r.output_mode)?;
     for w in &r.workloads {
         needs(available::WORKLOADS, w)?;
     }

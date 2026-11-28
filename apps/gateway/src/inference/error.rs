@@ -177,6 +177,9 @@ impl InferenceError {
                 }
                 crate::guardrails::enforce::RefusalKind::NotSupported => "guardrail_not_supported",
                 crate::guardrails::enforce::RefusalKind::Unavailable => "guardrail_unavailable",
+                crate::guardrails::enforce::RefusalKind::InputTooLarge => {
+                    "guardrail_input_too_large"
+                }
             },
             Self::GuardrailUnavailable => "guardrail_unavailable",
             Self::GuardrailThrottled(_) => "guardrail_rate_limited",
@@ -284,6 +287,9 @@ impl InferenceError {
                 }
                 crate::guardrails::enforce::RefusalKind::Unavailable => {
                     "A guardrail rule could not finish inspecting the request now; nothing was sent. Retry after the indicated delay"
+                }
+                crate::guardrails::enforce::RefusalKind::InputTooLarge => {
+                    "The request's new content is larger than a guardrail detector reads, and its rule fails closed; nothing was sent; error.guardrail names the rule"
                 }
             },
             Self::GuardrailUnavailable => {

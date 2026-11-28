@@ -387,18 +387,12 @@ impl Engine {
     /// workload request of its own root request (a fresh `root_request_id`),
     /// billed to the same principal and counted against every limit that
     /// applies to it. It differs from a client's request in three ways only:
-    /// it takes a permit of the guardrail pool, never the engine's (the
+    /// it takes a permit of the guardrail pool, never the engine's, within its
+    /// workspace's share of that pool (the
     /// parent holds one of those); its candidates and admission leave out
     /// the key's model restriction (`Purpose::Guardrail`); and it runs no
     /// guardrails itself. It returns by `deadline` at the latest, settlement
     /// included.
-    #[cfg_attr(
-        not(all(test, feature = "integration-tests")),
-        expect(
-            dead_code,
-            reason = "the System One detector (#843) is its first caller"
-        )
-    )]
     pub(crate) async fn detect<W: Workload>(
         &self,
         principal: Principal,
@@ -412,6 +406,11 @@ impl Engine {
             return Err(InferenceError::Configuration);
         }
         let deadline = deadline.min(Instant::now() + self.limits.request_timeout);
+        // At most its workspace's share of the pool: one workspace never
+        // holds every permit (`guardrail_share`).
+        let Some(_share) = self.guardrail_shares.take(principal.workspace_id) else {
+            return Err(crate::metrics::guardrail_capacity_denied());
+        };
         let call = Call {
             capacity: self.guardrail_capacity.clone(),
             guardrail_parent: Some(parent),
@@ -463,7 +462,12 @@ impl Engine {
             })?,
         )));
         let deadline = call.deadline;
-        let labels = super::client::current();
+        // A detector call carries no client labels: it is found through its
+        // client request's link, never in session views or filters.
+        let labels = match call.guardrail_parent {
+            Some(_) => super::client::ClientMetadata::default(),
+            None => super::client::current(),
+        };
         let deployments = match call.guardrail_parent {
             None => self.repository.deployments(&principal, request.model()),
             Some(_) => self

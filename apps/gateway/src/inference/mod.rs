@@ -8,6 +8,7 @@ mod embeddings;
 pub mod error;
 pub(crate) mod evidence;
 use evidence::valid_usage;
+mod guardrail_share;
 pub mod guardrails;
 mod hand_off;
 pub mod image_buffer;
@@ -140,6 +141,8 @@ pub struct Engine {
     capacity: Arc<Semaphore>,
     /// Guardrail detector calls' own pool ([`EngineLimits::guardrail_concurrency`]).
     guardrail_capacity: Arc<Semaphore>,
+    /// Each workspace's share of that pool (`guardrail_share`).
+    guardrail_shares: Arc<guardrail_share::Shares>,
     /// The interactive repository, which detector calls go through
     /// (`Engine::detect`), also from an engine with another repository
     /// (`with_repository`, gateway-run batch lines).
@@ -237,6 +240,7 @@ impl Engine {
             registry,
             capacity: Arc::new(Semaphore::new(limits.max_concurrent)),
             guardrail_capacity: Arc::new(Semaphore::new(limits.guardrail_concurrency)),
+            guardrail_shares: guardrail_share::Shares::new(limits.guardrail_concurrency),
             limits,
             realtime: realtime::RealtimeLimits::default(),
             recorder: None,
@@ -277,6 +281,7 @@ impl Engine {
                 max_concurrent.clamp(1, Semaphore::MAX_PERMITS),
             )),
             guardrail_capacity: self.guardrail_capacity.clone(),
+            guardrail_shares: self.guardrail_shares.clone(),
             detector_repository: self.detector_repository.clone(),
             limits: self.limits,
             realtime: self.realtime,
@@ -814,6 +819,8 @@ mod guardrail_unread_db_tests;
 #[cfg(all(test, feature = "integration-tests"))]
 mod residency_race_tests;
 mod route_use;
+#[cfg(all(test, feature = "integration-tests"))]
+mod systemone_guard_tests;
 use route_use::after;
 pub(crate) use route_use::{Passed, RouteUse, exhausted, route_use};
 #[cfg(all(test, feature = "integration-tests"))]
