@@ -25,6 +25,14 @@ pub const MAX_DECODED_BYTES: usize = 5 * 1024 * 1024;
 /// The base64 length of [`MAX_DECODED_BYTES`].
 pub(crate) const MAX_BASE64_BYTES: usize = MAX_DECODED_BYTES.div_ceil(3) * 4;
 
+/// A raw image's type by its magic bytes, and its pixel dimensions when its
+/// header states them: the same checks [`Images::take`] makes after decoding
+/// a data URL, for bytes that arrive undecoded (an image edit's file parts).
+pub(crate) fn sniff_raw(bytes: &[u8]) -> Option<(ImageType, Option<(u32, u32)>)> {
+    let kind = ImageType::ALL.into_iter().find(|t| t.matches(bytes))?;
+    Some((kind, dimensions::dimensions(kind, bytes)))
+}
+
 /// The images one request has taken so far.
 #[derive(Default)]
 pub struct Images(usize);

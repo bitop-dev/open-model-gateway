@@ -309,6 +309,29 @@ impl ProviderAdapter for Adapter {
             },
         })
     }
+    fn supports_image_edit(
+        &self,
+        _: &Deployment,
+        _: &crate::inference::image_edits::ImageEditRequest,
+    ) -> bool {
+        true
+    }
+    async fn execute_image_edits(
+        &self,
+        target: &Deployment,
+        request: crate::inference::image_edits::ImageEditRequest,
+    ) -> Result<ImageResponse, InferenceError> {
+        let generation = ImageRequest {
+            model: request.model,
+            prompt: request.prompt,
+            n: request.n,
+            size: None,
+            quality: None,
+            seed: None,
+            max_response_bytes: request.max_response_bytes,
+        };
+        self.execute_images(target, generation).await
+    }
 }
 
 /// A non-generation model serves exactly one protocol (`valid_model_protocols`),
@@ -615,6 +638,34 @@ async fn inference_openapi_completed_area_fixtures(pool: PgPool) {
             send("/v1/images/generations"),
         )
         .await;
+
+    // Image edits: the multipart form the SDKs send (parsing and refusals
+    // are bound in `protocols::image_edits` tests and the router tests).
+    let png = crate::inference::images::decode_base64(PNG_1X1).unwrap();
+    for (n, image_name) in [("1", "image"), ("2", "image[]")] {
+        let mut form = format!(
+            "--B\r\nContent-Disposition: form-data; name=\"model\"\r\n\r\ncompany/smart\r\n--B\r\nContent-Disposition: form-data; name=\"prompt\"\r\n\r\nadd a hat\r\n--B\r\nContent-Disposition: form-data; name=\"n\"\r\n\r\n{n}\r\n--B\r\nContent-Disposition: form-data; name=\"{image_name}\"; filename=\"a.png\"\r\nContent-Type: image/png\r\n\r\n"
+        )
+        .into_bytes();
+        form.extend_from_slice(&png);
+        form.extend_from_slice(b"\r\n--B--\r\n");
+        let response = app
+            .clone()
+            .oneshot(
+                axum::http::Request::builder()
+                    .method("POST")
+                    .uri("/v1/images/edits")
+                    .header("authorization", format!("Bearer {key}"))
+                    .header("content-type", "multipart/form-data; boundary=B")
+                    .body(axum::body::Body::from(form))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let captured = capture("POST", "/v1/images/edits", response).await;
+        assert_eq!(captured.status, StatusCode::OK, "image edit status");
+        fixtures.observe(&captured);
+    }
 
     // systemone: a string state and a JSON state, each in both wire forms. A
     // non-blank string has no length bounds to derive, so the fixture supplies

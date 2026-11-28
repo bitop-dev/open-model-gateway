@@ -130,6 +130,16 @@ pub const DEFAULT_BUFFER_BYTES: usize = 48 * MIB;
 pub const BASELINE_BYTES: usize = 100 * MIB;
 
 impl ImageInputLimits {
+    /// The MiB one key may hold at once: half the buffer, and never less
+    /// than one body at the route cap, so every key can always send one.
+    /// The one rule for the share: the buffer enforces it, and the image
+    /// edit cap is sized from it.
+    pub fn key_share_mib(&self) -> usize {
+        let total_mib = self.buffer_bytes / MIB;
+        (total_mib / 2)
+            .max(self.body_bytes.div_ceil(MIB))
+            .min(total_mib)
+    }
     pub fn from_lookup(lookup: impl Fn(&str) -> Option<String>) -> Result<Self> {
         let read = |name: &str, default: usize| -> Result<usize> {
             lookup(name).map_or(Ok(default), |v| {
@@ -369,12 +379,9 @@ impl ImageBuffer {
         }
     }
 
-    /// The MiB one key may hold at once: half the buffer, and never less
-    /// than one body at the route cap, so every key can always send one.
+    /// The MiB one key may hold at once ([`ImageInputLimits::key_share_mib`]).
     pub fn key_share(&self) -> usize {
-        (self.total_mib / 2)
-            .max(self.limits.body_bytes.div_ceil(MIB))
-            .min(self.total_mib)
+        self.limits.key_share_mib()
     }
     pub fn limits(&self) -> ImageInputLimits {
         self.limits
