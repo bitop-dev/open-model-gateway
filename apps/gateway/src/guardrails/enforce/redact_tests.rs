@@ -364,7 +364,7 @@ fn what_cannot_be_replaced_in_full_refuses_the_request() {
     let many = "a@acme-corp.io ".repeat(crate::guardrails::secrets::MAX_FINDINGS + 1);
     let mut r = request(vec![said(Role::User, &many)]);
     let d = run(&p, &mut r);
-    assert_eq!(d.refusal.map(|r| r.kind), Some(RefusalKind::Unavailable));
+    assert_eq!(d.refusal.map(|r| r.kind), Some(RefusalKind::InputBlocked));
     // A value split across two text parts cannot be replaced in place.
     let mut r = request(vec![Message {
         content: Some(Content::Parts(vec![
@@ -374,8 +374,10 @@ fn what_cannot_be_replaced_in_full_refuses_the_request() {
         ..said(Role::User, "")
     }]);
     let d = run(&p, &mut r);
-    assert_eq!(d.refusal.map(|r| r.kind), Some(RefusalKind::NotSupported));
+    assert_eq!(d.refusal.map(|r| r.kind), Some(RefusalKind::InputBlocked));
     assert!(d.events.iter().any(|e| e.refused && e.refuses));
+    // The refused decision always refuses (the database requires it).
+    assert!(d.events.iter().all(|e| !e.refused || e.refuses));
 }
 
 #[test]
@@ -470,4 +472,93 @@ fn native_tool_results_under_all_and_the_latest_turn() {
     );
     assert_eq!(n[2]["content"][1]["text"], "new [REDACTED:EMAIL_1]");
     assert_eq!(texts(&r)[3], "new [REDACTED:EMAIL_1]", "both forms alike");
+}
+
+#[test]
+fn a_secret_split_across_native_blocks_is_blocked_not_half_replaced() {
+    // The first block alone is a valid token shape: replacing it would send
+    // the rest of the token in clear.
+    let p = policy(vec![rule(
+        &[Category::Secret],
+        &[],
+        InputAction::Redact,
+        RedactScope::UserText,
+    )]);
+    let head = format!("xoxb-{}", "1234567890");
+    let tail = format!("-{}-{}", "123456789012", "AbCdEfGhIjKlMnOpQrStUvWx");
+    let native = vec![json!({"role":"user","content":[
+        {"type":"text","text":format!("deploy with {head}")},
+        {"type":"text","text":format!("{tail} please")}
+    ]})];
+    let mut r = request(vec![said(
+        Role::User,
+        &format!("deploy with {head}{tail} please"),
+    )]);
+    r.messages_options = Some(std::sync::Arc::new(MessagesOptions {
+        native_messages: native,
+        ..Default::default()
+    }));
+    let d = run(&p, &mut r);
+    assert_eq!(d.refusal.map(|r| r.kind), Some(RefusalKind::InputBlocked));
+}
+
+#[test]
+fn a_split_value_beside_an_image_under_allow_keeps_the_refusal_consistent() {
+    let mut r = rule(
+        &[Category::PersonalData],
+        &[Kind::Email],
+        InputAction::Redact,
+        RedactScope::UserText,
+    );
+    r.uninspectable = Uninspectable::Allow;
+    let p = policy(vec![r]);
+    let img = crate::inference::types::ImageInput::new(
+        "data:image/png;base64,iVBORw0KGgo=".into(),
+        crate::inference::types::ImageType::Png,
+        None,
+        8,
+        None,
+    );
+    let mut req = request(vec![Message {
+        content: Some(Content::Parts(vec![
+            crate::inference::types::Part::Text("mail alice@acme-".into()),
+            crate::inference::types::Part::Image(img),
+            crate::inference::types::Part::Text("corp.io".into()),
+        ])),
+        ..said(Role::User, "")
+    }]);
+    let d = run(&p, &mut req);
+    assert_eq!(d.refusal.map(|r| r.kind), Some(RefusalKind::InputBlocked));
+    assert!(d.events.iter().all(|e| !e.refused || e.refuses));
+    assert_eq!(d.events.iter().filter(|e| e.refused).count(), 1);
+}
+
+#[test]
+fn an_assistant_prefill_does_not_end_the_latest_user_turn() {
+    let mut r = request(vec![
+        said(Role::User, "old alice@acme-corp.io"),
+        said(Role::Assistant, "ok"),
+        said(Role::User, "new bob@acme-corp.io"),
+        said(Role::Assistant, "Sure, "),
+    ]);
+    run(&email(RedactScope::LatestUserTurn), &mut r);
+    assert_eq!(texts(&r)[2], "new [REDACTED:EMAIL_1]");
+    assert_eq!(texts(&r)[0], "old alice@acme-corp.io");
+}
+
+#[test]
+fn a_pattern_that_matches_the_tokens_does_not_refuse() {
+    let mut custom = rule(
+        &[Category::Custom],
+        &[],
+        InputAction::Redact,
+        RedactScope::UserText,
+    );
+    custom.protection = Protection::Custom;
+    custom.detector.patterns = vec!["[A-Z]+_[0-9]+".into()];
+    let p = policy(vec![custom]);
+    let mut r = request(vec![said(Role::User, "see PROJ_42 now")]);
+    let d = run(&p, &mut r);
+    assert!(d.refusal.is_none());
+    assert_eq!(texts(&r), ["see [REDACTED:CUSTOM_1] now"]);
 }

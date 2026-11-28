@@ -213,12 +213,18 @@ pub trait Detector: Send + Sync {
         input: &Inspection<'_>,
     ) -> Result<Inspected, DetectorError>;
     /// Every match in `input` with its span, for redaction (a detector that
-    /// cannot redact returns an error). `Ok(None)`: the budget ran out first.
-    fn spans(
-        &self,
-        _input: &Inspection<'_>,
-        _budget: &Budget,
-    ) -> Result<Option<Findings>, DetectorError> {
+    /// cannot redact returns an error).
+    fn spans(&self, _input: &Inspection<'_>, _budget: &Budget) -> Result<Spans, DetectorError> {
         Err(DetectorError::Unavailable)
     }
+}
+
+/// Every occurrence a scan found, or why it stopped before the end (what
+/// came after would be left in clear).
+pub enum Spans {
+    Found(Findings),
+    /// The request's budget ran out.
+    Spent,
+    /// More occurrences than a scan keeps (`MAX_FINDINGS`).
+    Capped,
 }

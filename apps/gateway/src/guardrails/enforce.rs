@@ -503,11 +503,11 @@ impl Policy {
 fn mark_refused(decision: &mut Decision) {
     if let Some(r) = decision.refusal {
         let action = refusing_action(r.kind);
-        if let Some(e) = decision
-            .events
-            .iter_mut()
-            .find(|e| e.rule_id == r.rule_id && e.category == r.category && e.action == action)
-        {
+        if let Some(e) = decision.events.iter_mut().rev().find(|e| {
+            e.rule_id == r.rule_id && e.category == r.category && e.action == action && e.refuses
+        }) {
+            // The decision `refuse` recorded as refusing (its rule's own
+            // verdict): the refused decision always refuses.
             e.refused = true;
         }
     }

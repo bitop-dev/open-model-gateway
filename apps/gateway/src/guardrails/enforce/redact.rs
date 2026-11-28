@@ -22,6 +22,7 @@ use std::sync::Arc;
 use serde_json::Value;
 
 use super::*;
+use crate::guardrails::detector::{DetectorError, Spans};
 use crate::inference::types::{Content, Message, Part as Piece};
 
 /// Where a text sits in the conversation.
@@ -54,14 +55,22 @@ fn label(category: Category, kind: Option<Kind>) -> &'static str {
     }
 }
 
-/// A text a scope can cover: the index of its message, the text, where it
-/// sits.
-type Located<'a> = (usize, &'a mut String, Place);
+/// A text a scope can cover: the run of texts a provider reads joined
+/// (the message's user text, or one tool result's parts), the text, and
+/// where it sits.
+type Located<'a> = ((usize, usize), &'a mut String, Place);
 
 /// The texts of the canonical messages a scope can cover, in conversation
 /// order: user text, and tool results.
 fn canonical(messages: &mut [Message]) -> Vec<Located<'_>> {
-    let replied = messages.iter().rposition(|m| m.role == Role::Assistant);
+    // The assistant's last reply before the last user message (a trailing
+    // assistant prefill is no reply).
+    let last_user = messages.iter().rposition(|m| m.role == Role::User);
+    let replied = last_user.and_then(|u| {
+        messages[..u]
+            .iter()
+            .rposition(|m| m.role == Role::Assistant)
+    });
     let mut out = Vec::new();
     for (i, m) in messages.iter_mut().enumerate() {
         let place = match m.role {
@@ -72,11 +81,11 @@ fn canonical(messages: &mut [Message]) -> Vec<Located<'_>> {
             _ => continue,
         };
         match &mut m.content {
-            Some(Content::Text(t)) => out.push((i, t, place)),
+            Some(Content::Text(t)) => out.push(((i, 0), t, place)),
             Some(Content::Parts(parts)) => {
                 for p in parts {
                     if let Piece::Text(t) = p {
-                        out.push((i, t, place));
+                        out.push(((i, 0), t, place));
                     }
                 }
             }
@@ -91,7 +100,9 @@ fn canonical(messages: &mut [Message]) -> Vec<Located<'_>> {
 /// content of its `tool_result` blocks. Message indices start at `first`,
 /// after the canonical ones.
 fn native(messages: &mut [Value], first: usize) -> Vec<Located<'_>> {
-    let replied = messages.iter().rposition(|m| m["role"] == "assistant");
+    let last_user = messages.iter().rposition(|m| m["role"] == "user");
+    let replied =
+        last_user.and_then(|u| messages[..u].iter().rposition(|m| m["role"] == "assistant"));
     let mut out = Vec::new();
     for (i, m) in messages.iter_mut().enumerate() {
         if m["role"] != "user" {
@@ -104,26 +115,28 @@ fn native(messages: &mut [Value], first: usize) -> Vec<Located<'_>> {
             },
         );
         match m.get_mut("content") {
-            Some(Value::String(s)) => out.push((at, s, user)),
+            Some(Value::String(s)) => out.push(((at, 0), s, user)),
             Some(Value::Array(blocks)) => {
-                for b in blocks {
+                for (k, b) in blocks.iter_mut().enumerate() {
                     if b["type"] == "text" {
                         if let Some(Value::String(t)) = b.get_mut("text") {
-                            out.push((at, t, user));
+                            out.push(((at, 0), t, user));
                         }
                         continue;
                     }
                     if b["type"] != "tool_result" {
                         continue;
                     }
+                    // Each tool result is a run of its own.
+                    let run = (at, 1 + k);
                     match b.get_mut("content") {
-                        Some(Value::String(s)) => out.push((at, s, Place::ToolResult)),
+                        Some(Value::String(s)) => out.push((run, s, Place::ToolResult)),
                         Some(Value::Array(parts)) => {
                             for p in parts {
                                 if p["type"] == "text"
                                     && let Some(Value::String(t)) = p.get_mut("text")
                                 {
-                                    out.push((at, t, Place::ToolResult));
+                                    out.push((run, t, Place::ToolResult));
                                 }
                             }
                         }
@@ -165,8 +178,24 @@ impl Numbers {
     }
 }
 
-/// Why a rewrite stopped: the rule that could not finish, and why.
-struct Stopped<'r>(&'r CompiledRule, Category, RefusalKind);
+/// Why a rewrite stopped: the rule that could not finish, the category
+/// and kind it was replacing, and the refusal.
+struct Stopped<'r>(&'r CompiledRule, Category, Option<Kind>, RefusalKind);
+
+/// A scan's matches, or why the rewrite stops: out of budget is retryable;
+/// more matches than a scan keeps blocks the request (the rule cannot
+/// replace them all, and the same input would meet the cap again).
+fn found<'r>(
+    r: &'r CompiledRule,
+    spans: Result<Spans, DetectorError>,
+) -> Result<Findings, Stopped<'r>> {
+    match spans {
+        Ok(Spans::Found(found)) => Ok(found),
+        Ok(Spans::Spent) => Err(Stopped(r, r.first(), None, RefusalKind::Unavailable)),
+        Ok(Spans::Capped) => Err(Stopped(r, r.first(), None, RefusalKind::InputBlocked)),
+        Err(_) => Err(Stopped(r, r.first(), None, RefusalKind::DetectorFailed)),
+    }
+}
 
 /// Rewrite one text for the rules whose scope covers `place`.
 fn rewrite<'r>(
@@ -186,16 +215,13 @@ fn rewrite<'r>(
                 continue;
             }
             let detector = r.detector.as_ref().expect("a runnable rule");
-            match detector.spans(&input, budget) {
-                Ok(Some(found)) => hits.extend(found.0.into_iter().map(|f| Hit {
-                    span: f.span,
-                    rule: i,
-                    category: f.category,
-                    kind: f.kind,
-                })),
-                Ok(None) => return Err(Stopped(r, r.first(), RefusalKind::Unavailable)),
-                Err(_) => return Err(Stopped(r, r.first(), RefusalKind::DetectorFailed)),
-            }
+            let found = found(r, detector.spans(&input, budget))?;
+            hits.extend(found.0.into_iter().map(|f| Hit {
+                span: f.span,
+                rule: i,
+                category: f.category,
+                kind: f.kind,
+            }));
         }
     }
     if hits.is_empty() {
@@ -267,19 +293,16 @@ impl Policy {
         if let Some(options) = messages_options.as_mut() {
             places.extend(native(&mut Arc::make_mut(options).native_messages, first));
         }
-        for (_, text, place) in &mut places {
-            if let Err(Stopped(r, category, kind)) =
-                rewrite(text, *place, &rules, &budget, &mut numbers, &mut replaced)
-            {
-                return stopped(decision, r, category, kind);
-            }
+        // A value split across two parts of a message (as a provider reads
+        // them, joined) cannot be replaced in place: the request is blocked
+        // before anything is rewritten.
+        if let Err(stop) = crossing(&places, &rules, &budget) {
+            return stopped(decision, stop);
         }
-        // Nothing a rule's scope covers is left: each text, and the texts of
-        // one message joined (as a provider reads them), are read again. A
-        // value split across two parts of a message cannot be replaced in
-        // place, so the request is refused.
-        if let Err(Stopped(r, category, kind)) = left_in_scope(&places, &rules, &budget) {
-            return stopped(decision, r, category, kind);
+        for (_, text, place) in &mut places {
+            if let Err(stop) = rewrite(text, *place, &rules, &budget, &mut numbers, &mut replaced) {
+                return stopped(decision, stop);
+            }
         }
         drop(places);
         for (r, by) in rules.iter().zip(&replaced) {
@@ -301,54 +324,49 @@ impl Policy {
 
 /// A rewrite left part way refuses whatever the rule's `on_error`: the
 /// request is never sent half redacted.
-fn stopped(
-    mut decision: Decision,
-    r: &CompiledRule,
-    category: Category,
-    kind: RefusalKind,
-) -> Decision {
-    decision
-        .events
-        .push(r.event(category, refusing_action(kind), 1));
-    refuse(&mut decision, r, kind, category);
+fn stopped(mut decision: Decision, Stopped(r, category, kind, refusal): Stopped<'_>) -> Decision {
+    decision.events.push(Event {
+        kind,
+        ..r.event(category, refusing_action(refusal), 1)
+    });
+    refuse(&mut decision, r, refusal, category);
     mark_refused(&mut decision);
     decision
 }
 
-/// The first rule that still finds something in the texts its scope covers
-/// (alone, or joined per message).
-fn left_in_scope<'r>(
+/// The first match of a rule that crosses a boundary between two texts its
+/// scope covers that a provider reads joined (one message's user text, or
+/// one tool result's parts).
+fn crossing<'r>(
     places: &[Located<'_>],
     rules: &[&'r CompiledRule],
     budget: &Budget,
 ) -> Result<(), Stopped<'r>> {
     for r in rules {
-        let mut input = Inspection::default();
-        let mut message = None;
-        let mut joined: Vec<&str> = Vec::new();
-        for (at, text, place) in places.iter().filter(|(_, _, p)| covers(r.redact_scope, *p)) {
-            if message != Some((*at, *place)) {
-                if joined.len() > 1 {
-                    input.push_owned(joined.concat(), Part::Content);
+        let mut i = 0;
+        while i < places.len() {
+            let run = places[i].0;
+            let mut joined = String::new();
+            let mut ends = Vec::new();
+            while i < places.len() && places[i].0 == run {
+                if covers(r.redact_scope, places[i].2) {
+                    joined.push_str(&places[i].1[..]);
+                    ends.push(joined.len());
                 }
-                joined.clear();
-                message = Some((*at, *place));
+                i += 1;
             }
-            input.push(text.as_str(), Part::Content);
-            joined.push(text.as_str());
-        }
-        if joined.len() > 1 {
-            input.push_owned(joined.concat(), Part::Content);
-        }
-        let detector = r.detector.as_ref().expect("a runnable rule");
-        match detector.spans(&input, budget) {
-            Ok(Some(found)) => {
-                if let Some(f) = found.0.first() {
-                    return Err(Stopped(r, f.category, RefusalKind::NotSupported));
+            if ends.len() < 2 {
+                continue;
+            }
+            let mut input = Inspection::default();
+            input.push(&joined, Part::Content);
+            let detector = r.detector.as_ref().expect("a runnable rule");
+            for f in found(r, detector.spans(&input, budget))?.0 {
+                // A match crosses when a part ends strictly inside it.
+                if ends.iter().any(|&e| f.span.start < e && e < f.span.end) {
+                    return Err(Stopped(r, f.category, f.kind, RefusalKind::InputBlocked));
                 }
             }
-            Ok(None) => return Err(Stopped(r, r.first(), RefusalKind::Unavailable)),
-            Err(_) => return Err(Stopped(r, r.first(), RefusalKind::DetectorFailed)),
         }
     }
     Ok(())
@@ -396,6 +414,11 @@ impl Decision {
     /// findings, recorded as monitored while the request might still be
     /// refused, are replaced by what the rewrite did.
     pub fn rewritten(mut self, policy: &Policy, redaction: Decision) -> Self {
+        // A refused rewrite sent nothing: the findings stay monitored.
+        if redaction.refusal.is_some() {
+            self.merge(redaction);
+            return self;
+        }
         self.events.retain(|e| {
             e.action != Action::Monitored
                 || !policy

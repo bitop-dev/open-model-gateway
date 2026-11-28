@@ -18,7 +18,7 @@ use regex::{Regex, RegexSet};
 
 use super::detector::{
     Budget, BudgetSpent, DetectContext, Detector, DetectorError, Finding, Findings, Inspected,
-    Inspection,
+    Inspection, Spans,
 };
 use super::policy::{Category, DetectorKind, Egress, Kind};
 
@@ -363,36 +363,35 @@ impl Detector for PatternDetector {
     fn categories(&self) -> &[Category] {
         &self.categories
     }
-    /// Every occurrence of the rule's categories and kinds, with its span.
-    /// `None` when the budget ran out, or a scan stopped at its cap of
-    /// `MAX_FINDINGS` occurrences: what came after would be left in clear.
-    fn spans(
-        &self,
-        input: &Inspection<'_>,
-        budget: &Budget,
-    ) -> Result<Option<Findings>, DetectorError> {
+    /// Every occurrence of the rule's categories and kinds, with its span,
+    /// or why a scan stopped first (the budget, or its cap of `MAX_FINDINGS`
+    /// occurrences): what came after would be left in clear.
+    fn spans(&self, input: &Inspection<'_>, budget: &Budget) -> Result<Spans, DetectorError> {
         let mut found = Vec::new();
         if self.secrets {
             let secrets = builtin(input).0;
             if secrets.len() >= MAX_FINDINGS {
-                return Ok(None);
+                return Ok(Spans::Capped);
             }
             found.extend(secrets);
         }
         for &kind in &self.kinds {
-            let Some(findings) = super::personal::spans_of(input, kind, budget) else {
-                return Ok(None);
-            };
-            found.extend(findings.0);
+            match super::personal::spans_of(input, kind, budget) {
+                Spans::Found(findings) => found.extend(findings.0),
+                stopped => return Ok(stopped),
+            }
         }
         if self.has_custom() {
             let custom = self.custom_findings(input, budget);
-            if custom.spent || custom.findings.0.len() >= MAX_FINDINGS {
-                return Ok(None);
+            if custom.spent {
+                return Ok(Spans::Spent);
+            }
+            if custom.findings.0.len() >= MAX_FINDINGS {
+                return Ok(Spans::Capped);
             }
             found.extend(custom.findings.0);
         }
-        Ok(Some(Findings(found)))
+        Ok(Spans::Found(Findings(found)))
     }
     /// Distinct values per category: the shared built-in findings for
     /// `secret`, the shared personal-data findings for `personal_data` (one

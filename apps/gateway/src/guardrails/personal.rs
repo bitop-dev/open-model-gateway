@@ -19,7 +19,7 @@ use std::sync::LazyLock;
 
 use regex::Regex;
 
-use super::detector::{Budget, Finding, Findings, Inspection};
+use super::detector::{Budget, Finding, Findings, Inspection, Spans};
 use super::policy::{Category, Kind};
 use super::secrets::MAX_FINDINGS;
 
@@ -302,11 +302,14 @@ pub fn findings_of(input: &Inspection<'_>, kind: Kind, budget: &Budget) -> (Find
 }
 
 /// Every occurrence of `kind` in `input`, for redaction (a repeated value
-/// too); `None` when the budget or the cap of `MAX_FINDINGS` occurrences
-/// stops the scan first, so nothing is left in clear without a refusal.
-pub fn spans_of(input: &Inspection<'_>, kind: Kind, budget: &Budget) -> Option<Findings> {
-    let (found, scan) = scan(input, kind, budget, true);
-    (scan == Scan::Done).then_some(found)
+/// too), or why the scan stopped first (the budget, or the cap of
+/// `MAX_FINDINGS` occurrences), so nothing is left in clear unrefused.
+pub fn spans_of(input: &Inspection<'_>, kind: Kind, budget: &Budget) -> Spans {
+    match scan(input, kind, budget, true) {
+        (found, Scan::Done) => Spans::Found(found),
+        (_, Scan::Spent) => Spans::Spent,
+        (_, Scan::Capped) => Spans::Capped,
+    }
 }
 
 #[derive(PartialEq, Eq)]
