@@ -189,6 +189,15 @@ pub struct MessagesOptions {
     pub stop_sequences: Option<Vec<String>>,
 }
 impl ChatRequest {
+    /// Whether a Messages client is shown translated reasoning: only when it
+    /// asked for thinking (`enabled` or `adaptive`) without
+    /// `display:"omitted"`, as a native route would return it.
+    pub fn shows_thinking(&self) -> bool {
+        self.messages_options
+            .as_ref()
+            .and_then(|o| o.thinking.as_ref())
+            .is_some_and(|t| t["type"] != "disabled" && t["display"] != "omitted")
+    }
     /// Whether any message carries an image part.
     pub fn has_images(&self) -> bool {
         self.messages.iter().any(|m| {

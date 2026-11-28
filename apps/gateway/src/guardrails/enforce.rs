@@ -19,12 +19,13 @@ use uuid::Uuid;
 use super::detector::{Budget, DetectContext, Detector, Findings, Inspection, Part};
 use super::policy::{
     Category, DetectorKind, EffectiveRule, InactiveReason, InputAction, Kind, Layer, OnError,
-    RedactScope, Uninspectable, Workload,
+    OutputMode, RedactScope, Uninspectable, Workload,
 };
 use super::secrets::PatternDetector;
 use crate::inference::types::{ChatRequest, Role};
 
 /// One effective rule, ready to run.
+#[derive(Clone)]
 pub struct CompiledRule {
     pub id: Uuid,
     pub rule_set_id: Uuid,
@@ -52,11 +53,15 @@ pub struct CompiledRule {
     local_personal: bool,
 }
 
-/// A workspace's effective input rules. Empty when nothing applies, which is
-/// the common case: the engine then does no work.
+/// A workspace's effective input rules, and its output rules (`output`).
+/// Empty when nothing applies, which is the common case: the engine then
+/// does no work.
 #[derive(Default)]
 pub struct Policy {
     rules: Vec<CompiledRule>,
+    /// Runnable rules with an output mode that cover generation (only
+    /// `monitor` is runnable in this release): `enforce::output`.
+    output: Vec<CompiledRule>,
 }
 impl Policy {
     /// The rules that run: active entries, and entries this release cannot
@@ -75,6 +80,7 @@ impl Policy {
         compiled: &std::collections::HashMap<Uuid, super::shared::Compiled>,
     ) -> Self {
         let mut rules = Vec::new();
+        let mut output = Vec::new();
         for e in effective {
             let Some(rule) = &e.rule else { continue };
             let runnable = match e.inactive_reason {
@@ -82,9 +88,13 @@ impl Policy {
                 Some(InactiveReason::NotRunnable) => false,
                 Some(_) => continue,
             };
+            let on_output = runnable
+                && rule.output_mode != OutputMode::Off
+                && rule.workloads.contains(&Workload::Generation);
             // A rule this release cannot run fails under its on_error whatever
             // its input action (it may enforce on output).
-            if runnable && rule.input_action == InputAction::Off {
+            let on_input = !runnable || rule.input_action != InputAction::Off;
+            if !on_input && !on_output {
                 continue;
             }
             let categories: Vec<Category> = rule.detector.categories.iter().copied().collect();
@@ -103,7 +113,7 @@ impl Policy {
             };
             let custom = !rule.detector.patterns.is_empty();
             let personal = !rule.detector.kinds.is_empty();
-            rules.push(CompiledRule {
+            let compiled = CompiledRule {
                 id: e.id,
                 rule_set_id: e.rule_set_id,
                 layer: e.layer,
@@ -121,12 +131,18 @@ impl Policy {
                 custom,
                 personal,
                 local_personal: personal && e.layer == Layer::WorkspaceLocal,
-            });
+            };
+            if on_output {
+                output.push(compiled.clone());
+            }
+            if on_input {
+                rules.push(compiled);
+            }
         }
-        Self { rules }
+        Self { rules, output }
     }
     pub fn is_empty(&self) -> bool {
-        self.rules.is_empty()
+        self.rules.is_empty() && self.output.is_empty()
     }
     /// Whether any rule applies to `workload` (otherwise the request's text
     /// is not even collected).
@@ -744,8 +760,9 @@ fn json<'a>(v: &'a Value, part: Part, input: &mut Inspection<'a>) {
     }
 }
 
-/// As [`json`], for a value the gateway parsed itself.
-fn owned(v: &Value, part: Part, input: &mut Inspection<'_>) {
+/// As [`json`], for a value the gateway parsed itself (also a tool call's
+/// decoded arguments in a response, `guardrails::output`).
+pub(super) fn owned(v: &Value, part: Part, input: &mut Inspection<'_>) {
     match v {
         Value::String(s) => input.push_owned(s.clone(), part),
         Value::Array(items) => items.iter().for_each(|i| owned(i, part, input)),
@@ -759,6 +776,7 @@ fn owned(v: &Value, part: Part, input: &mut Inspection<'_>) {
     }
 }
 
+mod output;
 mod redact;
 
 #[cfg(test)]
