@@ -1,0 +1,183 @@
+//! The model rules' part of a decision (#843, design §4): which rules a
+//! detector model decides, what text it reads, and how its verdicts are
+//! recorded. The detector calls themselves are the engine's
+//! (`inference/guardrails/model_stage.rs`).
+use super::*;
+use crate::guardrails::model::{DEFAULT_TIMEOUT_MS, ModelDetector, ModelRule};
+
+/// What a stored model rule this release runs asks: `None` for a rule of
+/// another detector, or one that names no detector model.
+pub(super) fn model_rule(rule: &crate::guardrails::policy::Rule) -> Option<ModelRule> {
+    let model = rule.detector.reference.clone()?;
+    let detector = match rule.detector.kind {
+        DetectorKind::Systemone => ModelDetector::Systemone {
+            threshold: rule
+                .threshold
+                .unwrap_or(crate::guardrails::systemone::DEFAULT_THRESHOLD),
+        },
+        _ => return None,
+    };
+    Some(ModelRule {
+        model,
+        timeout_ms: rule.timeout_ms.unwrap_or(DEFAULT_TIMEOUT_MS),
+        detector,
+    })
+}
+
+impl Refusal {
+    /// A pattern scan whose custom-pattern budget ran out (a wall-clock
+    /// budget a busy replica can spend too, so a batch line is tried again):
+    /// an `Unavailable` that scanned, of a detector that runs in the
+    /// gateway. A model detector's `Unavailable` is its call's answer, which
+    /// a line's retry would only pay for again.
+    pub fn spent(&self) -> bool {
+        self.kind == RefusalKind::Unavailable
+            && self.scanned
+            && self.detector.egress() == crate::guardrails::policy::Egress::Local
+    }
+}
+
+impl Policy {
+    /// The model rules that apply to `workload`, with what each runs: their
+    /// detector models decide after the pattern rules.
+    pub fn model_rules(
+        &self,
+        workload: Workload,
+    ) -> impl Iterator<Item = (&CompiledRule, &ModelRule)> {
+        self.rules
+            .iter()
+            .filter(move |r| r.workloads.contains(&workload))
+            .filter_map(|r| r.model.as_ref().map(|m| (r, m)))
+    }
+}
+
+impl Decision {
+    /// Record a model rule's verdict, as `decide` records a pattern rule's:
+    /// each category found is monitored or blocked (one value: a model
+    /// answers whether, not how many); a failure (`Err`, the refusal it
+    /// makes) records `detector_failed` and refuses only under a fail-closed
+    /// rule. Call [`Decision::model_refused`] once every verdict is in.
+    pub fn model_verdict(&mut self, r: &CompiledRule, verdict: Result<&[Category], RefusalKind>) {
+        let found = match verdict {
+            Ok(found) => found,
+            Err(kind) => {
+                self.events
+                    .push(r.event(r.first(), Action::DetectorFailed, 1));
+                if r.on_error == OnError::FailClosed {
+                    refuse(self, r, kind, r.first());
+                }
+                return;
+            }
+        };
+        let blocking = r.action == InputAction::Block;
+        for category in found {
+            let action = if blocking {
+                Action::Blocked
+            } else {
+                Action::Monitored
+            };
+            self.events.push(r.event(*category, action, 1));
+            if blocking {
+                refuse(self, r, RefusalKind::InputBlocked, *category);
+            }
+        }
+    }
+    /// Record a model rule whose detector call the request's own
+    /// credentials or limits refused (a budget, unresolved usage, a token
+    /// reservation, a revoked key): `detector_failed`, refusing under a
+    /// fail-closed rule, whose event's index is returned for
+    /// [`Decision::denied`] (the request is then answered with that error
+    /// unchanged, design §4, not a guardrail refusal).
+    pub fn model_denied(&mut self, r: &CompiledRule) -> Option<usize> {
+        let mut event = r.event(r.first(), Action::DetectorFailed, 1);
+        event.refuses = r.on_error == OnError::FailClosed;
+        self.events.push(event);
+        event.refuses.then(|| self.events.len() - 1)
+    }
+    /// Mark the decision the request is refused with, once every model
+    /// rule's verdict is recorded.
+    pub fn model_refused(&mut self) {
+        mark_refused(self);
+    }
+    /// Answer the request with the admission denial recorded at `event`
+    /// ([`Decision::model_denied`]) unless a rule blocked it: a finding is
+    /// the request's own answer, while a detector that failed or was
+    /// unavailable says less than a spent budget, which a retry does not
+    /// change. The denial then replaces the guardrail refusal, and its event
+    /// is the one refused. Returns whether it does.
+    pub fn denied(&mut self, event: usize) -> bool {
+        if self
+            .refusal
+            .is_some_and(|r| r.kind == RefusalKind::InputBlocked)
+        {
+            return false;
+        }
+        self.refusal = None;
+        for e in &mut self.events {
+            e.refused = false;
+        }
+        self.events[event].refused = true;
+        true
+    }
+    /// A retryable refusal waits at least `seconds` (a detector route
+    /// cooling down): a sooner retry would only run the other detectors
+    /// again.
+    pub fn wait_at_least(&mut self, seconds: u32) {
+        if let Some(r) = &mut self.refusal
+            && r.kind == RefusalKind::Unavailable
+        {
+            r.retry_after = r.retry_after.max(seconds);
+        }
+    }
+}
+
+/// The text a model rule judges in a generation request: its new content,
+/// what follows the last assistant turn (design §13.6; a trailing assistant
+/// prefill does not count), the user's and the
+/// tools' text, not the system prompt or earlier turns. Image parts are not
+/// text; what cannot be read is decided by `decide` (`uninspectable`).
+pub fn new_content(request: &ChatRequest) -> String {
+    // A trailing assistant turn is a prefill (the start of the answer the
+    // client asks for), not history: the boundary is the last assistant turn
+    // before the last turn of anyone else.
+    let end = request
+        .messages
+        .iter()
+        .rposition(|m| m.role != Role::Assistant)
+        .map_or(0, |i| i + 1);
+    let start = request.messages[..end]
+        .iter()
+        .rposition(|m| m.role == Role::Assistant)
+        .map_or(0, |i| i + 1);
+    let mut texts: Vec<&str> = Vec::new();
+    for m in &request.messages[start..end] {
+        if !matches!(m.role, Role::User | Role::Tool) {
+            continue;
+        }
+        match &m.content {
+            Some(crate::inference::types::Content::Text(text)) => texts.push(text),
+            Some(crate::inference::types::Content::Parts(parts)) => {
+                for p in parts {
+                    if let crate::inference::types::Part::Text(text) = p {
+                        texts.push(text);
+                    }
+                }
+            }
+            None => {}
+        }
+    }
+    texts.retain(|t| !t.trim().is_empty());
+    texts.join("\n\n")
+}
+
+/// The text a model rule judges in a request of another workload: every
+/// content segment of its inspection (it has no turns: all of it is new).
+pub fn inspected_text(input: &Inspection<'_>) -> String {
+    input
+        .segments
+        .iter()
+        .filter(|s| s.part == Part::Content)
+        .map(|s| s.text.as_ref())
+        .collect::<Vec<_>>()
+        .join("\n\n")
+}

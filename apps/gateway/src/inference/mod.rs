@@ -139,9 +139,8 @@ pub struct Engine {
     repository: Arc<dyn InferenceRepository>,
     registry: ProviderRegistry,
     capacity: Arc<Semaphore>,
-    /// Guardrail detector calls' own pool ([`EngineLimits::guardrail_concurrency`]).
+    /// Detector calls' pool ([`EngineLimits::guardrail_concurrency`]) and each workspace's share.
     guardrail_capacity: Arc<Semaphore>,
-    /// Each workspace's share of that pool (`guardrail_share`).
     guardrail_shares: Arc<guardrail_share::Shares>,
     /// The interactive repository, which detector calls go through
     /// (`Engine::detect`), also from an engine with another repository
