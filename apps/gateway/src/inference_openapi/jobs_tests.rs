@@ -42,6 +42,7 @@ fn inference_openapi_video_create_documents_success_and_refusals() {
             "unsupported_capability",
             "unsupported_video_parameter",
             "video_price_missing",
+            "video_price_charges_tokens",
             "video_storage_unavailable",
             "storage_quota_exceeded"
         ]

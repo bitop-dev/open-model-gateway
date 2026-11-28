@@ -121,7 +121,7 @@
             }
           }
         },
-        "description": "Inference-key scoped video objects (servers of the OpenAI video contract on openai_compatible connections; jobs created before OpenAI shut down its Videos API stay readable). The /v1/videos create/list route uses GATEWAY_MAX_BODY_BYTES_VIDEOS (default 2 MiB); item and content routes use a fixed 2 MiB cap. Declared Content-Length above the applicable cap is rejected with plain text 413 even on GET. Hidden or foreign ids are indistinguishable from missing objects.",
+        "description": "Inference-key scoped video objects (servers of the OpenAI video contract on openai_compatible connections, and OpenRouter; jobs created before OpenAI shut down its Videos API stay readable). The /v1/videos create/list route uses GATEWAY_MAX_BODY_BYTES_VIDEOS (default 2 MiB); item and content routes use a fixed 2 MiB cap. Declared Content-Length above the applicable cap is rejected with plain text 413 even on GET. Hidden or foreign ids are indistinguishable from missing objects.",
         "parameters": [
           {
             "in": "query",
@@ -200,7 +200,7 @@
             }
           },
           "400": {
-            "description": "Validation or an explicit refusal before admission: a length or size none of the caller's routes takes, or a length and size no route takes together (unsupported_video_parameter, param null), an option the gateway does not take (unsupported_video_parameter, param names it), no video route (unsupported_capability), a route without a video rate for the request (video_price_missing), no file store accepting video outputs (video_storage_unavailable), or the workspace's storage at or over its quota, counting the largest output for each video still awaiting its stored output (storage_quota_exceeded).",
+            "description": "Validation or an explicit refusal before admission: a length or size none of the caller's routes takes, or a length and size no route takes together (unsupported_video_parameter, param null), an option the gateway does not take (unsupported_video_parameter, param names it), no video route (unsupported_capability), a route without a video rate for the request (video_price_missing; video_price_charges_tokens when a route's price charges tokens), no file store accepting video outputs (video_storage_unavailable), or the workspace's storage at or over its quota, counting the largest output for each video still awaiting its stored output (storage_quota_exceeded).",
             "headers": {
               "x-request-id": {
                 "$ref": "#/components/headers/RequestId"
@@ -329,7 +329,7 @@
             }
           }
         },
-        "description": "Inference-key scoped video jobs on servers of the OpenAI video contract (openai_compatible connections). The /v1/videos create/list route uses GATEWAY_MAX_BODY_BYTES_VIDEOS (default 2 MiB); item and content routes use a fixed 2 MiB cap. Declared Content-Length above the applicable cap is rejected with plain text 413 even on GET. Hidden or foreign ids are indistinguishable from missing objects.",
+        "description": "Inference-key scoped video jobs on servers of the OpenAI video contract (openai_compatible connections) and OpenRouter. The /v1/videos create/list route uses GATEWAY_MAX_BODY_BYTES_VIDEOS (default 2 MiB); item and content routes use a fixed 2 MiB cap. Declared Content-Length above the applicable cap is rejected with plain text 413 even on GET. Hidden or foreign ids are indistinguishable from missing objects.",
         "x-omg-refusals": [
           {
             "status": 400,
@@ -348,6 +348,12 @@
             "envelope": "JobErrorEnvelope",
             "code": "video_price_missing",
             "trigger": "None of the caller's routes that take the request has a price valuing video seconds for every size the request may produce, as settlement values it."
+          },
+          {
+            "status": 400,
+            "envelope": "JobErrorEnvelope",
+            "code": "video_price_charges_tokens",
+            "trigger": "None of the caller's routes that take the request is priced for video, and one of them has a price that charges tokens: a video reports no tokens, so it could never be settled. A Platform Admin marks the price's token lines not applicable."
           },
           {
             "status": 400,
@@ -491,7 +497,7 @@
             }
           }
         },
-        "description": "Inference-key scoped video objects (servers of the OpenAI video contract on openai_compatible connections; jobs created before OpenAI shut down its Videos API stay readable). The /v1/videos create/list route uses GATEWAY_MAX_BODY_BYTES_VIDEOS (default 2 MiB); item and content routes use a fixed 2 MiB cap. Declared Content-Length above the applicable cap is rejected with plain text 413 even on GET. Hidden or foreign ids are indistinguishable from missing objects.",
+        "description": "Inference-key scoped video objects (servers of the OpenAI video contract on openai_compatible connections, and OpenRouter; jobs created before OpenAI shut down its Videos API stay readable). The /v1/videos create/list route uses GATEWAY_MAX_BODY_BYTES_VIDEOS (default 2 MiB); item and content routes use a fixed 2 MiB cap. Declared Content-Length above the applicable cap is rejected with plain text 413 even on GET. Hidden or foreign ids are indistinguishable from missing objects.",
         "x-omg-refusals": [
           {
             "status": 404,
@@ -623,7 +629,7 @@
             }
           }
         },
-        "description": "Inference-key scoped video objects (servers of the OpenAI video contract on openai_compatible connections; jobs created before OpenAI shut down its Videos API stay readable). The /v1/videos create/list route uses GATEWAY_MAX_BODY_BYTES_VIDEOS (default 2 MiB); item and content routes use a fixed 2 MiB cap. Declared Content-Length above the applicable cap is rejected with plain text 413 even on GET. Hidden or foreign ids are indistinguishable from missing objects.",
+        "description": "Inference-key scoped video objects (servers of the OpenAI video contract on openai_compatible connections, and OpenRouter; jobs created before OpenAI shut down its Videos API stay readable). The /v1/videos create/list route uses GATEWAY_MAX_BODY_BYTES_VIDEOS (default 2 MiB); item and content routes use a fixed 2 MiB cap. Declared Content-Length above the applicable cap is rejected with plain text 413 even on GET. Hidden or foreign ids are indistinguishable from missing objects.",
         "x-omg-refusals": [
           {
             "status": 404,
@@ -836,7 +842,7 @@
             }
           }
         },
-        "description": "Inference-key scoped video objects (servers of the OpenAI video contract on openai_compatible connections; jobs created before OpenAI shut down its Videos API stay readable). The /v1/videos create/list route uses GATEWAY_MAX_BODY_BYTES_VIDEOS (default 2 MiB); item and content routes use a fixed 2 MiB cap. Declared Content-Length above the applicable cap is rejected with plain text 413 even on GET. Hidden or foreign ids are indistinguishable from missing objects.",
+        "description": "Inference-key scoped video objects (servers of the OpenAI video contract on openai_compatible connections, and OpenRouter; jobs created before OpenAI shut down its Videos API stay readable). The /v1/videos create/list route uses GATEWAY_MAX_BODY_BYTES_VIDEOS (default 2 MiB); item and content routes use a fixed 2 MiB cap. Declared Content-Length above the applicable cap is rejected with plain text 413 even on GET. Hidden or foreign ids are indistinguishable from missing objects.",
         "x-omg-binary-stream": {
           "late_error": "truncated",
           "positive_requires": "clean transport EOF"

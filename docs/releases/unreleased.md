@@ -7,6 +7,7 @@ Notes for changes on `main` after [v0.20.0](v0.20.0.md). They become the next re
 - **Video creation needs the file store with video outputs allowed** (#52). A finished video is now stored in the gateway, so `POST /v1/videos` answers **400 `video_storage_unavailable`** until a Platform Admin turns video outputs on (`file_video_enabled`, off by default) on an installation with a file store.
 - **Videos completed before this release are no longer served by `/content`** (#52). v0.20.0 passed the server's copy through while the server kept it. Now `/content` serves only the gateway's stored copy, which a video completed before the upgrade never had: it answers **410 `video_output_unavailable`** with `reason: completed_before_storage`. So does a video that a replica of v0.20.0 saw complete during the upgrade, since that replica does not mark it as awaiting its output. A video still running at the upgrade and completed by this release has its output stored.
 - **A completed video reads `in_progress` until its output is stored** (#52), so a client that downloads once it reads `completed` finds it. The charge is made when the provider completes it.
+- **A video route whose price charges tokens now refuses video requests** (#52), on every provider: **400 `video_price_charges_tokens`**, before admission, naming the remedy (mark the price's token lines not applicable). A video reports no tokens and a settled charge records token counts, so such a route was creating videos that stayed unknown, with their holds kept for good. The model's readiness counts such a route as not set up for video, so an admin sees it on the Models page first. Prices made in the dashboard's video price editor already mark token lines not applicable.
 
 ## Gateway behavior
 
@@ -31,6 +32,19 @@ Notes for changes on `main` after [v0.20.0](v0.20.0.md). They become the next re
 - **Orphaned video outputs are swept:** a stored video output that no job names two hours after its commit is removed by the file sweeper (which looks back one day; one missed goes at its retention). That happens after a crash between storing and recording it, or when its job was deleted or its claim ended first.
 - **A download stops when its job is deleted,** at its next chunk: the lease renewal finds the job deleted. Nothing partial is kept.
 - **Outputs are stored by the job poller only.** With the poller disabled on every replica, a finished video stays `in_progress`.
+
+- **OpenRouter video** (#52, part 2). `/v1/videos` is served on `openrouter` connections, through OpenRouter's own video API, on routes with video options and a video-seconds rate (for the hold).
+  - **What is sent:** the length is always sent, the size only when named.
+  - **Output:** the finished video is stored like any other. There is no thumbnail or spritesheet, and no delete at OpenRouter, so a delete leaves its copy until its own expiry.
+  - **The charge is OpenRouter's reported cost** (`usage.cost`), since it reports no duration: an estimate like every other price.
+    - It is read from the number's text exactly, rounded up to the micro-USD, and recorded with ledger evidence `provider_reported_cost`.
+    - An absent or unreadable cost, or zero on a paid route, keeps the hold as unknown.
+    - A cost above the hold settles as reported and is marked `unbounded_cost`.
+    - An operator resolving an unknown OpenRouter video values it at the route's rates from the seconds recorded, never at a figure entered by hand.
+  - **How a job ended:** `failed`, `cancelled` and `expired` end it as failed, with the error code `upstream_failed`, `upstream_cancelled` or `upstream_expired`.
+  - **Reports and the usage pages** still call the basis `configured_rate_estimate`; the provider-reported column and note now say an OpenRouter video is charged that figure.
+  - Mock-tested only; no live or paid OpenRouter video call was made.
+  - [Provider adapters](../provider-adapters.md#async-jobs-video-batch)
 
 ## Guardrails
 

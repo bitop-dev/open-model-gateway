@@ -268,6 +268,36 @@ async fn a_video_goes_to_a_route_that_takes_and_prices_it(pool: PgPool) {
         "{body}"
     );
     assert_eq!(r.creates(), sent);
+    // A route whose price charges tokens (a video reports none, so it could
+    // never settle): never chosen ahead of a priced route, and alone it is
+    // refused naming that remedy, before anything is sent.
+    let charging = {
+        let mut l: Vec<Value> = serde_json::from_value(flat()).unwrap();
+        l.retain(|x| x["meter"] != "output_tokens");
+        l.push(line(Meter::OutputTokens, "1000000", 1_000_000));
+        json!(l)
+    };
+    let m = r.model("company/mixed").await;
+    r.route(m, "charging", &[4], None, Some(charging.clone()), 0)
+        .await;
+    r.route(m, "priced", &[4], None, Some(flat()), 1).await;
+    let (status, body) = r
+        .create(json!({"model":"company/mixed","prompt":"a lake"}))
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(r.sent().0.as_deref(), Some("priced"));
+    let m = r.model("company/tokens").await;
+    r.route(m, "charging", &[4], None, Some(charging), 0).await;
+    let sent = r.creates();
+    let (status, body) = r
+        .create(json!({"model":"company/tokens","prompt":"a lake"}))
+        .await;
+    assert_eq!(
+        (status, body["error"]["code"].clone()),
+        (StatusCode::BAD_REQUEST, json!("video_price_charges_tokens")),
+        "{body}"
+    );
+    assert_eq!(r.creates(), sent);
 }
 
 /// Once the key may no longer use the model, a request is answered as for a
