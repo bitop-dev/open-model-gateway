@@ -4158,7 +4158,9 @@ async fn guardrail_fixtures(
     f: &Fixture,
     pool: &PgPool,
 ) {
-    type Platform = std::collections::HashMap<String, (String, String)>;
+    /// A platform rule's action, `on_error`, and whether it covers
+    /// generation alone (the only workload a redact action rewrites).
+    type Platform = std::collections::HashMap<String, (String, String, bool)>;
     const TEAM_TYPE: &str = "/api/v1/platform/workspace-types/team/guardrails";
     const PROJECT_TYPE: &str = "/api/v1/platform/workspace-types/project/guardrails";
     let secrets = |action: &str| json!({"name":"Secrets","protection":"secrets","detector":{"kind":"pattern","categories":["secret"]},"input":{"action":action}});
@@ -4216,7 +4218,9 @@ async fn guardrail_fixtures(
                 return true; // An id names one of the layer's rules; vectors invent them.
             }
             if let Some(target) = rule.get("tightens") {
-                let Some((action, on_error)) = target.as_str().and_then(|t| platform.get(t)) else {
+                let Some((action, on_error, generation_only)) =
+                    target.as_str().and_then(|t| platform.get(t))
+                else {
                     return true;
                 };
                 if !targets.insert(target.to_string()) {
@@ -4235,6 +4239,7 @@ async fn guardrail_fixtures(
                 };
                 if tightened.is_some_and(|a| rank(a) < rank(action))
                     || (failure == Some("fail_open") && on_error == "fail_closed")
+                    || (tightened == Some("redact") && !generation_only)
                 {
                     return true;
                 }
@@ -4250,6 +4255,15 @@ async fn guardrail_fixtures(
                 .and_then(Value::as_array)
                 .map_or(0, Vec::len);
             if personal_data != (kinds > 0) {
+                return true;
+            }
+            // A redact rule covers generation alone.
+            if rule.pointer("/input/action").and_then(Value::as_str) == Some("redact")
+                && rule
+                    .get("workloads")
+                    .and_then(Value::as_array)
+                    .is_some_and(|w| w.iter().any(|v| v != "generation"))
+            {
                 return true;
             }
             let custom = rule
@@ -4285,6 +4299,9 @@ async fn guardrail_fixtures(
                     (
                         r.pointer("/input/action")?.as_str()?.to_owned(),
                         r["on_error"].as_str()?.to_owned(),
+                        r["workloads"]
+                            .as_array()
+                            .is_some_and(|w| w.iter().all(|v| v == "generation")),
                     ),
                 ))
             })

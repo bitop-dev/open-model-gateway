@@ -64,7 +64,7 @@ const subset = (value: unknown, allowed: readonly string[]) => { if (typeof valu
 export const listStatuses = ["firing", "resolved", "unread", "succeeded", "failed", "cancelled", "indeterminate", "in_progress", "active", "disabled", "revoked", "expired", "all", "suspended", "enabled", "archived"] as const;
 export const attemptStatuses = ["succeeded", "failed", "cancelled", "indeterminate", "in_progress", "blocked"] as const;
 /** Logs: requests by their guardrail decisions (`any`: with any decision; `refused`: refused by the guardrail step). */
-export const guardrailFilters = ["any", "refused", "monitored", "blocked", "detector_failed", "skipped"] as const;
+export const guardrailFilters = ["any", "refused", "monitored", "redacted", "blocked", "detector_failed", "skipped"] as const;
 export type GuardrailFilter = typeof guardrailFilters[number];
 export type ListStatus = typeof listStatuses[number];
 export const rangePresets = ["today", "7d", "30d", "90d", "month", "custom"] as const;

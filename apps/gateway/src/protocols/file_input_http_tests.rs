@@ -973,6 +973,8 @@ fn text_is_counted_as_it_is_written_in_json() {
             "{text:?}"
         );
     }
+}
+
 #[dbtest::test]
 async fn a_request_costs_three_queries_however_many_references_it_holds(pool: PgPool) {
     let (w, _, rt) = wrapped_world(pool, Mode::Count).await;

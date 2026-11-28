@@ -139,7 +139,7 @@ export function GuardrailDecisions({ decisions }: { decisions: GuardrailDecision
       <Td><StatusBadge size="sm" tone={d.action === "blocked" || d.refused ? "danger" : d.action === "monitored" ? "info" : "warning"}>{guardrailActionLabels[d.action] ?? d.action}</StatusBadge>{d.refused ? <span className={s.secondary}>Refused the request</span> : d.action === "skipped" && !refusedBy && <span className={s.secondary}>Let through unread</span>}</Td>
       <Td>{categories[d.category] ?? d.category}{d.kind ? ` · ${kindLabel(d.kind)}` : ""}</Td>
       <Td><span className={s.primary}>{layers[d.layer] ?? d.layer}</span><span className={s.secondary}>Revision {d.revision} · <code title={d.rule_id}>{shortId(d.rule_id)}</code></span></Td>
-      <Td>{d.action === "monitored" || d.action === "blocked" ? d.count : "—"}</Td>
+      <Td>{d.action === "monitored" || d.action === "redacted" || d.action === "blocked" ? d.count : "—"}</Td>
     </Tr>)}</Table>
   </Card>;
 }

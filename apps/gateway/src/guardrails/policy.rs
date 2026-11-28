@@ -147,7 +147,8 @@ impl DetectorKind {
 }
 
 /// What this release can enforce: the pattern detector, on input only, for
-/// secrets, personal data (#841) and custom patterns, with monitor and block.
+/// secrets, personal data (#841) and custom patterns, with monitor, redact
+/// (generation only) and block.
 /// Generation and embeddings are read; images, transcription and realtime are
 /// never read, so a rule naming them decides on content it cannot inspect
 /// (`uninspectable`: refuse it, or let it through recorded as skipped). A
@@ -163,8 +164,12 @@ pub mod available {
     ];
     pub const CATEGORIES: &[Category] =
         &[Category::Secret, Category::PersonalData, Category::Custom];
-    pub const INPUT_ACTIONS: &[InputAction] =
-        &[InputAction::Off, InputAction::Monitor, InputAction::Block];
+    pub const INPUT_ACTIONS: &[InputAction] = &[
+        InputAction::Off,
+        InputAction::Monitor,
+        InputAction::Redact,
+        InputAction::Block,
+    ];
     pub const OUTPUT_MODES: &[OutputMode] = &[OutputMode::Off];
     pub const WORKLOADS: &[Workload] = &[
         Workload::Generation,
@@ -253,12 +258,21 @@ pub enum Refusal {
     LoosenNotAllowed(Uuid),
     /// 400 `guardrail_pattern_invalid`: does not compile within the limits.
     PatternInvalid,
+    /// 400 `guardrail_redact_generation_only`: redaction rewrites the text a
+    /// generation request sends; other workloads cannot be redacted.
+    RedactGenerationOnly,
 }
 
 /// The rule with a tightening entry applied: the stricter value of each field.
 pub fn tighten(base: &Rule, t: &Tightening) -> Rule {
     let mut r = base.clone();
-    if let Some(a) = t.input_action {
+    // Redact rewrites generation requests only: a tightening to redact of a
+    // rule that has since come to cover another workload no longer applies
+    // (the rule runs as the platform set it, never as one this release
+    // cannot run), and the dashboard marks the entry.
+    let redacts_elsewhere = t.input_action == Some(InputAction::Redact)
+        && base.workloads.iter().any(|w| *w != Workload::Generation);
+    if let Some(a) = t.input_action.filter(|_| !redacts_elsewhere) {
         r.input_action = r.input_action.max(a);
     }
     if let Some(m) = t.output_mode {
@@ -354,7 +368,7 @@ pub fn compose(platform: Option<&RuleSet>, local: Option<&RuleSet>) -> Vec<Effec
         let rule = by.iter().fold(rule.clone(), |r, (_, t)| tighten(&r, t));
         let inactive = if egress_closed && rule.detector.kind.egress() != Egress::Local {
             Some(InactiveReason::EgressNotAllowed)
-        } else if super::write::availability(&rule).is_err() {
+        } else if super::write::runnable(&rule).is_err() {
             Some(InactiveReason::NotRunnable)
         } else {
             None

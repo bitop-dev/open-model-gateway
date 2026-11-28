@@ -80,6 +80,7 @@ fn guardrail(s: &str) -> Result<&'static str, ApiError> {
         "any" => "",
         "refused" => " AND g.refused",
         "monitored" => " AND g.action='monitored'",
+        "redacted" => " AND g.action='redacted'",
         "blocked" => " AND g.action='blocked'",
         "detector_failed" => " AND g.action='detector_failed'",
         "skipped" => " AND g.action='skipped'",
