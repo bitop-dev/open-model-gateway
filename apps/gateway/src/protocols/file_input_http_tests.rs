@@ -1064,3 +1064,50 @@ async fn lookups_are_bounded_per_key_the_same_for_files_that_exist_and_that_do_n
     assert!(a_retry.is_some() && b_retry.is_some());
     assert!(w.upstream.bodies.lock().unwrap().is_empty());
 }
+
+/// A redact rule for email addresses as this workspace kind's default.
+async fn redacting_email_rule(w: &World) {
+    let mut tx = w.f.store.pool.begin().await.unwrap();
+    let set = Uuid::now_v7();
+    sqlx::query("INSERT INTO guardrail_rule_sets(id,layer,kind,local_only,updated_by) VALUES($1,'type_default','personal',false,$2)")
+        .bind(set).bind(w.f.owner).execute(&mut *tx).await.unwrap();
+    sqlx::query("INSERT INTO guardrail_rules(id,rule_set_id,position,name,protection,detector_kind,categories,input_action,redact_scope,output_mode,on_error,workloads,uninspectable,patterns,kinds) VALUES($1,$2,0,'Rule','personal_data','pattern','{personal_data}','redact','user_text','off','fail_open','{generation}','deny','{}','{email}')")
+        .bind(Uuid::now_v7()).bind(set).execute(&mut *tx).await.unwrap();
+    tx.commit().await.unwrap();
+}
+
+#[dbtest::test]
+async fn a_redact_rule_replaces_a_value_in_a_referenced_text_file_as_in_inline_text(pool: PgPool) {
+    let w = files_world(pool, ImageInputLimits::default()).await;
+    let me = bearer(&w);
+    redacting_email_rule(&w).await;
+    let id = upload(&w, &me, "user_data", b"write to alice@acme-corp.io today").await;
+    let (status, _, value) = chat(&w, &me, &chat_file(&id)).await;
+    assert_eq!(status, StatusCode::OK, "{value}");
+    let responses = json!({"model":"company/smart","input":[{"role":"user","content":[
+        {"type":"input_text","text":"summarize: "},
+        {"type":"input_file","file_id":id}]}]});
+    let (status, _, value) = call(
+        &w,
+        &me,
+        "POST",
+        "/v1/responses",
+        Body::from(responses.to_string()),
+        false,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{value}");
+    let bodies = w.upstream.bodies.lock().unwrap().clone();
+    assert_eq!(bodies.len(), 2);
+    assert_eq!(
+        bodies[0]["messages"][0]["content"],
+        json!("what is this?write to [REDACTED:EMAIL_1] today")
+    );
+    assert_eq!(
+        bodies[1]["input"][0]["content"],
+        json!("summarize: write to [REDACTED:EMAIL_1] today")
+    );
+    for body in &bodies {
+        assert!(!body.to_string().contains("alice@"), "{body}");
+    }
+}
