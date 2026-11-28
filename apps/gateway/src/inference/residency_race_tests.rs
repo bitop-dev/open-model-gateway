@@ -57,6 +57,13 @@ impl AfterPlan {
 }
 #[async_trait]
 impl InferenceRepository for AfterPlan {
+    async fn residency_admits(
+        &self,
+        deployment: Uuid,
+        planned: Option<&str>,
+    ) -> Result<bool, InferenceError> {
+        self.store.residency_admits(deployment, planned).await
+    }
     async fn guardrails(
         &self,
         workspace_id: Uuid,
@@ -226,7 +233,9 @@ async fn race(
         .replace("{first}", &first.to_string())
         .replace("{second}", &second.to_string());
     let seen = Arc::new(Mutex::new(Vec::new()));
-    let status = request(&f, &token, change, seen.clone()).await;
+    // The first route fails only when a failover may follow.
+    let failing = if max_attempts > 1 { "first" } else { "" };
+    let status = request(&f, &token, change, seen.clone(), failing).await;
     let seen = seen.lock().unwrap().clone();
     let reservations: i64 = sqlx::query_scalar(
         "SELECT count(*) FROM governance_reservations WHERE deployment_id = ANY($1)",
@@ -235,6 +244,14 @@ async fn race(
     .fetch_one(&pool)
     .await
     .unwrap();
+    let executions: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM inference_executions WHERE deployment_id = ANY($1)",
+    )
+    .bind(vec![first, second])
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(executions, reservations, "an execution row for each hold");
     (status, seen, reservations)
 }
 
@@ -245,8 +262,9 @@ async fn request(
     token: &str,
     change: String,
     seen: Arc<Mutex<Vec<String>>>,
+    failing: &'static str,
 ) -> StatusCode {
-    let (mock_base, _mock) = serve(upstream(seen, "first")).await;
+    let (mock_base, _mock) = serve(upstream(seen, failing)).await;
     let repository = AfterPlan {
         store: f.store.clone(),
         change: Mutex::new(Some(change)),
@@ -313,6 +331,39 @@ async fn a_planned_route_relabelled_after_the_plan_is_refused(pool: PgPool) {
         StatusCode::NOT_FOUND,
         "answered as no eligible route"
     );
+    assert_eq!((seen, reservations), (Vec::<String>::new(), 0));
+}
+
+/// A single-attempt plan cannot fail over: with no required residency, its
+/// route relabelled after the plan still serves the request.
+#[dbtest::test]
+async fn a_single_attempt_plan_is_served_after_its_route_is_relabelled(pool: PgPool) {
+    let (status, seen, reservations) = race(
+        pool,
+        (Some("eu"), Some("eu")),
+        None,
+        1,
+        "UPDATE deployment_routing SET residency='us' WHERE deployment_id='{first}'",
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!((seen, reservations), (vec!["first".to_owned()], 1));
+}
+
+/// A plan that may fail over was made for its first route's residency: that
+/// route relabelled after the plan is refused on the first attempt, before
+/// anything is sent.
+#[dbtest::test]
+async fn a_failover_plan_s_first_route_relabelled_is_refused(pool: PgPool) {
+    let (status, seen, reservations) = race(
+        pool,
+        (Some("eu"), Some("eu")),
+        None,
+        2,
+        "UPDATE deployment_routing SET residency='us' WHERE deployment_id='{first}'",
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
     assert_eq!((seen, reservations), (Vec::<String>::new(), 0));
 }
 

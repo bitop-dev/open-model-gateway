@@ -39,10 +39,11 @@ pub struct RoutePlan {
     /// A probe slot the caller already holds for one route (a batch line
     /// claims it before its route capacity), with its epoch.
     pub held_probe: Option<(Uuid, i64)>,
-    /// The residency label a plan of more than one attempt was made for (its
-    /// first route's): every attempt's route must still carry it when the
-    /// attempt is admitted (`governance::residency_admits`), so failover never
-    /// leaves the first attempt's residency. `None` for a single attempt.
+    /// The residency label a plan that may fail over (more than one attempt
+    /// and more than one route) was made for, its first route's: every
+    /// attempt's route must still carry it when the attempt is admitted
+    /// (`governance::residency_admits`), so failover never leaves the first
+    /// attempt's residency. `None` for a plan that cannot fail over.
     pub residency: Option<String>,
 }
 
@@ -674,6 +675,7 @@ fn order_candidates(
             c.deployment_id == first_id || (residency != "unspecified" && c.residency == residency)
         });
     }
+    let kept = ordered.len();
     Ok(RoutePlan {
         probes: ordered
             .iter()
@@ -684,7 +686,8 @@ fn order_candidates(
         max_attempts: policy.max_attempts as usize,
         allow_ambiguous_failover: policy.allow_ambiguous_failover,
         held_probe: None,
-        residency: (policy.max_attempts > 1).then_some(residency),
+        // Only a plan that kept more than one route can fail over.
+        residency: (policy.max_attempts > 1 && kept > 1).then_some(residency),
     })
 }
 

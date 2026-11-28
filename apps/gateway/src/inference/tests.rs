@@ -53,6 +53,14 @@ struct MemoryRepository {
 }
 #[async_trait]
 impl InferenceRepository for MemoryRepository {
+    // No residency in this in-memory repository: nothing to re-check.
+    async fn residency_admits(
+        &self,
+        _deployment: Uuid,
+        _planned: Option<&str>,
+    ) -> Result<bool, InferenceError> {
+        Ok(true)
+    }
     async fn guardrails(
         &self,
         _: Uuid,

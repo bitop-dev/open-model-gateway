@@ -312,6 +312,34 @@ pub(crate) fn residency_admits(
     Ok(required.is_none_or(|r| r == route) && planned.is_none_or(|p| p == route))
 }
 
+/// [`residency_admits`] for a path that sends without an admission (a
+/// provider token count): the route's and its model's residency read under
+/// the shared catalog lock, as admission reads them. An unknown route is not
+/// admitted.
+pub async fn route_residency_admits(
+    store: &Store,
+    deployment: Uuid,
+    planned: Option<&str>,
+) -> Result<bool, InferenceError> {
+    let mut tx = crate::db::begin(&store.pool).await.map_err(begin_storage)?;
+    catalog_lock(&mut tx).await?;
+    let row = sqlx::query(&format!(
+        "SELECT {} AS required_residency,{} AS route_residency FROM deployments d JOIN models m ON m.id=d.model_id WHERE d.id=$1",
+        crate::routing::REQUIRED_RESIDENCY,
+        crate::routing::ROUTE_RESIDENCY,
+    ))
+    .bind(deployment)
+    .fetch_optional(&mut *tx)
+    .await
+    .map_err(storage)?;
+    let admits = match row {
+        Some(row) => residency_admits(&row, planned)?,
+        None => false,
+    };
+    tx.commit().await.map_err(storage)?;
+    Ok(admits)
+}
+
 #[allow(clippy::too_many_arguments)]
 #[cfg_attr(not(test), expect(clippy::too_many_lines, reason = "#499"))]
 async fn admit_unobserved(
@@ -377,7 +405,8 @@ async fn admit_unobserved(
         .ok_or(InferenceError::ModelUnavailable)?;
     // Residency is read again here, under the shared catalog lock its
     // writers take exclusively, so a change committed after the plan
-    // refuses the attempt before anything is written or sent (#893).
+    // refuses the attempt before its execution, hold or upstream call
+    // (#893).
     if !residency_admits(&row, record.route_residency.as_deref())? {
         return Err(InferenceError::ModelUnavailable);
     }
