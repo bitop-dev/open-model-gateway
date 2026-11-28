@@ -943,6 +943,77 @@ async fn omitted_batch_maxima_pin_parent_child_and_native_execution_without_rewr
     consistent(f).await;
 }
 
+/// A native batch planned before its model came to require a residency its
+/// route lacks is refused at admission (#893), with nothing written or sent.
+#[dbtest::test]
+async fn a_native_batch_planned_before_a_residency_change_is_refused_at_admission(pool: PgPool) {
+    let w = world(pool, true, false, 1).await;
+    let f = &w.f;
+    sqlx::query("INSERT INTO deployment_routing(deployment_id,residency) VALUES($1,'us')")
+        .bind(f.deployment)
+        .execute(&f.store.pool)
+        .await
+        .unwrap();
+    let file = w
+        .upload(&f.principal, &[chat_line("a", "company/smart", "default")])
+        .await;
+    let input = w
+        .files
+        .get(
+            crate::filestore::files::parse_public_id(&file).unwrap(),
+            Some(f.principal.workspace_id),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    let plan = w
+        .jobs
+        .plan(
+            &f.principal,
+            Uuid::new_v4(),
+            &input,
+            BatchEndpoint::ChatCompletions,
+            false,
+        )
+        .await
+        .ok()
+        .expect("valid plan");
+    assert!(plan.native.is_some(), "planned as a native batch");
+    sqlx::query("INSERT INTO routing_policies(model_id,required_residency) VALUES($1,'eu')")
+        .bind(f.model)
+        .execute(&f.store.pool)
+        .await
+        .unwrap();
+    let record = f.start();
+    let job = NewBatch {
+        id: Uuid::new_v4(),
+        workspace_id: f.principal.workspace_id,
+        api_key_id: f.principal.key_id,
+        user_id: f.principal.user_id,
+        deployment_id: record.deployment_id,
+        execution_id: record.id,
+        public_model: &plan.model,
+        provider: "openai",
+        poll_window: BATCH_POLL_WINDOW,
+        endpoint: BatchEndpoint::ChatCompletions,
+        mode: BatchMode::Native,
+        input_file_id: input.id,
+        work_file_id: plan.work_file,
+        retry_limit: 0,
+        requests: 1,
+        window_hours: 24,
+    };
+    assert_eq!(
+        crate::governance::batch::admit_batch(&f.store, &record, &plan.groups, &job)
+            .await
+            .map(|admission| admission.map(|(hold, _)| hold)),
+        Err(InferenceError::ModelUnavailable)
+    );
+    let rows: (i64,i64,i64,i64) = sqlx::query_as("SELECT (SELECT count(*) FROM inference_executions),(SELECT count(*) FROM governance_reservations),(SELECT count(*) FROM monetary_ledger),(SELECT count(*) FROM async_jobs)").fetch_one(&f.store.pool).await.unwrap();
+    assert_eq!(rows, (0, 0, 0, 0));
+    assert!(w.openai.calls().is_empty());
+}
+
 #[dbtest::test]
 async fn omitted_maximum_stale_planning_price_is_refused_before_parent_admission(pool: PgPool) {
     let w = world(pool, true, false, 1).await;
