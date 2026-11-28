@@ -69,6 +69,7 @@ async fn model_setup(
             upstream_model: b.route.upstream_model,
             enabled: b.route.enabled,
             image_input: false,
+            document_input: false,
         },
     )
     .await?;

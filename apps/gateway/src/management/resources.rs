@@ -38,12 +38,12 @@ fn management_openapi_slice3_resource_request_vectors() {
     vectors::<DeploymentInput>(
         "POST",
         "/api/v1/platform/deployments",
-        json!({"model_id":nil,"provider_connection_id":nil,"upstream_model":"contract","enabled":true,"image_input":true}),
+        json!({"model_id":nil,"provider_connection_id":nil,"upstream_model":"contract","enabled":true,"image_input":true,"document_input":true}),
     );
     vectors::<super::deployment_image_input::DeploymentUpdate>(
         "PATCH",
         "/api/v1/platform/deployments/{id}",
-        json!({"enabled":true,"image_input":true,"video":{"seconds":[4,8],"sizes":["1280x720"]}}),
+        json!({"enabled":true,"image_input":true,"document_input":true,"video":{"seconds":[4,8],"sizes":["1280x720"]}}),
     );
     vectors::<Enabled>(
         "POST",
@@ -684,6 +684,7 @@ pub(crate) async fn audit(
                     | "oidc_link_changed"
                     | "version"
                     | "image_input"
+                    | "document_input"
             ) && (v.is_boolean()
                 || v.is_number()
                 || v.as_str().is_some_and(|s| {
@@ -863,7 +864,7 @@ async fn deployments(
         offset: p.offset,
     }
     .bounds()?;
-    let data:Vec<Value>=sqlx::query_scalar(&format!("SELECT jsonb_build_object('id',d.id,'model_id',d.model_id,'model_public_name',m.public_name,'provider_connection_id',d.provider_connection_id,'provider_name',p.name,'upstream_model',d.upstream_model,'enabled',d.enabled,'image_input',d.image_input,'video',{}) FROM deployments d JOIN models m ON m.id=d.model_id JOIN provider_connections p ON p.id=d.provider_connection_id WHERE ($3::text IS NULL OR strpos(lower(d.upstream_model),lower($3))>0) AND ($4::boolean IS NULL OR d.enabled=$4) AND ($5::uuid IS NULL OR d.model_id=$5) AND ($6::uuid IS NULL OR d.provider_connection_id=$6) ORDER BY d.created_at,d.id LIMIT $1 OFFSET $2", super::deployment_video::VIDEO_JSON)).bind(l).bind(o).bind(search(p.q.as_deref())?).bind(p.enabled).bind(p.model_id).bind(p.provider_connection_id).fetch_all(&mut *tx).await?;
+    let data:Vec<Value>=sqlx::query_scalar(&format!("SELECT jsonb_build_object('id',d.id,'model_id',d.model_id,'model_public_name',m.public_name,'provider_connection_id',d.provider_connection_id,'provider_name',p.name,'upstream_model',d.upstream_model,'enabled',d.enabled,'image_input',d.image_input,'document_input',d.document_input,'video',{}) FROM deployments d JOIN models m ON m.id=d.model_id JOIN provider_connections p ON p.id=d.provider_connection_id WHERE ($3::text IS NULL OR strpos(lower(d.upstream_model),lower($3))>0) AND ($4::boolean IS NULL OR d.enabled=$4) AND ($5::uuid IS NULL OR d.model_id=$5) AND ($6::uuid IS NULL OR d.provider_connection_id=$6) ORDER BY d.created_at,d.id LIMIT $1 OFFSET $2", super::deployment_video::VIDEO_JSON)).bind(l).bind(o).bind(search(p.q.as_deref())?).bind(p.enabled).bind(p.model_id).bind(p.provider_connection_id).fetch_all(&mut *tx).await?;
     tx.commit().await?;
     Ok(Json(json!({"data":data})))
 }
@@ -1304,6 +1305,9 @@ pub(super) struct DeploymentInput {
     /// Inline image input on this route (0094; default off).
     #[serde(default)]
     pub(super) image_input: bool,
+    /// PDF document input on this route (0102; default off).
+    #[serde(default)]
+    pub(super) document_input: bool,
 }
 async fn create_deployment(
     State(s): State<Store>,
@@ -1358,22 +1362,15 @@ pub(super) async fn insert_deployment(
     }
     configuration_actor(tx, u).await?;
     let id = Uuid::new_v4();
-    sqlx::query("INSERT INTO deployments(id,model_id,provider_connection_id,upstream_model,enabled,image_input) VALUES($1,$2,$3,$4,$5,$6)").bind(id).bind(b.model_id).bind(b.provider_connection_id).bind(b.upstream_model).bind(b.enabled).bind(b.image_input).execute(&mut **tx).await?;
+    sqlx::query("INSERT INTO deployments(id,model_id,provider_connection_id,upstream_model,enabled,image_input,document_input) VALUES($1,$2,$3,$4,$5,$6,$7)").bind(id).bind(b.model_id).bind(b.provider_connection_id).bind(b.upstream_model).bind(b.enabled).bind(b.image_input).bind(b.document_input).execute(&mut **tx).await?;
     // The deployment trigger atomically records creation, revision and audit
-    // of enablement; an image-input opt-in at creation is audited like a
-    // later change of it.
-    if b.image_input {
-        audit(
-            tx,
-            u,
-            None,
-            "deployment.image_input_changed",
-            "deployment",
-            Some(id),
-            json!({"image_input": true}),
-        )
-        .await?;
-    }
+    // of enablement; the opt-ins are audited like a later change of them.
+    use super::deployment_image_input::{OptIn, audit_at_creation};
+    let opt_ins = [
+        (OptIn::Image, b.image_input),
+        (OptIn::Document, b.document_input),
+    ];
+    audit_at_creation(tx, u, id, &opt_ins).await?;
     Ok(id)
 }
 /// Audit actions recorded as a side effect of a person signing in (not changes they made).
