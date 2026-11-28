@@ -499,7 +499,8 @@ describe("What a rule can't read (#841)", () => {
     expect(writes(fetch)[0]![2].rules[1]).toMatchObject({ name: "No images", input: { action: "block" }, uninspectable: "allow", workloads: ["generation", "embeddings", "images"] });
   });
   it("tightens a platform rule that lets unreadable content through to refuse it", async () => {
-    const lets: StoredRule = { ...codes, id: "r-lets", name: "Lets through", uninspectable: "allow" };
+    // A rule whose responses can't be checked (it covers no generation): refusing what it can't read is all that is left.
+    const lets: StoredRule = { ...codes, id: "r-lets", name: "Lets through", uninspectable: "allow", workloads: ["embeddings"] };
     const fetch = serve({ [guardrailsPath(team.id)]: () => view({ platform: { source: "type_default", rule_set: { ...platformSet, rules: [lets] } }, local: { ...localSet, rules: [] }, effective: [effective(lets, "type_default", "set-p")] }) });
     const user = mount(<WorkspaceGuardrailsTab workspace={team} />);
     await user.click(await screen.findByRole("button", { name: "Tighten Lets through" }));
@@ -517,10 +518,12 @@ describe("What a rule can't read (#841)", () => {
     const fetch = serve({ [guardrailsPath(team.id)]: () => view({ platform: { source: "type_default", rule_set: { ...platformSet, rules: [watch] } }, local: { ...localSet, rules: [] }, effective: [effective(watch, "type_default", "set-p")] }) });
     const user = mount(<WorkspaceGuardrailsTab workspace={team} />);
     await user.click(await screen.findByRole("button", { name: "Tighten Watches" }));
-    // Only Block refuses, so a rule that does not block is tightened to Block: there is no "keep".
+    // Only Block refuses, so a rule that does not block is tightened to Block by default; the input
+    // action may be kept only because its responses can be checked too (#842).
     const action = screen.getByLabelText("On input") as HTMLSelectElement;
     expect([...action.options].filter(o => o.value).map(o => o.value)).toEqual(["block"]);
-    expect([...action.options].some(o => /Keep/.test(o.textContent ?? ""))).toBe(false);
+    expect(action.value).toBe("block");
+    expect([...action.options].some(o => /Keep/.test(o.textContent ?? ""))).toBe(true);
     // Blocking and refusing what it can't read switches image generation off here: said before saving.
     expect(screen.getByRole("dialog").textContent).toContain("This refuses all image generation requests for this workspace");
     await user.selectOptions(screen.getByLabelText("What it can't read"), "");
@@ -530,7 +533,8 @@ describe("What a rule can't read (#841)", () => {
     expect(writes(fetch)[0]![2].rules).toEqual([{ tightens: "r-watch", input: { action: "block" } }]);
   });
   it("tightens a Block rule only by refusing what it can't read, with no empty choice", async () => {
-    const lets: StoredRule = { ...codes, id: "r-lets", name: "Lets through", uninspectable: "allow" };
+    // A rule whose responses can't be checked (it covers no generation): refusing what it can't read is all that is left.
+    const lets: StoredRule = { ...codes, id: "r-lets", name: "Lets through", uninspectable: "allow", workloads: ["embeddings"] };
     serve({ [guardrailsPath(team.id)]: () => view({ platform: { source: "type_default", rule_set: { ...platformSet, rules: [lets] } }, local: { ...localSet, rules: [] }, effective: [effective(lets, "type_default", "set-p")] }) });
     const user = mount(<WorkspaceGuardrailsTab workspace={team} />);
     await user.click(await screen.findByRole("button", { name: "Tighten Lets through" }));
@@ -595,5 +599,129 @@ describe("Redaction (#841)", () => {
     await user.click(screen.getByRole("button", { name: "Cancel" }));
     await user.click(screen.getByRole("button", { name: "Tighten Generation" }));
     expect(values()).toEqual(["redact", "block"]);
+  });
+});
+
+describe("Output monitor (#842)", () => {
+  const watcher: StoredRule = { ...secrets, id: "r-out", name: "Responses", input: { action: "off", redact_scope: "user_text" }, output: { mode: "monitor" } };
+  it("says what an output rule checks, and that it never changes or refuses a response", () => {
+    const sentence = inspectionSentence(watcher);
+    expect(sentence).toContain("Off: checks nothing on input.");
+    expect(sentence).toContain("On responses: reads what the client receives from generation requests after each response and records what it finds; a response is never changed or refused.");
+    expect(inspectionSentence({ ...watcher, workloads: ["embeddings"] })).toContain("Its check of responses doesn't apply: it covers no generation requests.");
+    expect(inspectedSentence(["generation", "embeddings"])).toContain("Response text is checked only by a rule whose output mode is Monitor");
+  });
+  it("adds a rule that checks responses only on generation requests, and leaves out the default", async () => {
+    const fetch = serve({ [guardrailsPath(team.id)]: () => view() });
+    const user = mount(<WorkspaceGuardrailsTab workspace={team} />);
+    await user.click(await screen.findByRole("button", { name: "Add rule" }));
+    await user.type(screen.getByLabelText("Name"), "Replies");
+    await user.selectOptions(screen.getByLabelText("On responses"), "monitor");
+    await user.click(screen.getByRole("checkbox", { name: /^Generation/ }));
+    await user.click(screen.getByRole("button", { name: "Add rule" }));
+    expect(await screen.findByText("Responses are checked on generation requests only: tick Generation, or turn this off.")).toBeTruthy();
+    expect(writes(fetch)).toHaveLength(0);
+    await user.click(screen.getByRole("checkbox", { name: /^Generation/ }));
+    await user.click(screen.getByRole("button", { name: "Add rule" }));
+    await waitFor(() => expect(writes(fetch)).toHaveLength(1));
+    expect(writes(fetch)[0]![2].rules[1]).toMatchObject({ name: "Replies", input: { action: "monitor" }, output: { mode: "monitor" } });
+    // A rule left at Off on responses sends no output setting (the server's default).
+    expect(ruleInput({ name: "x", protection: "secrets", action: "monitor", output: "off", workloads: "[\"generation\"]" })).not.toHaveProperty("output");
+  });
+  it("shows a rule that checks only responses as active", async () => {
+    serve({ [guardrailsPath(team.id)]: () => view({ effective: [effective(watcher, "type_default", "set-p")] }) });
+    mount(<WorkspaceGuardrailsTab workspace={team} />);
+    expect(await screen.findByText("Active")).toBeTruthy();
+  });
+  it("tightens a rule to check responses, with nothing else to tighten", async () => {
+    // A Block rule that refuses what it can't read: only its responses can be made stricter.
+    const blocks: StoredRule = { ...codes, id: "r-blocks", name: "Blocks" };
+    const fetch = serve({ [guardrailsPath(team.id)]: () => view({ platform: { source: "type_default", rule_set: { ...platformSet, rules: [blocks] } }, local: { ...localSet, rules: [] }, effective: [effective(blocks, "type_default", "set-p")] }) });
+    const user = mount(<WorkspaceGuardrailsTab workspace={team} />);
+    await user.click(await screen.findByRole("button", { name: "Tighten Blocks" }));
+    expect(screen.queryByLabelText("On input")).toBeNull();
+    expect((screen.getByLabelText("On responses") as HTMLSelectElement).value).toBe("monitor");
+    await user.click(screen.getByRole("button", { name: "Tighten" }));
+    await waitFor(() => expect(writes(fetch)).toHaveLength(1));
+    expect(writes(fetch)[0]![2].rules).toEqual([{ tightens: "r-blocks", output: { mode: "monitor" } }]);
+  });
+  it("never sends a tightening that keeps everything", async () => {
+    const fetch = serve({ [guardrailsPath(team.id)]: () => view({ local: { ...localSet, rules: [] }, effective: [effective(secrets, "type_default", "set-p")] }) });
+    const user = mount(<WorkspaceGuardrailsTab workspace={team} />);
+    await user.click(await screen.findByRole("button", { name: "Tighten Secrets" }));
+    await user.selectOptions(screen.getByLabelText("On input"), "");
+    // Keeping the input action makes the responses choice required: nothing is sent without it.
+    expect((screen.getByLabelText("On responses") as HTMLSelectElement).required).toBe(true);
+    await user.click(screen.getByRole("button", { name: "Tighten" }));
+    expect(writes(fetch)).toHaveLength(0);
+    await user.selectOptions(screen.getByLabelText("On responses"), "monitor");
+    await user.click(screen.getByRole("button", { name: "Tighten" }));
+    await waitFor(() => expect(writes(fetch)).toHaveLength(1));
+    expect(writes(fetch)[0]![2].rules).toEqual([{ tightens: "r-secrets", output: { mode: "monitor" } }]);
+  });
+  it("marks a tightening whose platform rule no longer covers generation", async () => {
+    const embeddings: StoredRule = { ...secrets, workloads: ["embeddings"] };
+    serve({ [guardrailsPath(team.id)]: () => view({ platform: { source: "type_default", rule_set: { ...platformSet, rules: [embeddings] } }, local: { ...localSet, rules: [{ id: "t-out", tightens: "r-secrets", output: { mode: "monitor" } }] }, effective: [effective(embeddings, "type_default", "set-p")] }) });
+    mount(<WorkspaceGuardrailsTab workspace={team} />);
+    expect(await screen.findByText("“Secrets” covers no generation requests now: its check of responses doesn't apply while it doesn't. The next save of this layer keeps it.")).toBeTruthy();
+  });
+  it("labels a decision on a response apart from one on the input", () => {
+    const html = markup(<GuardrailDecisions decisions={[
+      { rule_set_id: "set-p", rule_id: "11111111-2222-4333-8444-555555555555", revision: 3, layer: "type_default", stage: "output", detector: "pattern", category: "secret", kind: null, action: "monitored", count: 1, refused: false, created_at: "2026-11-26T00:00:00Z" },
+      { rule_set_id: "set-p", rule_id: "11111111-2222-4333-8444-555555555555", revision: 3, layer: "type_default", stage: "output", detector: "pattern", category: "secret", kind: null, action: "skipped", count: 1, refused: false, created_at: "2026-11-26T00:00:00Z" },
+    ]} />);
+    expect(html).toContain("Response");
+    expect(html).toContain("Not checked");
+    expect(html).toContain("Not read: past the size checked, the gateway was busy, or a provider-run batch");
+    expect(html).not.toContain("Let through unread");
+  });
+  it("never sends a no-op tightening when what it can't read is hidden", async () => {
+    // A Monitor rule that lets unreadable content through: with the input action kept, "What it
+    // can't read" is hidden (only a blocking rule refuses), so responses must be chosen.
+    const lets: StoredRule = { ...secrets, id: "r-lets", name: "Lets", uninspectable: "allow" };
+    const fetch = serve({ [guardrailsPath(team.id)]: () => view({ platform: { source: "type_default", rule_set: { ...platformSet, rules: [lets] } }, local: { ...localSet, rules: [] }, effective: [effective(lets, "type_default", "set-p")] }) });
+    const user = mount(<WorkspaceGuardrailsTab workspace={team} />);
+    await user.click(await screen.findByRole("button", { name: "Tighten Lets" }));
+    await user.selectOptions(screen.getByLabelText("On input"), "");
+    expect(screen.queryByLabelText("What it can't read")).toBeNull();
+    expect((screen.getByLabelText("On responses") as HTMLSelectElement).required).toBe(true);
+    await user.click(screen.getByRole("button", { name: "Tighten" }));
+    expect(writes(fetch)).toHaveLength(0);
+  });
+  it("tightens a Block rule that lets unreadable content through to check responses alone", async () => {
+    const lets: StoredRule = { ...codes, id: "r-lets", name: "Lets", uninspectable: "allow" };
+    const fetch = serve({ [guardrailsPath(team.id)]: () => view({ platform: { source: "type_default", rule_set: { ...platformSet, rules: [lets] } }, local: { ...localSet, rules: [] }, effective: [effective(lets, "type_default", "set-p")] }) });
+    const user = mount(<WorkspaceGuardrailsTab workspace={team} />);
+    await user.click(await screen.findByRole("button", { name: "Tighten Lets" }));
+    await user.selectOptions(screen.getByLabelText("What it can't read"), "");
+    await user.selectOptions(screen.getByLabelText("On responses"), "monitor");
+    await user.click(screen.getByRole("button", { name: "Tighten" }));
+    await waitFor(() => expect(writes(fetch)).toHaveLength(1));
+    expect(writes(fetch)[0]![2].rules).toEqual([{ tightens: "r-lets", output: { mode: "monitor" } }]);
+  });
+  it("adds a rule that checks only responses, never one that checks nothing", async () => {
+    const fetch = serve({ [guardrailsPath(team.id)]: () => view() });
+    const user = mount(<WorkspaceGuardrailsTab workspace={team} />);
+    await user.click(await screen.findByRole("button", { name: "Add rule" }));
+    await user.type(screen.getByLabelText("Name"), "Replies only");
+    await user.selectOptions(screen.getByLabelText("On input"), "off");
+    await user.click(screen.getByRole("button", { name: "Add rule" }));
+    expect(await screen.findByText("A rule that is off on input checks only responses: choose Monitor here, or an action on input.")).toBeTruthy();
+    expect(writes(fetch)).toHaveLength(0);
+    await user.selectOptions(screen.getByLabelText("On responses"), "monitor");
+    await user.click(screen.getByRole("button", { name: "Add rule" }));
+    await waitFor(() => expect(writes(fetch)).toHaveLength(1));
+    expect(writes(fetch)[0]![2].rules[1]).toMatchObject({ name: "Replies only", input: { action: "off" }, output: { mode: "monitor" } });
+  });
+  it("totals decisions on responses apart from those on the input", async () => {
+    serve({ [platformGuardrailsPath(team.id)]: () => platformView({ decisions_this_month: [
+      { stage: "input", action: "skipped", category: "secret", refuses: false, decisions: 2, findings: 0 },
+      { stage: "output", action: "skipped", category: "secret", refuses: null, decisions: 3, findings: 0 },
+      { stage: "output", action: "monitored", category: "secret", refuses: null, decisions: 1, findings: 1 },
+    ] }) });
+    mount(<WorkspaceGuardrailsAdmin id={team.id} writable />);
+    expect(await screen.findByText("Not readable · let through")).toBeTruthy();
+    expect(screen.getByText("Response · Not checked")).toBeTruthy();
+    expect(screen.getByText("Response · Monitored")).toBeTruthy();
   });
 });

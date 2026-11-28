@@ -229,6 +229,40 @@ impl Store {
         verdict(&decision)
     }
 
+    /// A created native batch of generation requests, whose results this
+    /// release does not read: one `skipped` output decision per output rule
+    /// of its workspace, so an operator sees its output went unread. Called
+    /// only once the batch is admitted (a refused batch records none, and the
+    /// rows are bounded by the batches admission lets a key create), best
+    /// effort: like any output decision it never fails the request, and a
+    /// failed insert is counted
+    /// (`gateway_guardrail_output_unrecorded_total{reason="record_failed"}`).
+    pub(crate) async fn record_unread_output(&self, principal: &Principal, request: Guarded<'_>) {
+        let Ok(policy) = self.guardrail_policy(principal.workspace_id).await else {
+            crate::metrics::METRICS.guardrail_output_unrecorded("record_failed");
+            return;
+        };
+        if request.workload != Workload::Generation || !policy.watches_output() {
+            return;
+        }
+        let (events, omitted) = rows(&policy.output_skipped(), "output");
+        let written = self
+            .record_guardrail_events(&GuardrailRecord {
+                root_request_id: request.request_id,
+                principal: *principal,
+                operation: request.operation,
+                model: request.model,
+                streamed: request.streamed,
+                stage: "output",
+                events: &events,
+                omitted,
+            })
+            .await;
+        if written.is_err() {
+            crate::metrics::METRICS.guardrail_output_unrecorded("record_failed");
+        }
+    }
+
     /// Append one request's decisions (one statement, outside any admission
     /// transaction: a refused request takes no lock and holds nothing).
     pub(crate) async fn record_guardrail_events(
