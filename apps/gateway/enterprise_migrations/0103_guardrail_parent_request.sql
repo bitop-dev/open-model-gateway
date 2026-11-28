@@ -11,12 +11,15 @@
 -- runtime role inserts execution rows but has no UPDATE on this column
 -- (deploy/staging/runtime-grants.sql), so a link is never changed.
 --
--- Adding a nullable column without a default changes no row. The partial
--- index (request detail lists a parent's detector requests) holds a SHARE
--- lock on each partition for one scan. Mixed-schema replicas are not
--- supported: drain the gateway first (docs/operations.md, "Upgrade and
--- migration procedure"). `lock_timeout` is 10 s, for this transaction only;
--- on a timeout it rolls back and can be rerun.
+-- Adding a nullable column without a default changes no row, but it takes
+-- ACCESS EXCLUSIVE on `inference_executions` and its partitions, and this
+-- one transaction keeps it through the partial index's build (request
+-- detail lists a parent's detector requests), one scan of every partition:
+-- every reader of the table, a reporting query included, waits until the
+-- migration commits. Mixed-schema replicas are not supported: drain the
+-- gateway first (docs/operations.md, "Upgrade and migration procedure").
+-- `lock_timeout` is 10 s, for this transaction only: it bounds waiting for
+-- the lock, not the scan; on a timeout it rolls back and can be rerun.
 SET LOCAL lock_timeout = '10s';
 
 ALTER TABLE inference_executions ADD COLUMN guardrail_parent_request_id uuid;

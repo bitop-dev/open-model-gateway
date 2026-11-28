@@ -217,7 +217,10 @@ pub struct Caches {
     /// Keyed by workspace, key, public model and whether the lookup is a
     /// guardrail detector call's (`inference::repository::Purpose`), whose
     /// candidates ignore the key's model restriction.
-    pub(crate) candidates: VersionedCache<(Uuid, Uuid, String, bool), Arc<Vec<Deployment>>>,
+    pub(crate) candidates: VersionedCache<
+        (Uuid, Uuid, String, crate::inference::repository::Purpose),
+        Arc<Vec<Deployment>>,
+    >,
     pub(crate) routes: VersionedCache<(Uuid, String), Arc<RouteSnapshot>>,
     /// Compiled effective guardrail rules per workspace (empty ones too).
     pub(crate) guardrails: VersionedCache<Uuid, Arc<crate::inference::guardrails::CachedPolicy>>,

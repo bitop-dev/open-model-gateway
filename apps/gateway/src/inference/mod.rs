@@ -114,6 +114,10 @@ pub struct Engine {
     capacity: Arc<Semaphore>,
     /// Guardrail detector calls' own pool ([`EngineLimits::guardrail_concurrency`]).
     guardrail_capacity: Arc<Semaphore>,
+    /// The interactive repository, which detector calls go through
+    /// (`Engine::detect`), also from an engine with another repository
+    /// (`with_repository`, gateway-run batch lines).
+    detector_repository: Arc<dyn InferenceRepository>,
     limits: EngineLimits,
     /// Realtime session limits (`Engine::with_realtime_limits`).
     realtime: realtime::RealtimeLimits,
@@ -199,6 +203,7 @@ impl Engine {
             "invalid inference limits"
         );
         Ok(Self {
+            detector_repository: repository.clone(),
             repository,
             registry,
             capacity: Arc::new(Semaphore::new(limits.max_concurrent)),
@@ -242,6 +247,7 @@ impl Engine {
                 max_concurrent.clamp(1, Semaphore::MAX_PERMITS),
             )),
             guardrail_capacity: self.guardrail_capacity.clone(),
+            detector_repository: self.detector_repository.clone(),
             limits: self.limits,
             realtime: self.realtime,
             // Background work (gateway-run batch lines) is out of scope for

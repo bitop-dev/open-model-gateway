@@ -643,9 +643,6 @@ pub(crate) fn route_lookup_storage(error: sqlx::Error) -> InferenceError {
 }
 
 impl Store {
-    /// The eligible deployments of `model` for the principal, read live
-    /// (revalidation, catalog eligibility and key restrictions in one
-    /// transaction). `Unauthenticated` when the key is no longer valid.
     /// The candidates of `principal` for `model` and `purpose`.
     async fn cached_deployments(
         &self,
@@ -667,7 +664,7 @@ impl Store {
             principal.workspace_id,
             principal.key_id,
             model.to_owned(),
-            purpose == Purpose::Guardrail,
+            purpose,
         );
         let stamp = match self
             .caches
@@ -691,6 +688,10 @@ impl Store {
         Ok(deployments)
     }
 
+    /// The eligible deployments of `model` for the principal, read live
+    /// (revalidation, catalog eligibility and the key's model restriction unless `purpose` is a guardrail
+    /// detector call's, in one
+    /// transaction). `Unauthenticated` when the key is no longer valid.
     pub(crate) async fn live_deployments(
         &self,
         principal: &Principal,

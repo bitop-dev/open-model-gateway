@@ -51,11 +51,18 @@ struct World {
     _mock: Server,
 }
 async fn world(pool: PgPool, guardrail_pool: usize, answer: Value) -> World {
-    world_on(pool, guardrail_pool, answer, false).await
+    world_on(pool, guardrail_pool, answer, false, Duration::ZERO).await
 }
 /// [`world`] on a replica whose versioned caches are on and never refresh
 /// (`cached`), or on the fixture's store.
-async fn world_on(pool: PgPool, guardrail_pool: usize, answer: Value, cached: bool) -> World {
+/// The mock answers after `delay`.
+async fn world_on(
+    pool: PgPool,
+    guardrail_pool: usize,
+    answer: Value,
+    cached: bool,
+    delay: Duration,
+) -> World {
     let f = fixture(pool.clone()).await;
     sqlx::query("UPDATE models SET supported_protocols=ARRAY['systemone'] WHERE id=$1")
         .bind(f.model)
@@ -86,6 +93,7 @@ async fn world_on(pool: PgPool, guardrail_pool: usize, answer: Value, cached: bo
             let answer = answer.clone();
             async move {
                 counted.fetch_add(1, Ordering::SeqCst);
+                tokio::time::sleep(delay).await;
                 axum::Json(answer)
             }
         }),
@@ -166,7 +174,7 @@ async fn a_restricted_key_gets_its_detector_call_linked_and_billed(pool: PgPool)
 #[dbtest::test]
 async fn a_cached_detector_lookup_never_serves_the_key_itself(pool: PgPool) {
     use super::repository::InferenceRepository;
-    let w = world_on(pool.clone(), 4, answered(), true).await;
+    let w = world_on(pool.clone(), 4, answered(), true, Duration::ZERO).await;
     let f = &w.f;
     sqlx::query("INSERT INTO key_model_restrictions(workspace_id,governance_key_id) SELECT workspace_id,governance_key_id FROM api_keys WHERE id=$1")
         .bind(f.principal.key_id)
@@ -180,6 +188,19 @@ async fn a_cached_detector_lookup_never_serves_the_key_itself(pool: PgPool) {
             .await
             .unwrap();
         assert_eq!(guardrail.len(), 1, "the detector call's candidates");
+        let key = (
+            f.principal.workspace_id,
+            f.principal.key_id,
+            "company/smart".to_owned(),
+            super::repository::Purpose::Guardrail,
+        );
+        assert!(
+            matches!(
+                stale.caches.candidates.get(&stale.caches.versions, &key),
+                crate::cache::Lookup::Hit(_)
+            ),
+            "served from the cache under the guardrail purpose"
+        );
         let own = stale
             .deployments(&f.principal, "company/smart")
             .await
@@ -270,9 +291,11 @@ async fn a_detector_call_is_refused_by_a_spent_budget(pool: PgPool) {
 }
 
 /// Detector calls take their own pool: when it is full a detector call is
-/// `Busy`, while a client request still runs from the engine's.
+/// `Busy` while a client request still runs from the engine's; and when the
+/// engine's pool is full (the client request being inspected holds the last
+/// permit), a detector call still runs.
 #[dbtest::test]
-async fn a_full_guardrail_pool_refuses_detector_calls_only(pool: PgPool) {
+async fn detector_calls_and_client_requests_take_separate_pools(pool: PgPool) {
     let w = world(pool, 1, answered()).await;
     let f = &w.f;
     let held = w
@@ -296,11 +319,147 @@ async fn a_full_guardrail_pool_refuses_detector_calls_only(pool: PgPool) {
         .await
         .unwrap();
     drop(held);
+    let permits = w.engine.capacity.available_permits() as u32;
+    let parents = w
+        .engine
+        .capacity
+        .clone()
+        .try_acquire_many_owned(permits)
+        .unwrap();
+    let client = w
+        .engine
+        .execute_workload(f.principal, request(), Uuid::now_v7())
+        .await;
+    assert!(
+        matches!(client, Err(InferenceError::Busy)),
+        "{:?}",
+        client.err()
+    );
     w.engine
         .detect(f.principal, Uuid::now_v7(), request(), deadline())
         .await
         .unwrap();
+    drop(parents);
     assert_eq!(w.hits.load(Ordering::SeqCst), 2);
+}
+
+/// A client request planned on a stale replica whose cached candidates
+/// predate a model restriction of its key reaches admission, which refuses
+/// it: only a detector call leaves the restriction out there, and it still
+/// gets its call.
+#[dbtest::test]
+async fn admission_still_applies_the_restriction_to_the_key_s_own_request(pool: PgPool) {
+    let w = world_on(pool, 4, answered(), true, Duration::ZERO).await;
+    let f = &w.f;
+    // Cached while the key may use the model.
+    w.engine
+        .execute_workload(f.principal, request(), Uuid::now_v7())
+        .await
+        .unwrap();
+    sqlx::query("INSERT INTO key_model_restrictions(workspace_id,governance_key_id) SELECT workspace_id,governance_key_id FROM api_keys WHERE id=$1")
+        .bind(f.principal.key_id)
+        .execute(&f.store.pool)
+        .await
+        .unwrap();
+    let id = Uuid::now_v7();
+    let refused = w.engine.execute_workload(f.principal, request(), id).await;
+    assert!(
+        matches!(refused, Err(InferenceError::ModelUnavailable)),
+        "{:?}",
+        refused.err()
+    );
+    assert_eq!(w.hits.load(Ordering::SeqCst), 1, "nothing more sent");
+    let written: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM governance_reservations WHERE execution_id=$1")
+            .bind(id)
+            .fetch_one(&f.store.pool)
+            .await
+            .unwrap();
+    assert_eq!(written, 0);
+    w.engine
+        .detect(f.principal, Uuid::now_v7(), request(), deadline())
+        .await
+        .unwrap();
+}
+
+/// A detector call returns by its deadline, settlement included, even when
+/// its model answers later; the attempt it dropped keeps its hold.
+#[dbtest::test]
+async fn a_detector_call_returns_by_its_deadline(pool: PgPool) {
+    let w = world_on(pool, 4, answered(), false, Duration::from_secs(3)).await;
+    let f = &w.f;
+    let parent = Uuid::now_v7();
+    let started = Instant::now();
+    let late = w
+        .engine
+        .detect(
+            f.principal,
+            parent,
+            request(),
+            Instant::now() + Duration::from_millis(300),
+        )
+        .await;
+    assert!(
+        matches!(late, Err(InferenceError::Timeout)),
+        "{:?}",
+        late.err()
+    );
+    assert!(
+        started.elapsed() < Duration::from_secs(1),
+        "{:?}",
+        started.elapsed()
+    );
+    // Settled in the background, as cancelled: never a zero.
+    let mut state = String::new();
+    for _ in 0..50 {
+        if let Some((execution, _, _)) = linked(f, parent).await.first().copied() {
+            let (s, held, actual, _) = amounts(f, execution).await;
+            if s != "pending" {
+                assert_eq!(actual, None);
+                assert!(held.is_some_and(|h| h > 0));
+                state = s;
+                break;
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert_eq!(state, "unknown");
+}
+
+/// A canary in the detector input, answered and failed, is stored, logged
+/// and measured nowhere.
+#[dbtest::test]
+async fn a_canary_in_a_detector_call_is_stored_logged_and_measured_nowhere(pool: PgPool) {
+    let capture = crate::log_capture_test::Capture::start();
+    let w = world(pool, 4, answered()).await;
+    let f = &w.f;
+    let canary = format!("CANARY-{}", &Uuid::now_v7().simple().to_string()[..12]);
+    let mut asked = request();
+    asked.state = json!(format!("inspect this: {canary}"));
+    w.engine
+        .detect(f.principal, Uuid::now_v7(), asked.clone(), deadline())
+        .await
+        .unwrap();
+    assert_eq!(w.hits.load(Ordering::SeqCst), 1);
+    let tables: Vec<String> = sqlx::query_scalar(
+        "SELECT tablename FROM pg_tables WHERE schemaname='public' ORDER BY tablename",
+    )
+    .fetch_all(&f.store.pool)
+    .await
+    .unwrap();
+    for table in tables {
+        let rows: String = sqlx::query_scalar(&format!(
+            "SELECT coalesce(jsonb_agg(to_jsonb(t)),'[]'::jsonb)::text FROM public.\"{table}\" t"
+        ))
+        .fetch_one(&f.store.pool)
+        .await
+        .unwrap();
+        assert!(!rows.contains(&canary), "found in table {table}");
+    }
+    let metrics = crate::metrics::METRICS.render(None).await;
+    for (name, text) in [("metrics", metrics), ("log", capture.text())] {
+        assert!(!text.contains(&canary), "found in the {name}");
+    }
 }
 
 /// A detector call whose usage the provider does not report fails (an
@@ -330,4 +489,186 @@ async fn an_unknown_detector_cost_keeps_its_hold(pool: PgPool) {
     let (state, held, actual, _) = amounts(f, rows[0].0).await;
     assert_eq!((state.as_str(), actual), ("unknown", None));
     assert!(held.is_some_and(|h| h > 0), "{held:?}");
+}
+
+/// Only the key's model restriction is left out: a model no longer available
+/// to the workspace, and a revoked key, refuse a detector call as they
+/// refuse the key's own request, before anything is sent.
+#[dbtest::test]
+async fn every_other_check_still_applies_to_a_detector_call(pool: PgPool) {
+    let w = world(pool, 4, answered()).await;
+    let f = &w.f;
+    sqlx::query("DELETE FROM workspace_model_grants WHERE workspace_id=$1 AND model_id=$2")
+        .bind(f.principal.workspace_id)
+        .bind(f.model)
+        .execute(&f.store.pool)
+        .await
+        .unwrap();
+    let unavailable = w
+        .engine
+        .detect(f.principal, Uuid::now_v7(), request(), deadline())
+        .await;
+    assert!(
+        matches!(unavailable, Err(InferenceError::ModelUnavailable)),
+        "{:?}",
+        unavailable.err()
+    );
+    sqlx::query("UPDATE api_keys SET revoked_at=now() WHERE id=$1")
+        .bind(f.principal.key_id)
+        .execute(&f.store.pool)
+        .await
+        .unwrap();
+    let revoked = w
+        .engine
+        .detect(f.principal, Uuid::now_v7(), request(), deadline())
+        .await;
+    assert!(
+        matches!(revoked, Err(InferenceError::Unauthenticated)),
+        "{:?}",
+        revoked.err()
+    );
+    assert_eq!(w.hits.load(Ordering::SeqCst), 0);
+}
+
+/// A detector call runs no guardrails: a rule that refuses the key's own
+/// System One request (it names that workload, whose content it cannot
+/// read, and refuses it) records a decision for that request and none for
+/// the detector call, which is served.
+#[dbtest::test]
+async fn a_detector_call_runs_no_guardrails(pool: PgPool) {
+    let w = world(pool, 4, answered()).await;
+    let f = &w.f;
+    let kind: String = sqlx::query_scalar("SELECT kind FROM workspaces WHERE id=$1")
+        .bind(f.principal.workspace_id)
+        .fetch_one(&f.store.pool)
+        .await
+        .unwrap();
+    // A rule is written with its rule set, in one transaction.
+    let set = Uuid::now_v7();
+    let mut tx = f.store.pool.begin().await.unwrap();
+    sqlx::query("INSERT INTO guardrail_rule_sets(id,layer,kind,local_only,updated_by) VALUES($1,'type_default',$2,false,$3)")
+        .bind(set).bind(&kind).bind(f.owner).execute(&mut *tx).await.unwrap();
+    sqlx::query("INSERT INTO guardrail_rules(id,rule_set_id,position,name,protection,detector_kind,categories,input_action,redact_scope,output_mode,on_error,workloads,uninspectable) VALUES($1,$2,0,'Rule','secrets','pattern','{secret}','block','user_text','off','fail_closed','{systemone}','deny')")
+        .bind(Uuid::now_v7()).bind(set).execute(&mut *tx).await.unwrap();
+    tx.commit().await.unwrap();
+    let events = async || -> i64 {
+        sqlx::query_scalar("SELECT count(*) FROM guardrail_events")
+            .fetch_one(&f.store.pool)
+            .await
+            .unwrap()
+    };
+    let own = w
+        .engine
+        .execute_workload(f.principal, request(), Uuid::now_v7())
+        .await;
+    assert!(own.is_err(), "the key's own request is refused");
+    let recorded = events().await;
+    assert!(recorded > 0, "and recorded");
+    w.engine
+        .detect(f.principal, Uuid::now_v7(), request(), deadline())
+        .await
+        .unwrap();
+    assert_eq!(
+        events().await,
+        recorded,
+        "nothing recorded for the detector"
+    );
+    assert_eq!(w.hits.load(Ordering::SeqCst), 1);
+}
+
+/// A detector call counts against the workspace's requests per minute and
+/// snapshots its cost center, like any request.
+#[dbtest::test]
+async fn a_detector_call_counts_against_rates_and_snapshots_the_cost_center(pool: PgPool) {
+    let w = world(pool, 4, answered()).await;
+    let f = &w.f;
+    let center = Uuid::now_v7();
+    sqlx::query("INSERT INTO cost_centers(id,name,code) VALUES($1,'Research','R-1')")
+        .bind(center)
+        .execute(&f.store.pool)
+        .await
+        .unwrap();
+    sqlx::query("UPDATE workspaces SET cost_center_id=$2 WHERE id=$1")
+        .bind(f.principal.workspace_id)
+        .bind(center)
+        .execute(&f.store.pool)
+        .await
+        .unwrap();
+    f.policy("workspace_local_policies", Some(1), None, None, None)
+        .await;
+    let parent = Uuid::now_v7();
+    w.engine
+        .detect(f.principal, parent, request(), deadline())
+        .await
+        .unwrap();
+    let snapshot: (Option<Uuid>, Option<String>) = sqlx::query_as(
+        "SELECT cost_center_id,cost_center_code FROM inference_executions WHERE guardrail_parent_request_id=$1",
+    )
+    .bind(parent)
+    .fetch_one(&f.store.pool)
+    .await
+    .unwrap();
+    assert_eq!(snapshot, (Some(center), Some("R-1".to_owned())));
+    let limited = w
+        .engine
+        .detect(f.principal, Uuid::now_v7(), request(), deadline())
+        .await;
+    assert!(
+        matches!(limited, Err(InferenceError::Busy)),
+        "{:?}",
+        limited.err()
+    );
+    assert_eq!(w.hits.load(Ordering::SeqCst), 1);
+}
+
+/// An engine with another repository (a gateway-run batch line's) makes its
+/// detector calls through the interactive one: the line's repository is
+/// never asked.
+#[dbtest::test]
+async fn a_batch_line_engine_s_detector_call_uses_the_interactive_repository(pool: PgPool) {
+    let w = world(pool, 4, answered()).await;
+    let f = &w.f;
+    let line = w.engine.with_repository(Arc::new(Unusable), 4);
+    line.detect(f.principal, Uuid::now_v7(), request(), deadline())
+        .await
+        .unwrap();
+    assert_eq!(w.hits.load(Ordering::SeqCst), 1);
+}
+
+/// A repository no detector call may use.
+struct Unusable;
+#[async_trait::async_trait]
+impl super::repository::InferenceRepository for Unusable {
+    async fn guardrails(
+        &self,
+        _: Uuid,
+    ) -> Result<Arc<crate::guardrails::enforce::Policy>, InferenceError> {
+        unreachable!("a detector call asked the line's repository")
+    }
+    async fn record_guardrails(
+        &self,
+        _: &super::guardrails::GuardrailRecord<'_>,
+    ) -> Result<(), InferenceError> {
+        unreachable!("a detector call asked the line's repository")
+    }
+    async fn deployments(
+        &self,
+        _: &crate::auth::Principal,
+        _: &str,
+    ) -> Result<Vec<super::types::Deployment>, InferenceError> {
+        unreachable!("a detector call asked the line's repository")
+    }
+    async fn live_candidates(
+        &self,
+        _: &crate::auth::Principal,
+        _: &str,
+    ) -> Result<Vec<super::types::Deployment>, InferenceError> {
+        unreachable!("a detector call asked the line's repository")
+    }
+    async fn start(&self, _: &super::repository::ExecutionStart) -> Result<(), InferenceError> {
+        unreachable!("a detector call asked the line's repository")
+    }
+    async fn finish(&self, _: &super::repository::ExecutionFinish) -> Result<(), InferenceError> {
+        unreachable!("a detector call asked the line's repository")
+    }
 }

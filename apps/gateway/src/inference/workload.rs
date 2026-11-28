@@ -390,7 +390,8 @@ impl Engine {
     /// it takes a permit of the guardrail pool, never the engine's (the
     /// parent holds one of those); its candidates and admission leave out
     /// the key's model restriction (`Purpose::Guardrail`); and it runs no
-    /// guardrails itself. It ends by `deadline` at the latest.
+    /// guardrails itself. It returns by `deadline` at the latest, settlement
+    /// included.
     #[cfg_attr(
         not(test),
         expect(
@@ -405,13 +406,32 @@ impl Engine {
         request: W,
         deadline: Instant,
     ) -> Result<W::Response, InferenceError> {
+        // A detector's answer is one bounded response: a streamed workload
+        // would hold a guardrail permit for the life of its stream.
+        if W::STREAMED {
+            return Err(InferenceError::Configuration);
+        }
+        let deadline = deadline.min(Instant::now() + self.limits.request_timeout);
         let call = Call {
             capacity: self.guardrail_capacity.clone(),
             guardrail_parent: Some(parent),
-            deadline: deadline.min(Instant::now() + self.limits.request_timeout),
+            deadline,
         };
-        self.run_workload(call, principal, request, Uuid::now_v7())
-            .await
+        // The whole call, settlement included, ends by the deadline: a
+        // dropped attempt is settled in the background as cancelled
+        // (`ExecutionGuard`), its hold kept when its cost is unknown.
+        // Through the interactive repository, whichever engine asks (a
+        // gateway-run batch line's engine has its own for the line itself).
+        let engine = Engine {
+            repository: self.detector_repository.clone(),
+            ..self.clone()
+        };
+        timeout_at(
+            deadline,
+            engine.run_workload(call, principal, request, Uuid::now_v7()),
+        )
+        .await
+        .map_err(|_| InferenceError::Timeout)?
     }
 
     #[cfg_attr(not(test), expect(clippy::too_many_lines, reason = "#499"))]
@@ -429,10 +449,13 @@ impl Engine {
         }
         let input_only = admission.output == OutputReservation::None;
         let permit = Arc::new(Mutex::new(Some(
-            call.capacity
-                .clone()
-                .try_acquire_owned()
-                .map_err(|_| crate::metrics::capacity_denied())?,
+            call.capacity.clone().try_acquire_owned().map_err(|_| {
+                if call.guardrail_parent.is_some() {
+                    crate::metrics::guardrail_capacity_denied()
+                } else {
+                    crate::metrics::capacity_denied()
+                }
+            })?,
         )));
         let deadline = call.deadline;
         let labels = super::client::current();
@@ -654,9 +677,6 @@ impl Engine {
     }
 }
 
-#[cfg(test)]
-mod tests;
-
 /// How one workload request runs: the pool it takes a permit of, whether it
 /// is a guardrail detector call (and for which client request), and its
 /// deadline.
@@ -665,3 +685,6 @@ struct Call {
     guardrail_parent: Option<Uuid>,
     deadline: Instant,
 }
+
+#[cfg(test)]
+mod tests;
