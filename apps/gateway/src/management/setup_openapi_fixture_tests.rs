@@ -3259,11 +3259,11 @@ async fn slice3_fixtures(pool: PgPool, shard: usize) -> PositiveFixtures {
         .await;
     }
     body_set(&mut j, a, "POST", "/api/v1/platform/deployments", "/api/v1/platform/deployments", json!({"model_id":vmodel,"provider_connection_id":vprov,"upstream_model":"vector/upstream","enabled":false}), &["route_unsupported_capability"]).await;
-    // The image-input opt-in is optional in both wire forms: the object omits
-    // it and the positional form stops after `enabled` (serde's default), so
-    // the seed supplies it as the fifth positional item and the walk reaches
-    // the array's item bound.
-    body_set(&mut j, a, "POST", "/api/v1/platform/deployments", "/api/v1/platform/deployments", json!({"model_id":vmodel,"provider_connection_id":vprov,"upstream_model":"vector/upstream-image","enabled":false,"image_input":true}), &["route_unsupported_capability"]).await;
+    // The image and document opt-ins are optional in both wire forms: the
+    // object omits them and the positional form stops after `enabled`
+    // (serde's default), so the seeds supply them as the fifth and sixth
+    // positional items and the walk reaches the array's item bound.
+    body_set(&mut j, a, "POST", "/api/v1/platform/deployments", "/api/v1/platform/deployments", json!({"model_id":vmodel,"provider_connection_id":vprov,"upstream_model":"vector/upstream-image","enabled":false,"image_input":true,"document_input":true}), &["route_unsupported_capability"]).await;
     {
         let (client, root) = (j.client.clone(), j.base.clone());
         http_vectors::body_vectors_seeded(
@@ -3271,7 +3271,7 @@ async fn slice3_fixtures(pool: PgPool, shard: usize) -> PositiveFixtures {
             "POST",
             "/api/v1/platform/deployments",
             json!([vmodel, vprov, "vector/upstream-positional", false]),
-            &[("/4", json!(true))],
+            &[("/4", json!(true)), ("/5", json!(true))],
             async |body: Value| {
                 judged(
                     send(
@@ -3289,14 +3289,14 @@ async fn slice3_fixtures(pool: PgPool, shard: usize) -> PositiveFixtures {
         )
         .await;
     }
-    // Each shape of the route PATCH: enablement alone, the image-input opt-in
-    // alone and with enablement, the video options set and cleared, in both
+    // Each shape of the route PATCH: enablement alone, each opt-in alone and
+    // with enablement, the video options set and cleared, in both
     // wire forms (the seed supplies the omitted second positional item). A
     // body that sets no field is accepted by the schema and refused by the
     // handler (400); a `video` of `null` is a field set (it clears them).
     let neither = |b: &Value| match b {
         Value::Object(m) => {
-            ["enabled", "image_input"]
+            ["enabled", "image_input", "document_input"]
                 .iter()
                 .all(|k| m.get(*k).is_none_or(Value::is_null))
                 && !m.contains_key("video")
@@ -3309,6 +3309,8 @@ async fn slice3_fixtures(pool: PgPool, shard: usize) -> PositiveFixtures {
         (json!({"enabled":true}), vec![]),
         (json!({"enabled":true,"image_input":true}), vec![]),
         (json!({"image_input":false}), vec![]),
+        (json!({"document_input":false}), vec![]),
+        (json!({"enabled":true,"document_input":true}), vec![]),
         (
             json!({"video":{"seconds":[4,8],"sizes":["1280x720"]}}),
             vec![],
