@@ -374,6 +374,11 @@ pub(crate) fn availability(r: &Rule) -> Result<(), Refusal> {
     if r.input_action == InputAction::Redact && !redacts_only_generation(r) {
         return Err(Refusal::RedactGenerationOnly);
     }
+    // Only generation has output checks: an output mode on a rule without
+    // it would be stored and never run.
+    if r.output_mode != OutputMode::Off && !r.workloads.contains(&Workload::Generation) {
+        return Err(Refusal::DetectorUnavailable);
+    }
     Ok(())
 }
 

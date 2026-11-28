@@ -131,7 +131,7 @@ fn rules_that_need_a_later_phase_are_refused_not_stored() {
         json!({"detector":{"kind":"systemone","categories":["moderation"]},"protection":"moderation"}),
         json!({"detector":{"kind":"llm_judge","categories":["moderation"]},"protection":"moderation"}),
         json!({"detector":{"kind":"external","categories":["secret"]}}),
-        json!({"output":{"mode":"monitor"}}),
+        json!({"output":{"mode":"stop"}}),
         json!({"output":{"mode":"block"}}),
         json!({"workloads":["audio_speech"]}),
         json!({"workloads":["generation","rerank"]}),
@@ -880,5 +880,102 @@ fn a_tightening_to_redact_never_makes_its_platform_rule_unrunnable() {
     assert_eq!(
         eff[0].rule.as_ref().unwrap().input_action,
         InputAction::Monitor
+    );
+}
+
+#[test]
+fn output_monitor_is_accepted_and_never_loosened() {
+    let mut r = secrets("off");
+    r["output"] = json!({"mode": "monitor"});
+    let (_, rules) = write(
+        Layer::TypeDefault,
+        None,
+        None,
+        body(Some(false), json!([r])),
+    )
+    .unwrap();
+    let Entry::Rule(rule) = &rules[0].entry else {
+        panic!("a rule")
+    };
+    assert_eq!(rule.output_mode, OutputMode::Monitor);
+    // A monitor-only rule fails open by default, like an input monitor rule.
+    assert_eq!(rule.on_error, OnError::FailOpen);
+    let platform = set(Layer::TypeDefault, Some(false), rules);
+    let (target, _) = only_rule(&platform);
+    let tighten = |p: &RuleSet, mode: &str| {
+        write(
+            Layer::WorkspaceLocal,
+            Some(p),
+            None,
+            body(
+                None,
+                json!([{"tightens": target, "output": {"mode": mode}}]),
+            ),
+        )
+    };
+    assert_eq!(
+        tighten(&platform, "off").unwrap_err(),
+        Refusal::LoosenNotAllowed(target)
+    );
+    // From a platform rule without output checks, a workspace adds them.
+    let base = platform_with("monitor", false);
+    let (base_target, _) = only_rule(&base);
+    let (_, local) = write(
+        Layer::WorkspaceLocal,
+        Some(&base),
+        None,
+        body(
+            None,
+            json!([{"tightens": base_target, "output": {"mode": "monitor"}}]),
+        ),
+    )
+    .unwrap();
+    let local = set(Layer::WorkspaceLocal, None, local);
+    let eff = compose(Some(&base), Some(&local));
+    assert!(eff[0].active());
+    assert_eq!(
+        eff[0].rule.as_ref().unwrap().output_mode,
+        OutputMode::Monitor
+    );
+    // Only generation has output checks: an output mode on a rule without
+    // it is refused, never stored to do nothing.
+    let mut embeddings = secrets("monitor");
+    embeddings["workloads"] = json!(["embeddings"]);
+    embeddings["output"] = json!({"mode": "monitor"});
+    assert_eq!(
+        write(
+            Layer::TypeDefault,
+            None,
+            None,
+            body(Some(false), json!([embeddings]))
+        )
+        .unwrap_err(),
+        Refusal::DetectorUnavailable
+    );
+    let mut embeddings = secrets("monitor");
+    embeddings["workloads"] = json!(["embeddings"]);
+    let (_, rules) = write(
+        Layer::TypeDefault,
+        None,
+        None,
+        body(Some(false), json!([embeddings])),
+    )
+    .unwrap();
+    let only = set(Layer::TypeDefault, Some(false), rules);
+    let (target, _) = only_rule(&only);
+    // A tightening's output mode applies while its platform rule covers
+    // generation; the platform may change that later, so a local layer that
+    // keeps the entry stays writable.
+    assert!(
+        write(
+            Layer::WorkspaceLocal,
+            Some(&only),
+            None,
+            body(
+                None,
+                json!([{"tightens": target, "output": {"mode": "monitor"}}])
+            ),
+        )
+        .is_ok()
     );
 }

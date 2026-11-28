@@ -441,4 +441,4 @@ impl Detector for PatternDetector {
 
 #[cfg(test)]
 #[path = "secrets_tests.rs"]
-mod tests;
+pub(crate) mod tests;

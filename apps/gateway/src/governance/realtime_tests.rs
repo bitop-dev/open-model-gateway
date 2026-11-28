@@ -435,6 +435,30 @@ async fn extensions_respect_budgets_tokens_per_minute_and_live_authorization(poo
     );
     f.policy("workspace_local_policies", None, None, None, None)
         .await;
+    // So does a residency the session's route lacks, required after the
+    // session was admitted (#893); lifting it lets the session go on.
+    sqlx::query("INSERT INTO routing_policies(model_id,required_residency) VALUES($1,'eu')")
+        .bind(f.model)
+        .execute(&f.store.pool)
+        .await
+        .unwrap();
+    let window = async || {
+        realtime::reserve_window(
+            &f.store,
+            &f.principal,
+            start.id,
+            "company/smart",
+            FULL,
+            None,
+        )
+        .await
+    };
+    assert_eq!(window().await, Err(InferenceError::ModelUnavailable));
+    sqlx::query("DELETE FROM routing_policies WHERE model_id=$1")
+        .bind(f.model)
+        .execute(&f.store.pool)
+        .await
+        .unwrap();
     // Losing the model ends extensions (already-admitted work may finish).
     sqlx::query("DELETE FROM workspace_model_grants WHERE model_id=$1")
         .bind(f.model)

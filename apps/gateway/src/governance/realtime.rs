@@ -162,7 +162,7 @@ pub async fn reserve_window(
     armed: Option<ResponseBound>,
 ) -> Result<(), InferenceError> {
     let deadline = admission_deadline(store);
-    let _queued = admission_gate(store, deadline).await?;
+    let _queued = admission_gate(store, principal.workspace_id, deadline).await?;
     locks::retry_deadlocks!(
         "admission",
         reserve_window_once(store, principal, id, model, window, armed, deadline).await
@@ -192,8 +192,10 @@ async fn reserve_window_once(
     {
         return Err(InferenceError::Storage);
     }
-    // Each new window is new work: the model must still be authorized.
-    let allowed: Option<Uuid> = sqlx::query_scalar("SELECT d.id FROM deployments d JOIN provider_connections p ON p.id=d.provider_connection_id JOIN models m ON m.id=d.model_id WHERE d.id=$2 AND m.public_name=$3 AND workspace_model_allowed($1,m.id) AND d.enabled AND p.enabled AND 'realtime'=ANY(m.supported_protocols) AND (NOT EXISTS(SELECT 1 FROM key_model_restrictions WHERE workspace_id=$1 AND governance_key_id=$4) OR EXISTS(SELECT 1 FROM key_model_selections WHERE workspace_id=$1 AND governance_key_id=$4 AND model_id=m.id))")
+    // Each new window is new work: the model must still be authorized, and
+    // the session's route must still have the residency the model requires
+    // (#893; the route is fixed, so the plan's label adds nothing).
+    let allowed: Option<Uuid> = sqlx::query_scalar(&format!("SELECT d.id FROM deployments d JOIN provider_connections p ON p.id=d.provider_connection_id JOIN models m ON m.id=d.model_id WHERE d.id=$2 AND m.public_name=$3 AND workspace_model_allowed($1,m.id) AND d.enabled AND p.enabled AND 'realtime'=ANY(m.supported_protocols) AND (NOT EXISTS(SELECT 1 FROM key_model_restrictions WHERE workspace_id=$1 AND governance_key_id=$4) OR EXISTS(SELECT 1 FROM key_model_selections WHERE workspace_id=$1 AND governance_key_id=$4 AND model_id=m.id)) AND coalesce({}={},true)", crate::routing::REQUIRED_RESIDENCY, crate::routing::ROUTE_RESIDENCY))
         .bind(s.workspace_id).bind(s.deployment_id).bind(model).bind(lineage)
         .fetch_optional(&mut *tx).await.map_err(storage)?;
     if allowed.is_none() {
