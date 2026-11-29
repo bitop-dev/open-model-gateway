@@ -96,17 +96,6 @@ pub(super) struct Facts {
     pub(super) skipped: Vec<crate::guardrails::enforce::Event>,
 }
 
-impl Facts {
-    /// These facts without the windows a stop rule let go unread: for a
-    /// second record of one attempt's output, once they are recorded.
-    pub(super) fn without_skipped(self) -> Self {
-        Self {
-            skipped: Vec::new(),
-            ..self
-        }
-    }
-}
-
 #[cfg(all(test, feature = "integration-tests"))]
 impl Facts {
     /// The facts of a generation request `request_id` of `principal`.
@@ -271,9 +260,10 @@ pub(super) async fn check_unenforced(facts: Facts, mut text: OutputText) {
     };
     text.shrink();
     let bound = tokio::time::Instant::now() + MONITOR_BOUND;
-    // Monitor model rules are among them: they judge what was delivered
-    // before the cut, as after any response; block model rules are not.
-    let judged = Judged::of(&monitors, &text);
+    // The pattern monitor rules read the copy. The monitor model rules make
+    // no call: the response was cut, and the copy holds more than a client
+    // received (the event that triggered the stop, the holdback, tool calls
+    // held whole), so they record `skipped`.
     let deciding = Facts {
         engine: facts.engine.clone(),
         policy: Arc::clone(&monitors),
@@ -290,17 +280,12 @@ pub(super) async fn check_unenforced(facts: Facts, mut text: OutputText) {
         audience: &super::output_hold::Audience::default(),
         calls: OutputCalls::All,
     };
-    let decision = facts
+    let mut decision = facts
         .engine
-        .decide_output(
-            &deciding,
-            Arc::new(text),
-            judged.as_ref(),
-            check,
-            &mut place,
-        )
-        .await
-        .unenforced(&monitors);
+        .decide_output(&deciding, Arc::new(text), None, check, &mut place)
+        .await;
+    OutputCalls::unjudged(&monitors, &mut decision);
+    let decision = decision.unenforced(&monitors);
     let facts = Facts {
         skipped: Vec::new(),
         ..facts
@@ -368,22 +353,17 @@ async fn check(facts: Facts, text: OutputText, released: bool, place: PendingChe
         }
     }
     // Recorded under the place it holds: its own, or the output model check
-    // its calls ran under (never given back after the response; a place is
-    // taken again only if there is none).
-    let workspace = facts.principal.workspace_id;
-    let place = match place {
-        Some(place) => Some(place),
-        None => {
-            OUTPUT_CHECKS
-                .reenter(workspace, false, tokio::time::Instant::now() + limits::WAIT)
-                .await
-        }
-    };
-    let Some(_place) = place else {
-        crate::metrics::METRICS.guardrail_output_unrecorded("busy");
-        return;
-    };
+    // its calls ran under (only held output gives its place back).
+    let _place = place;
     record(&facts, &decision).await;
+}
+
+/// Ends `bound` after `audience`'s client has left (never, while it stays).
+async fn gone_for(audience: &super::output_hold::Audience, bound: Duration) {
+    while !audience.left() {
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    tokio::time::sleep(bound).await;
 }
 
 /// How one output decision runs: by `deadline`, for an `audience`, making
@@ -423,44 +403,62 @@ impl super::Engine {
     ) -> Decision {
         let policy = &facts.policy;
         let workspace = facts.principal.workspace_id;
-        let left_out = check.calls.left_out(policy);
-        let decided = async {
-            let mut decision = self.decide_patterns(policy, workspace, text).await;
-            let Some(judged) = judged.filter(|_| check.calls.any(policy)) else {
-                return decision;
-            };
-            let gone = super::output_hold::Audience::gone();
-            let audience = if check.audience.left() {
-                // No call starts: the check keeps its place to record.
-                check.audience
-            } else if check.calls == OutputCalls::Held {
-                // Held output's calls run within its request (its engine
-                // permit and deadline bound them): the place goes back.
-                drop(place.take());
-                check.audience
-            } else if let Some(model_check) = OUTPUT_MODEL_CHECKS.try_enter(workspace) {
-                // After the response, the check holds an output model check
-                // instead of its place, through its calls and its record.
-                *place = Some(model_check);
-                check.audience
-            } else {
-                crate::metrics::guardrail_capacity_denied();
-                &gone
-            };
-            let stage = OutputStage {
-                principal: &facts.principal,
-                parent: facts.request_id,
-                deadline: check.deadline,
-                audience,
-                calls: check.calls,
-            };
-            self.output_model_stage(policy, stage, judged, &mut decision)
-                .await;
-            decision
+        // The pattern pass first, on its own: a model stage that runs out of
+        // time never takes what the pattern rules found with it.
+        let patterns = self.decide_patterns(policy, workspace, text);
+        let Ok(mut decision) = tokio::time::timeout_at(check.deadline, patterns).await else {
+            return policy.output_skipped_except(&check.calls.left_out(policy));
         };
-        tokio::time::timeout_at(check.deadline, decided)
-            .await
-            .unwrap_or_else(|_| policy.output_skipped_except(&left_out))
+        let Some(judged) = judged.filter(|_| check.calls.any(policy)) else {
+            return decision;
+        };
+        let stage = |audience| OutputStage {
+            principal: &facts.principal,
+            parent: facts.request_id,
+            deadline: check.deadline,
+            audience,
+            calls: check.calls,
+        };
+        // Refused already: no call is made and no place moves; the model
+        // rules record `skipped` (`Engine::output_model_stage`).
+        if decision.refusal.is_some() {
+            self.output_model_stage(policy, stage(check.audience), judged, &mut decision)
+                .await;
+            return decision;
+        }
+        let gone = super::output_hold::Audience::gone();
+        let audience = if check.audience.left() {
+            // No call starts: the check keeps its place to record.
+            check.audience
+        } else if check.calls == OutputCalls::Held {
+            // Held output's calls run within its request (its engine permit
+            // and deadline bound them): the place goes back.
+            drop(place.take());
+            check.audience
+        } else if let Some(model_check) = OUTPUT_MODEL_CHECKS.try_enter(workspace) {
+            // After the response, the check holds an output model check
+            // instead of its place, through its calls and its record.
+            *place = Some(model_check);
+            check.audience
+        } else {
+            crate::metrics::guardrail_capacity_denied();
+            &gone
+        };
+        // Within the deadline, and `LEFT_BOUND` from when the client leaves;
+        // past either, only the rules that got no verdict are decided, as
+        // calls not made.
+        let answered = {
+            let staged = self.output_model_stage(policy, stage(audience), judged, &mut decision);
+            tokio::select! {
+                () = staged => true,
+                () = tokio::time::sleep_until(check.deadline) => false,
+                () = gone_for(check.audience, super::output_hold::LEFT_BOUND) => false,
+            }
+        };
+        if !answered {
+            check.calls.unanswered(policy, &mut decision);
+        }
+        decision
     }
     /// The calls of held output that only monitor rules need, after its
     /// release, as a monitor check after the response: within

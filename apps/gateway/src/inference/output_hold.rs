@@ -121,7 +121,7 @@ fn has_fraction(v: &serde_json::Value) -> bool {
 
 /// What is left of a check once its client is gone (it must not start paid
 /// work then: `Audience::left`).
-const LEFT_BOUND: std::time::Duration = std::time::Duration::from_secs(5);
+pub(super) const LEFT_BOUND: std::time::Duration = std::time::Duration::from_secs(5);
 
 /// A streamed attempt's held events and the budget they hold.
 pub(super) struct Hold {
@@ -619,36 +619,14 @@ fn decide_apart(
             super::output_check::record_now(&facts, &decision).await;
             return;
         }
+        // Refused (a block rule withholds it, a stop rule cuts it): what a
+        // client received of it is not judged, so the monitor-only model
+        // rules make no call and record `skipped`.
         if decision.refusal.is_some() {
+            let _place = record(place).await;
             let refusal = decision.refusal;
-            // A stop rule's cut: the output before it was delivered (a
-            // holdback behind what was read), so its monitor-only rules judge
-            // what arrived, as after a cut mid-stream (`check_unenforced`),
-            // after the refusal is recorded and sent. A block rule's refusal
-            // released nothing: they record `skipped`.
-            let cut = decision
-                .events
-                .iter()
-                .any(|e| e.refused && e.action == crate::guardrails::enforce::Action::Stopped);
-            let place = record(place).await;
-            if !cut {
-                super::output_check::record_now(&facts, &unreleased(decision)).await;
-                let _ = tell.send(refusal);
-                return;
-            }
-            super::output_check::record_now(&facts, &decision).await;
+            super::output_check::record_now(&facts, &unreleased(decision)).await;
             let _ = tell.send(refusal);
-            if let Some(judged) = &judged {
-                drop(place);
-                let mut place = None;
-                let after = facts
-                    .engine
-                    .decide_after_release(&facts, judged, &mut place)
-                    .await;
-                let _place = record(place).await;
-                // The stop's own rows (and its unread windows) are recorded.
-                super::output_check::record_now(&facts.without_skipped(), &after).await;
-            }
             return;
         }
         let late = tokio::time::Instant::now() >= deadline;
@@ -738,7 +716,10 @@ async fn held_decision(
                 decision = &mut check => decision,
                 () = tell.closed() => {
                     audience.0.store(true, Ordering::Relaxed);
-                    tokio::time::timeout(LEFT_BOUND, &mut check)
+                    // The check itself ends within `LEFT_BOUND` of this
+                    // (`Engine::decide_output`), its pattern findings kept;
+                    // this bound is for a check that never answers.
+                    tokio::time::timeout(LEFT_BOUND + std::time::Duration::from_secs(1), &mut check)
                         .await
                         .unwrap_or_else(|_| skipped())
                 }

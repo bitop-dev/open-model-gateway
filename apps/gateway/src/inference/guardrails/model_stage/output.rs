@@ -45,6 +45,25 @@ impl OutputCalls {
         .flat_map(|c| c.rules)
         .collect()
     }
+    /// Decide this part's rules that got no verdict (their calls ran out of
+    /// time, or the client left) as calls not made: a fail-closed block rule
+    /// withholds the output (`guardrail_unavailable`), any other records
+    /// `skipped`.
+    pub(in crate::inference) fn unanswered(self, policy: &Policy, decision: &mut Decision) {
+        for (r, _) in self.select(policy) {
+            if !decision.events.iter().any(|e| e.rule_id == r.id) {
+                decision.output_model_not_made(r);
+            }
+        }
+        decision.model_refused();
+    }
+    /// The model rules among `policy`'s output rules: those a check after a
+    /// cut leaves unjudged (`skipped`, no call).
+    pub(in crate::inference) fn unjudged(policy: &Policy, decision: &mut Decision) {
+        for (r, _) in policy.output_model_rules() {
+            decision.output_model_unasked(r);
+        }
+    }
     /// Whether this part makes any call.
     pub(in crate::inference) fn any(self, policy: &Policy) -> bool {
         !self.select(policy).is_empty()
@@ -118,10 +137,15 @@ impl crate::inference::Engine {
         judged: &Judged,
         decision: &mut Decision,
     ) {
+        let rules = stage.calls.select(policy);
+        // Refused already (by a pattern rule): the output is withheld or
+        // cut, so no call is made; each rule records `skipped`.
         if decision.refusal.is_some() {
+            for (r, _) in rules {
+                decision.output_model_unasked(r);
+            }
             return;
         }
-        let rules = stage.calls.select(policy);
         if rules.is_empty() {
             return;
         }

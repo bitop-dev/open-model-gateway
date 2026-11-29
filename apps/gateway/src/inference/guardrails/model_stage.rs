@@ -298,6 +298,14 @@ impl crate::inference::Engine {
             }
             let room = self.guardrail_shares.has_room(principal.workspace_id)
                 && self.guardrail_capacity.available_permits() > 0;
+            // Out of time (less than the recording time was left): no share,
+            // permit or admission is taken for a call that could not answer.
+            if tokio::time::Instant::now() >= until {
+                if !room {
+                    crate::metrics::guardrail_capacity_denied();
+                }
+                return Err(DetectError::NotMade);
+            }
             let last = tokio::time::Instant::now() + wait >= until;
             if room {
                 let asked = async {

@@ -44,8 +44,8 @@
 //! `DetectorParent` no other module can make; a detector call made by
 //! another path to the method (`Engine::try_judge(&e, ..)`, a function
 //! pointer, a macro's arguments), which needs one too. A stage's entry
-//! point is seen by method, by path (called or taken as a function) and in
-//! macro bodies (`.stage` or `::stage`); nothing else confines it (its
+//! point is seen by method, by path (called or taken as a function) and as
+//! any identifier in a macro's tokens; nothing else confines it (its
 //! arguments are types any `inference` module can make), so this rule is
 //! its only check. Cannot see at all: a `Purpose`, or a stage, reached
 //! through a re-export or an alias under another name.
@@ -169,10 +169,9 @@ impl<'a> Visit<'a> for Finder {
             {
                 self.purpose += 1;
             }
-            // A stage named inside a macro: `.stage(` or `::stage`.
-            if (punct(at(0), '.') || punct(at(0), ':'))
-                && let Some((name, _)) = STAGES.iter().find(|(n, _)| ident(at(1), n))
-            {
+            // A stage named anywhere inside a macro (`e.stage(..)`,
+            // `Engine::stage`, or a name a macro calls: `go!(e, stage)`).
+            if let Some((name, _)) = STAGES.iter().find(|(n, _)| ident(at(0), n)) {
                 self.stages.push(name);
             }
             if ident(at(0), "guardrail_parent") {
@@ -366,6 +365,11 @@ mod tests {
             (
                 "jobs/mod.rs",
                 "fn f() { tokio::select! { _ = Engine::model_stage(&e, p, policy, s, t, &mut d) => {} } }",
+                "enters a model stage",
+            ),
+            (
+                "inference/output_hold.rs",
+                "macro_rules! go { ($e:expr, $m:ident) => { $e.$m(policy, stage, judged, &mut d) }; } fn f() { go!(e, output_model_stage); }",
                 "enters a model stage",
             ),
             // Raw identifiers are the same names.

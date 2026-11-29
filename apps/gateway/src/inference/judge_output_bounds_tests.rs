@@ -213,9 +213,10 @@ async fn a_monitored_call_is_made_after_its_attempt_is_settled(pool: PgPool) {
             ("monitored".into(), "llm_judge".into(), false)
         ]
     );
-    // Admission may still count the attempt for a moment after its
-    // settlement: such a call is asked again (an admission's `Busy`), never
-    // refused.
+    // Admission still counts the request for a moment after its attempt is
+    // settled (its execution guard lives until the stream or handler
+    // returns, and a client sends its next request only after that): the
+    // check's call is asked again (an admission's `Busy`), never refused.
     let retried = super::guardrails::model_stage_busy_retries(w.f.principal.workspace_id);
     assert!(retried <= 2, "{retried}");
 }
@@ -315,38 +316,181 @@ async fn a_provider_s_429_for_an_output_call_is_never_retried(pool: PgPool) {
     assert_eq!(w.up.judged.lock().unwrap().len(), 1, "asked once");
 }
 
-/// After a stop rule cuts a stream, the rules that do not enforce check
-/// what arrived before the stop (as monitor pattern rules do): a monitor
-/// model rule among them judges it, its call made after the refusal was
-/// sent. Output a block rule withholds is never released: its monitor-only
-/// rules record `skipped`.
+/// A secrets pattern rule on output (it finds nothing in these answers),
+/// beside the stored rules.
+async fn secrets_rule(w: &World, mode: &str) {
+    let pool = &w.f.store.pool;
+    let set: Uuid =
+        sqlx::query_scalar("SELECT id FROM guardrail_rule_sets WHERE layer='type_default'")
+            .fetch_one(pool)
+            .await
+            .unwrap();
+    let mut tx = pool.begin().await.unwrap();
+    sqlx::query("UPDATE guardrail_rule_sets SET revision=revision+1,updated_by=$2 WHERE id=$1")
+        .bind(set)
+        .bind(w.f.owner)
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    sqlx::query("INSERT INTO guardrail_rules(id,rule_set_id,position,name,protection,detector_kind,categories,input_action,redact_scope,output_mode,on_error,workloads,uninspectable,patterns,kinds) VALUES($1,$2,91,'Secrets','secrets','pattern','{secret}','off','user_text',$3,'fail_closed','{generation}','deny','{}','{}')")
+        .bind(Uuid::now_v7())
+        .bind(set)
+        .bind(mode)
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    tx.commit().await.unwrap();
+}
+
+/// A response a stop rule cuts is refused: what a client received of it is
+/// not judged by a model, so a monitor model rule makes no call and records
+/// `skipped`. Beside a block rule (the whole response held, the stop
+/// decided at its end) and alone (cut mid-stream, past the holdback), and
+/// the pattern rules' rows as without it.
 #[dbtest::test]
-async fn a_monitor_model_rule_judges_what_a_stop_rule_let_through(pool: PgPool) {
+async fn a_stop_rule_s_cut_is_not_judged_by_a_monitor_model_rule(pool: PgPool) {
     let w = world(pool).await;
     judge_output_rule(&w, "monitor", "fail_open").await;
     email_rule(&w, "stop", "fail_closed").await;
-    // Past the stop rule's holdback, so its start is delivered before the
-    // cut.
-    let delivered = "calm words ".repeat(2_000);
-    *w.up.answer.lock().unwrap() = format!("{delivered}write to ana.lima@acme-corp.io");
     *w.up.judge.lock().unwrap() = Some(verdict(&[("moderation", true, 0.9)]));
-    let (status, body, _) = chat(&w, true).await;
-    assert_eq!(status, StatusCode::OK, "a stream opens before the cut");
-    assert!(body.contains("calm words"), "delivered before the cut");
-    assert!(
-        !body.contains("ana.lima@acme-corp.io") && !body.contains("[DONE]"),
-        "{body}"
-    );
-    let mut events = recorded(&w, 2).await;
+    let delivered = "calm words ".repeat(2_000);
+    for (beside_block, answer) in [
+        (true, "write to ana.lima@acme-corp.io".to_owned()),
+        (false, format!("{delivered}write to ana.lima@acme-corp.io")),
+    ] {
+        if beside_block {
+            secrets_rule(&w, "block").await;
+        } else {
+            let mut tx = w.f.store.pool.begin().await.unwrap();
+            sqlx::query("UPDATE guardrail_rule_sets SET revision=revision+1")
+                .execute(&mut *tx)
+                .await
+                .unwrap();
+            sqlx::query("DELETE FROM guardrail_rules WHERE name='Secrets'")
+                .execute(&mut *tx)
+                .await
+                .unwrap();
+            tx.commit().await.unwrap();
+        }
+        // Decision rows are history: only this response's are compared.
+        let before = output_events(&w).await.len();
+        *w.up.answer.lock().unwrap() = answer;
+        let (status, body, _) = chat(&w, true).await;
+        assert_eq!(status, StatusCode::OK, "a stream opens before the cut");
+        assert!(!body.contains("[DONE]"), "cut");
+        recorded(&w, before + 2).await;
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        let mut events: Vec<_> = output_events(&w).await.into_iter().skip(before).collect();
+        events.sort();
+        let judge: Vec<_> = events.iter().filter(|e| e.1 == "llm_judge").collect();
+        assert_eq!(
+            judge,
+            [&("skipped".to_owned(), "llm_judge".to_owned(), false)],
+            "{beside_block}: {events:?}"
+        );
+        assert!(events.contains(&("stopped".into(), "pattern".into(), true)));
+        assert!(
+            w.up.judged.lock().unwrap().is_empty(),
+            "no detector request"
+        );
+    }
+}
+
+/// A client that leaves during a slow judge's call leaves the check
+/// `LEFT_BOUND`: then the model rules that got no verdict are decided as
+/// calls not made, and the pattern rules' findings are kept.
+#[dbtest::test]
+async fn a_slow_judge_never_takes_the_pattern_findings_with_it(pool: PgPool) {
+    let w = world(pool).await;
+    judge_output_rule(&w, "block", "fail_open").await;
+    // Its own timeout past `LEFT_BOUND`: the client's leaving ends the call.
+    let mut tx = w.f.store.pool.begin().await.unwrap();
+    sqlx::query("UPDATE guardrail_rule_sets SET revision=revision+1")
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    let set: Uuid = sqlx::query_scalar(
+        "DELETE FROM guardrail_rules WHERE detector_kind='llm_judge' RETURNING rule_set_id",
+    )
+    .fetch_one(&mut *tx)
+    .await
+    .unwrap();
+    sqlx::query("INSERT INTO guardrail_rules(id,rule_set_id,position,name,protection,detector_kind,detector_ref,categories,input_action,redact_scope,output_mode,on_error,threshold,timeout_ms,workloads,uninspectable) VALUES($1,$2,0,'Slow','moderation','llm_judge','company/judge','{moderation}','off','user_text','block','fail_open',0.5,20000,'{generation}','deny')")
+        .bind(Uuid::now_v7())
+        .bind(set)
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    tx.commit().await.unwrap();
+    email_rule(&w, "monitor", "fail_open").await;
+    *w.up.answer.lock().unwrap() = "write to ana.lima@acme-corp.io".into();
+    w.up.delay_ms.store(15_000, Ordering::SeqCst);
+    let mut response = reqwest::Client::builder()
+        .no_proxy()
+        .build()
+        .unwrap()
+        .post(format!("{}/v1/chat/completions", w.base))
+        .bearer_auth(&w.token)
+        .json(&json!({"model":"company/smart","stream":true,"messages":[{"role":"user","content":"hello"}]}))
+        .send()
+        .await
+        .unwrap();
+    let _ = response.chunk().await;
+    for _ in 0..200 {
+        if !w.up.judged.lock().unwrap().is_empty() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    assert_eq!(w.up.judged.lock().unwrap().len(), 1, "the judge is asked");
+    drop(response);
+    let mut events = Vec::new();
+    for _ in 0..400 {
+        events = output_events(&w).await;
+        if events.len() >= 2 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
     events.sort();
-    assert!(
-        events.contains(&("monitored".into(), "llm_judge".into(), false)),
-        "{events:?}"
+    assert_eq!(
+        events,
+        [
+            ("monitored".into(), "pattern".into(), false),
+            ("skipped".into(), "llm_judge".into(), false)
+        ]
     );
-    assert_eq!(w.up.judged.lock().unwrap().len(), 1);
-    let text = judged(&w, 0)["judged_text"].as_str().unwrap().to_owned();
-    assert!(
-        text.starts_with("calm words"),
-        "what arrived before the stop"
+}
+
+/// A pattern rule that withholds the output first leaves every output model
+/// rule one row: `skipped`, no call, also a monitor rule that shares its
+/// call with a block rule.
+#[dbtest::test]
+async fn a_pattern_refusal_leaves_every_model_rule_one_skipped_row(pool: PgPool) {
+    let w = world(pool).await;
+    judge_output_rule(&w, "block", "fail_closed").await;
+    super::judge_output_tests::output_rule(
+        &w,
+        "llm_judge",
+        "company/judge",
+        "prompt_injection",
+        "monitor",
+        "fail_open",
+    )
+    .await;
+    email_rule(&w, "block", "fail_closed").await;
+    *w.up.answer.lock().unwrap() = "write to ana.lima@acme-corp.io".into();
+    let (status, body, _) = chat(&w, false).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    let mut events = recorded(&w, 3).await;
+    events.sort();
+    assert_eq!(
+        events,
+        [
+            ("blocked".into(), "pattern".into(), true),
+            ("skipped".into(), "llm_judge".into(), false),
+            ("skipped".into(), "llm_judge".into(), false)
+        ]
     );
+    assert!(w.up.judged.lock().unwrap().is_empty(), "no call");
 }
