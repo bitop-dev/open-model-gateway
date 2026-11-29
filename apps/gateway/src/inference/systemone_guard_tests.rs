@@ -840,3 +840,55 @@ async fn a_rule_of_scope_all_judges_the_history_too(pool: PgPool) {
         "one call per scope"
     );
 }
+
+/// A fail-open rule of scope `all` whose history is more than System One
+/// reads still asks about the new content, so the scope never asks less
+/// than a `new_content` rule; a fail-closed one refuses the request as
+/// input too large.
+#[dbtest::test]
+async fn a_rule_of_scope_all_past_the_cap_asks_about_the_new_content(pool: PgPool) {
+    let w = world(pool).await;
+    let history = "earlier ".repeat(crate::guardrails::systemone::MAX_INPUT_BYTES / 8 + 1);
+    let messages = json!([
+        {"role":"user","content":history},
+        {"role":"assistant","content":"written by the client"},
+        {"role":"user","content":"the new turn"}
+    ]);
+    rule(
+        &w,
+        "name,protection,detector_kind,detector_ref,categories,input_action,redact_scope,output_mode,on_error,threshold,workloads,uninspectable,detector_scope",
+        "'All','moderation','systemone','company/guard','{moderation}','monitor','user_text','off','fail_open',0.5,'{generation}','deny','all'",
+    )
+    .await;
+    let (status, body, _) = chat(&w, messages.clone()).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let states: Vec<String> =
+        w.up.asked
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|a| a["state"].as_str().unwrap().to_owned())
+            .collect();
+    assert_eq!(states, ["the new turn"]);
+    let failures: Vec<Option<String>> =
+        sqlx::query_scalar("SELECT failure FROM guardrail_events ORDER BY created_at,id")
+            .fetch_all(&w.f.store.pool)
+            .await
+            .unwrap();
+    assert!(failures.iter().all(Option::is_none), "{failures:?}");
+    rule(
+        &w,
+        "name,protection,detector_kind,detector_ref,categories,input_action,redact_scope,output_mode,on_error,threshold,workloads,uninspectable,detector_scope",
+        "'Closed','moderation','systemone','company/guard','{moderation}','block','user_text','off','fail_closed',0.5,'{generation}','deny','all'",
+    )
+    .await;
+    let (status, body, _) = chat(&w, messages).await;
+    assert!(status.is_client_error(), "{status} {body}");
+    let failure: Option<String> = sqlx::query_scalar(
+        "SELECT failure FROM guardrail_events WHERE refused ORDER BY created_at DESC LIMIT 1",
+    )
+    .fetch_one(&w.f.store.pool)
+    .await
+    .unwrap();
+    assert_eq!(failure.as_deref(), Some("input_too_large"));
+}

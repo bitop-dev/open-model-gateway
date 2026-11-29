@@ -7063,7 +7063,8 @@
                 "minimum": 0,
                 "type": "number"
               }
-            ]
+            ],
+            "description": "A lower threshold of a model rule, in thousandths (a finer value is refused)."
           },
           "tightens": {
             "$ref": "#/components/schemas/IdentityUuid"
@@ -46454,7 +46455,8 @@
                                     "missing",
                                     "disabled",
                                     "unsupported",
-                                    "not_available"
+                                    "not_available",
+                                    "no_route"
                                   ]
                                 }
                               ]
@@ -46483,13 +46485,6 @@
                           },
                           "maxItems": 50,
                           "type": "array"
-                        },
-                        "scope": {
-                          "description": "#843: what a model rule's detector model reads of a generation request: new_content (after the last assistant turn; the client writes its own history, so text it places before an assistant turn of its own is not judged) or all (every user and tool text, at a cost that grows with the conversation); absent for a pattern rule.",
-                          "enum": [
-                            "new_content",
-                            "all"
-                          ]
                         }
                       },
                       "required": [
@@ -46586,6 +46581,13 @@
                     },
                     "rule_set_id": {
                       "$ref": "#/components/schemas/IdentityUuid"
+                    },
+                    "scope": {
+                      "description": "#843: what a model rule's detector model reads of a generation request: new_content (after the last assistant turn; the client writes its own history, so text it places before an assistant turn of its own is not judged) or all (every user and tool text, at a cost that grows with the conversation); absent for a pattern rule.",
+                      "enum": [
+                        "new_content",
+                        "all"
+                      ]
                     },
                     "source": {
                       "enum": [
@@ -46796,13 +46798,6 @@
                                   },
                                   "maxItems": 50,
                                   "type": "array"
-                                },
-                                "scope": {
-                                  "description": "#843: what a model rule's detector model reads of a generation request: new_content (after the last assistant turn; the client writes its own history, so text it places before an assistant turn of its own is not judged) or all (every user and tool text, at a cost that grows with the conversation); absent for a pattern rule.",
-                                  "enum": [
-                                    "new_content",
-                                    "all"
-                                  ]
                                 }
                               },
                               "required": [
@@ -46877,6 +46872,13 @@
                                 "output_dlp",
                                 "prompt_injection",
                                 "custom"
+                              ]
+                            },
+                            "scope": {
+                              "description": "#843: what a model rule's detector model reads of a generation request: new_content (after the last assistant turn; the client writes its own history, so text it places before an assistant turn of its own is not judged) or all (every user and tool text, at a cost that grows with the conversation); absent for a pattern rule.",
+                              "enum": [
+                                "new_content",
+                                "all"
                               ]
                             },
                             "threshold": {
@@ -47132,13 +47134,6 @@
                                   },
                                   "maxItems": 50,
                                   "type": "array"
-                                },
-                                "scope": {
-                                  "description": "#843: what a model rule's detector model reads of a generation request: new_content (after the last assistant turn; the client writes its own history, so text it places before an assistant turn of its own is not judged) or all (every user and tool text, at a cost that grows with the conversation); absent for a pattern rule.",
-                                  "enum": [
-                                    "new_content",
-                                    "all"
-                                  ]
                                 }
                               },
                               "required": [
@@ -47213,6 +47208,13 @@
                                 "output_dlp",
                                 "prompt_injection",
                                 "custom"
+                              ]
+                            },
+                            "scope": {
+                              "description": "#843: what a model rule's detector model reads of a generation request: new_content (after the last assistant turn; the client writes its own history, so text it places before an assistant turn of its own is not judged) or all (every user and tool text, at a cost that grows with the conversation); absent for a pattern rule.",
+                              "enum": [
+                                "new_content",
+                                "all"
                               ]
                             },
                             "threshold": {
@@ -47395,13 +47397,6 @@
                               },
                               "maxItems": 50,
                               "type": "array"
-                            },
-                            "scope": {
-                              "description": "#843: what a model rule's detector model reads of a generation request: new_content (after the last assistant turn; the client writes its own history, so text it places before an assistant turn of its own is not judged) or all (every user and tool text, at a cost that grows with the conversation); absent for a pattern rule.",
-                              "enum": [
-                                "new_content",
-                                "all"
-                              ]
                             }
                           },
                           "required": [
@@ -47476,6 +47471,13 @@
                             "output_dlp",
                             "prompt_injection",
                             "custom"
+                          ]
+                        },
+                        "scope": {
+                          "description": "#843: what a model rule's detector model reads of a generation request: new_content (after the last assistant turn; the client writes its own history, so text it places before an assistant turn of its own is not judged) or all (every user and tool text, at a cost that grows with the conversation); absent for a pattern rule.",
+                          "enum": [
+                            "new_content",
+                            "all"
                           ]
                         },
                         "threshold": {
@@ -50725,13 +50727,6 @@
                               },
                               "maxItems": 50,
                               "type": "array"
-                            },
-                            "scope": {
-                              "description": "#843: what a model rule's detector model reads of a generation request: new_content (after the last assistant turn; the client writes its own history, so text it places before an assistant turn of its own is not judged) or all (every user and tool text, at a cost that grows with the conversation); absent for a pattern rule.",
-                              "enum": [
-                                "new_content",
-                                "all"
-                              ]
                             }
                           },
                           "required": [
@@ -50806,6 +50801,13 @@
                             "output_dlp",
                             "prompt_injection",
                             "custom"
+                          ]
+                        },
+                        "scope": {
+                          "description": "#843: what a model rule's detector model reads of a generation request: new_content (after the last assistant turn; the client writes its own history, so text it places before an assistant turn of its own is not judged) or all (every user and tool text, at a cost that grows with the conversation); absent for a pattern rule.",
+                          "enum": [
+                            "new_content",
+                            "all"
                           ]
                         },
                         "threshold": {
@@ -51132,7 +51134,8 @@
                                     "missing",
                                     "disabled",
                                     "unsupported",
-                                    "not_available"
+                                    "not_available",
+                                    "no_route"
                                   ]
                                 }
                               ]
@@ -51161,13 +51164,6 @@
                           },
                           "maxItems": 50,
                           "type": "array"
-                        },
-                        "scope": {
-                          "description": "#843: what a model rule's detector model reads of a generation request: new_content (after the last assistant turn; the client writes its own history, so text it places before an assistant turn of its own is not judged) or all (every user and tool text, at a cost that grows with the conversation); absent for a pattern rule.",
-                          "enum": [
-                            "new_content",
-                            "all"
-                          ]
                         }
                       },
                       "required": [
@@ -51264,6 +51260,13 @@
                     },
                     "rule_set_id": {
                       "$ref": "#/components/schemas/IdentityUuid"
+                    },
+                    "scope": {
+                      "description": "#843: what a model rule's detector model reads of a generation request: new_content (after the last assistant turn; the client writes its own history, so text it places before an assistant turn of its own is not judged) or all (every user and tool text, at a cost that grows with the conversation); absent for a pattern rule.",
+                      "enum": [
+                        "new_content",
+                        "all"
+                      ]
                     },
                     "source": {
                       "enum": [
@@ -51474,13 +51477,6 @@
                                   },
                                   "maxItems": 50,
                                   "type": "array"
-                                },
-                                "scope": {
-                                  "description": "#843: what a model rule's detector model reads of a generation request: new_content (after the last assistant turn; the client writes its own history, so text it places before an assistant turn of its own is not judged) or all (every user and tool text, at a cost that grows with the conversation); absent for a pattern rule.",
-                                  "enum": [
-                                    "new_content",
-                                    "all"
-                                  ]
                                 }
                               },
                               "required": [
@@ -51555,6 +51551,13 @@
                                 "output_dlp",
                                 "prompt_injection",
                                 "custom"
+                              ]
+                            },
+                            "scope": {
+                              "description": "#843: what a model rule's detector model reads of a generation request: new_content (after the last assistant turn; the client writes its own history, so text it places before an assistant turn of its own is not judged) or all (every user and tool text, at a cost that grows with the conversation); absent for a pattern rule.",
+                              "enum": [
+                                "new_content",
+                                "all"
                               ]
                             },
                             "threshold": {
@@ -51804,13 +51807,6 @@
                               },
                               "maxItems": 50,
                               "type": "array"
-                            },
-                            "scope": {
-                              "description": "#843: what a model rule's detector model reads of a generation request: new_content (after the last assistant turn; the client writes its own history, so text it places before an assistant turn of its own is not judged) or all (every user and tool text, at a cost that grows with the conversation); absent for a pattern rule.",
-                              "enum": [
-                                "new_content",
-                                "all"
-                              ]
                             }
                           },
                           "required": [
@@ -51885,6 +51881,13 @@
                             "output_dlp",
                             "prompt_injection",
                             "custom"
+                          ]
+                        },
+                        "scope": {
+                          "description": "#843: what a model rule's detector model reads of a generation request: new_content (after the last assistant turn; the client writes its own history, so text it places before an assistant turn of its own is not judged) or all (every user and tool text, at a cost that grows with the conversation); absent for a pattern rule.",
+                          "enum": [
+                            "new_content",
+                            "all"
                           ]
                         },
                         "threshold": {
@@ -52063,13 +52066,6 @@
                                   },
                                   "maxItems": 50,
                                   "type": "array"
-                                },
-                                "scope": {
-                                  "description": "#843: what a model rule's detector model reads of a generation request: new_content (after the last assistant turn; the client writes its own history, so text it places before an assistant turn of its own is not judged) or all (every user and tool text, at a cost that grows with the conversation); absent for a pattern rule.",
-                                  "enum": [
-                                    "new_content",
-                                    "all"
-                                  ]
                                 }
                               },
                               "required": [
@@ -52144,6 +52140,13 @@
                                 "output_dlp",
                                 "prompt_injection",
                                 "custom"
+                              ]
+                            },
+                            "scope": {
+                              "description": "#843: what a model rule's detector model reads of a generation request: new_content (after the last assistant turn; the client writes its own history, so text it places before an assistant turn of its own is not judged) or all (every user and tool text, at a cost that grows with the conversation); absent for a pattern rule.",
+                              "enum": [
+                                "new_content",
+                                "all"
                               ]
                             },
                             "threshold": {
@@ -52329,13 +52332,6 @@
                               },
                               "maxItems": 50,
                               "type": "array"
-                            },
-                            "scope": {
-                              "description": "#843: what a model rule's detector model reads of a generation request: new_content (after the last assistant turn; the client writes its own history, so text it places before an assistant turn of its own is not judged) or all (every user and tool text, at a cost that grows with the conversation); absent for a pattern rule.",
-                              "enum": [
-                                "new_content",
-                                "all"
-                              ]
                             }
                           },
                           "required": [
@@ -52410,6 +52406,13 @@
                             "output_dlp",
                             "prompt_injection",
                             "custom"
+                          ]
+                        },
+                        "scope": {
+                          "description": "#843: what a model rule's detector model reads of a generation request: new_content (after the last assistant turn; the client writes its own history, so text it places before an assistant turn of its own is not judged) or all (every user and tool text, at a cost that grows with the conversation); absent for a pattern rule.",
+                          "enum": [
+                            "new_content",
+                            "all"
                           ]
                         },
                         "threshold": {
@@ -52857,7 +52860,8 @@
                                 "missing",
                                 "disabled",
                                 "unsupported",
-                                "not_available"
+                                "not_available",
+                                "no_route"
                               ]
                             }
                           ]
@@ -52886,13 +52890,6 @@
                       },
                       "maxItems": 50,
                       "type": "array"
-                    },
-                    "scope": {
-                      "description": "#843: what a model rule's detector model reads of a generation request: new_content (after the last assistant turn; the client writes its own history, so text it places before an assistant turn of its own is not judged) or all (every user and tool text, at a cost that grows with the conversation); absent for a pattern rule.",
-                      "enum": [
-                        "new_content",
-                        "all"
-                      ]
                     }
                   },
                   "required": [
@@ -52989,6 +52986,13 @@
                 },
                 "rule_set_id": {
                   "$ref": "#/components/schemas/IdentityUuid"
+                },
+                "scope": {
+                  "description": "#843: what a model rule's detector model reads of a generation request: new_content (after the last assistant turn; the client writes its own history, so text it places before an assistant turn of its own is not judged) or all (every user and tool text, at a cost that grows with the conversation); absent for a pattern rule.",
+                  "enum": [
+                    "new_content",
+                    "all"
+                  ]
                 },
                 "source": {
                   "enum": [
@@ -53197,13 +53201,6 @@
                                   },
                                   "maxItems": 50,
                                   "type": "array"
-                                },
-                                "scope": {
-                                  "description": "#843: what a model rule's detector model reads of a generation request: new_content (after the last assistant turn; the client writes its own history, so text it places before an assistant turn of its own is not judged) or all (every user and tool text, at a cost that grows with the conversation); absent for a pattern rule.",
-                                  "enum": [
-                                    "new_content",
-                                    "all"
-                                  ]
                                 }
                               },
                               "required": [
@@ -53278,6 +53275,13 @@
                                 "output_dlp",
                                 "prompt_injection",
                                 "custom"
+                              ]
+                            },
+                            "scope": {
+                              "description": "#843: what a model rule's detector model reads of a generation request: new_content (after the last assistant turn; the client writes its own history, so text it places before an assistant turn of its own is not judged) or all (every user and tool text, at a cost that grows with the conversation); absent for a pattern rule.",
+                              "enum": [
+                                "new_content",
+                                "all"
                               ]
                             },
                             "threshold": {
@@ -53533,13 +53537,6 @@
                                   },
                                   "maxItems": 50,
                                   "type": "array"
-                                },
-                                "scope": {
-                                  "description": "#843: what a model rule's detector model reads of a generation request: new_content (after the last assistant turn; the client writes its own history, so text it places before an assistant turn of its own is not judged) or all (every user and tool text, at a cost that grows with the conversation); absent for a pattern rule.",
-                                  "enum": [
-                                    "new_content",
-                                    "all"
-                                  ]
                                 }
                               },
                               "required": [
@@ -53614,6 +53611,13 @@
                                 "output_dlp",
                                 "prompt_injection",
                                 "custom"
+                              ]
+                            },
+                            "scope": {
+                              "description": "#843: what a model rule's detector model reads of a generation request: new_content (after the last assistant turn; the client writes its own history, so text it places before an assistant turn of its own is not judged) or all (every user and tool text, at a cost that grows with the conversation); absent for a pattern rule.",
+                              "enum": [
+                                "new_content",
+                                "all"
                               ]
                             },
                             "threshold": {
@@ -59485,7 +59489,7 @@
                           "type": "number"
                         }
                       ],
-                      "description": "The probability at which a category is found (default 0.5, stored, so a workspace can lower it)."
+                      "description": "The probability at which a category is found, in thousandths (a finer value is refused; default 0.5, stored, so a workspace can lower it)."
                     },
                     "timeout_ms": {
                       "anyOf": [
@@ -59655,13 +59659,6 @@
                           },
                           "maxItems": 50,
                           "type": "array"
-                        },
-                        "scope": {
-                          "description": "#843: what a model rule's detector model reads of a generation request: new_content (after the last assistant turn; the client writes its own history, so text it places before an assistant turn of its own is not judged) or all (every user and tool text, at a cost that grows with the conversation); absent for a pattern rule.",
-                          "enum": [
-                            "new_content",
-                            "all"
-                          ]
                         }
                       },
                       "required": [
@@ -59736,6 +59733,13 @@
                         "output_dlp",
                         "prompt_injection",
                         "custom"
+                      ]
+                    },
+                    "scope": {
+                      "description": "#843: what a model rule's detector model reads of a generation request: new_content (after the last assistant turn; the client writes its own history, so text it places before an assistant turn of its own is not judged) or all (every user and tool text, at a cost that grows with the conversation); absent for a pattern rule.",
+                      "enum": [
+                        "new_content",
+                        "all"
                       ]
                     },
                     "threshold": {
@@ -60361,7 +60365,7 @@
                           "type": "number"
                         }
                       ],
-                      "description": "The probability at which a category is found (default 0.5, stored, so a workspace can lower it)."
+                      "description": "The probability at which a category is found, in thousandths (a finer value is refused; default 0.5, stored, so a workspace can lower it)."
                     },
                     "timeout_ms": {
                       "anyOf": [
@@ -60594,7 +60598,8 @@
                                     "missing",
                                     "disabled",
                                     "unsupported",
-                                    "not_available"
+                                    "not_available",
+                                    "no_route"
                                   ]
                                 }
                               ]
@@ -60623,13 +60628,6 @@
                           },
                           "maxItems": 50,
                           "type": "array"
-                        },
-                        "scope": {
-                          "description": "#843: what a model rule's detector model reads of a generation request: new_content (after the last assistant turn; the client writes its own history, so text it places before an assistant turn of its own is not judged) or all (every user and tool text, at a cost that grows with the conversation); absent for a pattern rule.",
-                          "enum": [
-                            "new_content",
-                            "all"
-                          ]
                         }
                       },
                       "required": [
@@ -60726,6 +60724,13 @@
                     },
                     "rule_set_id": {
                       "$ref": "#/components/schemas/IdentityUuid"
+                    },
+                    "scope": {
+                      "description": "#843: what a model rule's detector model reads of a generation request: new_content (after the last assistant turn; the client writes its own history, so text it places before an assistant turn of its own is not judged) or all (every user and tool text, at a cost that grows with the conversation); absent for a pattern rule.",
+                      "enum": [
+                        "new_content",
+                        "all"
+                      ]
                     },
                     "source": {
                       "enum": [
@@ -60936,13 +60941,6 @@
                                   },
                                   "maxItems": 50,
                                   "type": "array"
-                                },
-                                "scope": {
-                                  "description": "#843: what a model rule's detector model reads of a generation request: new_content (after the last assistant turn; the client writes its own history, so text it places before an assistant turn of its own is not judged) or all (every user and tool text, at a cost that grows with the conversation); absent for a pattern rule.",
-                                  "enum": [
-                                    "new_content",
-                                    "all"
-                                  ]
                                 }
                               },
                               "required": [
@@ -61017,6 +61015,13 @@
                                 "output_dlp",
                                 "prompt_injection",
                                 "custom"
+                              ]
+                            },
+                            "scope": {
+                              "description": "#843: what a model rule's detector model reads of a generation request: new_content (after the last assistant turn; the client writes its own history, so text it places before an assistant turn of its own is not judged) or all (every user and tool text, at a cost that grows with the conversation); absent for a pattern rule.",
+                              "enum": [
+                                "new_content",
+                                "all"
                               ]
                             },
                             "threshold": {
@@ -61261,13 +61266,6 @@
                           },
                           "maxItems": 50,
                           "type": "array"
-                        },
-                        "scope": {
-                          "description": "#843: what a model rule's detector model reads of a generation request: new_content (after the last assistant turn; the client writes its own history, so text it places before an assistant turn of its own is not judged) or all (every user and tool text, at a cost that grows with the conversation); absent for a pattern rule.",
-                          "enum": [
-                            "new_content",
-                            "all"
-                          ]
                         }
                       },
                       "required": [
@@ -61342,6 +61340,13 @@
                         "output_dlp",
                         "prompt_injection",
                         "custom"
+                      ]
+                    },
+                    "scope": {
+                      "description": "#843: what a model rule's detector model reads of a generation request: new_content (after the last assistant turn; the client writes its own history, so text it places before an assistant turn of its own is not judged) or all (every user and tool text, at a cost that grows with the conversation); absent for a pattern rule.",
+                      "enum": [
+                        "new_content",
+                        "all"
                       ]
                     },
                     "threshold": {
@@ -61510,13 +61515,6 @@
                               },
                               "maxItems": 50,
                               "type": "array"
-                            },
-                            "scope": {
-                              "description": "#843: what a model rule's detector model reads of a generation request: new_content (after the last assistant turn; the client writes its own history, so text it places before an assistant turn of its own is not judged) or all (every user and tool text, at a cost that grows with the conversation); absent for a pattern rule.",
-                              "enum": [
-                                "new_content",
-                                "all"
-                              ]
                             }
                           },
                           "required": [
@@ -61591,6 +61589,13 @@
                             "output_dlp",
                             "prompt_injection",
                             "custom"
+                          ]
+                        },
+                        "scope": {
+                          "description": "#843: what a model rule's detector model reads of a generation request: new_content (after the last assistant turn; the client writes its own history, so text it places before an assistant turn of its own is not judged) or all (every user and tool text, at a cost that grows with the conversation); absent for a pattern rule.",
+                          "enum": [
+                            "new_content",
+                            "all"
                           ]
                         },
                         "threshold": {
@@ -61771,13 +61776,6 @@
                               },
                               "maxItems": 50,
                               "type": "array"
-                            },
-                            "scope": {
-                              "description": "#843: what a model rule's detector model reads of a generation request: new_content (after the last assistant turn; the client writes its own history, so text it places before an assistant turn of its own is not judged) or all (every user and tool text, at a cost that grows with the conversation); absent for a pattern rule.",
-                              "enum": [
-                                "new_content",
-                                "all"
-                              ]
                             }
                           },
                           "required": [
@@ -61852,6 +61850,13 @@
                             "output_dlp",
                             "prompt_injection",
                             "custom"
+                          ]
+                        },
+                        "scope": {
+                          "description": "#843: what a model rule's detector model reads of a generation request: new_content (after the last assistant turn; the client writes its own history, so text it places before an assistant turn of its own is not judged) or all (every user and tool text, at a cost that grows with the conversation); absent for a pattern rule.",
+                          "enum": [
+                            "new_content",
+                            "all"
                           ]
                         },
                         "threshold": {
@@ -62406,7 +62411,8 @@
                                 "missing",
                                 "disabled",
                                 "unsupported",
-                                "not_available"
+                                "not_available",
+                                "no_route"
                               ]
                             }
                           ]
@@ -62435,13 +62441,6 @@
                       },
                       "maxItems": 50,
                       "type": "array"
-                    },
-                    "scope": {
-                      "description": "#843: what a model rule's detector model reads of a generation request: new_content (after the last assistant turn; the client writes its own history, so text it places before an assistant turn of its own is not judged) or all (every user and tool text, at a cost that grows with the conversation); absent for a pattern rule.",
-                      "enum": [
-                        "new_content",
-                        "all"
-                      ]
                     }
                   },
                   "required": [
@@ -62539,6 +62538,13 @@
                 },
                 "rule_set_id": {
                   "$ref": "#/components/schemas/IdentityUuid"
+                },
+                "scope": {
+                  "description": "#843: what a model rule's detector model reads of a generation request: new_content (after the last assistant turn; the client writes its own history, so text it places before an assistant turn of its own is not judged) or all (every user and tool text, at a cost that grows with the conversation); absent for a pattern rule.",
+                  "enum": [
+                    "new_content",
+                    "all"
+                  ]
                 },
                 "source": {
                   "enum": [
@@ -62742,13 +62748,6 @@
                               },
                               "maxItems": 50,
                               "type": "array"
-                            },
-                            "scope": {
-                              "description": "#843: what a model rule's detector model reads of a generation request: new_content (after the last assistant turn; the client writes its own history, so text it places before an assistant turn of its own is not judged) or all (every user and tool text, at a cost that grows with the conversation); absent for a pattern rule.",
-                              "enum": [
-                                "new_content",
-                                "all"
-                              ]
                             }
                           },
                           "required": [
@@ -62823,6 +62822,13 @@
                             "output_dlp",
                             "prompt_injection",
                             "custom"
+                          ]
+                        },
+                        "scope": {
+                          "description": "#843: what a model rule's detector model reads of a generation request: new_content (after the last assistant turn; the client writes its own history, so text it places before an assistant turn of its own is not judged) or all (every user and tool text, at a cost that grows with the conversation); absent for a pattern rule.",
+                          "enum": [
+                            "new_content",
+                            "all"
                           ]
                         },
                         "threshold": {
@@ -63076,13 +63082,6 @@
                                   },
                                   "maxItems": 50,
                                   "type": "array"
-                                },
-                                "scope": {
-                                  "description": "#843: what a model rule's detector model reads of a generation request: new_content (after the last assistant turn; the client writes its own history, so text it places before an assistant turn of its own is not judged) or all (every user and tool text, at a cost that grows with the conversation); absent for a pattern rule.",
-                                  "enum": [
-                                    "new_content",
-                                    "all"
-                                  ]
                                 }
                               },
                               "required": [
@@ -63157,6 +63156,13 @@
                                 "output_dlp",
                                 "prompt_injection",
                                 "custom"
+                              ]
+                            },
+                            "scope": {
+                              "description": "#843: what a model rule's detector model reads of a generation request: new_content (after the last assistant turn; the client writes its own history, so text it places before an assistant turn of its own is not judged) or all (every user and tool text, at a cost that grows with the conversation); absent for a pattern rule.",
+                              "enum": [
+                                "new_content",
+                                "all"
                               ]
                             },
                             "threshold": {

@@ -13,8 +13,8 @@ type ModelRow = (String, bool, Vec<String>, bool, Vec<String>);
 /// Mark each effective model rule of `view` (a workspace's guardrails view)
 /// with `detector.model_status`: `usable`, the `reason` it is not (`missing`,
 /// `disabled`, `unsupported`: not serving the detector's protocol,
-/// `not_available`: not available to the workspace), and the `providers` of
-/// its enabled routes.
+/// `not_available`: not available to the workspace, `no_route`: no enabled
+/// route), and the `providers` of its enabled routes.
 pub(super) async fn mark(
     tx: &mut Transaction<'_, Postgres>,
     ws: Uuid,
@@ -52,6 +52,8 @@ pub(super) async fn mark(
                 Some("unsupported")
             }
             Some((_, _, _, false, _)) => Some("not_available"),
+            // No enabled route: the detector call finds no candidate.
+            Some((.., providers)) if providers.is_empty() => Some("no_route"),
             Some(_) => None,
         };
         let providers = found.map_or_else(Vec::new, |r| r.4.clone());

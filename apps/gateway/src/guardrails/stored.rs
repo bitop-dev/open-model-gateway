@@ -72,10 +72,7 @@ fn decode(row: RuleRow) -> Result<StoredRule, Unreadable> {
         detector_scope,
         rubric,
     } = row;
-    let detector_scope = detector_scope
-        .as_deref()
-        .map(|v| DetectorScope::parse(v).ok_or_else(bad))
-        .transpose()?;
+    let detector_scope = stored(detector_scope.as_deref(), DetectorScope::parse)?;
     let threshold = threshold
         .map(|t| u16::try_from(t).map_err(|_| bad()))
         .transpose()?;

@@ -306,10 +306,10 @@ impl Store {
             })
             .collect();
         sqlx::query(
-            "INSERT INTO guardrail_events(id,root_request_id,workspace_id,api_key_id,operation,model,streamed,stage,rule_set_id,rule_id,revision,layer,detector_kind,category,action,count,refused,tightened,omitted,kind,refuses)
-             SELECT id,$2,$3,$4,$5,$6,$16,$21,rule_set_id,rule_id,revision,layer,detector_kind,category,action,count,refused,tightened,omitted,kind,refuses
-             FROM unnest($1::uuid[],$7::uuid[],$8::uuid[],$9::bigint[],$10::text[],$11::text[],$12::text[],$13::text[],$14::int[],$15::boolean[],$17::boolean[],$18::int[],$19::text[],$20::boolean[])
-              AS t(id,rule_set_id,rule_id,revision,layer,detector_kind,category,action,count,refused,tightened,omitted,kind,refuses)",
+            "INSERT INTO guardrail_events(id,root_request_id,workspace_id,api_key_id,operation,model,streamed,stage,rule_set_id,rule_id,revision,layer,detector_kind,category,action,count,refused,tightened,omitted,kind,refuses,failure)
+             SELECT id,$2,$3,$4,$5,$6,$16,$21,rule_set_id,rule_id,revision,layer,detector_kind,category,action,count,refused,tightened,omitted,kind,refuses,failure
+             FROM unnest($1::uuid[],$7::uuid[],$8::uuid[],$9::bigint[],$10::text[],$11::text[],$12::text[],$13::text[],$14::int[],$15::boolean[],$17::boolean[],$18::int[],$19::text[],$20::boolean[],$22::text[])
+              AS t(id,rule_set_id,rule_id,revision,layer,detector_kind,category,action,count,refused,tightened,omitted,kind,refuses,failure)",
         )
         .bind(e.iter().map(|_| Uuid::now_v7()).collect::<Vec<_>>())
         .bind(record.root_request_id)
@@ -338,6 +338,8 @@ impl Store {
         // Each rule's own verdict (`Event::refuses`).
         .bind(e.iter().map(|v| v.refuses).collect::<Vec<_>>())
         .bind(record.stage)
+        // Why a detector failed (`Event::failure`), else null.
+        .bind(e.iter().map(|v| v.failure).collect::<Vec<_>>())
         .execute(&self.pool)
         .await
         .map_err(route_lookup_storage)?;

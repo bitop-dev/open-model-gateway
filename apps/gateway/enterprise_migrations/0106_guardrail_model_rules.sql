@@ -44,4 +44,27 @@ BEGIN
 END $$;
 CREATE TRIGGER guardrail_model_rules_platform BEFORE INSERT ON guardrail_rules
  FOR EACH ROW EXECUTE FUNCTION guardrail_model_rules_platform();
+
+-- A personal-data rule of the pattern detector names the kinds it looks for
+-- (0099); a model rule asks about personal data as a whole and names none.
+-- 0099 named the CHECK it replaces. The API wrote no model rule before, but
+-- a personal-data one inserted by SQL had to name kinds: the new CHECK is
+-- NOT VALID, so such a row stays as it was (its kinds unread), and it holds
+-- for every rule inserted from now on (rules are only ever inserted).
+ALTER TABLE guardrail_rules DROP CONSTRAINT guardrail_rules_kinds;
+ALTER TABLE guardrail_rules ADD CONSTRAINT guardrail_rules_kinds CHECK (
+ CASE WHEN tightens_rule_id IS NOT NULL THEN cardinality(kinds) = 0
+      WHEN detector_kind IN ('systemone','llm_judge') THEN cardinality(kinds) = 0
+      ELSE ('personal_data' = ANY(categories)) = (cardinality(kinds) > 0) END) NOT VALID;
+
+-- Why a refusing detector failed (#843), so the workspace error-rate alert
+-- counts a broken detector and not a client's own input or limits:
+-- `unavailable`, `detector_failed`, `input_too_large` or `denied`. Null on
+-- other decisions and on every decision recorded before. Added without a
+-- default (no rewrite); the CHECK is NOT VALID on the partitioned history,
+-- which has no value in it yet, and holds for every row written from now on.
+ALTER TABLE guardrail_events ADD COLUMN failure text;
+ALTER TABLE guardrail_events ADD CONSTRAINT guardrail_events_failure CHECK (
+ failure IS NULL OR (action = 'detector_failed'
+  AND failure IN ('unavailable','detector_failed','input_too_large','denied'))) NOT VALID;
 RESET lock_timeout;

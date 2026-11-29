@@ -230,13 +230,15 @@ async fn error_rate_conditions(
     ) else {
         return Ok(vec![]);
     };
-    // A request a guardrail refused because its detector failed (its
-    // refusing `detector_failed` decision, #843) is a failed, finished
-    // request too: it has no execution row, and a broken detector under
-    // `fail_closed` refuses every request it would judge. A call that was
-    // never made (a full detector pool or share) writes no decision: busy,
-    // not broken.
-    let (finished, failed): (i64, i64) = sqlx::query_as("WITH refused AS (SELECT count(DISTINCT root_request_id) n FROM guardrail_events WHERE refused AND action='detector_failed' AND created_at>=$1 AND created_at<$2 AND ($3::uuid IS NULL OR workspace_id=$3)) SELECT count(*) FILTER(WHERE state<>'started')+(SELECT n FROM refused),count(*) FILTER(WHERE state='failed')+(SELECT n FROM refused) FROM inference_executions WHERE started_at>=$1 AND started_at<$2 AND ($3::uuid IS NULL OR workspace_id=$3) AND guardrail_parent_request_id IS NULL")
+    // A request a guardrail refused on input because its detector failed
+    // (its refusing `detector_failed` decision of failure `unavailable` or
+    // `detector_failed`, #843) is a failed, finished request too: it has no
+    // execution row, and a broken detector under `fail_closed` refuses every
+    // request it would judge. Input too large for the detector and the
+    // request's own limits are the client's, not a broken detector; a call
+    // that was never made (a full detector pool or share) writes no
+    // decision; an output refusal's request has its execution counted.
+    let (finished, failed): (i64, i64) = sqlx::query_as("WITH refused AS (SELECT count(DISTINCT root_request_id) n FROM guardrail_events WHERE refused AND stage='input' AND action='detector_failed' AND failure IN ('unavailable','detector_failed') AND created_at>=$1 AND created_at<$2 AND ($3::uuid IS NULL OR workspace_id=$3)) SELECT count(*) FILTER(WHERE state<>'started')+(SELECT n FROM refused),count(*) FILTER(WHERE state='failed')+(SELECT n FROM refused) FROM inference_executions WHERE started_at>=$1 AND started_at<$2 AND ($3::uuid IS NULL OR workspace_id=$3) AND guardrail_parent_request_id IS NULL")
         .bind(now - TimeDelta::minutes(i64::from(window)))
         .bind(now)
         .bind(rule.workspace_id)

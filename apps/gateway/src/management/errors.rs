@@ -66,6 +66,7 @@ pub(super) const REASONS: &[(&str, &str)] = &[
         "guardrail_detector_unavailable",
     ),
     (guardrails::MODEL_ACTION, "guardrail_detector_unavailable"),
+    (guardrails::MODEL_OUTPUT, "guardrail_detector_unavailable"),
     (
         guardrails::SCOPE_NOT_MODEL,
         "guardrail_detector_unavailable",

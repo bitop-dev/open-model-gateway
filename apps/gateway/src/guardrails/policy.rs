@@ -167,6 +167,15 @@ impl DetectorKind {
             Self::Pattern | Self::External => None,
         }
     }
+    /// The output modes this detector runs: a tightening to another is
+    /// refused at write, and one stored before does not apply.
+    pub fn output_modes(self) -> &'static [OutputMode] {
+        match self {
+            Self::Pattern => available::OUTPUT_MODES,
+            Self::Systemone | Self::LlmJudge => &[OutputMode::Off],
+            Self::External => &[],
+        }
+    }
     /// The input actions this detector takes: a tightening to another is
     /// refused at write, and one stored before does not apply.
     pub fn input_actions(self) -> &'static [InputAction] {
@@ -394,6 +403,8 @@ pub enum DetectorField {
     Kind,
     /// `input.action`: an action the rule's detector does not take.
     InputAction,
+    /// `output.mode`: an output mode the rule's detector does not run.
+    OutputMode,
     /// `detector.scope` or `scope`: on a rule that is not a model rule.
     Scope,
 }
@@ -415,7 +426,10 @@ pub fn tighten(base: &Rule, t: &Tightening) -> Rule {
     if let Some(a) = t.input_action.filter(|_| !redacts_elsewhere && !foreign) {
         r.input_action = r.input_action.max(a);
     }
-    if let Some(m) = t.output_mode {
+    if let Some(m) = t
+        .output_mode
+        .filter(|m| base.detector.kind.output_modes().contains(m))
+    {
         r.output_mode = r.output_mode.max(m);
     }
     if let Some(o) = t.on_error {

@@ -302,7 +302,12 @@ fn parse_rule(e: EntryIn) -> Result<Rule, Refusal> {
         // Custom rules carry their patterns; built-in categories carry none.
         return Err(Refusal::Invalid);
     }
-    let kinds = kinds_of(d.kinds.unwrap_or_default(), &categories)?;
+    // A model rule asks about personal data as a whole: it names no kinds.
+    let kinds = match d.kinds {
+        Some(listed) if kind.model() && !listed.is_empty() => return Err(Refusal::Invalid),
+        _ if kind.model() => BTreeSet::new(),
+        listed => kinds_of(listed.unwrap_or_default(), &categories)?,
+    };
     if patterns.len() > MAX_PATTERNS
         || patterns
             .iter()
@@ -314,8 +319,7 @@ fn parse_rule(e: EntryIn) -> Result<Rule, Refusal> {
         // The pattern detector neither scores nor waits.
         return Err(Refusal::Invalid);
     }
-    let (reference, scope, threshold) =
-        model_fields(kind, &categories, d.model, e.scope, threshold)?;
+    let (reference, scope, threshold) = model_fields(kind, d.model, e.scope, threshold)?;
     Ok(Rule {
         name,
         protection,
@@ -369,7 +373,6 @@ type ModelFields = (Option<String>, Option<DetectorScope>, Option<Threshold>);
 /// none of them.
 fn model_fields(
     kind: DetectorKind,
-    categories: &BTreeSet<Category>,
     model: Option<String>,
     scope: Option<String>,
     threshold: Option<Threshold>,
@@ -387,12 +390,6 @@ fn model_fields(
         .is_some_and(|m| !(1..=200).contains(&m.chars().count()))
     {
         return field(DetectorField::Model);
-    }
-    if !categories
-        .iter()
-        .all(|c| model_categories(kind).contains(c))
-    {
-        return field(DetectorField::Categories);
     }
     let default = super::systemone::DEFAULT_THRESHOLD;
     let scope = scope
@@ -505,8 +502,8 @@ fn pattern_runnable(r: &Rule) -> Result<(), Refusal> {
 
 /// Whether this release runs a stored System One rule: one naming its
 /// detector model, looking only for the categories its fixed questions
-/// cover, monitoring or blocking input. No write sends a detector model yet,
-/// so a System One rule written through the API is never runnable.
+/// cover, monitoring or blocking input. A platform layer's write checks the
+/// same before storing one (`validate`).
 fn systemone_runnable(r: &Rule) -> Result<(), Refusal> {
     use super::policy::{OutputMode, available::systemone};
     if r.detector.reference.is_none()
@@ -535,8 +532,8 @@ fn systemone_runnable(r: &Rule) -> Result<(), Refusal> {
 /// Whether this release runs a stored LLM-judge rule: one naming its
 /// detector model, monitoring or blocking input, and either looking only for
 /// the categories its built-in rubrics cover, or only for `custom` by a
-/// rubric of its own (0105). No write sends a detector model yet, so a judge
-/// rule written through the API is never runnable.
+/// rubric of its own (0105). The API writes no judge rule yet
+/// (`available::MODEL_WRITES`).
 fn judge_runnable(r: &Rule) -> Result<(), Refusal> {
     use super::policy::{Category, OutputMode, Protection, available::judge};
     if r.detector.reference.is_none()
@@ -668,7 +665,20 @@ pub fn validate(
                 Entry::Tightens(target, t)
             }
             None => {
-                let rule = parse_rule(e)?;
+                // A model rule's own fields are refused after egress: under
+                // `local_only` the stronger reason wins for a rule that could
+                // never be allowed (a shape error still comes first).
+                let sends_out = e
+                    .detector
+                    .as_ref()
+                    .and_then(|d| DetectorKind::parse(&d.kind))
+                    .is_some_and(|k| k.egress() != Egress::Local);
+                let rule = match parse_rule(e) {
+                    Err(Refusal::DetectorField(_)) if egress_closed && sends_out => {
+                        return Err(Refusal::EgressNotAllowed);
+                    }
+                    parsed => parsed?,
+                };
                 if egress_closed && rule.detector.kind.egress() != Egress::Local {
                     return Err(Refusal::EgressNotAllowed);
                 }
@@ -707,6 +717,14 @@ fn tightening_fits(base: &Rule, t: &Tightening, target: Uuid) -> Result<(), Refu
         .is_some_and(|a| !base.detector.kind.input_actions().contains(&a))
     {
         return Err(Refusal::DetectorField(DetectorField::InputAction));
+    }
+    if t.output_mode
+        .is_some_and(|m| !base.detector.kind.output_modes().contains(&m))
+    {
+        // An output mode the rule's detector does not run (a model rule
+        // reads input only): it would leave the rule one this release
+        // cannot run.
+        return Err(Refusal::DetectorField(DetectorField::OutputMode));
     }
     if t.scope.is_some() && !base.detector.kind.model() {
         return Err(Refusal::DetectorField(DetectorField::Scope));

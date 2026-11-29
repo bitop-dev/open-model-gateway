@@ -1031,6 +1031,35 @@ fn a_system_one_rule_is_written_to_a_platform_layer_with_its_defaults() {
         (r.detector.scope, r.threshold),
         (Some(DetectorScope::All), Some(800))
     );
+    // Personal data is asked about as a whole: a model rule names no kinds.
+    let mut personal = systemone(json!({"protection":"personal_data"}));
+    personal["detector"]["categories"] = json!(["personal_data"]);
+    let (_, rules) = write(
+        Layer::TypeDefault,
+        None,
+        None,
+        body(Some(false), json!([personal.clone()])),
+    )
+    .unwrap();
+    let Entry::Rule(r) = &rules[0].entry else {
+        panic!("a rule")
+    };
+    assert_eq!(
+        r.detector.categories,
+        BTreeSet::from([Category::PersonalData])
+    );
+    assert!(r.detector.kinds.is_empty());
+    personal["detector"]["kinds"] = json!(["email"]);
+    assert_eq!(
+        write(
+            Layer::TypeDefault,
+            None,
+            None,
+            body(Some(false), json!([personal]))
+        )
+        .unwrap_err(),
+        Refusal::Invalid
+    );
 }
 
 #[test]
@@ -1107,17 +1136,33 @@ fn a_system_one_write_names_the_field_it_refuses() {
         refused(Layer::TypeDefault, judge),
         Refusal::DetectorUnavailable
     );
-    // Under local_only, the egress refusal comes first.
-    assert_eq!(
-        write(
-            Layer::WorkspaceOverride,
-            None,
-            None,
-            body(Some(true), json!([systemone(json!({}))]))
-        )
-        .unwrap_err(),
-        Refusal::EgressNotAllowed
-    );
+    for name in [String::new(), "m".repeat(201)] {
+        let mut r = systemone(json!({}));
+        r["detector"]["model"] = json!(name);
+        assert_eq!(
+            refused(Layer::TypeDefault, r),
+            field(DetectorField::Model),
+            "1 to 200 characters"
+        );
+    }
+    // Under local_only, the egress refusal comes first, also before a model
+    // rule's own fields.
+    let mut custom = systemone(json!({}));
+    custom["detector"]["categories"] = json!(["custom"]);
+    let mut unnamed = systemone(json!({}));
+    unnamed["detector"]["model"] = json!("");
+    for rule in [systemone(json!({})), custom, unnamed] {
+        assert_eq!(
+            write(
+                Layer::WorkspaceOverride,
+                None,
+                None,
+                body(Some(true), json!([rule]))
+            )
+            .unwrap_err(),
+            Refusal::EgressNotAllowed
+        );
+    }
 }
 
 #[test]
@@ -1151,8 +1196,18 @@ fn a_workspace_tightens_a_model_rule_only_as_its_detector_allows() {
         Refusal::DetectorField(DetectorField::InputAction)
     );
     assert_eq!(
+        tighten(json!({"output":{"mode":"monitor"}})).unwrap_err(),
+        Refusal::DetectorField(DetectorField::OutputMode),
+        "a model rule reads input only"
+    );
+    assert_eq!(
         tighten(json!({"scope":"new_content"})).unwrap_err(),
         Refusal::LoosenNotAllowed(target)
+    );
+    assert_eq!(
+        tighten(json!({"threshold":0.6})).unwrap_err(),
+        Refusal::LoosenNotAllowed(target),
+        "a higher threshold finds less"
     );
     let (_, local) =
         tighten(json!({"scope":"all","threshold":0.3,"input":{"action":"block"}})).unwrap();
@@ -1167,8 +1222,8 @@ fn a_workspace_tightens_a_model_rule_only_as_its_detector_allows() {
         (r.detector.scope, r.threshold, r.input_action),
         (Some(DetectorScope::All), Some(300), InputAction::Block)
     );
-    // A tightening to an action the detector does not take, stored before
-    // this check: the rule runs as the platform set it.
+    // A tightening to an action or output mode the detector does not take,
+    // stored before this check: the rule runs as the platform set it.
     let stored = set(
         Layer::WorkspaceLocal,
         None,
@@ -1178,6 +1233,7 @@ fn a_workspace_tightens_a_model_rule_only_as_its_detector_allows() {
                 target,
                 Tightening {
                     input_action: Some(InputAction::Redact),
+                    output_mode: Some(OutputMode::Block),
                     ..Tightening::default()
                 },
             ),
@@ -1188,9 +1244,46 @@ fn a_workspace_tightens_a_model_rule_only_as_its_detector_allows() {
         .find(|e| e.id == target)
         .and_then(|e| e.rule)
         .unwrap();
-    assert_eq!(r.input_action, InputAction::Monitor);
+    assert_eq!(
+        (r.input_action, r.output_mode),
+        (InputAction::Monitor, OutputMode::Off)
+    );
     assert!(
         crate::guardrails::write::runnable(&r).is_ok(),
         "still runnable"
     );
+}
+
+#[test]
+fn a_stored_scope_does_not_apply_to_a_pattern_rule() {
+    let (_, rules) = write(
+        Layer::TypeDefault,
+        None,
+        None,
+        body(Some(false), json!([secrets("block")])),
+    )
+    .unwrap();
+    let platform = set(Layer::TypeDefault, Some(false), rules);
+    let target = platform.rules[0].id;
+    let stored = set(
+        Layer::WorkspaceLocal,
+        None,
+        vec![StoredRule {
+            id: Uuid::now_v7(),
+            entry: Entry::Tightens(
+                target,
+                Tightening {
+                    scope: Some(DetectorScope::All),
+                    ..Tightening::default()
+                },
+            ),
+        }],
+    );
+    let r = compose(Some(&platform), Some(&stored))
+        .into_iter()
+        .find(|e| e.id == target)
+        .and_then(|e| e.rule)
+        .unwrap();
+    assert_eq!(r.detector.scope, None);
+    assert!(crate::guardrails::write::runnable(&r).is_ok());
 }

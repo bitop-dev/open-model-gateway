@@ -39,6 +39,7 @@ pub(super) const MODEL_UNAVAILABLE: &str = "detector.model must name an enabled 
 pub(super) const MODEL_CATEGORIES: &str = "detector.categories names a category this detector has no question for: a model rule looks for moderation, prompt_injection or personal_data";
 pub(super) const MODEL_RULE_LOCAL: &str = "detector.kind names a model detector, whose rules are the platform's: a workspace's own layer may tighten one, never add one";
 pub(super) const MODEL_ACTION: &str = "input.action names an action this rule's detector does not take (a model rule monitors or blocks)";
+pub(super) const MODEL_OUTPUT: &str = "output.mode names an output mode this rule's detector does not run (a model rule reads input only: off)";
 pub(super) const SCOPE_NOT_MODEL: &str =
     "scope is a model rule's: what its detector model reads (new_content or all)";
 pub(super) const LAYER_CHANGED: &str =
@@ -140,6 +141,7 @@ fn refused(r: Refusal) -> GuardrailError {
                 F::Categories => MODEL_CATEGORIES,
                 F::Kind => MODEL_RULE_LOCAL,
                 F::InputAction => MODEL_ACTION,
+                F::OutputMode => MODEL_OUTPUT,
                 F::Scope => SCOPE_NOT_MODEL,
             };
             GuardrailError::Api(ApiError(StatusCode::BAD_REQUEST, message))

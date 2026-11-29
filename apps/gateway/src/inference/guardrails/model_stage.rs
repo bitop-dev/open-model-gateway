@@ -9,7 +9,7 @@ use crate::guardrails::enforce::{
     CompiledRule, Decision, ModelText, ModelTexts, Policy, RefusalKind,
 };
 use crate::guardrails::model::{Answers, Failure, ModelRule, failure};
-use crate::guardrails::policy::{Category, Workload};
+use crate::guardrails::policy::{Category, DetectorScope, Workload};
 use crate::inference::error::InferenceError;
 use crate::inference::workload::DetectError;
 
@@ -57,21 +57,26 @@ pub(super) struct ModelStage {
 /// categories.
 struct Asked<'p> {
     model: &'p ModelRule,
-    /// The text it asks about (its rules' scope's).
+    /// The scope its rules read ([`ModelTexts::of_rule`]) and its text.
+    scope: DetectorScope,
     text: &'p str,
     rules: Vec<(&'p CompiledRule, &'p ModelRule)>,
     categories: Vec<Category>,
 }
 
+/// A rule the stage asks about: its scope ([`ModelTexts::of_rule`]) and text.
+type Read<'p> = (&'p CompiledRule, &'p ModelRule, DetectorScope, &'p str);
+
 /// The stage's calls: rules that name the same detector model with the same
-/// `timeout_ms` (and a detector that can share a call) are asked once.
-fn calls<'p>(rules: Vec<(&'p CompiledRule, &'p ModelRule, &'p str)>) -> Vec<Asked<'p>> {
+/// `timeout_ms` and scope (and a detector that can share a call) are asked
+/// once.
+fn calls<'p>(rules: Vec<Read<'p>>) -> Vec<Asked<'p>> {
     let mut calls: Vec<Asked<'p>> = Vec::new();
-    for (r, m, text) in rules {
+    for (r, m, scope, text) in rules {
         let same = calls.iter_mut().find(|c| {
             c.model.model == m.model
                 && c.model.timeout_ms == m.timeout_ms
-                && c.model.scope == m.scope
+                && c.scope == scope
                 && c.model.detector.same_call(m.detector)
         });
         let call = match same {
@@ -79,6 +84,7 @@ fn calls<'p>(rules: Vec<(&'p CompiledRule, &'p ModelRule, &'p str)>) -> Vec<Aske
             None => {
                 calls.push(Asked {
                     model: m,
+                    scope,
                     text,
                     rules: Vec::new(),
                     categories: Vec::new(),
@@ -132,12 +138,13 @@ impl crate::inference::Engine {
         // input too large.
         let mut fits = Vec::new();
         for (r, m) in policy.model_rules(stage.workload) {
-            match texts.get(m.scope) {
+            let (scope, text) = texts.of_rule(r, m);
+            match text {
                 None => {}
                 Some(t) if t.bytes() > m.detector.max_input_bytes() => {
                     decision.model_verdict(r, Err(RefusalKind::InputTooLarge));
                 }
-                Some(ModelText::Text(t)) => fits.push((r, m, t.as_str())),
+                Some(ModelText::Text(t)) => fits.push((r, m, scope, t.as_str())),
                 Some(ModelText::TooLarge(_)) => {
                     decision.model_verdict(r, Err(RefusalKind::InputTooLarge));
                 }

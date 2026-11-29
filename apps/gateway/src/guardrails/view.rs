@@ -20,17 +20,14 @@ pub fn rule_json(id: Uuid, entry: &Entry, show_patterns: bool) -> Value {
             if show_patterns {
                 detector["patterns"] = json!(r.detector.patterns);
             }
-            // A model rule's detector model and what it reads (#843).
-            if r.detector.kind.model() {
-                if let Some(model) = &r.detector.reference {
-                    detector["model"] = json!(model);
-                }
-                detector["scope"] = json!(
-                    r.detector
-                        .scope
-                        .unwrap_or(DetectorScope::NewContent)
-                        .as_str()
-                );
+            // A model rule's detector model (#843).
+            if let Some(model) = r
+                .detector
+                .reference
+                .as_ref()
+                .filter(|_| r.detector.kind.model())
+            {
+                detector["model"] = json!(model);
             }
             // The kinds a personal-data rule looks for: configuration every
             // reader of the rule may see (labels, never patterns or text).
@@ -43,7 +40,7 @@ pub fn rule_json(id: Uuid, entry: &Entry, show_patterns: bool) -> Value {
                         .collect::<Vec<_>>()
                 );
             }
-            json!({
+            let mut v = json!({
                 "id": id,
                 "name": r.name,
                 "protection": r.protection.as_str(),
@@ -55,7 +52,18 @@ pub fn rule_json(id: Uuid, entry: &Entry, show_patterns: bool) -> Value {
                 "timeout_ms": r.timeout_ms,
                 "workloads": r.workloads.iter().map(|w| w.as_str()).collect::<Vec<_>>(),
                 "uninspectable": r.uninspectable.as_str(),
-            })
+            });
+            // What a model rule reads (#843), where it is written and where a
+            // tightening names it: at the rule's top level.
+            if r.detector.kind.model() {
+                v["scope"] = json!(
+                    r.detector
+                        .scope
+                        .unwrap_or(DetectorScope::NewContent)
+                        .as_str()
+                );
+            }
+            v
         }
         Entry::Tightens(target, t) => {
             let mut v = json!({"id": id, "tightens": target});

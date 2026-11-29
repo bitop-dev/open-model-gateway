@@ -1208,10 +1208,7 @@ async fn a_system_one_rule_is_written_to_a_platform_layer_and_its_model_is_check
     let rules = body["rule_set"]["rules"].as_array().unwrap();
     assert_eq!(rules[0]["detector"]["model"], "company/guard");
     assert_eq!(
-        (
-            rules[0]["detector"]["scope"].clone(),
-            rules[1]["detector"]["scope"].clone()
-        ),
+        (rules[0]["scope"].clone(), rules[1]["scope"].clone()),
         (json!("new_content"), json!("all"))
     );
     assert_eq!(rules[0]["threshold"], 0.5);
@@ -1294,6 +1291,20 @@ async fn a_system_one_rule_is_written_to_a_platform_layer_and_its_model_is_check
         status_of(&view),
         json!({"usable": true, "reason": null, "providers": ["openrouter"]})
     );
+    // With no enabled route, the detector call has no candidate.
+    let route = |enabled: bool| {
+        sqlx::query("UPDATE deployments SET enabled=$2 WHERE model_id=$1")
+            .bind(guard)
+            .bind(enabled)
+            .execute(&pool)
+    };
+    route(false).await.unwrap();
+    let (_, view) = call(&f.s, &f.owner, "GET", &local(f.team), Value::Null).await;
+    assert_eq!(
+        status_of(&view),
+        json!({"usable": false, "reason": "no_route", "providers": []})
+    );
+    route(true).await.unwrap();
     // A workspace may read a model rule in full (scope all), never back.
     let target = rules[0]["id"].clone();
     let (status, body) = put(
@@ -1304,6 +1315,21 @@ async fn a_system_one_rule_is_written_to_a_platform_layer_and_its_model_is_check
     )
     .await;
     assert_eq!(status, StatusCode::OK, "{body}");
+    let (status, body) = put(
+        &f.s,
+        &f.owner,
+        &local(f.team),
+        json!({"rules":[{"tightens":target,"output":{"mode":"block"}}]}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    assert!(
+        body["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("output.mode"),
+        "{body}"
+    );
     let (status, body) = put(
         &f.s,
         &f.owner,
