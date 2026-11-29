@@ -38,7 +38,7 @@ impl Engine {
             upstream_model: upstream_snapshot(&deployment.upstream_model),
             client: labels.clone(),
             route_residency: scope.plan.residency.clone(),
-            guardrail_parent: None,
+            guardrail_parent: scope.guardrail_parent,
         };
         let admission_future = timeout_at(
             deadline,
@@ -356,6 +356,9 @@ pub(super) struct RequestScope<'a> {
     pub(super) output: Option<&'a super::output_check::OutputWatch>,
     /// `guardrail_events.operation` of the request.
     pub(super) operation: &'static str,
+    /// The client request a detector call judges for (`Engine::judge`), set
+    /// only by `Engine::generate`; `None` for a client's request.
+    pub(super) guardrail_parent: Option<Uuid>,
 }
 
 /// How one attempt ended: failed with a failover allowed (the request's

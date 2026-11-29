@@ -2,9 +2,14 @@
 //! call is admitted without the key's model restriction. It is keyed on two
 //! values, and only the engine's detector call may make them:
 //!
-//! * `ExecutionStart::guardrail_parent` set to anything but `None` (a
-//!   struct field written with another value, or assigned) only in
-//!   `inference/workload.rs`, where `Engine::detect` builds the call;
+//! * `guardrail_parent` set to anything but `None` (a struct field written
+//!   with another value, or assigned) only where a detector call is built
+//!   and carried to its executions: `inference/workload.rs`
+//!   (`Engine::detect`, a workload call), `inference/judge.rs`
+//!   (`Engine::judge`, the LLM judge's chat call, #844),
+//!   `inference/generation.rs` (the generation path carrying it to its
+//!   attempts) and `inference/attempt.rs` (the attempt's
+//!   `ExecutionStart`);
 //! * the path `Purpose::Guardrail` only in `inference/repository.rs` (its
 //!   definition, the guardrail candidate lookup and the restriction it
 //!   leaves out) and `governance.rs` (admission deriving it from
@@ -25,7 +30,12 @@ use syn::visit::Visit;
 use super::tree::{Source, flat};
 
 /// Where `guardrail_parent` may be set to a value other than `None`.
-const PARENT_SET: &[&str] = &["inference/workload.rs"];
+const PARENT_SET: &[&str] = &[
+    "inference/workload.rs",
+    "inference/judge.rs",
+    "inference/generation.rs",
+    "inference/attempt.rs",
+];
 /// Where `Purpose::Guardrail` may be named.
 const PURPOSE: &[&str] = &["inference/repository.rs", "governance.rs"];
 
@@ -130,7 +140,9 @@ mod tests {
             f.visit_file(&s.file);
             (f.parent_set, f.purpose)
         };
-        assert!(taken("inference/workload.rs").0 > 0);
+        for path in PARENT_SET {
+            assert!(taken(path).0 > 0, "{path} is allowed and sets it");
+        }
         assert!(taken("inference/repository.rs").1 > 0);
         assert!(taken("governance.rs").1 > 0);
     }
@@ -139,8 +151,13 @@ mod tests {
     fn a_planted_exception_is_found() {
         for (path, code, expected) in [
             (
-                "inference/attempt.rs",
+                "inference/mod.rs",
                 "fn f(p: Option<uuid::Uuid>) { let _ = ExecutionStart { guardrail_parent: p, id }; }",
+                "sets guardrail_parent",
+            ),
+            (
+                "inference/workload_types.rs",
+                "fn f(parent: Option<uuid::Uuid>) { let _ = Generation { guardrail_parent: parent }; }",
                 "sets guardrail_parent",
             ),
             (
@@ -173,7 +190,7 @@ mod tests {
         // `None` is every other caller's value.
         assert!(
             problems(&[parse_fixture(
-                "inference/attempt.rs",
+                "inference/mod.rs",
                 "fn f() { let _ = ExecutionStart { guardrail_parent: None, id }; }"
             )])
             .is_empty()
