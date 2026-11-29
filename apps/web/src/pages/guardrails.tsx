@@ -89,6 +89,8 @@ function liveEntries(rules: Record<string, unknown>[], g: WorkspaceGuardrails): 
     return part ? [part] : [];
   });
 }
+/** The rule in effect `id`, when it is a stop rule this gateway's stop window can't run (#845). */
+const unboundedStop = (g: WorkspaceGuardrails, id: string) => g.effective.find(x => x.id === id && x.output_inactive_reason === "pattern_unbounded");
 /** Tightenings of the page's local layer that no longer apply in full, with what the next save does to each. */
 function tighteningMarks(g: WorkspaceGuardrails): Map<string, string> {
   const base = platformRules(g), marks = new Map<string, string>();
@@ -106,6 +108,8 @@ function tighteningMarks(g: WorkspaceGuardrails): Map<string, string> {
     else if (Object.keys(part).length < Object.keys(stored).length) marks.set(e.id, `“${rule.name}” is now stricter than part of this: the next save of this layer keeps only the rest.`);
     // A tightening's check of responses applies while its platform rule covers generation (the server keeps it either way).
     else if (e.output?.mode && e.output.mode !== "off" && !(rule.workloads ?? ["generation", "embeddings"]).includes("generation")) marks.set(e.id, `“${rule.name}” covers no generation requests now: its check of responses doesn't apply while it doesn't. The next save of this layer keeps it.`);
+    // A tightening to stop whose platform rule gained a pattern too long for this gateway's stop window (#845).
+    else if (e.output?.mode === "stop" && unboundedStop(g, rule.id)) marks.set(e.id, `“${rule.name}” now has a custom pattern that can match more than this gateway's stop window holds: its stop of responses can't run, and it fails as the rule says (${unboundedStop(g, rule.id)?.on_error === "fail_open" ? "responses go on unchecked while streaming, recorded" : "streamed responses it applies to are cut before anything is sent"}). The next save of this layer keeps it; the platform rule's patterns need bounding, or a tightening to Block.`);
   }
   return marks;
 }
