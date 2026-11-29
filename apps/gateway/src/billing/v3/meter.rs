@@ -39,6 +39,9 @@ pub enum Meter {
     /// [`Meter::VIDEO`].
     #[serde(rename = "output_video_seconds_ms")]
     OutputVideoSecondsMs,
+    /// Image input tokens of an image edit (0104); see [`Meter::IMAGE_TOKENS`].
+    #[serde(rename = "input_image_tokens")]
+    InputImageTokens,
 }
 const AUDIO_BATCHES: &[u64] = &[1_000, 60_000, 3_600_000];
 impl Meter {
@@ -69,6 +72,21 @@ impl Meter {
     pub fn is_audio_token(self) -> bool {
         Self::AUDIO_TOKENS.contains(&self)
     }
+    /// Image input tokens, priced per million like text tokens. They apply
+    /// only to an image edit, whose input tokens include them: an edit's
+    /// uncached text input is its uncached input less them. Every other
+    /// request ignores them, so they are not in [`Meter::ALL`] and a price
+    /// without the line serves everything else as before. No tiers and no
+    /// `max_units`: their ceiling is the price's input token ceiling.
+    pub const IMAGE_TOKENS: [Meter; 1] = [Meter::InputImageTokens];
+    pub fn is_image_token(self) -> bool {
+        self == Self::InputImageTokens
+    }
+    /// A token meter priced beside the base price: the realtime audio tokens
+    /// and the image input tokens (/M tokens, no tiers, no `max_units`).
+    pub fn is_side_token(self) -> bool {
+        self.is_audio_token() || self.is_image_token()
+    }
     /// Video seconds apply only to the video workload (variant = resolution);
     /// every other workload cannot produce video, so the meter is not in
     /// [`Meter::ALL`] and prices without a video line keep working.
@@ -95,6 +113,7 @@ impl Meter {
             Self::CacheReadAudioTokens => "cache_read_audio_tokens",
             Self::OutputAudioTokens => "output_audio_tokens",
             Self::OutputVideoSecondsMs => "output_video_seconds_ms",
+            Self::InputImageTokens => "input_image_tokens",
         }
     }
     pub fn is_token(self) -> bool {
@@ -111,7 +130,7 @@ impl Meter {
     /// Allowed batch sizes; the canonical unit label follows from the batch.
     pub fn batches(self) -> &'static [u64] {
         match self {
-            m if m.is_token() || m.is_audio_token() => &[1_000_000],
+            m if m.is_token() || m.is_side_token() => &[1_000_000],
             Self::InputCharacters => &[1_000_000],
             Self::InputAudioSecondsMs | Self::OutputAudioSecondsMs | Self::OutputVideoSecondsMs => {
                 AUDIO_BATCHES
@@ -124,7 +143,7 @@ impl Meter {
             return None;
         }
         Some(match self {
-            m if m.is_token() || m.is_audio_token() => "/M tokens",
+            m if m.is_token() || m.is_side_token() => "/M tokens",
             Self::OutputImages => "/image",
             Self::InputCharacters => "/M characters",
             Self::InputAudioSecondsMs | Self::OutputAudioSecondsMs | Self::OutputVideoSecondsMs => {
@@ -156,10 +175,11 @@ impl Meter {
             Self::CacheReadAudioTokens => "cached input audio tokens",
             Self::OutputAudioTokens => "output audio tokens",
             Self::OutputVideoSecondsMs => "output video",
+            Self::InputImageTokens => "input image tokens",
         }
     }
     pub(super) fn display_unit(self, batch: u64) -> String {
-        if self.is_token() || self.is_audio_token() {
+        if self.is_token() || self.is_side_token() {
             format!("/M {}", self.noun())
         } else {
             self.unit_label(batch).unwrap_or("/unit").to_owned()

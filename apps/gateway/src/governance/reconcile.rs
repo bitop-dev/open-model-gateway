@@ -154,6 +154,24 @@ pub(super) async fn operator_authorized(
     }
     Ok(())
 }
+/// An operator's image count for `r`: on an edit, not zero (every edit has
+/// an image), within the uncached input, and equal to any count recorded.
+fn image_count_ok(r: &super::settlement::Reservation, usage: Usage) -> bool {
+    match usage.input_image_tokens {
+        None => true,
+        Some(0) => false,
+        Some(n) => {
+            r.image_edit
+                && r.input_image_tokens
+                    .is_none_or(|old| u64::try_from(old).ok() == Some(n))
+                && usage
+                    .billing
+                    .and_then(|b| b.uncached_input_tokens)
+                    .is_none_or(|u| n <= u)
+                && i64::try_from(n).is_ok()
+        }
+    }
+}
 /// Authorization remains live after waiting. Personal details never become platform-public.
 pub async fn resolve_usage(
     store: &Store,
@@ -191,7 +209,16 @@ async fn resolve_usage_once(
         return Err(InferenceError::InvalidRequest);
     }
     operator_authorized(&mut tx, actor, workspace).await?;
-    let usage = workload_usage(&r, usage, InferenceError::InvalidRequest)?;
+    let mut usage = workload_usage(&r, usage, InferenceError::InvalidRequest)?;
+    // An image count values only an edit: on any other hold it is evidence
+    // of nothing and is neither checked, recorded nor valued.
+    if !r.image_edit {
+        usage.input_image_tokens = None;
+    }
+    let supplied_image = usage
+        .input_image_tokens
+        .map(|n| i64::try_from(n).map_err(|_| InferenceError::InvalidRequest))
+        .transpose()?;
     let (input, output) = usage_values(usage)?;
     let billing = billing_json(usage)?;
     let m = meter_evidence(usage)?;
@@ -200,7 +227,9 @@ async fn resolve_usage_once(
     }
     if r.state == "settled" {
         let same:bool=sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM monetary_ledger WHERE execution_id=$1 AND kind='reconciliation' AND input_tokens IS NOT DISTINCT FROM $2::bigint AND output_tokens IS NOT DISTINCT FROM $3::bigint AND billing_usage IS NOT DISTINCT FROM $4::jsonb AND evidence=$5 AND meter_usage IS NOT DISTINCT FROM $6::jsonb AND output_image_variant IS NOT DISTINCT FROM $7::text AND provider_cost_microusd IS NOT DISTINCT FROM $8::bigint)").bind(execution).bind(input).bind(output).bind(billing).bind(evidence).bind(m.meters).bind(m.variant).bind(m.provider_cost).fetch_one(&mut *tx).await.map_err(storage)?;
-        return if same {
+        // A replay names the count the reservation recorded, or none.
+        let same_image = supplied_image.is_none_or(|n| r.input_image_tokens == Some(n));
+        return if same && same_image {
             Ok(())
         } else {
             Err(InferenceError::InvalidRequest)
@@ -234,6 +263,7 @@ async fn resolve_usage_once(
         && r.provider_cost_microusd
             .is_none_or(|old| m.provider_cost == Some(old));
     if r.state != "unknown"
+        || !image_count_ok(&r, usage)
         || !preserved_meters
         || !terminal
         || r.input_tokens
@@ -247,7 +277,7 @@ async fn resolve_usage_once(
     let value = pinned_value(&mut tx, &r, usage).await?;
     let actual = value.actual.ok_or(InferenceError::Configuration)?;
     lock_rows(&mut tx, &[r.touch()], None).await?;
-    sqlx::query("UPDATE governance_reservations SET state='settled',actual_microusd=$2,input_tokens=$3,output_tokens=$4,billing_usage=$5,cost_components=$6,meter_usage=$7,output_image_variant=$8,provider_cost_microusd=$9 WHERE execution_id=$1 AND admitted_at=$10").bind(execution).bind(actual).bind(input).bind(output).bind(&billing).bind(value.components.map(|c|c.to_value())).bind(&m.meters).bind(&m.variant).bind(m.provider_cost).bind(r.admitted_at).execute(&mut *tx).await.map_err(storage)?;
+    sqlx::query("UPDATE governance_reservations SET state='settled',actual_microusd=$2,input_tokens=$3,output_tokens=$4,billing_usage=$5,cost_components=$6,meter_usage=$7,output_image_variant=$8,provider_cost_microusd=$9,input_image_tokens=CASE WHEN image_edit THEN coalesce($11,input_image_tokens) END WHERE execution_id=$1 AND admitted_at=$10").bind(execution).bind(actual).bind(input).bind(output).bind(&billing).bind(value.components.map(|c|c.to_value())).bind(&m.meters).bind(&m.variant).bind(m.provider_cost).bind(r.admitted_at).bind(usage.input_image_tokens.and_then(|n| i64::try_from(n).ok())).execute(&mut *tx).await.map_err(storage)?;
     sqlx::query("UPDATE inference_executions SET input_tokens=$2,output_tokens=$3,billing_usage=$4,meter_usage=$5,output_image_variant=$6,provider_cost_microusd=$7 WHERE id=$1 AND started_at=$8").bind(execution).bind(input).bind(output).bind(billing).bind(m.meters).bind(m.variant).bind(m.provider_cost).bind(r.admitted_at).execute(&mut *tx).await.map_err(storage)?;
     ledger(
         &mut tx,
@@ -260,6 +290,12 @@ async fn resolve_usage_once(
         Some(evidence),
     )
     .await?;
-    sqlx::query("INSERT INTO audit_events(id,workspace_id,actor_user_id,action,resource_type,resource_id,metadata,admin_token_id) VALUES($1,$2,$3,'usage.reconciled','execution',$4,'{}',$5)").bind(Uuid::new_v4()).bind(workspace).bind(actor.user_id).bind(execution).bind(actor.token_id).execute(&mut *tx).await.map_err(storage)?;
+    sqlx::query("INSERT INTO audit_events(id,workspace_id,actor_user_id,action,resource_type,resource_id,metadata,admin_token_id) VALUES($1,$2,$3,'usage.reconciled','execution',$4,$6,$5)").bind(Uuid::new_v4()).bind(workspace).bind(actor.user_id).bind(execution).bind(actor.token_id)
+        // The image input tokens an operator supplied for an edit (a count,
+        // never content); nothing otherwise.
+        .bind(match supplied_image {
+            Some(n) => serde_json::json!({"input_image_tokens": n.to_string()}),
+            None => serde_json::json!({}),
+        }).execute(&mut *tx).await.map_err(storage)?;
     tx.commit().await.map_err(storage)
 }

@@ -57,6 +57,16 @@ describe("enterprise financial rendering", () => {
     }
   });
   it("uses read-only residency and unknown passive observations honestly", () => { const path = "/api/v1/platform/deployments/d/routing", html = markup(<DeploymentRoutingPanel path={path} operator={false} />, [[path, { routing: { priority: 0, weight: 1, residency: "us-east", failure_threshold: 3, cooldown_seconds: 30 }, health: { consecutive_failures: 0, open_until: null, last_observed_at: null, circuit: "closed", cooling_until: null, probe_in_progress: false, probe_until: null, reopen_count: 0, observation: "none", as_of: "2026-11-26T10:00:41Z" } }]]); expect(html).not.toContain("cannot change"); expect(html).toContain("us-east"); expect(html).not.toContain("<input"); expect(html).toContain("Unknown · no traffic observed yet"); expect(html).toContain("do not establish current upstream readiness"); expect(html).not.toContain("Healthy"); const mp = "/api/v1/platform/models/m/routing"; expect(markup(<ModelRoutingPanel path={mp} writable={false} />, [[mp, { policy: { strategy: "weighted", max_attempts: 3, allow_ambiguous_failover: true, required_residency: "us-east" } }]])).toContain("duplicate charges possible"); });
+  it("shows an image edit's image input charge apart from text input, keeping the table so it adds up (#50)", () => {
+    const zero = "0", billing = { total_input_tokens: "300", uncached_input_tokens: "300", cache_read_input_tokens: zero, cache_write_input_tokens: zero, cache_write_default_input_tokens: zero, cache_write_5m_input_tokens: zero, cache_write_1h_input_tokens: zero };
+    const components = { uncached_input_microusd: "9", cache_read_microusd: zero, cache_write_default_microusd: zero, cache_write_5m_microusd: zero, cache_write_1h_microusd: zero, output_microusd: "600" };
+    const plain = markup(<CacheAccounting billing={billing} components={components} />);
+    expect(plain).toContain("No prompt caching"); expect(plain).not.toContain("Image input tokens");
+    const edit = markup(<CacheAccounting billing={billing} components={{ ...components, input_image_tokens_microusd: "582" }} imageTokens="291" />);
+    expect(edit).toContain("Image input tokens"); expect(edit).toContain("$0.000582"); expect(edit).not.toContain("No prompt caching");
+    // The input row counts the text part (300 - 291), the image row the image tokens.
+    expect(edit).toMatch(/Uncached input<\/th><td[^>]*>9</); expect(edit).toMatch(/Image input tokens<\/th><td[^>]*>291</);
+  });
   it("never charges the overlapping cache-write aggregate and never treats missing counts as zero", () => { const html = markup(<CacheAccounting billing={null} components={null} />); expect(html).not.toContain("Cache writes"); for (const label of ["Uncached input", "Cache read", "Cache write · default", "Cache write · 5-minute", "Cache write · 1-hour", "Output"]) expect(html).toContain(label); expect(html).toContain("Unknown"); expect(html).not.toContain("$0.00"); expect(html).not.toContain("No prompt caching"); expect(markup(<CacheAccounting billing={null} components={null} attempts="0" />)).toContain("—"); });
 });
 describe("vendored Bitop composition", () => {

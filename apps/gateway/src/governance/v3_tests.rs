@@ -687,6 +687,7 @@ async fn zero_input_ceiling_only_for_v3_without_input_token_meters(pool: PgPool)
             input_characters: Some(11),
             ..Default::default()
         },
+        image_input: false,
     };
     f.policy(
         "workspace_local_policies",

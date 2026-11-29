@@ -220,6 +220,14 @@ pub(crate) fn validate_price(p: Price) -> Result<ValidPrice, ApiError> {
             p.output_token_limit as u64,
         )
         .map_err(|_| invalid())?;
+        // Nor an image edit's, whose bound adds the image input line.
+        crate::billing::v3::bound_image_edit(
+            lines,
+            p.max_units.as_ref().unwrap_or(&MaxUnits::default()),
+            p.input_token_limit as u64,
+            p.output_token_limit as u64,
+        )
+        .map_err(|_| invalid())?;
         // The batch list is validated the same way and must price the same
         // meters (it replaces the standard list for native batches).
         if let Some(batch) = &p.batch_price_lines {

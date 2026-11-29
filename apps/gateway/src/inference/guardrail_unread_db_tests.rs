@@ -96,6 +96,18 @@ async fn a_block_rule_naming_images_refuses_every_image_edit(pool: PgPool) {
         .execute(&w.f.store.pool)
         .await
         .unwrap();
+    // A latest price that rates image input tokens, so the edit can be sent
+    // once the guardrail step lets it through.
+    sqlx::query("INSERT INTO deployment_prices(id,deployment_id,input_token_limit,output_token_limit,pricing_version,price_lines,max_units,created_at) SELECT gen_random_uuid(),d.id,1000,1000,3,$1,'{}',clock_timestamp()+interval '1 hour' FROM deployments d WHERE d.enabled")
+        .bind(json!([
+            {"meter":"input_tokens","microusd_per_batch":"1","batch":1000000,"unit_label":"/M tokens","sku_label":"Input"},
+            {"meter":"output_tokens","microusd_per_batch":"1","batch":1000000,"unit_label":"/M tokens","sku_label":"Output"},
+            {"meter":"input_image_tokens","microusd_per_batch":"2","batch":1000000,"unit_label":"/M tokens","sku_label":"Image input"},
+            {"meter":"requests","microusd_per_batch":"0","batch":1,"unit_label":"/request","sku_label":"Request"}
+        ]))
+        .execute(&w.f.store.pool)
+        .await
+        .unwrap();
     type_default_on(&w, "block", "{secret}", &[], &[], "{images}", "deny").await;
     let png = base64::engine::general_purpose::STANDARD
         .decode(PNG.split_once(',').unwrap().1)

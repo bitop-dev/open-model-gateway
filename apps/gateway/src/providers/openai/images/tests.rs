@@ -315,3 +315,38 @@ fn usage_normalization() {
         assert!(usage(&bad).is_err(), "{bad}");
     }
 }
+
+/// An edit's image count is taken only from a split that holds together:
+/// text and image tokens adding up to the uncached input.
+#[test]
+fn image_tokens_are_taken_only_from_a_consistent_split() {
+    let count = |v: Value| usage(&v).unwrap().input_image_tokens;
+    assert_eq!(
+        count(
+            json!({"input_tokens":300,"output_tokens":6,"input_tokens_details":{"text_tokens":9,"image_tokens":291}})
+        ),
+        Some(291)
+    );
+    // Part of the input was cached: text + image is the total, not the
+    // uncached input, so the image count is not trusted.
+    assert_eq!(
+        count(
+            json!({"input_tokens":300,"output_tokens":6,"input_tokens_details":{"text_tokens":9,"image_tokens":291,"cached_tokens":100}})
+        ),
+        None
+    );
+    // More image tokens than uncached input, with no text count.
+    assert_eq!(
+        count(
+            json!({"input_tokens":300,"output_tokens":6,"input_tokens_details":{"image_tokens":250,"cached_tokens":100}})
+        ),
+        None
+    );
+    assert_eq!(
+        count(
+            json!({"input_tokens":300,"output_tokens":6,"input_tokens_details":{"image_tokens":200,"cached_tokens":100}})
+        ),
+        Some(200)
+    );
+    assert_eq!(count(json!({"input_tokens":300,"output_tokens":6})), None);
+}
