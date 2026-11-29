@@ -8,8 +8,10 @@ use serde_json::{Value, json};
 fn url(prefix: &str, bytes: &[u8]) -> String {
     format!("data:image/{prefix};base64,{}", encode_base64(bytes))
 }
+/// The body as the shared extractor deserializes it, then checked.
 fn parse_value(v: Value) -> Result<Form> {
-    parse(&serde_json::to_vec(&v).unwrap(), 1 << 20)
+    let wire: Wire = serde_json::from_value(v).map_err(|_| InferenceError::InvalidRequest)?;
+    parse(wire, 1 << 20)
 }
 fn base() -> Value {
     json!({"model":"m","prompt":"add a hat","images":[{"image_url":url("png",&png())}]})
@@ -95,7 +97,6 @@ fn refusals_name_their_field() {
         ),
         Some(InferenceError::InvalidRequest)
     );
-    assert!(parse(b"not json", 1 << 20).is_err());
 }
 
 #[test]

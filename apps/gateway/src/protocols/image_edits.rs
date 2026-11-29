@@ -261,11 +261,26 @@ pub async fn handle(
         drop(body);
         return respond(&engine, principal, request_id, request).await;
     }
-    let form = match json::parse(&body, cap) {
+    // The JSON form is read by the shared JSON body extractor, as every
+    // other inference body is, with its refusals: 413 past the body's
+    // bound, otherwise 400 for a body that is not JSON or not the shape.
+    let mut json_request = axum::http::Request::new(axum::body::Body::from(body));
+    *json_request.headers_mut() = headers.clone();
+    let wire = match <crate::http::json_body::JsonBody<json::Wire> as axum::extract::FromRequest<
+        (),
+    >>::from_request(json_request, &())
+    .await
+    {
+        Ok(crate::http::json_body::JsonBody(wire)) => wire,
+        Err(rejection) if rejection.status() == StatusCode::PAYLOAD_TOO_LARGE => {
+            return super::payload_too_large();
+        }
+        Err(_) => return error(InferenceError::InvalidRequest),
+    };
+    let form = match json::parse(wire, cap) {
         Ok(form) => form,
         Err(e) => return error(e),
     };
-    drop(body);
     // Referenced files are resolved before routing and become images the
     // same checks take (`file_input`; images only: any other file is
     // refused naming its field).

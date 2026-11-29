@@ -26,7 +26,7 @@ type Result<T> = std::result::Result<T, InferenceError>;
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct Wire {
+pub(crate) struct Wire {
     model: String,
     prompt: String,
     images: Vec<WireImage>,
@@ -125,9 +125,9 @@ fn source(image: WireImage, field: &'static str) -> Result<Source> {
     }
 }
 
-/// Strictly parse a JSON edit body.
-pub(crate) fn parse(body: &[u8], max_response_bytes: usize) -> Result<Form> {
-    let wire: Wire = serde_json::from_slice(body).map_err(|_| InferenceError::InvalidRequest)?;
+/// Strictly check a JSON edit body, deserialized by the shared JSON body
+/// extractor (`http::json_body`).
+pub(crate) fn parse(wire: Wire, max_response_bytes: usize) -> Result<Form> {
     let named = [
         wire.background,
         wire.input_fidelity,
