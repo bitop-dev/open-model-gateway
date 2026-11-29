@@ -29,6 +29,7 @@ mod model_stage;
 use crate::guardrails::policy::{Workload, compose};
 use crate::guardrails::stored::{self, Heads};
 use crate::store::Store;
+pub use model_stage::DetectorParent;
 
 /// What the engine records for one request's decision.
 pub struct GuardrailRecord<'a> {

@@ -10,6 +10,7 @@
 //! delivered attempt's output after the response and never changes it.
 pub mod detector;
 pub mod enforce;
+pub mod judge;
 pub mod limits;
 pub mod model;
 pub mod output;

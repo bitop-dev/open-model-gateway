@@ -1,10 +1,23 @@
 //! The gateway's one authorization exception (#843): a guardrail detector
-//! call is admitted without the key's model restriction. It is keyed on two
-//! values, and only the engine's detector call may make them:
+//! call is admitted without the key's model restriction. The type system
+//! confines it first: the exception is keyed on a `DetectorParent`, which
+//! only the guardrails' model stage can make (a private constructor), and
+//! `try_detect` and `try_judge` take one, so no other module can make a
+//! detector call or write a parent of its own. This rule is the backstop for
+//! what privacy cannot say:
 //!
-//! * `ExecutionStart::guardrail_parent` set to anything but `None` (a
-//!   struct field written with another value, or assigned) only in
-//!   `inference/workload.rs`, where `Engine::detect` builds the call;
+//! * `guardrail_parent` set to anything but `None` (a struct field written
+//!   with another value, or assigned) only where a detector call is built:
+//!   `inference/workload.rs` (`Engine::try_detect`, a workload call) and
+//!   `inference/judge.rs` (`Engine::try_judge`, the LLM judge's chat call,
+//!   #844); and only forwarded, never given a value of their own (a field
+//!   written from a variable or a field of that name, `guardrail_parent` or
+//!   `scope.guardrail_parent`), where the generation path carries it to its
+//!   attempts: `inference/generation.rs` and `inference/attempt.rs`;
+//! * a detector call (`try_detect`, `detect`, `try_judge`) made only by the
+//!   guardrails' model stage (`inference/guardrails/model_stage.rs`) and
+//!   `detect`'s own call in `inference/workload.rs`: these calls take the
+//!   exception for whatever request and parent they are given;
 //! * the path `Purpose::Guardrail` only in `inference/repository.rs` (its
 //!   definition, the guardrail candidate lookup and the restriction it
 //!   leaves out) and `governance.rs` (admission deriving it from
@@ -15,37 +28,93 @@
 //!
 //! Macro bodies are read as tokens: `Purpose :: Guardrail`, and
 //! `guardrail_parent` followed by `:` or `=` and anything but `None`.
+//! Identifiers are compared unraw (`r#guardrail_parent` is
+//! `guardrail_parent`).
 //!
-//! Cannot see: a value set through a function or macro defined in an allowed
-//! file and called from another (the allowed files are reviewed for that);
-//! a `Purpose` reached through a re-export under another name.
+//! Cannot see, and leaves to the type system: a parent changed through a
+//! method or a reference (`replace`, `mem::replace`, `&mut`), which needs a
+//! `DetectorParent` no other module can make; a detector call made by
+//! another path to the method (`Engine::try_judge(&e, ..)`, a function
+//! pointer, a macro's arguments), which needs one too. Cannot see at all: a
+//! `Purpose` reached through a re-export under another name.
 use proc_macro2::TokenTree;
-use syn::visit::Visit;
+use syn::{ext::IdentExt as _, visit::Visit};
 
 use super::tree::{Source, flat};
 
 /// Where `guardrail_parent` may be set to a value other than `None`.
-const PARENT_SET: &[&str] = &["inference/workload.rs"];
+const PARENT_SET: &[&str] = &["inference/workload.rs", "inference/judge.rs"];
+/// Where `guardrail_parent` may only be forwarded from a value of that name.
+const PARENT_FORWARD: &[&str] = &["inference/generation.rs", "inference/attempt.rs"];
+/// Where a detector call may be made.
+const CALLS: &[&str] = &[
+    "inference/guardrails/model_stage.rs",
+    "inference/workload.rs",
+];
+/// The detector calls.
+const CALL_NAMES: &[&str] = &["try_detect", "detect", "try_judge"];
 /// Where `Purpose::Guardrail` may be named.
 const PURPOSE: &[&str] = &["inference/repository.rs", "governance.rs"];
 
 #[derive(Default)]
 struct Finder {
     parent_set: usize,
+    /// Fields written from a value of the same name (forwarded).
+    parent_forward: usize,
+    /// Detector calls made.
+    calls: usize,
     purpose: usize,
 }
 fn is_none(expr: &syn::Expr) -> bool {
-    matches!(expr, syn::Expr::Path(p) if p.path.is_ident("None"))
+    matches!(expr, syn::Expr::Path(p) if p.path.get_ident().is_some_and(|i| i.unraw() == "None"))
 }
 fn is_parent(member: &syn::Member) -> bool {
-    matches!(member, syn::Member::Named(id) if id == "guardrail_parent")
+    matches!(member, syn::Member::Named(id) if id.unraw() == "guardrail_parent")
+}
+/// `guardrail_parent` or `….guardrail_parent`: a value passed on, not made.
+fn is_forwarded(expr: &syn::Expr) -> bool {
+    match expr {
+        syn::Expr::Path(p) => p
+            .path
+            .get_ident()
+            .is_some_and(|i| i.unraw() == "guardrail_parent"),
+        syn::Expr::Field(f) => is_parent(&f.member),
+        _ => false,
+    }
 }
 impl<'a> Visit<'a> for Finder {
     fn visit_field_value(&mut self, field: &'a syn::FieldValue) {
         if is_parent(&field.member) && !is_none(&field.expr) {
-            self.parent_set += 1;
+            if is_forwarded(&field.expr) {
+                self.parent_forward += 1;
+            } else {
+                self.parent_set += 1;
+            }
         }
         syn::visit::visit_field_value(self, field);
+    }
+    fn visit_expr_method_call(&mut self, call: &'a syn::ExprMethodCall) {
+        if CALL_NAMES.iter().any(|n| call.method.unraw() == n) {
+            self.calls += 1;
+        }
+        syn::visit::visit_expr_method_call(self, call);
+    }
+    // A binding of that name is a value of its own (`let guardrail_parent =
+    // Some(..)`, a parameter), except when it is taken out of a struct by
+    // its field (`let Generation { guardrail_parent, .. } = call`).
+    fn visit_field_pat(&mut self, field: &'a syn::FieldPat) {
+        if is_parent(&field.member)
+            && matches!(&*field.pat, syn::Pat::Ident(i) if i.ident.unraw() == "guardrail_parent")
+        {
+            return;
+        }
+        syn::visit::visit_field_pat(self, field);
+    }
+    fn visit_pat_ident(&mut self, pat: &'a syn::PatIdent) {
+        if pat.ident.unraw() == "guardrail_parent" {
+            self.parent_set += 1;
+        }
+        syn::visit::visit_pat_ident(self, pat);
     }
     fn visit_expr_assign(&mut self, assign: &'a syn::ExprAssign) {
         if let syn::Expr::Field(f) = &*assign.left
@@ -57,8 +126,7 @@ impl<'a> Visit<'a> for Finder {
     }
     fn visit_macro(&mut self, mac: &'a syn::Macro) {
         let tokens = flat(mac.tokens.clone());
-        let ident =
-            |t: Option<&TokenTree>, name: &str| matches!(t, Some(TokenTree::Ident(i)) if i == name);
+        let ident = |t: Option<&TokenTree>, name: &str| matches!(t, Some(TokenTree::Ident(i)) if i.unraw() == name);
         let punct = |t: Option<&TokenTree>, c: char| matches!(t, Some(TokenTree::Punct(p)) if p.as_char() == c);
         for i in 0..tokens.len() {
             let at = |k: usize| tokens.get(i + k);
@@ -82,7 +150,11 @@ impl<'a> Visit<'a> for Finder {
         syn::visit::visit_macro(self, mac);
     }
     fn visit_path(&mut self, path: &'a syn::Path) {
-        let names: Vec<String> = path.segments.iter().map(|s| s.ident.to_string()).collect();
+        let names: Vec<String> = path
+            .segments
+            .iter()
+            .map(|s| s.ident.unraw().to_string())
+            .collect();
         if names
             .windows(2)
             .any(|w| w[0] == "Purpose" && w[1] == "Guardrail")
@@ -99,8 +171,15 @@ fn problems(sources: &[Source]) -> Vec<String> {
     for s in sources {
         let mut f = Finder::default();
         f.visit_file(&s.file);
-        if f.parent_set > 0 && !PARENT_SET.contains(&s.path.as_str()) {
+        let path = s.path.as_str();
+        let set = f.parent_set > 0 && !PARENT_SET.contains(&path);
+        let forwarded =
+            f.parent_forward > 0 && !PARENT_SET.contains(&path) && !PARENT_FORWARD.contains(&path);
+        if set || forwarded {
             out.push(format!("{}: sets guardrail_parent", s.path));
+        }
+        if f.calls > 0 && !CALLS.contains(&path) {
+            out.push(format!("{}: makes a detector call", s.path));
         }
         if f.purpose > 0 && !PURPOSE.contains(&s.path.as_str()) {
             out.push(format!("{}: names Purpose::Guardrail", s.path));
@@ -128,19 +207,94 @@ mod tests {
             let s = sources.iter().find(|s| s.path == path).unwrap();
             let mut f = Finder::default();
             f.visit_file(&s.file);
-            (f.parent_set, f.purpose)
+            (f.parent_set, f.parent_forward, f.purpose)
         };
-        assert!(taken("inference/workload.rs").0 > 0);
-        assert!(taken("inference/repository.rs").1 > 0);
-        assert!(taken("governance.rs").1 > 0);
+        for path in PARENT_SET {
+            assert!(taken(path).0 > 0, "{path} is allowed and sets it");
+        }
+        for path in PARENT_FORWARD {
+            assert!(taken(path).1 > 0, "{path} is allowed and forwards it");
+        }
+        assert!(taken("inference/repository.rs").2 > 0);
+        assert!(taken("governance.rs").2 > 0);
     }
 
     #[test]
     fn a_planted_exception_is_found() {
         for (path, code, expected) in [
             (
-                "inference/attempt.rs",
+                "inference/mod.rs",
                 "fn f(p: Option<uuid::Uuid>) { let _ = ExecutionStart { guardrail_parent: p, id }; }",
+                "sets guardrail_parent",
+            ),
+            (
+                "inference/workload_types.rs",
+                "fn f(parent: Option<uuid::Uuid>) { let _ = Generation { guardrail_parent: parent }; }",
+                "sets guardrail_parent",
+            ),
+            // Where it may only be forwarded, a value of its own is refused.
+            (
+                "inference/attempt.rs",
+                "fn f(p: uuid::Uuid) { let _ = ExecutionStart { guardrail_parent: Some(p), id }; }",
+                "sets guardrail_parent",
+            ),
+            (
+                "inference/generation.rs",
+                "fn f(s: S) { let _ = RequestScope { guardrail_parent: s.parent }; }",
+                "sets guardrail_parent",
+            ),
+            // A binding of its own where it may only be forwarded.
+            (
+                "inference/generation.rs",
+                "fn f(id: uuid::Uuid) { let guardrail_parent = Some(id); let _ = RequestScope { guardrail_parent }; }",
+                "sets guardrail_parent",
+            ),
+            (
+                "inference/attempt.rs",
+                "fn f(guardrail_parent: Option<uuid::Uuid>) { let _ = ExecutionStart { guardrail_parent }; }",
+                "sets guardrail_parent",
+            ),
+            // A detector call made anywhere but the model stage.
+            (
+                "protocols/chat_completions.rs",
+                "async fn f(e: Engine) { let _ = e.try_judge(p, Uuid::now_v7(), request, deadline).await; }",
+                "makes a detector call",
+            ),
+            (
+                "jobs/runner/line.rs",
+                "async fn f(e: Engine) { let _ = e.try_detect(p, parent, request, deadline).await; }",
+                "makes a detector call",
+            ),
+            // Raw identifiers are the same names.
+            (
+                "jobs/mod.rs",
+                "fn f(p: P) { let _ = ExecutionStart { r#guardrail_parent: Some(p), id }; }",
+                "sets guardrail_parent",
+            ),
+            (
+                "jobs/mod.rs",
+                "fn f(mut s: ExecutionStart, p: P) { s.r#guardrail_parent = Some(p); }",
+                "sets guardrail_parent",
+            ),
+            (
+                "protocols/mod.rs",
+                "async fn f(e: Engine) { let _ = e.r#try_judge(p, parent, request, deadline).await; }",
+                "makes a detector call",
+            ),
+            (
+                "protocols/mod.rs",
+                "fn f() { lookup(crate::inference::repository::Purpose::r#Guardrail); }",
+                "names Purpose::Guardrail",
+            ),
+            (
+                "jobs/batch.rs",
+                "fn f() { run!(ExecutionStart { r#guardrail_parent: Some(p) }); }",
+                "sets guardrail_parent",
+            ),
+            // A forward outside the files that may forward.
+            (
+                "jobs/mod.rs",
+                "fn f(s: S) { let _ = ExecutionStart { guardrail_parent: s.guardrail_parent }; }",
                 "sets guardrail_parent",
             ),
             (
@@ -170,10 +324,18 @@ mod tests {
                 "{code}"
             );
         }
+        // Taken out of a struct by its field is a forward.
+        assert!(
+            problems(&[parse_fixture(
+                "inference/generation.rs",
+                "fn f(call: Generation) { let Generation { guardrail_parent, .. } = call; let _ = RequestScope { guardrail_parent }; }"
+            )])
+            .is_empty()
+        );
         // `None` is every other caller's value.
         assert!(
             problems(&[parse_fixture(
-                "inference/attempt.rs",
+                "inference/mod.rs",
                 "fn f() { let _ = ExecutionStart { guardrail_parent: None, id }; }"
             )])
             .is_empty()
