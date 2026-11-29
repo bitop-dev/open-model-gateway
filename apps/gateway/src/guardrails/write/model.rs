@@ -52,12 +52,18 @@ pub(super) fn model_categories(kind: DetectorKind) -> &'static [Category] {
     }
 }
 
+/// A stored model rule's output modes. A model judges the whole output
+/// once, after it is generated (the output check), so there is no point in a
+/// stream at which to `stop` it: `stop` is not runnable for one.
+const MODEL_OUTPUT_MODES: &[OutputMode] =
+    &[OutputMode::Off, OutputMode::Monitor, OutputMode::Block];
+
 /// Whether this release runs a stored System One rule: one naming its
 /// detector model, looking only for the categories its fixed questions
 /// cover, monitoring or blocking input. A platform layer's write checks the
 /// same before storing one (`validate`).
 pub(super) fn systemone_runnable(r: &Rule) -> Result<(), Refusal> {
-    use crate::guardrails::policy::{OutputMode, available::systemone};
+    use crate::guardrails::policy::available::systemone;
     if r.detector.reference.is_none()
         || r.detector.categories.is_empty()
         || !r.detector.patterns.is_empty()
@@ -74,7 +80,7 @@ pub(super) fn systemone_runnable(r: &Rule) -> Result<(), Refusal> {
         return Err(Refusal::DetectorUnavailable);
     }
     needs(systemone::INPUT_ACTIONS, &r.input_action)?;
-    needs(&[OutputMode::Off], &r.output_mode)?;
+    needs(MODEL_OUTPUT_MODES, &r.output_mode)?;
     for w in &r.workloads {
         needs(available::WORKLOADS, w)?;
     }
@@ -87,7 +93,7 @@ pub(super) fn systemone_runnable(r: &Rule) -> Result<(), Refusal> {
 /// rubric of its own (0105). The API writes no judge rule yet
 /// (`available::MODEL_WRITES`).
 pub(super) fn judge_runnable(r: &Rule) -> Result<(), Refusal> {
-    use crate::guardrails::policy::{Category, OutputMode, Protection, available::judge};
+    use crate::guardrails::policy::{Category, Protection, available::judge};
     if r.detector.reference.is_none()
         || r.detector.categories.is_empty()
         || !r.detector.patterns.is_empty()
@@ -117,7 +123,7 @@ pub(super) fn judge_runnable(r: &Rule) -> Result<(), Refusal> {
         }
     }
     needs(judge::INPUT_ACTIONS, &r.input_action)?;
-    needs(&[OutputMode::Off], &r.output_mode)?;
+    needs(MODEL_OUTPUT_MODES, &r.output_mode)?;
     for w in &r.workloads {
         needs(available::WORKLOADS, w)?;
     }
@@ -127,15 +133,18 @@ pub(super) fn judge_runnable(r: &Rule) -> Result<(), Refusal> {
 /// A PUT replaces the whole layer: one that would drop a stored rule this
 /// API cannot write back (a judge rule and its rubric, a System One rule
 /// naming personal-data kinds, a model rule this release cannot run) is
-/// refused, naming the rule, so no write erases it silently.
+/// refused, naming the rule, so no write erases it silently. So is one that
+/// keeps a stored model rule whose output mode the API does not write
+/// (`MODEL_WRITE_OUTPUT_MODES`): the PUT could only set it `off`.
 pub(super) fn keeps_unwritable(cx: &WriteContext<'_>, kept: &HashSet<Uuid>) -> Result<(), Refusal> {
     let Some(current) = cx.current else {
         return Ok(());
     };
     for stored in &current.rules {
         if let Entry::Rule(r) = &stored.entry
-            && !kept.contains(&stored.id)
-            && !writable(r)
+            && (!kept.contains(&stored.id) && !writable(r)
+                || r.detector.kind.model()
+                    && !available::MODEL_WRITE_OUTPUT_MODES.contains(&r.output_mode))
         {
             return Err(Refusal::Unwritable(stored.id));
         }
@@ -149,6 +158,7 @@ pub(super) fn writable(r: &Rule) -> bool {
         || (available::MODEL_WRITES.contains(&r.detector.kind)
             && r.detector.kinds.is_empty()
             && r.detector.rubric.is_none()
+            && available::MODEL_WRITE_OUTPUT_MODES.contains(&r.output_mode)
             && runnable(r).is_ok())
 }
 
@@ -166,6 +176,13 @@ pub(super) fn model_rule_fits(
         return Err(Refusal::DetectorField(DetectorField::Kind));
     }
     needs(available::MODEL_WRITES, &rule.detector.kind)?;
+    // A model rule never runs `stop` (`MODEL_OUTPUT_MODES`): a rule this
+    // release cannot run. It runs `monitor` and `block` when stored, but the
+    // API writes one with output `off` only, until it takes those modes.
+    needs(MODEL_OUTPUT_MODES, &rule.output_mode)?;
+    if !available::MODEL_WRITE_OUTPUT_MODES.contains(&rule.output_mode) {
+        return Err(Refusal::DetectorField(DetectorField::OutputMode));
+    }
     let named = rule.detector.reference.as_deref();
     match named.and_then(|m| (cx.model)(m, rule.detector.kind)) {
         Some(true) => Ok(()),

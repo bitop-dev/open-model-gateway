@@ -75,6 +75,13 @@ impl Policy {
             .filter(move |r| r.workloads.contains(&workload))
             .filter_map(|r| r.model.as_ref().map(|m| (r, m)))
     }
+    /// The output rules with a detector model (#844): they decide after the
+    /// output's pattern rules (`Engine::output_model_stage`).
+    pub fn output_model_rules(&self) -> impl Iterator<Item = (&CompiledRule, &ModelRule)> {
+        self.output
+            .iter()
+            .filter_map(|r| r.model.as_ref().map(|m| (r, m)))
+    }
     /// The most text any of `workload`'s model rules reads (`None`: no
     /// model rule applies).
     pub fn model_input_cap(&self, workload: Workload) -> Option<usize> {
@@ -165,7 +172,7 @@ impl ModelText {
     }
     /// `pieces` joined by blank lines, unless longer than `cap`; `None` when
     /// no piece has text.
-    fn of(mut pieces: Vec<&str>, cap: usize) -> Option<Self> {
+    pub(crate) fn of(mut pieces: Vec<&str>, cap: usize) -> Option<Self> {
         pieces.retain(|t| !t.trim().is_empty());
         let separators = 2 * pieces.len().checked_sub(1)?;
         let len = pieces.iter().map(|t| t.len()).sum::<usize>() + separators;
@@ -178,6 +185,65 @@ impl ModelText {
 }
 
 impl Decision {
+    /// Record an output model rule's verdict (#844): each category found
+    /// is `blocked` under a block rule, withholding the output
+    /// (`guardrail_output_blocked`), else `monitored`; a failure (`Err`, the
+    /// refusal it makes) records `detector_failed` (`skipped` past the cap) and withholds the output
+    /// only under a fail-closed block rule (an output refusal never invites
+    /// a retry). Call [`Decision::model_refused`] once every verdict is in.
+    pub fn output_model_verdict(
+        &mut self,
+        r: &CompiledRule,
+        verdict: Result<&[Category], RefusalKind>,
+    ) {
+        let blocking = r.output_mode >= OutputMode::Block;
+        let found = match verdict {
+            Ok(found) => found,
+            Err(kind) => {
+                // The action its refusal records: output past the cap is
+                // `skipped`, as for the pattern rules; any other failure
+                // `detector_failed`.
+                self.events.push(r.event(
+                    r.first(),
+                    super::refusal::refusing_action(kind, r.output_mode),
+                    1,
+                ));
+                if blocking && r.on_error == OnError::FailClosed {
+                    refuse(self, r, kind, r.first());
+                }
+                return;
+            }
+        };
+        for category in found {
+            let action = if blocking {
+                Action::Blocked
+            } else {
+                Action::Monitored
+            };
+            self.events.push(r.event(*category, action, 1));
+            if blocking {
+                refuse(self, r, RefusalKind::OutputBlocked, *category);
+            }
+        }
+    }
+    /// Record an output model rule whose call the guardrail pool or the
+    /// workspace's share refused, as an output check without a slot: a
+    /// fail-closed block rule withholds the output (`guardrail_unavailable`),
+    /// every other rule records `skipped`.
+    pub fn output_model_not_made(&mut self, r: &CompiledRule) {
+        if r.output_mode >= OutputMode::Block && r.on_error == OnError::FailClosed {
+            self.events
+                .push(r.event(r.first(), Action::DetectorFailed, 1));
+            refuse(self, r, RefusalKind::Unavailable, r.first());
+        } else {
+            self.events.push(r.event(r.first(), Action::Skipped, 1));
+        }
+    }
+    /// Record an output model rule not asked because the client left: the
+    /// output reaches no one, so nothing is withheld: `skipped`.
+    pub fn output_model_unasked(&mut self, r: &CompiledRule) {
+        self.events.push(r.event(r.first(), Action::Skipped, 1));
+    }
     /// Record a model rule's verdict, as `decide` records a pattern rule's:
     /// each category found is monitored or blocked (one value: a model
     /// answers whether, not how many); a failure (`Err`, the refusal it

@@ -34,10 +34,11 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use super::error::InferenceError;
-use super::output_check::{Collected, OutputCheck, lock};
+use super::guardrails::{Judged, OutputCalls};
+use super::output_check::{Check, Collected, OutputCheck, lock};
 use super::types::{ChatEvent, ToolCallDelta};
 use crate::guardrails::enforce::{Decision, Refusal};
-use crate::guardrails::limits::{HeldBytes, OUTPUT_CHECKS};
+use crate::guardrails::limits::{HeldBytes, OUTPUT_CHECKS, PendingCheck};
 use crate::guardrails::output::OutputText;
 
 /// A held stream's queue may weigh at most this many times the per-attempt
@@ -120,7 +121,7 @@ fn has_fraction(v: &serde_json::Value) -> bool {
 
 /// What is left of a check once its client is gone (it must not start paid
 /// work then: `Audience::left`).
-const LEFT_BOUND: std::time::Duration = std::time::Duration::from_secs(5);
+pub(super) const LEFT_BOUND: std::time::Duration = std::time::Duration::from_secs(5);
 
 /// A streamed attempt's held events and the budget they hold.
 pub(super) struct Hold {
@@ -532,6 +533,10 @@ impl Audience {
     pub(crate) fn left(&self) -> bool {
         self.0.load(Ordering::Relaxed)
     }
+    /// An audience that is gone already: the check starts no detector call.
+    pub(crate) fn gone() -> Self {
+        Self(Arc::new(AtomicBool::new(true)))
+    }
 }
 
 /// The refusal of the decision on `text` (`decide_apart`). A check whose
@@ -573,65 +578,155 @@ fn decide_apart(
         let workspace = facts.principal.workspace_id;
         let audience = Audience::default();
         text.shrink();
-        // A client that leaves gives what remains (the wait for a place,
-        // the check) `LEFT_BOUND` from then.
-        let mut left_by = None;
-        let place = tokio::select! {
-            place = OUTPUT_CHECKS.enter(workspace, deadline) => place,
-            () = tell.closed() => {
-                audience.0.store(true, Ordering::Relaxed);
-                let by = tokio::time::Instant::now() + LEFT_BOUND;
-                left_by = Some(by);
-                OUTPUT_CHECKS.enter(workspace, by.min(deadline)).await
-            }
-        };
-        let decision = match place {
-            Some(_pending) => {
-                let check = facts.engine.decide_output(
-                    &facts.policy,
-                    workspace,
-                    Arc::new(text),
-                    left_by.map_or(deadline, |by| by.min(deadline)),
-                    &audience,
-                );
-                tokio::pin!(check);
-                match left_by {
-                    Some(_) => check.await,
-                    None => tokio::select! {
-                        decision = &mut check => decision,
-                        () = tell.closed() => {
-                            audience.0.store(true, Ordering::Relaxed);
-                            tokio::time::timeout(LEFT_BOUND, &mut check)
-                                .await
-                                .unwrap_or_else(|_| facts.policy.output_skipped())
-                        }
-                    },
+        let judged = Judged::of(&facts.policy, &text);
+        let (decision, place) = held_decision(
+            &facts,
+            text,
+            judged.as_ref(),
+            deadline,
+            &audience,
+            &mut tell,
+        )
+        .await;
+        // A check that gave its place back for its model rules' calls takes
+        // one again to record, waiting at most `limits::WAIT` and never past
+        // the deadline; it records either way (a refusal is recorded before
+        // it is sent, and nothing else bounds held output's record).
+        let record = |place: Option<PendingCheck>| async move {
+            match place {
+                Some(place) => Some(place),
+                None => {
+                    let by = tokio::time::Instant::now() + crate::guardrails::limits::WAIT;
+                    OUTPUT_CHECKS
+                        .reenter(workspace, true, by.min(deadline))
+                        .await
                 }
             }
-            None => {
-                crate::metrics::METRICS.guardrail_output_unrecorded("busy");
-                facts.policy.output_skipped()
-            }
+        };
+        // Output that is not released: the monitor-only rules make no call
+        // and record `skipped`.
+        let unreleased = |decision: Decision| {
+            let mut decision = decision;
+            let deferred = OutputCalls::Held.left_out(&facts.policy);
+            decision
+                .events
+                .extend(facts.policy.output_skipped_only(&deferred).events);
+            decision
         };
         if audience.left() || tell.is_closed() {
-            super::output_check::record_now(&facts, &decision.undelivered()).await;
+            let _place = record(place).await;
+            let decision = unreleased(decision.undelivered());
+            super::output_check::record_now(&facts, &decision).await;
             return;
         }
+        // Refused (a block rule withholds it, a stop rule cuts it): what a
+        // client received of it is not judged, so the monitor-only model
+        // rules make no call and record `skipped`.
         if decision.refusal.is_some() {
-            super::output_check::record_now(&facts, &decision).await;
-            let _ = tell.send(decision.refusal);
-        } else {
-            let late = tokio::time::Instant::now() >= deadline;
-            let decision = match tell.send(None) {
-                Ok(()) if !late => decision,
-                // The client left after all, or the deadline passed, which
-                // ends the release before anything is sent: undelivered.
-                _ => decision.undelivered(),
-            };
-            super::output_check::record_now(&facts, &decision).await;
+            let _place = record(place).await;
+            let refusal = decision.refusal;
+            super::output_check::record_now(&facts, &unreleased(decision)).await;
+            let _ = tell.send(refusal);
+            return;
         }
+        let late = tokio::time::Instant::now() >= deadline;
+        let mut decision = match tell.send(None) {
+            Ok(()) if !late => decision,
+            // The client left after all, or the deadline passed, which
+            // ends the release before anything is sent: undelivered.
+            _ => {
+                let _place = record(place).await;
+                let decision = unreleased(decision.undelivered());
+                super::output_check::record_now(&facts, &decision).await;
+                return;
+            }
+        };
+        // Released: the calls only monitor rules need run now, as a monitor
+        // check's after the response, and are recorded with the release.
+        // Its monitor-only calls hold an output model check, through the
+        // record, in place of the pending check's place.
+        let mut place = place;
+        if let Some(judged) = &judged
+            && OutputCalls::Deferred.any(&facts.policy)
+        {
+            drop(place.take());
+            let after = facts
+                .engine
+                .decide_after_release(&facts, judged, &mut place)
+                .await;
+            decision.events.extend(after.events);
+        }
+        let _place = record(place).await;
+        super::output_check::record_now(&facts, &decision).await;
     });
     Some(told)
+}
+
+/// The decision on held output before its release: the pattern rules and
+/// the model rules' calls a block rule needs (`OutputCalls::Held`), within
+/// `deadline`, holding one of the replica's pending output checks for the
+/// pattern pass (waited for until the deadline; none by then decides as one
+/// without a slot, counted as `busy`). A client that leaves meanwhile
+/// leaves the check `LEFT_BOUND` (and `audience` set). The place, when the
+/// check did not give it back.
+async fn held_decision(
+    facts: &super::output_check::Facts,
+    text: OutputText,
+    judged: Option<&Judged>,
+    deadline: tokio::time::Instant,
+    audience: &Audience,
+    tell: &mut tokio::sync::oneshot::Sender<Option<Refusal>>,
+) -> (Decision, Option<PendingCheck>) {
+    let workspace = facts.principal.workspace_id;
+    let left_out = OutputCalls::Held.left_out(&facts.policy);
+    let skipped = || facts.policy.output_skipped_except(&left_out);
+    // A client that leaves gives what remains (the wait for a place, the
+    // check) `LEFT_BOUND` from then.
+    let mut left_by = None;
+    let place = tokio::select! {
+        place = OUTPUT_CHECKS.enter(workspace, deadline) => place,
+        () = tell.closed() => {
+            audience.0.store(true, Ordering::Relaxed);
+            let by = tokio::time::Instant::now() + LEFT_BOUND;
+            left_by = Some(by);
+            OUTPUT_CHECKS.enter(workspace, by.min(deadline)).await
+        }
+    };
+    let Some(place) = place else {
+        crate::metrics::METRICS.guardrail_output_unrecorded("busy");
+        return (skipped(), None);
+    };
+    let mut place = Some(place);
+    let decision = {
+        let check = facts.engine.decide_output(
+            facts,
+            Arc::new(text),
+            judged,
+            Check {
+                deadline: left_by.map_or(deadline, |by| by.min(deadline)),
+                audience,
+                calls: OutputCalls::Held,
+            },
+            &mut place,
+        );
+        tokio::pin!(check);
+        match left_by {
+            Some(_) => check.await,
+            None => tokio::select! {
+                decision = &mut check => decision,
+                () = tell.closed() => {
+                    audience.0.store(true, Ordering::Relaxed);
+                    // The check itself ends within `LEFT_BOUND` of this
+                    // (`Engine::decide_output`), its pattern findings kept;
+                    // this bound is for a check that never answers.
+                    tokio::time::timeout(LEFT_BOUND + std::time::Duration::from_secs(1), &mut check)
+                        .await
+                        .unwrap_or_else(|_| skipped())
+                }
+            },
+        }
+    };
+    (decision, place)
 }
 
 /// A stream's end once its attempt is `settled`: settlement's error, else

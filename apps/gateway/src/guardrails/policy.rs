@@ -202,6 +202,10 @@ pub mod available {
     /// The model detectors a platform layer's write may name (#843): their
     /// rules are the platform's, and a workspace may only tighten one.
     pub const MODEL_WRITES: &[DetectorKind] = &[DetectorKind::Systemone];
+    /// The output modes a model rule is written with. A stored model rule
+    /// runs `monitor` and `block` too (`write::runnable`); the API does not
+    /// write them yet.
+    pub const MODEL_WRITE_OUTPUT_MODES: &[OutputMode] = &[OutputMode::Off];
     pub const PROTECTIONS: &[Protection] = &[
         Protection::Secrets,
         Protection::PersonalData,

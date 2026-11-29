@@ -43,6 +43,57 @@ impl DetectorParent {
 /// `detector_failed` before the request's own deadline drops the stage.
 const RECORDING_TIME: std::time::Duration = std::time::Duration::from_millis(250);
 
+mod output;
+pub(in crate::inference) use output::{Judged, OutputCalls, OutputStage};
+
+/// What an output detector call's admissions said: whether any attempt was
+/// admitted (then something may have been sent), and whether the last was
+/// refused as `Busy`.
+#[derive(Clone, Copy, Default)]
+struct Admissions {
+    admitted: bool,
+    busy: bool,
+}
+impl Admissions {
+    /// Only a call no attempt of which was admitted, refused as `Busy` (its
+    /// request's own rate or requests-at-once limits): nothing was sent, so
+    /// it may be asked again. A `Busy` once any attempt was admitted (a
+    /// provider's 429, a failover's later refusal, a route plan used up) is
+    /// never retried.
+    fn retry(self) -> bool {
+        self.busy && !self.admitted
+    }
+}
+
+tokio::task_local! {
+    /// Within an output detector call: what its admissions said.
+    static ADMISSIONS: std::cell::Cell<Admissions>;
+}
+
+/// Note a detector call attempt's admission (outside an output call,
+/// nothing): admitted, or refused (as `Busy` or otherwise).
+pub(in crate::inference) fn note_admission<T>(result: &Result<T, InferenceError>) {
+    let _ = ADMISSIONS.try_with(|noted| {
+        let mut a = noted.get();
+        a.admitted |= result.is_ok();
+        a.busy = matches!(result, Err(InferenceError::Busy));
+        noted.set(a);
+    });
+}
+
+/// Output calls asked again after a `Busy` from their request's own
+/// limits, by workspace (tests).
+#[cfg(all(test, feature = "integration-tests"))]
+pub(in crate::inference) static OUTPUT_BUSY_RETRIES: std::sync::LazyLock<
+    std::sync::Mutex<std::collections::HashMap<Uuid, usize>>,
+> = std::sync::LazyLock::new(Default::default);
+
+/// The first wait of an output call for room in the pool, the workspace's
+/// share or the request's own limits; each wait doubles, up to
+/// `OUTPUT_WAIT_MAX`.
+const OUTPUT_WAIT: std::time::Duration = std::time::Duration::from_millis(25);
+const OUTPUT_WAIT_MAX: std::time::Duration = std::time::Duration::from_secs(1);
+
 /// The request a model stage decides on (`Engine::model_stage`): the client
 /// request its detector calls are linked to, its workload and its deadline.
 #[derive(Clone, Copy)]
@@ -128,7 +179,6 @@ impl crate::inference::Engine {
         texts: Option<&ModelTexts>,
         decision: &mut Decision,
     ) -> Option<InferenceError> {
-        use futures_util::StreamExt as _;
         if decision.refusal.is_some() {
             return None;
         }
@@ -150,29 +200,9 @@ impl crate::inference::Engine {
                 }
             }
         }
-        let deadline = stage
-            .deadline
-            .checked_sub(RECORDING_TIME)
-            .unwrap_or(stage.deadline);
-        let calls = calls(fits);
-        let asking: Vec<_> = calls
-            .iter()
-            .map(|c| self.ask(principal, DetectorParent::new(stage.parent), c, deadline))
-            .collect();
-        let mut answers: Vec<_> = futures_util::stream::iter(asking)
-            .buffered(self.guardrail_shares.share())
-            .collect()
+        let (calls, answers) = self
+            .answers(principal, stage.parent, fits, stage.deadline, None)
             .await;
-        if calls.len() > 1 {
-            for (c, answer) in calls.iter().zip(answers.iter_mut()) {
-                if matches!(answer, Err(DetectError::Failed(InferenceError::Busy))) {
-                    // Boxed: a detector call's future contains a workload's
-                    // guardrail step, which contains this stage.
-                    let parent = DetectorParent::new(stage.parent);
-                    *answer = Box::pin(self.ask(principal, parent, c, deadline)).await;
-                }
-            }
-        }
         let mut denial = None;
         for (c, answer) in calls.iter().zip(&answers) {
             for &(r, m) in &c.rules {
@@ -186,22 +216,141 @@ impl crate::inference::Engine {
         decision.denied(event).then_some(error)
     }
 
+    /// The detector calls of `rules` about `text` and their answers, in the
+    /// order of [`calls`]: by `deadline` (less the time recording takes),
+    /// never more of them at once than the workspace's share of the pool; one
+    /// that the request's own requests-at-once limit refused while another
+    /// ran is asked again once they have all ended. With an `audience`, a
+    /// call whose client has left is not started ([`Self::ask`]).
+    async fn answers<'p>(
+        &self,
+        principal: &Principal,
+        parent: Uuid,
+        rules: Vec<Read<'p>>,
+        deadline: tokio::time::Instant,
+        audience: Option<&crate::inference::output_hold::Audience>,
+    ) -> (Vec<Asked<'p>>, Vec<Result<Answers, DetectError>>) {
+        use futures_util::StreamExt as _;
+        let deadline = deadline.checked_sub(RECORDING_TIME).unwrap_or(deadline);
+        let calls = calls(rules);
+        let asking: Vec<_> = calls
+            .iter()
+            .map(|c| {
+                self.ask(
+                    principal,
+                    DetectorParent::new(parent),
+                    c,
+                    deadline,
+                    audience,
+                )
+            })
+            .collect();
+        let mut answers: Vec<_> = futures_util::stream::iter(asking)
+            .buffered(self.guardrail_shares.share())
+            .collect()
+            .await;
+        // An output call already waited for its own limits within its
+        // `timeout_ms` ([`Self::ask`]): it is not asked again.
+        if calls.len() > 1 && audience.is_none() {
+            for (c, answer) in calls.iter().zip(answers.iter_mut()) {
+                if matches!(answer, Err(DetectError::Failed(InferenceError::Busy))) {
+                    // Boxed: a detector call's future contains a workload's
+                    // guardrail step, which contains this stage.
+                    let parent = DetectorParent::new(parent);
+                    *answer = Box::pin(self.ask(principal, parent, c, deadline, audience)).await;
+                }
+            }
+        }
+        (calls, answers)
+    }
+
     /// One detector call about `text`, by `deadline` and its own
     /// `timeout_ms` (from when it starts), one arm per model detector.
+    ///
+    /// An output call (with an `audience`) answers a response already
+    /// generated and charged, so it waits for room rather than give up at
+    /// once: for the pool and the workspace's share, and again after its
+    /// admission refused it as `Busy` (the request's own rate or
+    /// requests-at-once limits: nothing was sent), within the same
+    /// `timeout_ms` and deadline. A `Busy` once admitted (a provider's 429)
+    /// is never asked again. Once its client has left it is not
+    /// made ([`DetectError::NotMade`]): no work that costs money starts for
+    /// a client that is gone.
     async fn ask(
         &self,
         principal: &Principal,
         parent: DetectorParent,
         call: &Asked<'_>,
         deadline: tokio::time::Instant,
+        audience: Option<&crate::inference::output_hold::Audience>,
+    ) -> Result<Answers, DetectError> {
+        let until = deadline.min(
+            tokio::time::Instant::now()
+                + std::time::Duration::from_millis(u64::from(call.model.timeout_ms)),
+        );
+        let Some(audience) = audience else {
+            return self.call(principal, parent, call, until).await;
+        };
+        let mut wait = OUTPUT_WAIT;
+        loop {
+            if audience.left() {
+                return Err(DetectError::NotMade);
+            }
+            let room = self.guardrail_shares.has_room(principal.workspace_id)
+                && self.guardrail_capacity.available_permits() > 0;
+            // Out of time (less than the recording time was left): no share,
+            // permit or admission is taken for a call that could not answer.
+            if tokio::time::Instant::now() >= until {
+                if !room {
+                    crate::metrics::guardrail_capacity_denied();
+                }
+                return Err(DetectError::NotMade);
+            }
+            let last = tokio::time::Instant::now() + wait >= until;
+            if room {
+                let asked = async {
+                    let answer = self.call(principal, parent, call, until).await;
+                    (answer, ADMISSIONS.with(std::cell::Cell::get).retry())
+                };
+                let (answer, refused) = ADMISSIONS
+                    .scope(std::cell::Cell::new(Admissions::default()), asked)
+                    .await;
+                let busy = matches!(answer, Err(DetectError::NotMade))
+                    || (refused
+                        && matches!(answer, Err(DetectError::Failed(InferenceError::Busy))));
+                if !busy || tokio::time::Instant::now() + wait >= until {
+                    return answer;
+                }
+                #[cfg(all(test, feature = "integration-tests"))]
+                if matches!(answer, Err(DetectError::Failed(InferenceError::Busy))) {
+                    *OUTPUT_BUSY_RETRIES
+                        .lock()
+                        .unwrap()
+                        .entry(principal.workspace_id)
+                        .or_default() += 1;
+                }
+            } else if last {
+                // No room until its time ran out: counted as a call the pool
+                // or share refused.
+                crate::metrics::guardrail_capacity_denied();
+                return Err(DetectError::NotMade);
+            }
+            tokio::time::sleep(wait).await;
+            wait = (wait * 2).min(OUTPUT_WAIT_MAX);
+        }
+    }
+
+    /// The detector call itself, by `until`.
+    async fn call(
+        &self,
+        principal: &Principal,
+        parent: DetectorParent,
+        call: &Asked<'_>,
+        until: tokio::time::Instant,
     ) -> Result<Answers, DetectError> {
         use crate::guardrails::{judge, model::ModelDetector, systemone};
         let started = std::time::Instant::now();
         let (model, text) = (call.model, call.text);
-        let until = deadline.min(
-            tokio::time::Instant::now()
-                + std::time::Duration::from_millis(u64::from(model.timeout_ms)),
-        );
         let answers = match model.detector {
             ModelDetector::Systemone { .. } => {
                 let request = systemone::request(&model.model, &call.categories, text);
@@ -279,4 +428,50 @@ fn verdict(
         decision.wait_at_least(seconds);
     }
     None
+}
+
+#[cfg(test)]
+mod admission_tests {
+    use super::*;
+
+    /// Only a call no attempt of which was admitted is asked again: a later
+    /// attempt's `Busy` after one was admitted (and may have been sent) is
+    /// not, nor an admitted call's provider `Busy`, nor another refusal.
+    #[tokio::test]
+    async fn only_a_call_never_admitted_and_refused_busy_is_retried() {
+        let after = |results: Vec<Result<(), InferenceError>>| {
+            ADMISSIONS.scope(std::cell::Cell::new(Admissions::default()), async move {
+                for r in &results {
+                    note_admission(r);
+                }
+                ADMISSIONS.with(std::cell::Cell::get).retry()
+            })
+        };
+        assert!(after(vec![Err(InferenceError::Busy)]).await);
+        assert!(
+            after(vec![
+                Err(InferenceError::Timeout),
+                Err(InferenceError::Busy)
+            ])
+            .await
+        );
+        assert!(
+            !after(vec![Ok(()), Err(InferenceError::Busy)]).await,
+            "failover after a send"
+        );
+        assert!(
+            !after(vec![Ok(())]).await,
+            "admitted: a later Busy is the provider's"
+        );
+        assert!(
+            !after(vec![
+                Err(InferenceError::Busy),
+                Err(InferenceError::Timeout)
+            ])
+            .await
+        );
+        assert!(!after(vec![]).await);
+        // Outside an output call nothing is noted.
+        note_admission::<()>(&Err(InferenceError::Busy));
+    }
 }
