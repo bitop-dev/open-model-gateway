@@ -1033,6 +1033,7 @@ fn image_blocks_become_canonical_images_and_the_native_envelope_holds_placeholde
             .map(|p| match p {
                 Part::Text(t) => t.clone(),
                 Part::Image(_) => "<image>".into(),
+                Part::Document(_) => "<document>".into(),
             })
             .collect::<Vec<_>>(),
         Some(Content::Text(t)) => vec![t.clone()],

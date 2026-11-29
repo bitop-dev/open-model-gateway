@@ -206,6 +206,14 @@ impl ChatRequest {
                 .is_some_and(|c| c.images().next().is_some())
         })
     }
+    /// Whether any message carries a document part.
+    pub fn has_documents(&self) -> bool {
+        self.messages.iter().any(|m| {
+            m.content
+                .as_ref()
+                .is_some_and(|c| c.documents().next().is_some())
+        })
+    }
     pub fn response_limit(&self) -> usize {
         if self.messages_options.is_some() {
             16 * 1024 * 1024
@@ -267,10 +275,22 @@ impl Content {
         };
         parts.iter().filter_map(|part| match part {
             Part::Image(image) => Some(image),
-            Part::Text(_) => None,
+            Part::Text(_) | Part::Document(_) => None,
         })
     }
-    /// Bytes of text, for size bounds and estimates (images excluded).
+    /// The documents of this content, in order.
+    pub fn documents(&self) -> impl Iterator<Item = &DocumentInput> {
+        let parts = match self {
+            Self::Text(_) => &[][..],
+            Self::Parts(parts) => parts.as_slice(),
+        };
+        parts.iter().filter_map(|part| match part {
+            Part::Document(document) => Some(document),
+            Part::Text(_) | Part::Image(_) => None,
+        })
+    }
+    /// Bytes of text, for size bounds and estimates (images and documents
+    /// excluded).
     pub fn text_len(&self) -> usize {
         match self {
             Self::Text(text) => text.len(),
@@ -278,7 +298,7 @@ impl Content {
                 .iter()
                 .map(|part| match part {
                     Part::Text(text) => text.len(),
-                    Part::Image(_) => 0,
+                    Part::Image(_) | Part::Document(_) => 0,
                 })
                 .sum(),
         }
@@ -299,6 +319,53 @@ impl From<&str> for Content {
 pub enum Part {
     Text(String),
     Image(ImageInput),
+    /// A PDF a request referenced by `file_id` (#51).
+    Document(DocumentInput),
+}
+
+/// A PDF document a request referenced by `file_id` (#51), read from the
+/// file store and checked by its signature before routing. Like
+/// [`ImageInput`] it derives neither `Debug` nor `Serialize` and implements
+/// no `Display`: its bytes reach only the upstream request body an adapter
+/// builds. It carries no name of the client's: adapters that need one send
+/// [`DocumentInput::name`]. Clones share the one buffer.
+#[derive(Clone)]
+pub struct DocumentInput {
+    /// `data:application/pdf;base64,<data>`.
+    url: std::sync::Arc<String>,
+    decoded_bytes: usize,
+    /// 1-based, in the order of the request's documents.
+    ordinal: usize,
+}
+impl DocumentInput {
+    /// The data URL prefix of a PDF document.
+    pub const PREFIX: &'static str = "data:application/pdf;base64,";
+    pub const MEDIA_TYPE: &'static str = "application/pdf";
+    /// Only `protocols::file_input` constructs one, from bytes it checked.
+    pub(crate) fn new(url: String, decoded_bytes: usize, ordinal: usize) -> Self {
+        debug_assert!(url.starts_with(Self::PREFIX));
+        Self {
+            url: std::sync::Arc::new(url),
+            decoded_bytes,
+            ordinal,
+        }
+    }
+    pub fn decoded_bytes(&self) -> usize {
+        self.decoded_bytes
+    }
+    /// The name a wire that requires one is sent (`document-1`, …): fixed
+    /// by the gateway, never the stored file's name.
+    pub fn name(&self) -> String {
+        format!("document-{}", self.ordinal)
+    }
+    /// The data URL, for a wire that takes one.
+    pub fn data_url(&self) -> &str {
+        &self.url
+    }
+    /// The base64 data alone, for a wire with a separate media type.
+    pub fn base64(&self) -> &str {
+        &self.url[Self::PREFIX.len()..]
+    }
 }
 
 /// An inline image a client sent, validated once at parse time (declared
@@ -380,6 +447,7 @@ macro_rules! assert_not_impl_any {
 // Image bytes reach no formatter or serializer: nothing may implement these
 // for the types that hold them, in this crate or a derive.
 assert_not_impl_any!(ImageInput: std::fmt::Debug, std::fmt::Display, serde::Serialize);
+assert_not_impl_any!(DocumentInput: std::fmt::Debug, std::fmt::Display, serde::Serialize);
 assert_not_impl_any!(Part: std::fmt::Debug, std::fmt::Display, serde::Serialize);
 assert_not_impl_any!(Content: std::fmt::Debug, std::fmt::Display, serde::Serialize);
 assert_not_impl_any!(Message: std::fmt::Debug, std::fmt::Display, serde::Serialize);
@@ -628,6 +696,10 @@ pub struct Deployment {
     /// for an upstream model that bills image input as input tokens.
     #[sqlx(default)]
     pub image_input: bool,
+    /// The operator allows PDF documents on this route (0102); only for an
+    /// upstream model that reads them and bills them as input tokens.
+    #[sqlx(default)]
+    pub document_input: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -638,6 +710,9 @@ pub struct Capabilities {
     /// The adapter's wire carries inline images (`Part::Image`); a
     /// deployment must also allow them (`Deployment::image_input`).
     pub image_input: bool,
+    /// The adapter's wire carries PDF documents (`Part::Document`); a
+    /// deployment must also allow them (`Deployment::document_input`).
+    pub document_input: bool,
 }
 
 impl Capabilities {
@@ -645,6 +720,7 @@ impl Capabilities {
         self.text_chat
             && (!request.stream || self.streaming)
             && (!request.has_images() || self.image_input)
+            && (!request.has_documents() || self.document_input)
             && ((request.tools.is_empty()
                 && request.tool_choice.is_none()
                 && request

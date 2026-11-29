@@ -61,8 +61,9 @@ pub(super) async fn execute(
         },
     )))
 }
-/// Responses message content: a string, or `input_text`/`input_image`
-/// parts whose images are placeholders the body splices (`image_body`).
+/// Responses message content: a string, or `input_text`, `input_image` and
+/// `input_file` parts whose images and documents are placeholders the body
+/// splices (`image_body`).
 fn content(content: &Content, images: &mut usize) -> Value {
     match content {
         Content::Text(text) => json!(text),
@@ -78,6 +79,11 @@ fn content(content: &Content, images: &mut usize) -> Value {
                             value["detail"] = json!(detail.as_str());
                         }
                         value
+                    }
+                    Part::Document(document) => {
+                        let data = super::image_body::placeholder(*images);
+                        *images += 1;
+                        json!({"type":"input_file","filename":format!("{}.pdf", document.name()),"file_data":data})
                     }
                 })
                 .collect(),
