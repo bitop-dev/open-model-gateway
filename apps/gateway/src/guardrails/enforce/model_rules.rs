@@ -159,6 +159,7 @@ impl Decision {
                 detector: r.kind,
                 scanned: false,
                 retry_after: 0,
+                output: self.output,
             });
         }
     }

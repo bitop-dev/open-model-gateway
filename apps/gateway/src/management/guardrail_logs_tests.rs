@@ -454,3 +454,40 @@ async fn not_readable_totals_tell_refusing_rules_from_ones_that_let_through(pool
         ])
     );
 }
+
+/// #845: a blocked output has its execution (the attempt ran and was
+/// charged); its refused decision lands when the output check ended, up to
+/// the request's deadline later. Logs lists the request once, as the
+/// ordinary request it is, with its decision.
+#[dbtest::test]
+async fn a_request_whose_output_was_blocked_is_listed_once(pool: PgPool) {
+    let f = fixture(&pool).await;
+    let k = key(&pool, f.team, f.owner.user_id).await;
+    let (model, connection, deployment, root, execution) = (
+        Uuid::new_v4(),
+        Uuid::new_v4(),
+        Uuid::new_v4(),
+        Uuid::now_v7(),
+        Uuid::new_v4(),
+    );
+    sqlx::query("INSERT INTO models(id,public_name,supported_protocols) VALUES($1,'company/held',ARRAY['chat_completions'])").bind(model).execute(&pool).await.unwrap();
+    sqlx::query("INSERT INTO provider_connections(id,name,provider,credential_ref) VALUES($1,'held connection','openai','env:TEST')").bind(connection).execute(&pool).await.unwrap();
+    sqlx::query("INSERT INTO deployments(id,model_id,provider_connection_id,upstream_model) VALUES($1,$2,$3,'held-upstream')").bind(deployment).bind(model).bind(connection).execute(&pool).await.unwrap();
+    // Started half an hour before its output was refused.
+    sqlx::query("INSERT INTO inference_executions(id,workspace_id,api_key_id,deployment_id,public_model,provider,streamed,state,started_at,completed_at,elapsed_ms,root_request_id,attempt_number,input_tokens,output_tokens) VALUES($1,$2,$3,$4,'company/held','openai',true,'succeeded',now()-interval '30 minutes',now()-interval '29 minutes',60000,$5,1,10,5)")
+        .bind(execution).bind(f.team).bind(k).bind(deployment).bind(root).execute(&pool).await.unwrap();
+    sqlx::query("INSERT INTO governance_reservations(execution_id,workspace_id,api_key_id,deployment_id,admitted_at,minute_start,month_start,lease_expires_at,state,actual_microusd,unbounded_cost,input_tokens,output_tokens) SELECT $1,$2,$3,$4,e.started_at,date_trunc('minute',e.started_at,'UTC'),date_trunc('month',e.started_at,'UTC'),e.started_at,'settled',7,false,10,5 FROM inference_executions e WHERE e.id=$1")
+        .bind(execution).bind(f.team).bind(k).bind(deployment).execute(&pool).await.unwrap();
+    sqlx::query("INSERT INTO guardrail_events(id,root_request_id,workspace_id,api_key_id,operation,model,streamed,stage,rule_set_id,rule_id,revision,layer,detector_kind,category,action,count,refused,refuses) VALUES(gen_random_uuid(),$1,$2,$3,'chat_completions','company/held',true,'output',gen_random_uuid(),gen_random_uuid(),1,'type_default','pattern','secret','blocked',1,true,true)")
+        .bind(root).bind(f.team).bind(k).execute(&pool).await.unwrap();
+    let list = format!("/api/v1/workspaces/{}/requests", f.team);
+    let (status, page) = call(&f.s, &f.owner, "GET", &list, Value::Null).await;
+    assert_eq!(status, StatusCode::OK, "{page}");
+    assert_eq!(roots(&page), [root.to_string()], "listed once");
+    let row = &page["data"][0];
+    assert_ne!(
+        row["status"], "blocked",
+        "an ordinary request, with its attempt"
+    );
+    assert_eq!(row["guardrail"]["refused"], true);
+}

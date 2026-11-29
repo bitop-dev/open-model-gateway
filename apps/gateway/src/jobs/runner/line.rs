@@ -742,11 +742,13 @@ const GUARDRAIL_RETRY_CAP: u32 = if cfg!(test) { 1 } else { 8 };
 /// busy scope; so does one a model detector could not answer now (a call
 /// that timed out, an unavailable provider, a cooling route: each retry asks
 /// and pays for its detector calls again). A detector failure or input too
-/// large for it is a decision, never retried.
+/// large for it is a decision, never retried, and so is any refusal of a
+/// line's output: the provider did the work, and was paid.
 fn retryable(e: InferenceError) -> bool {
     use crate::guardrails::enforce::RefusalKind;
     rescan_cause(e) == Some(Rescan::Busy)
-        || matches!(e, InferenceError::Guardrail(r) if r.kind == RefusalKind::Unavailable && !r.spent())
+        || matches!(e, InferenceError::Guardrail(r)
+            if r.kind == RefusalKind::Unavailable && !r.spent() && !r.output)
         || matches!(
             e,
             InferenceError::Busy
@@ -772,6 +774,9 @@ fn rescan_cause(e: InferenceError) -> Option<Rescan> {
     use crate::guardrails::enforce::RefusalKind;
     match e {
         InferenceError::GuardrailUnavailable => Some(Rescan::Busy),
+        // Only the input's: an output refusal comes after the provider did
+        // the work, and trying the line again would run it again.
+        InferenceError::Guardrail(r) if r.output => None,
         InferenceError::Guardrail(r) if r.kind == RefusalKind::Unavailable && !r.scanned => {
             Some(Rescan::Busy)
         }
@@ -798,6 +803,7 @@ mod guardrail_busy_tests {
             detector,
             scanned,
             retry_after: 0,
+            output: false,
         })
     }
 
@@ -865,5 +871,31 @@ mod guardrail_busy_tests {
             None
         );
         assert_eq!(rescan_cause(InferenceError::GuardrailThrottled(5)), None);
+    }
+
+    /// A refusal of a line's output comes after the provider generated it
+    /// and the line was charged: it is never tried again, however it ended.
+    #[test]
+    fn an_output_refusal_is_never_tried_again() {
+        let output = |kind, scanned, detector| match refusal_of(kind, scanned, detector) {
+            InferenceError::Guardrail(r) => {
+                InferenceError::Guardrail(Refusal { output: true, ..r })
+            }
+            _ => unreachable!(),
+        };
+        for detector in [DetectorKind::Pattern, DetectorKind::Systemone] {
+            for scanned in [false, true] {
+                for kind in [
+                    RefusalKind::Unavailable,
+                    RefusalKind::DetectorFailed,
+                    RefusalKind::OutputBlocked,
+                    RefusalKind::OutputTooLarge,
+                ] {
+                    let e = output(kind, scanned, detector);
+                    assert_eq!(rescan_cause(e), None);
+                    assert!(!retryable(e));
+                }
+            }
+        }
     }
 }

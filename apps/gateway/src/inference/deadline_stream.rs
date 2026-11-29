@@ -53,6 +53,19 @@ impl<T: Send + 'static> DeadlineStream<T> {
         Self { shared, watchdog }
     }
 }
+impl<T: Send + 'static> DeadlineStream<T> {
+    /// Drop the transport now (cancels the upstream); the stream then ends.
+    pub fn close(&self) {
+        let transport = self
+            .shared
+            .state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .stream
+            .take();
+        drop(transport);
+    }
+}
 impl<T: Send + 'static> Stream for DeadlineStream<T> {
     type Item = Result<T, InferenceError>;
     fn poll_next(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {

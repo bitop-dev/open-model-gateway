@@ -3665,7 +3665,7 @@
       },
       "GuardrailRefusal": {
         "additionalProperties": false,
-        "description": "The guardrail rule a request was refused by (#840): the rule set (policy) and rule ids, the stage, the category family and the detector; never matched text. Present exactly on guardrail refusals (on the Anthropic shape, the only way to tell them apart).",
+        "description": "The guardrail rule a request was refused by (#840), or whose response it withheld (#845): the rule set (policy) and rule ids, the stage, the category family and the detector; never matched text. Present exactly on guardrail refusals (on the Anthropic shape, the only way to tell them apart).",
         "properties": {
           "category": {
             "enum": [
@@ -3693,7 +3693,11 @@
             "type": "string"
           },
           "stage": {
-            "const": "input"
+            "description": "input: the request was refused before anything was sent; output (#845): the delivered response was withheld after the attempt was settled and charged.",
+            "enum": [
+              "input",
+              "output"
+            ]
           }
         },
         "required": [
@@ -3853,6 +3857,8 @@
           "guardrail_input_blocked",
           "guardrail_input_too_large",
           "guardrail_not_supported",
+          "guardrail_output_blocked",
+          "guardrail_output_too_large",
           "guardrail_rate_limited",
           "guardrail_unavailable",
           "image_edit_not_priced",
