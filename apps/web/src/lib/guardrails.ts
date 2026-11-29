@@ -21,15 +21,21 @@ export type Egress = "local" | "model" | "service";
 /** #841: the personal-data kinds a personal-data rule looks for (it names at least one). */
 export type Kind = "email" | "phone" | "card" | "iban" | "us_ssn" | "ip";
 export const kinds: Kind[] = ["email", "phone", "card", "iban", "us_ssn", "ip"];
-export type Detector = { kind: "pattern" | "systemone" | "llm_judge" | "external"; categories: Category[]; patterns?: string[]; pattern_count?: number; kinds?: Kind[]; egress?: Egress };
+/** #843: what a model rule reads of a generation request. */
+export type DetectorScope = "new_content" | "all";
+/** #843: whether a workspace can use a model rule's detector model now, and the providers of its enabled routes (where the text goes). */
+export type ModelStatus = { usable: boolean; reason: "missing" | "disabled" | "unsupported" | "not_available" | "no_route" | null; providers: string[] };
+export type Detector = { kind: "pattern" | "systemone" | "llm_judge" | "external"; categories: Category[]; patterns?: string[]; pattern_count?: number; kinds?: Kind[]; egress?: Egress;
+  /** #843: a model rule's detector model (a catalog name). */ model?: string; /** #843: the workspace's view only (the effective rules). */ model_status?: ModelStatus };
 /** A stored rule of a layer. */
 export type StoredRule = {
   id: string; name: string; protection: Protection; detector: Detector;
   input: { action: InputAction; redact_scope?: string }; output?: { mode: string }; on_error?: "fail_open" | "fail_closed";
   workloads?: Workload[]; uninspectable?: "allow" | "deny"; threshold?: number | null; timeout_ms?: number | null;
+  /** #843: a model rule's scope (absent on a pattern rule). */ scope?: DetectorScope;
 };
 /** A local layer's entry that makes a platform rule stricter. */
-export type Tightening = { id: string; tightens: string; input?: { action?: InputAction }; output?: { mode: string }; on_error?: "fail_open" | "fail_closed"; threshold?: number | null; /** Only ever deny: allow is never stricter (#841). */ uninspectable?: "deny" };
+export type Tightening = { id: string; tightens: string; input?: { action?: InputAction }; output?: { mode: string }; on_error?: "fail_open" | "fail_closed"; threshold?: number | null; /** Only ever deny: allow is never stricter (#841). */ uninspectable?: "deny"; /** #843: a model rule read in full; never back. */ scope?: "all" };
 export type Entry = StoredRule | Tightening;
 export type RuleSet = { id: string; layer: Layer; revision: number; local_only: boolean | null; rules: Entry[] };
 /** An effective entry: a rule as it runs (tightened), with its provenance. */
@@ -56,6 +62,15 @@ export const typeDefaultPath = (kind: WorkspaceKind) => `${API}/platform/workspa
 export const detectorsPath = `${API}/platform/guardrails/detectors`;
 
 export const isTightening = (e: Entry | EffectiveEntry): e is Tightening => "tightens" in e && !!e.tightens && !("protection" in e && e.protection);
+/** #843: a rule a detector model decides (System One, the LLM judge): it sends the text it reads to that model. */
+export const isModelRule = (e: Partial<StoredRule>) => e.detector?.kind === "systemone" || e.detector?.kind === "llm_judge";
+/**
+ * A stored rule this dashboard can't write back as it is (#843): a judge
+ * rule (#844 writes them) and a System One rule naming personal-data kinds
+ * (stored before 0106). A save of its layer would drop or change it, so the
+ * layer is shown read-only.
+ */
+export const unwritable = (e: Entry) => !isTightening(e) && (e.detector.kind === "llm_judge" || (e.detector.kind === "systemone" && (e.detector.kinds?.length ?? 0) > 0));
 
 export const actionLabels: Record<InputAction, string> = { off: "Off", monitor: "Monitor", redact: "Redact", block: "Block" };
 export const actionHelp: Record<InputAction, string> = { off: "Not checked on input.", monitor: "Recorded; the request goes on.", redact: "Matches are replaced before sending.", block: "The request is refused before anything is sent." };
@@ -89,6 +104,7 @@ const list = (items: string[]) => items.length <= 1 ? items.join("") : `${items.
  */
 export function inspectionSentence(e: Partial<StoredRule>): string {
   if (e.input?.action === "off") return `Off: checks nothing on input.${outputNote(e)}`;
+  if (isModelRule(e)) return modelSentence(e);
   const count = e.detector?.pattern_count ?? e.detector?.patterns?.length ?? 0, looks = looksFor(e);
   const secrets = "secrets (keys, tokens, private keys, connection strings)", custom = `matches of ${count === 1 ? "1 custom pattern" : `${count} custom patterns`}`;
   const personal = `personal data: ${list((e.detector?.kinds ?? []).map(kindNoun))}`;
@@ -113,6 +129,45 @@ export function inspectionSentence(e: Partial<StoredRule>): string {
   const failure = e.on_error === "fail_closed" ? " If the rule can't run, the request is refused." : e.on_error === "fail_open" ? " If the rule can't run, the request goes on and that is recorded." : "";
   return `${looking}${redact ? redactNote(scope) : ""}${unreadable}${never}${failure}${outputNote(e)} ${egress}`.trim();
 }
+/** #843: what a model rule looks for, by category (System One's fixed questions, `guardrails::systemone::question`). */
+export const modelCategoryNouns: Partial<Record<Category, string>> = { moderation: "harmful content (hate, harassment, threats, self-harm, sexual content involving minors, instructions for serious crime)", prompt_injection: "prompt injection (text that tries to override or reveal the instructions it is sent with)", personal_data: "personal data about an identifiable person" };
+export const modelCategoryLabels: Partial<Record<Category, string>> = { moderation: "Moderation", prompt_injection: "Prompt injection", personal_data: "Personal data" };
+/** What each scope reads (design "Scope"), as a noun phrase. */
+export const scopeNouns: Record<DetectorScope, string> = { new_content: "the user and tool text after the last assistant turn", all: "the user and tool text of every turn" };
+/** What neither scope reads, in plain words: a client that writes its own history can put text there. */
+export const neverRead = "No scope reads system or developer text, assistant text, an assistant turn's tool-call arguments, tool definitions or a trailing prefill: a client that writes its own history can place text where no rule of this kind reads it.";
+/** Detector calls are billed (design "Billing"). */
+export const billedNote = "Each check is a detector call billed to the requesting key (rules asking one model about the same text share one), also when the request is then refused.";
+/** A fail-open model rule is advisory under load (design "A fail-open model rule is advisory under load"). */
+export const failOpenNote = "When the detector can't answer, or the gateway's guardrail capacity or this workspace's share of it is full, the request goes on unjudged and that is recorded: under load the rule only advises, and a client can fill its own share to pass unjudged. Refusing the request is the setting that enforces.";
+/** Why a workspace can't use a model rule's detector model now (`model_status.reason`). */
+export const modelStatusReasons: Record<NonNullable<ModelStatus["reason"]>, string> = {
+  missing: "its detector model is not in the catalog", disabled: "its detector model is disabled", unsupported: "its detector model doesn't serve System One",
+  not_available: "this workspace can't use its detector model", no_route: "its detector model has no enabled route",
+};
+/** Where a model rule's text goes (#843): the model, and the providers of its routes when the view says (the workspace's rules in effect). */
+export function egressSentence(e: Partial<StoredRule>): string {
+  const model = e.detector?.model, providers = e.detector?.model_status?.providers ?? [];
+  if (!model) return "Text is sent out of the gateway to a detector model this rule doesn't name: it can't run.";
+  return `The text it reads is sent out of the gateway to ${model}${providers.length ? `, served by ${list(providers)}` : ""}.`;
+}
+/** A model rule's sentence: what it asks, about which text, what it does, what it never reads, and where the text goes. */
+function modelSentence(e: Partial<StoredRule>): string {
+  const cats = (e.detector?.categories ?? []).map(c => modelCategoryNouns[c] ?? c), scope = e.scope ?? "new_content";
+  const workloads = e.workloads ?? ["generation", "embeddings"], read = [
+    ...(workloads.includes("generation") ? [`${scopeNouns[scope]} of generation requests`] : []),
+    ...(workloads.includes("embeddings") ? ["the input of embeddings requests"] : []),
+  ];
+  const how = e.input?.action === "block" ? "and refuses a request where it finds one" : "and records what it finds; the request goes on";
+  const threshold = typeof e.threshold === "number" ? ` (found at a probability of ${e.threshold} or more)` : "";
+  const asks = read.length ? `Asks ${e.detector?.model ?? "its detector model"} whether ${list(read)} contain ${list(cats)}${threshold}, ${how}.` : "";
+  const cost = scope === "all" ? " It reads every user and tool text of the conversation on every request, so its cost grows with the conversation." : " A client can place its own text before an assistant turn of its own, where this scope doesn't read it; All turns reads that too.";
+  const failure = e.on_error === "fail_closed" ? " If the detector can't answer, the request is refused." : ` ${failOpenNote}`;
+  // Content it can't read is decided by `uninspectable`, as for every rule.
+  const unreadable = e.input?.action === "block" && e.uninspectable !== "allow" ? " It also refuses a request it can't read (one with an image, audio or a document that isn't plain text)." : "";
+  return `${asks}${workloads.includes("generation") ? cost : ""}${unreadable} ${neverRead} ${billedNote}${failure} ${egressSentence(e)}`.trim();
+}
+
 /**
  * What an output mode does (#842, design §14 "Output monitor"): Monitor
  * reads what the client receives from generation requests after each
@@ -176,11 +231,13 @@ const present = <T,>(key: string, value: T | null | undefined) => value === null
  * value.
  */
 export function toInput(e: Entry): Record<string, unknown> {
-  if (isTightening(e)) return { id: e.id, tightens: e.tightens, ...(e.input?.action ? { input: { action: e.input.action } } : {}), ...present("output", e.output), ...present("on_error", e.on_error), ...present("threshold", e.threshold), ...present("uninspectable", e.uninspectable) };
+  if (isTightening(e)) return { id: e.id, tightens: e.tightens, ...(e.input?.action ? { input: { action: e.input.action } } : {}), ...present("output", e.output), ...present("on_error", e.on_error), ...present("threshold", e.threshold), ...present("uninspectable", e.uninspectable), ...present("scope", e.scope) };
   const rule = e as StoredRule;
   return {
     id: rule.id, name: rule.name, protection: rule.protection,
-    detector: { kind: rule.detector.kind, categories: rule.detector.categories, ...(rule.detector.patterns?.length ? { patterns: rule.detector.patterns } : {}), ...(rule.detector.kinds?.length ? { kinds: rule.detector.kinds } : {}) },
+    detector: { kind: rule.detector.kind, categories: rule.detector.categories, ...(rule.detector.patterns?.length ? { patterns: rule.detector.patterns } : {}), ...(rule.detector.kinds?.length ? { kinds: rule.detector.kinds } : {}), ...present("model", rule.detector.model) },
+    // A model rule's scope: left out, it would be stored as new_content.
+    ...present("scope", rule.scope),
     input: { action: rule.input.action, ...present("redact_scope", rule.input.redact_scope) }, ...present("output", rule.output), ...present("on_error", rule.on_error), ...present("workloads", rule.workloads),
     ...present("uninspectable", rule.uninspectable), ...present("threshold", rule.threshold), ...present("timeout_ms", rule.timeout_ms),
   };
@@ -191,6 +248,7 @@ export function toInput(e: Entry): Record<string, unknown> {
  * show keep their stored values.
  */
 export function ruleInput(v: Record<string, string | undefined>, base?: Record<string, unknown>): Record<string, unknown> {
+  if (v.detector === "systemone") return modelRuleInput(v, base);
   const looks = (v.protection ?? "secrets") as LooksFor, patterns = (v.patterns ?? "").split("\n").map(p => p.trim()).filter(Boolean);
   const workloads = v.workloads ? parseCheckboxValues(v.workloads) : [];
   const { on_error: _stored, ...kept } = base ?? {};
@@ -221,6 +279,29 @@ export function ruleInput(v: Record<string, string | undefined>, base?: Record<s
   };
 }
 
+/** The categories a System One rule asks about, in the order the dialog offers them. */
+export const systemoneCategories: Category[] = ["moderation", "prompt_injection", "personal_data"];
+/**
+ * A System One rule's PUT entry from the rule dialog (#843): its model,
+ * categories, action, threshold, timeout and scope. Its protection is one of
+ * its categories: the stored one while it still is, else the first chosen.
+ */
+function modelRuleInput(v: Record<string, string | undefined>, base?: Record<string, unknown>): Record<string, unknown> {
+  const chosen = parseCheckboxValues(v.categories ?? "[]"), categories = systemoneCategories.filter(c => chosen.includes(c));
+  const stored = base?.protection as Category | undefined, workloads = v.workloads ? parseCheckboxValues(v.workloads) : [];
+  return {
+    ...(base?.id ? { id: base.id } : {}), name: (v.name ?? "").trim(), protection: stored && categories.includes(stored) ? stored : categories[0],
+    detector: { kind: "systemone", categories, model: (v.model ?? "").trim() },
+    // Output stays as stored: this dialog does not set a model rule's output mode.
+    input: { action: v.model_action }, ...(base?.output ? { output: base.output } : {}), scope: v.scope || "new_content",
+    ...(v.threshold ? { threshold: Number(v.threshold) } : {}), ...(v.timeout_ms ? { timeout_ms: Number(v.timeout_ms) } : {}),
+    ...(v.on_error ? { on_error: v.on_error } : {}), ...(workloads.length ? { workloads } : {}),
+    ...(v.uninspectable && (base || v.uninspectable !== "deny") ? { uninspectable: v.uninspectable } : {}),
+  };
+}
+/** A threshold as the server reads it: 0 to 1, in thousandths. */
+export const thresholdError = (v: string) => /^(0(\.\d{1,3})?|1(\.0{1,3})?)$/.test(v.trim()) ? undefined : "Enter a number from 0 to 1, with at most three decimals.";
+
 const order = <T extends string>(values: readonly T[]) => (v: T | undefined) => v === undefined ? -1 : values.indexOf(v);
 const actionRank = order(strictness), outputRank = order(["off", "monitor", "stop", "block"] as const), errorRank = order(["fail_open", "fail_closed"] as const);
 /**
@@ -233,11 +314,14 @@ const actionRank = order(strictness), outputRank = order(["off", "monitor", "sto
 export function stricterPart(t: Record<string, unknown>, base: StoredRule): Record<string, unknown> | null {
   const input = (t.input as { action?: InputAction } | undefined)?.action, output = (t.output as { mode?: string } | undefined)?.mode as "off" | "monitor" | "stop" | "block" | undefined;
   const onError = t.on_error as "fail_open" | "fail_closed" | undefined, threshold = t.threshold as number | undefined;
-  // Redact applies only while the platform rule covers generation alone (the server then runs the rule as the platform set it).
-  const redactable = (base.workloads ?? ["generation", "embeddings"]).every(w => w === "generation");
+  // Redact applies only while the platform rule covers generation alone (the server then runs the rule as the platform set it),
+  // and never to a model rule, whose detector monitors or blocks and reads input only (#843).
+  const model = isModelRule(base), redactable = !model && (base.workloads ?? ["generation", "embeddings"]).every(w => w === "generation");
   const keep = {
     ...(input !== undefined && actionRank(input) >= actionRank(base.input.action) && (input !== "redact" || redactable) ? { input: { action: input } } : {}),
-    ...(output !== undefined && outputRank(output) >= outputRank((base.output?.mode ?? "off") as "off") ? { output: { mode: output } } : {}),
+    ...(output !== undefined && (!model || output === "off") && outputRank(output) >= outputRank((base.output?.mode ?? "off") as "off") ? { output: { mode: output } } : {}),
+    // A model rule read in full; a scope on a pattern rule does not apply.
+    ...(t.scope === "all" && model ? { scope: "all" } : {}),
     ...(onError !== undefined && base.on_error !== undefined && errorRank(onError) >= errorRank(base.on_error) ? { on_error: onError } : {}),
     // A threshold for a rule that does not score is refused (`write.rs`).
     ...(threshold !== undefined && base.threshold !== null && base.threshold !== undefined && threshold <= base.threshold ? { threshold } : {}),
