@@ -542,12 +542,18 @@ fn error_body(e: InferenceError) -> Value {
                 crate::guardrails::enforce::RefusalKind::InputBlocked
                     | crate::guardrails::enforce::RefusalKind::NotSupported
                     | crate::guardrails::enforce::RefusalKind::InputTooLarge
+                    | crate::guardrails::enforce::RefusalKind::OutputBlocked
+                    | crate::guardrails::enforce::RefusalKind::OutputTooLarge
             ) =>
         {
             "invalid_request_error"
         }
+        // Only the input's: an output refusal comes after the response was
+        // generated and charged, and Anthropic clients retry
+        // `overloaded_error` (on a stream, past its 200, whatever the
+        // headers say), so it is an `api_error`.
         InferenceError::Guardrail(r)
-            if r.kind == crate::guardrails::enforce::RefusalKind::Unavailable =>
+            if r.kind == crate::guardrails::enforce::RefusalKind::Unavailable && !r.output =>
         {
             "overloaded_error"
         }

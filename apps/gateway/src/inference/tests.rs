@@ -236,6 +236,8 @@ enum Mode {
     LateContent,
     /// Content, then the upstream fails.
     ContentThenError,
+    /// 100 deltas of 1 KiB, then nothing more (the upstream hangs).
+    ManyThenPending,
 }
 const OBSERVED: Usage = Usage {
     input_tokens: Some(9),
@@ -307,6 +309,16 @@ impl ProviderAdapter for Adapter {
             }
             Mode::Connecting => return std::future::pending().await,
             Mode::Pending => return Ok(ProviderOutput::Stream(Box::pin(stream::pending()))),
+            Mode::ManyThenPending => {
+                let deltas = (0..100).map(|_| {
+                    Ok(ChatEvent::Delta {
+                        text: Some("a".repeat(1024)),
+                        tool_calls: vec![],
+                    })
+                });
+                let hangs = stream::iter(deltas).chain(stream::pending());
+                return Ok(ProviderOutput::Stream(Box::pin(hangs)));
+            }
             Mode::Stream => vec![
                 Ok(ChatEvent::Delta {
                     text: Some("hello".into()),
@@ -1850,4 +1862,88 @@ fn the_guardrail_pool_size_is_read_from_its_setting() {
     for bad in ["0", "10001", "-1", "+5", " 5", "five", ""] {
         assert!(read(Some(bad)).is_err(), "{bad:?}");
     }
+}
+
+/// A held stream released unchecked mid-stream (`fail_open`, out of held
+/// budget) keeps a copy of its output for the rules like a monitor stream,
+/// and hands it off at the request's deadline even if its client stopped
+/// reading: the copy never outlives the deadline.
+#[tokio::test(start_paused = true)]
+async fn a_fail_open_release_hands_off_its_copy_at_the_deadline() {
+    use crate::guardrails::policy::{
+        Category, Detector, DetectorKind, Entry, InputAction, Layer, OnError, OutputMode,
+        Protection, RedactScope, Rule, RuleSet, StoredRule, Uninspectable, Workload, compose,
+    };
+    use futures_util::StreamExt;
+    let rule = Rule {
+        name: "R".into(),
+        protection: Protection::Secrets,
+        detector: Detector {
+            kind: DetectorKind::Pattern,
+            categories: [Category::Custom].into_iter().collect(),
+            patterns: vec!["NEVER-[0-9]{9}".into()],
+            kinds: Default::default(),
+            reference: None,
+            rubric: None,
+        },
+        input_action: InputAction::Off,
+        redact_scope: RedactScope::UserText,
+        output_mode: OutputMode::Block,
+        threshold: None,
+        on_error: OnError::FailOpen,
+        timeout_ms: None,
+        workloads: [Workload::Generation].into_iter().collect(),
+        uninspectable: Uninspectable::Deny,
+    };
+    let set = RuleSet {
+        id: Uuid::now_v7(),
+        layer: Layer::TypeDefault,
+        revision: 1,
+        local_only: Some(false),
+        rules: vec![StoredRule {
+            id: Uuid::now_v7(),
+            entry: Entry::Rule(Box::new(rule)),
+        }],
+    };
+    let mut limits = EngineLimits {
+        request_timeout: Duration::from_secs(10),
+        ..EngineLimits::default()
+    };
+    // One chunk of held output in all: the second outgrows it.
+    limits.guardrail_output.held_output_bytes = crate::guardrails::limits::HELD_CHUNK;
+    let (engine, repository, _) = fixture(Mode::ManyThenPending, limits);
+    *repository.guardrails.lock().unwrap() = Arc::new(crate::guardrails::enforce::Policy::compile(
+        &compose(Some(&set), None),
+    ));
+    let ProviderOutput::Stream(mut output) = engine
+        .execute(principal(), request(true), Uuid::new_v4())
+        .await
+        .unwrap()
+    else {
+        panic!("stream expected")
+    };
+    // Released unchecked: the held events arrive before the upstream ends.
+    assert!(matches!(
+        output.next().await,
+        Some(Ok(ChatEvent::Delta { .. }))
+    ));
+    // The client stops reading; nothing is recorded before the deadline.
+    tokio::time::sleep(Duration::from_secs(9)).await;
+    assert!(repository.guardrail_events.lock().unwrap().is_empty());
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    for _ in 0..100 {
+        if !repository.guardrail_events.lock().unwrap().is_empty() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    let events = repository.guardrail_events.lock().unwrap().len();
+    assert!(events > 0, "the copy was handed off at the deadline");
+    drop(output);
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    assert_eq!(
+        repository.guardrail_events.lock().unwrap().len(),
+        events,
+        "once"
+    );
 }

@@ -130,3 +130,41 @@ fn one_workspace_never_takes_every_pending_output_check() {
     assert!(OUTPUT_CHECKS.try_enter(a).is_some());
     drop(other);
 }
+
+#[test]
+fn a_workspace_at_its_held_output_share_never_stops_another_reserving() {
+    let budget = HeldOutput::new(8 * HELD_CHUNK);
+    let (a, b) = (Uuid::now_v7(), Uuid::now_v7());
+    // A workspace holds at most a quarter of the budget.
+    let mut held = budget.reserve(a).unwrap();
+    assert!(held.grow());
+    assert!(!held.grow(), "the workspace's share is used");
+    assert!(budget.reserve(a).is_none());
+    assert_eq!(budget.held_by(a), 2 * HELD_CHUNK);
+    let other = budget.reserve(b).expect("another workspace still reserves");
+    drop(held);
+    assert_eq!(budget.held_by(a), 0);
+    assert!(budget.reserve(a).is_some());
+    drop(other);
+    // Workspaces already holding stop short of the last eighth, which is
+    // left to a workspace that holds nothing yet; the budget bounds them all.
+    let mut holders: Vec<_> = (0..3)
+        .map(|_| budget.reserve(Uuid::now_v7()).unwrap())
+        .collect();
+    for h in &mut holders {
+        assert!(h.grow());
+    }
+    let mut seventh = budget.reserve(Uuid::now_v7()).unwrap();
+    assert!(
+        !seventh.grow(),
+        "the last eighth is for workspaces that hold nothing"
+    );
+    let last = budget
+        .reserve(Uuid::now_v7())
+        .expect("a new workspace still starts");
+    assert!(
+        budget.reserve(Uuid::now_v7()).is_none(),
+        "the budget is used"
+    );
+    drop((holders, seventh, last));
+}
