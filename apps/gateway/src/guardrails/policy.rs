@@ -171,8 +171,7 @@ pub mod available {
         InputAction::Block,
     ];
     /// Output rules run on generation output only: monitor after the
-    /// response (#842), block before it is released (#845); stop is #845's
-    /// next part.
+    /// response (#842); stop and block hold it back until it is read (#845).
     pub const OUTPUT_MODES: &[OutputMode] = &[
         OutputMode::Off,
         OutputMode::Monitor,

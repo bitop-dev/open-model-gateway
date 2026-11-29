@@ -58,8 +58,9 @@ impl Policy {
                 .any(|r| r.output_mode == OutputMode::Block)
     }
     /// The `stop` rules' decision on one window of streamed text (a
-    /// `guardrails::stop` window): a finding that ends by `settled` stops the
-    /// stream (`stopped`); one past it is held back (`pending`, the earliest
+    /// `guardrails::stop` window): a finding that ends by `settled`, or has
+    /// grown to `holdback`, stops the stream (`stopped`); one past it is held
+    /// back (`pending`, the earliest
     /// start). A fail-closed rule that cannot read the window (its pattern no
     /// longer compiles, or matches longer than the window holds with
     /// `holdback`, or its scan could not finish) stops it before anything
@@ -77,25 +78,32 @@ impl Policy {
             .iter()
             .filter(|r| r.output_mode == OutputMode::Stop)
         {
-            let closed = r.on_error == OnError::FailClosed;
+            let fail_closed = r.on_error == OnError::FailClosed;
             let fits = r
                 .detector
                 .as_ref()
                 .filter(|d| crate::guardrails::stop::fits_reach(d.reach(), holdback));
             let Some(detector) = fits else {
-                if closed {
+                if fail_closed {
                     return StopCheck::Stop(stop_failed(r, RefusalKind::DetectorFailed));
                 }
                 continue;
             };
             let Ok(Spans::Found(found)) = detector.spans(window, &budget) else {
-                if closed {
+                if fail_closed {
                     return StopCheck::Stop(stop_failed(r, RefusalKind::Unavailable));
                 }
                 continue;
             };
             for f in found.0 {
-                if f.span.end <= settled {
+                // Held back only while it may still turn out data: one that
+                // grew to the holdback is a finding already.
+                let long = f
+                    .span
+                    .len()
+                    .saturating_add(crate::guardrails::stop::CONTEXT)
+                    >= holdback;
+                if f.span.end <= settled || long {
                     let mut decision = Decision {
                         output: true,
                         ..Decision::default()

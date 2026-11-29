@@ -5,12 +5,19 @@
 //!
 //! - **Release.** Every queued event is marked with where the answer and
 //!   the reasoning stood once its text was read. An event leaves when both
-//!   are released that far (`StopScan::safe`). A native Messages block
-//!   travels before the canonical deltas carrying its text, so it is marked
-//!   with theirs, and the last block (whose deltas may still come) waits for
-//!   the next one or the end. A stream pauses when the other takes over,
-//!   its block ends or the answer finishes: its window is read to the end
-//!   then, and what it holds may leave.
+//!   are released that far (`StopScan::safe`), so the last holdback of each
+//!   stream, the end of the answer (`Finish`, usage) among it, waits for
+//!   the decision at the end. A native Messages block travels before the
+//!   canonical deltas carrying its text, so it is marked with theirs, and
+//!   the last block (whose deltas may still come) waits for the next one.
+//! - **A stream that ends early.** Only a native thinking block's end lets
+//!   the reasoning go to its end before the answer finishes: in the
+//!   Messages protocol a response's thinking comes before its answer, and
+//!   again only after a tool call, which already holds the rest whole. Any
+//!   thinking after that holds the rest whole too. Nothing else (a switch
+//!   between the answer and translated reasoning, an empty delta, a new
+//!   text block) releases a stream's last holdback, so a value split across
+//!   such a pause is still read whole.
 //! - **Tool calls.** A tool call is not read in a window: from the first
 //!   event of one, the rest of the stream is held whole and checked at the
 //!   end, as under a block rule, so no client sees part of a call.
@@ -31,13 +38,18 @@ pub(in crate::inference) struct Stopping {
     marks: VecDeque<[usize; 2]>,
     /// The index of the last native block in the queue.
     block: Option<usize>,
+    /// A native thinking block is open.
+    thinking: bool,
+    /// A native thinking block ended: its reasoning was let go to its end.
+    thought: bool,
 }
 
 /// What reading one event did.
 pub(in crate::inference) enum Read {
     /// Marked; `Some` stops the stream.
     Marked(Option<Decision>),
-    /// A tool call began: the rest is held whole.
+    /// A tool call began (or thinking after the reasoning was let go): the
+    /// rest is held whole.
     Whole,
 }
 
@@ -48,6 +60,8 @@ impl Stopping {
             reasoning,
             marks: VecDeque::new(),
             block: None,
+            thinking: false,
+            thought: false,
         }
     }
     /// Bytes the windows keep (counted with the queue).
@@ -57,48 +71,46 @@ impl Stopping {
 
     /// Read an event about to be queued (never `Done`).
     pub(in crate::inference) fn read(&mut self, event: &ChatEvent, policy: &Policy) -> Read {
-        // A stream pauses when the other takes over, its block ends, or the
-        // answer finishes: its window is read to its end then.
-        let mut closing: &[Stream] = &[];
         let mut text = None;
         match event {
             ChatEvent::Delta { tool_calls, .. } if !tool_calls.is_empty() => return Read::Whole,
             ChatEvent::Delta { text: piece, .. } => {
-                closing = &[Stream::Reasoning];
                 text = piece.as_deref().map(|t| (Stream::Text, t));
             }
             ChatEvent::Reasoning(piece) if self.reasoning => {
-                closing = &[Stream::Text];
                 text = Some((Stream::Reasoning, piece.as_str()));
             }
             ChatEvent::MessagesBlock(v) => {
-                let tool = v["content_block"]["type"]
-                    .as_str()
-                    .is_some_and(|t| t.ends_with("tool_use"))
+                let kind = v["content_block"]["type"].as_str();
+                let tool = kind.is_some_and(|t| t.ends_with("tool_use"))
                     || v["delta"]["type"] == "input_json_delta";
-                if tool {
+                let thinking = kind.is_some_and(|t| t.ends_with("thinking"))
+                    || v["delta"]["type"] == "thinking_delta";
+                if tool || (thinking && self.thought) {
                     return Read::Whole;
                 }
-                let thinking = v["delta"]["thinking"]
+                if v["type"] == "content_block_start" {
+                    self.thinking = thinking;
+                }
+                let piece = v["delta"]["thinking"]
                     .as_str()
                     .or_else(|| v["content_block"]["thinking"].as_str());
-                if let Some(thinking) = thinking {
-                    closing = &[Stream::Text];
-                    text = Some((Stream::Reasoning, thinking));
-                } else if v["type"] == "content_block_stop" {
-                    closing = &[Stream::Text, Stream::Reasoning];
+                text = piece.map(|t| (Stream::Reasoning, t));
+                if v["type"] == "content_block_stop" && self.thinking {
+                    self.thinking = false;
+                    self.thought = true;
+                    if let Some(decision) = self.scan.close(Stream::Reasoning, policy) {
+                        return Read::Marked(Some(decision));
+                    }
                 }
                 self.block = Some(self.marks.len());
             }
-            ChatEvent::Finish(_) => closing = &[Stream::Text, Stream::Reasoning],
-            ChatEvent::Reasoning(_) | ChatEvent::Usage(_) | ChatEvent::Done => {}
+            ChatEvent::Reasoning(_)
+            | ChatEvent::Finish(_)
+            | ChatEvent::Usage(_)
+            | ChatEvent::Done => {}
         }
-        for &stream in closing {
-            if let Some(decision) = self.scan.close(stream, policy) {
-                return Read::Marked(Some(decision));
-            }
-        }
-        if let Some((stream, piece)) = text {
+        if let Some((stream, piece)) = text.filter(|(_, t)| !t.is_empty()) {
             self.scan.push(stream, piece);
         }
         let mark = [

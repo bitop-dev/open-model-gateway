@@ -195,3 +195,46 @@ fn patterns_fit_by_their_longest_match() {
     assert!(holdback_from_lookup(get("319")).is_err());
     assert!(holdback_from_lookup(get("4097")).is_err());
 }
+
+/// A built-in shape that keeps growing is held back only until it reaches
+/// the holdback, then stops the stream: the window stays bounded.
+#[test]
+fn a_growing_match_stops_at_the_holdback() {
+    let p = secrets();
+    let mut scan = StopScan::new(DEFAULT_HOLDBACK);
+    scan.push(Stream::Text, &format!("{} {}-", filler(900), "glpat"));
+    let mut stopped = false;
+    for _ in 0..1000 {
+        scan.push(Stream::Text, "aB3dE5gH7j");
+        assert!(scan.len() < 3 * DEFAULT_HOLDBACK, "{} kept", scan.len());
+        if scan.read(&p).is_some() {
+            stopped = true;
+            break;
+        }
+    }
+    assert!(stopped);
+}
+
+/// An address followed by `:` and a path that runs to the window's end is
+/// read as an address while the path may still go on: a window ending just
+/// after `….git` (an SSH remote's shape, were the text to end there) still
+/// stops the stream when the path goes on as `….github/x`.
+#[test]
+fn an_address_with_an_open_path_is_held_as_an_address() {
+    let p = policy(
+        &[Category::PersonalData],
+        &[Kind::Email],
+        &[],
+        OnError::FailClosed,
+    );
+    let mut scan = StopScan::new(DEFAULT_HOLDBACK);
+    scan.push(Stream::Text, &filler(800));
+    assert!(scan.read(&p).is_none());
+    let released = scan.safe(Stream::Text);
+    // The window's read ends right after `.git`, the address far enough
+    // back to be read.
+    let address = format!("{}@{}:{}.git", "ana.lima", "acme-corp.io", "r".repeat(40));
+    scan.push(Stream::Text, &format!("{}{address}", "w".repeat(200)));
+    assert!(scan.read(&p).is_some(), "the address is held as one");
+    assert!(released <= 800);
+}

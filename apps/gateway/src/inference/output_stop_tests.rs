@@ -119,3 +119,166 @@ fn a_tool_call_holds_the_rest_whole() {
     }));
     assert!(matches!(stop.read(&native, &p), Read::Whole));
 }
+
+/// A secret of the corpus, a byte offset into `events` where it begins, and
+/// the events carrying `lead`, the secret and `trail` in pieces of `piece`
+/// bytes, each through `wrap`.
+fn carried(
+    lead: &str,
+    secret: &str,
+    piece: usize,
+    wrap: impl Fn(&str) -> Vec<ChatEvent>,
+) -> Vec<ChatEvent> {
+    let text = format!("{lead}{secret} {}", "z ".repeat(400));
+    let bytes: Vec<char> = text.chars().collect();
+    bytes
+        .chunks(piece)
+        .flat_map(|c| wrap(&c.iter().collect::<String>()))
+        .collect()
+}
+/// Feed `events`; returns whether the stream stopped and how many events
+/// left before.
+fn fed(stop: &mut Stopping, p: &Policy, events: &[ChatEvent]) -> (bool, usize) {
+    let mut left = 0;
+    for e in events {
+        match stop.read(e, p) {
+            Read::Marked(Some(_)) => return (true, left),
+            Read::Marked(None) => {}
+            Read::Whole => panic!("no tool call here"),
+        }
+        let n = stop.releasable();
+        stop.released(n);
+        left += n;
+    }
+    (false, left)
+}
+fn value(name: &str) -> String {
+    crate::guardrails::secrets::tests::positives()
+        .into_iter()
+        .find(|(n, _)| *n == name)
+        .unwrap()
+        .1
+}
+
+/// Translated reasoning arrives with an empty answer delta in every chunk
+/// (OpenRouter, local servers): that is no pause, and a secret spread over
+/// such chunks is cut before any byte of it leaves.
+#[test]
+fn reasoning_with_empty_answer_deltas_is_held_back() {
+    let p = secrets();
+    let lead = "thinking about it ".repeat(40);
+    for name in ["anthropic_api_key", "aws_access_key_id", "github_token"] {
+        let events = carried(&lead, &value(name), 4, |t| {
+            vec![
+                ChatEvent::Reasoning(t.to_owned()),
+                ChatEvent::Delta {
+                    text: Some(String::new()),
+                    tool_calls: Vec::new(),
+                },
+            ]
+        });
+        let mut stop = Stopping::new(DEFAULT_HOLDBACK, true);
+        let (stopped, left) = fed(&mut stop, &p, &events);
+        assert!(stopped, "{name}");
+        // Two events per piece of four bytes: none of the secret's.
+        assert!(left * 2 <= lead.len(), "{name}: {left} events left");
+    }
+}
+
+/// A value split across two native text blocks, or across a switch between
+/// the answer and translated reasoning, is read whole: no such pause lets
+/// the answer's last holdback go.
+#[test]
+fn a_value_split_across_a_pause_is_read_whole() {
+    let p = secrets();
+    let secret = value("anthropic_api_key");
+    let (head, tail) = secret.split_at(20);
+    let lead = "words before it ".repeat(50);
+    let block = |v: serde_json::Value| ChatEvent::MessagesBlock(v);
+    let delta = |t: &str| {
+        vec![
+            block(
+                serde_json::json!({"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":t}}),
+            ),
+            text(t),
+        ]
+    };
+    let mut events = delta(&format!("{lead}{head}"));
+    events.push(block(
+        serde_json::json!({"type":"content_block_stop","index":0}),
+    ));
+    events.push(block(serde_json::json!({"type":"content_block_start","index":1,"content_block":{"type":"text","text":""}})));
+    events.extend(delta(&format!("{tail} {}", "z ".repeat(400))));
+    let mut stop = Stopping::new(DEFAULT_HOLDBACK, true);
+    let (stopped, left) = fed(&mut stop, &p, &events);
+    assert!(
+        stopped && left == 0,
+        "split across text blocks: {left} left"
+    );
+    let mut events = vec![
+        text(&format!("{lead}{head}")),
+        ChatEvent::Reasoning("hm".into()),
+    ];
+    events.push(text(&format!("{tail} {}", "z ".repeat(400))));
+    let mut stop = Stopping::new(DEFAULT_HOLDBACK, true);
+    let (stopped, left) = fed(&mut stop, &p, &events);
+    assert!(stopped && left == 0, "split across reasoning: {left} left");
+}
+
+/// The end of the answer waits for the decision at the end: `Finish` and
+/// usage never leave before it.
+#[test]
+fn the_finish_waits_for_the_end() {
+    let p = secrets();
+    let mut stop = Stopping::new(DEFAULT_HOLDBACK, false);
+    let mut events: Vec<ChatEvent> = (0..40).map(|_| text(&"w".repeat(64))).collect();
+    events.push(ChatEvent::Finish(
+        crate::inference::types::FinishReason::Stop,
+    ));
+    let (stopped, left) = fed(&mut stop, &p, &events);
+    assert!(!stopped && left > 0 && left < 40);
+}
+
+/// A native thinking block's end lets its reasoning go to its end; thinking
+/// after it holds the rest whole.
+#[test]
+fn a_native_thinking_block_ends_its_reasoning() {
+    let p = secrets();
+    let mut stop = Stopping::new(DEFAULT_HOLDBACK, true);
+    let block = |v: serde_json::Value| ChatEvent::MessagesBlock(v);
+    let events = [
+        block(
+            serde_json::json!({"type":"content_block_start","index":0,"content_block":{"type":"thinking","thinking":"","signature":""}}),
+        ),
+        block(
+            serde_json::json!({"type":"content_block_delta","index":0,"delta":{"type":"thinking_delta","thinking":"short thought"}}),
+        ),
+        block(serde_json::json!({"type":"content_block_stop","index":0})),
+        block(
+            serde_json::json!({"type":"content_block_start","index":1,"content_block":{"type":"text","text":""}}),
+        ),
+    ];
+    let (stopped, _) = fed(&mut stop, &p, &events);
+    assert!(!stopped);
+    for _ in 0..30 {
+        let piece = "a".repeat(64);
+        fed(
+            &mut stop,
+            &p,
+            &[
+                block(
+                    serde_json::json!({"type":"content_block_delta","index":1,"delta":{"type":"text_delta","text":piece}}),
+                ),
+                text(&piece),
+            ],
+        );
+    }
+    assert!(
+        stop.marks.len() < 64,
+        "the thought and the answer's start left"
+    );
+    let again = block(
+        serde_json::json!({"type":"content_block_start","index":2,"content_block":{"type":"thinking","thinking":"","signature":""}}),
+    );
+    assert!(matches!(stop.read(&again, &p), Read::Whole));
+}

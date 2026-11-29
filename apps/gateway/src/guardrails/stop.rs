@@ -10,10 +10,10 @@
 //! - **What may leave.** A byte is released once it is `H` bytes behind the
 //!   end read, and before the start of any match the window still holds
 //!   back: one within `CONTEXT` bytes of the end, whose context is not in
-//!   yet (it may still grow, or turn out glued to data). When a stream
-//!   pauses (its block ends, the other stream takes over, the answer
-//!   finishes) its window is read to its end and all of it may leave. So no
-//!   byte of a
+//!   yet (it may still grow, or turn out glued to data); a match that grows
+//!   to the holdback stops the stream then, so a window stays within about
+//!   a holdback and a quarter. A stream that has ended for good (`close`)
+//!   is read to its end and all of it may leave. So no byte of a
 //!   match is released while the match can be found in a window, and a match
 //!   of at most `H - CONTEXT` bytes is always found in one. A `stop` rule's
 //!   custom patterns must be that bounded (`fits`); the built-in shapes are
@@ -33,6 +33,12 @@ pub const MAX_HOLDBACK: usize = 4096;
 /// Text read on either side of a match: the built-in shapes' glue check
 /// reads up to `LABEL_MAX + 1` (33) bytes around one.
 pub const CONTEXT: usize = 33;
+/// What a window's text is read with after it while the stream goes on: a
+/// character a repository path holds and nothing else matches next to (no
+/// letter, digit, `_` or `-`), so an address followed by `:` and a path
+/// running to the window's end is read as an address, never as an SSH
+/// remote the rest of the path might not make it.
+const OPEN: char = '~';
 
 static HOLDBACK: OnceLock<usize> = OnceLock::new();
 
@@ -89,8 +95,8 @@ struct Window {
     read: usize,
     /// The start of the earliest match held back (its context is not in).
     pending: Option<usize>,
-    /// Where the stream last paused (`StopScan::close`): what came before
-    /// was read to its end and may leave.
+    /// Where the stream ended for good (`StopScan::close`): what came
+    /// before was read to its end and may leave.
     closed: usize,
 }
 impl Window {
@@ -141,43 +147,44 @@ impl StopScan {
     /// Read every window with at least a step of new text under `policy`'s
     /// `stop` rules. `Some` is the decision that stops the stream.
     pub fn read(&mut self, policy: &Policy) -> Option<Decision> {
-        for i in 0..self.windows.len() {
-            let w = &self.windows[i];
+        for stream in [Stream::Text, Stream::Reasoning] {
+            let w = &self.windows[stream as usize];
             if w.end() - w.read >= self.step
-                && let Some(decision) = self.read_window(i, policy, false)
+                && let Some(decision) = self.read_window(stream, policy, false)
             {
                 return Some(decision);
             }
         }
         None
     }
-    /// The stream paused (its block ended, the other stream took over, the
-    /// answer finished): read the rest of its window to its end, and what
-    /// it holds may leave. Text that comes later is read after it, as one
-    /// stream; a match it completes with text already left stops the stream
-    /// then (or is found by the decision at the end).
+    /// The stream ended for good (no more of its text can follow in this
+    /// response): read the rest of its window to its end, and what it holds
+    /// may leave.
     pub fn close(&mut self, stream: Stream, policy: &Policy) -> Option<Decision> {
-        let i = stream as usize;
-        let w = &self.windows[i];
+        let w = &self.windows[stream as usize];
         if w.end() > w.closed {
-            if let Some(decision) = self.read_window(i, policy, true) {
+            if let Some(decision) = self.read_window(stream, policy, true) {
                 return Some(decision);
             }
-            let w = &mut self.windows[i];
+            let w = &mut self.windows[stream as usize];
             w.closed = w.end();
         }
         None
     }
-    /// Read window `i`; `Some` stops the stream.
-    fn read_window(&mut self, i: usize, policy: &Policy, to_end: bool) -> Option<Decision> {
-        let w = &self.windows[i];
+    /// Read a stream's window; `Some` stops the stream.
+    fn read_window(&mut self, stream: Stream, policy: &Policy, to_end: bool) -> Option<Decision> {
+        let w = &self.windows[stream as usize];
         let mut input = Inspection::default();
-        input.push(&w.text, Part::Content);
-        // A match ending within `CONTEXT` of the end is held back while its
-        // context may still come.
+        // Unless the stream ended, its text goes on: `OPEN` stands for what
+        // follows, so a check that reads ahead (an address's repository
+        // path) never takes the window's end for the text's. A match ending
+        // within `CONTEXT` of the end is held back while its context may
+        // still come.
         let settled = if to_end {
+            input.push(&w.text, Part::Content);
             w.text.len()
         } else {
+            input.push_owned(format!("{}{OPEN}", w.text), Part::Content);
             w.text.len().saturating_sub(CONTEXT)
         };
         match policy.stop_window(&input, settled, self.holdback) {
@@ -185,23 +192,20 @@ impl StopScan {
             StopCheck::Clear { pending } => {
                 let start = w.start;
                 let end = w.end();
-                let w = &mut self.windows[i];
-                w.pending = pending.map(|p| start + p);
+                let w = &mut self.windows[stream as usize];
+                // A match at `OPEN` itself is no match of the text.
+                w.pending = pending.filter(|&p| p < end - start).map(|p| start + p);
                 w.read = end;
             }
         }
-        self.trim(i);
+        self.trim(stream);
         None
     }
 
     /// Drop what is released and more than `CONTEXT` bytes before the rest.
-    fn trim(&mut self, i: usize) {
-        let keep = self.safe(if i == 0 {
-            Stream::Text
-        } else {
-            Stream::Reasoning
-        });
-        let w = &mut self.windows[i];
+    fn trim(&mut self, stream: Stream) {
+        let keep = self.safe(stream);
+        let w = &mut self.windows[stream as usize];
         let mut cut = keep.saturating_sub(CONTEXT).saturating_sub(w.start);
         while cut > 0 && !w.text.is_char_boundary(cut) {
             cut -= 1;

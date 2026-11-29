@@ -370,7 +370,7 @@ impl OutputCheck {
             return Step::Kept;
         };
         if let Some(decision) = stopped {
-            return self.stopped(decision, deadline, event);
+            return self.stopped(decision);
         }
         let overflowed = lock(&self.collected)
             .as_ref()
@@ -445,25 +445,19 @@ impl OutputCheck {
 
     /// A `stop` rule's finding (or a window it could not read, failing
     /// closed): the stream stops with `decision`, recorded first.
-    fn stopped(
-        &mut self,
-        decision: Decision,
-        deadline: tokio::time::Instant,
-        event: HeldEvent,
-    ) -> Step {
+    fn stopped(&mut self, decision: Decision) -> Step {
         let fallback = self.hold.take().and_then(|h| h.fallback);
         let error = decision.refusal.or(fallback).map(InferenceError::Guardrail);
-        match lock(&self.collected).take() {
-            Some(collected) => Step::Stop(Box::new(Stopped {
-                error: error.unwrap_or(InferenceError::Unsupported),
+        let error = error.unwrap_or(InferenceError::Unsupported);
+        Step::Stop(Box::new(match lock(&self.collected).take() {
+            Some(collected) => Stopped {
+                error,
                 record: Some((collected.facts, decision)),
-            })),
-            // The copy is gone (it never is while holding): fail closed.
-            None => match error {
-                Some(error) => Step::Stop(Box::new(Stopped::unrecorded(error))),
-                None => Step::Release(Released::new(vec![event], None, deadline)),
             },
-        }
+            // The copy is gone (it never is while holding): stopped all the
+            // same, unrecorded.
+            None => Stopped::unrecorded(error),
+        }))
     }
 
     /// The hold's end, when the upstream ended and the attempt was settled:
