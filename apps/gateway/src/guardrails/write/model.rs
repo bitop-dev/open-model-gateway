@@ -159,6 +159,25 @@ pub(super) fn writable(r: &Rule) -> bool {
             && runnable(r).is_ok())
 }
 
+/// Before the pattern checks: `custom` and `secret` are pattern categories
+/// a model detector has no question for (#843), except a judge rule's
+/// `custom` by a rubric of its own (`own_rubric`, #844).
+pub(super) fn categories_fit(
+    kind: DetectorKind,
+    own_rubric: bool,
+    categories: &BTreeSet<Category>,
+) -> Result<(), Refusal> {
+    if kind.model()
+        && !own_rubric
+        && !categories
+            .iter()
+            .all(|c| model_categories(kind).contains(c))
+    {
+        return Err(Refusal::DetectorField(DetectorField::Categories));
+    }
+    Ok(())
+}
+
 /// A rule's own rubric as written (#844, 0105): an LLM-judge rule's, for
 /// `custom` alone, one line of 1 to 2,000 characters
 /// (`judge::valid_rubric`, the same rule as the database's CHECK). Written

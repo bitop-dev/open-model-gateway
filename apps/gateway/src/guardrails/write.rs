@@ -261,17 +261,7 @@ fn parse_rule(e: EntryIn) -> Result<Rule, Refusal> {
         return Err(Refusal::Invalid);
     }
     let rubric = model::rubric_of(kind, d.rubric, &categories)?;
-    // Before the pattern checks: `custom` and `secret` are pattern categories
-    // a model detector has no question for (#843), except a judge rule's
-    // `custom` by a rubric of its own (#844).
-    if kind.model()
-        && rubric.is_none()
-        && !categories
-            .iter()
-            .all(|c| model_categories(kind).contains(c))
-    {
-        return Err(Refusal::DetectorField(DetectorField::Categories));
-    }
+    model::categories_fit(kind, rubric.is_some(), &categories)?;
     let input = e.input.unwrap_or_default();
     let input_action = name_of(
         InputAction::parse,
