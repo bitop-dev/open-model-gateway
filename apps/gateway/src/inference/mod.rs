@@ -708,6 +708,8 @@ impl Drop for ExecutionGuard {
 #[cfg(all(test, feature = "integration-tests"))]
 pub(crate) mod admission_validation_tests;
 #[cfg(all(test, feature = "integration-tests"))]
+mod argument_decoding_tests;
+#[cfg(all(test, feature = "integration-tests"))]
 mod count_db_tests;
 #[cfg(all(test, feature = "integration-tests"))]
 mod detector_call_tests;

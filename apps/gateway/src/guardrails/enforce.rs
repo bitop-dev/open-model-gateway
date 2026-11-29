@@ -597,9 +597,13 @@ pub fn chat_inspection(request: &ChatRequest) -> Inspection<'_> {
             input.push(&call.id, Part::ToolArguments);
             input.push(&call.name, Part::ToolArguments);
             input.push(&call.arguments, Part::ToolArguments);
-            // Adapters may decode the arguments: read them decoded too.
-            if let Some(parsed) = crate::inference::json_weight::parse_document(&call.arguments) {
-                owned(&parsed, Part::ToolArguments, &mut input);
+            // Adapters may decode the arguments: read every string decoded
+            // too (`json_strings`: duplicates kept, a lone surrogate read).
+            for decoded in super::json_strings::decoded_strings(&call.arguments)
+                .into_iter()
+                .flatten()
+            {
+                input.push_owned(decoded, Part::ToolArguments);
             }
         }
     }
@@ -754,22 +758,6 @@ fn json<'a>(v: &'a Value, part: Part, input: &mut Inspection<'a>) {
             for (key, value) in map {
                 input.push(key, part);
                 json(value, part, input);
-            }
-        }
-        _ => {}
-    }
-}
-
-/// As [`json`], for a value the gateway parsed itself (also a tool call's
-/// decoded arguments in a response, `guardrails::output`).
-pub(super) fn owned(v: &Value, part: Part, input: &mut Inspection<'_>) {
-    match v {
-        Value::String(s) => input.push_owned(s.clone(), part),
-        Value::Array(items) => items.iter().for_each(|i| owned(i, part, input)),
-        Value::Object(map) => {
-            for (key, value) in map {
-                input.push_owned(key.clone(), part);
-                owned(value, part, input);
             }
         }
         _ => {}
