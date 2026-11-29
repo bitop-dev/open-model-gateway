@@ -34,6 +34,8 @@ pub struct CompiledRule {
     pub kind: DetectorKind,
     pub categories: Vec<Category>,
     action: InputAction,
+    /// The rule's output mode (its entry in `Policy::output` runs under it).
+    output_mode: OutputMode,
     on_error: OnError,
     workloads: BTreeSet<Workload>,
     uninspectable: Uninspectable,
@@ -125,6 +127,7 @@ impl Policy {
                 kind: rule.detector.kind,
                 categories,
                 action: rule.input_action,
+                output_mode: rule.output_mode,
                 on_error: rule.on_error,
                 workloads: rule.workloads.clone(),
                 uninspectable: rule.uninspectable,
@@ -264,6 +267,13 @@ pub enum RefusalKind {
     NotSupported,
     /// New content above a model detector's cap (400, not retryable).
     InputTooLarge,
+    /// A block rule found something in the delivered output, which is
+    /// withheld (400 `guardrail_output_blocked`, #845).
+    OutputBlocked,
+    /// A fail-closed output rule could not read the whole output: past the
+    /// per-attempt cap (400 `guardrail_output_too_large`; a retry meets it
+    /// again).
+    OutputTooLarge,
 }
 
 /// The refusal a client sees: the rule set (policy), the rule, the category
@@ -282,21 +292,10 @@ pub struct Refusal {
     pub scanned: bool,
     /// An `Unavailable`'s least `Retry-After` (a detector route's cooldown).
     pub retry_after: u32,
+    /// The refusal is on the delivered output (stage `output`), not the
+    /// request's input.
+    pub output: bool,
 }
-impl Refusal {
-    /// The `guardrail` object of an error body: the policy (rule set), the
-    /// rule, the stage, the category family and the detector.
-    pub fn json(&self) -> Value {
-        serde_json::json!({
-            "policy_id": self.rule_set_id,
-            "rule_id": self.rule_id,
-            "stage": "input",
-            "category": self.category.as_str(),
-            "detector": self.detector.as_str(),
-        })
-    }
-}
-
 /// The decision for one request.
 #[derive(Default)]
 pub struct Decision {
@@ -305,6 +304,8 @@ pub struct Decision {
     /// A redact rule found something to replace: unless the request is
     /// refused, it is rewritten (`Policy::redact`) before it is sent.
     pub redact: bool,
+    /// A decision on delivered output (its refusals are stage `output`).
+    pub output: bool,
 }
 
 fn rank(kind: RefusalKind) -> u8 {
@@ -314,6 +315,8 @@ fn rank(kind: RefusalKind) -> u8 {
         RefusalKind::DetectorFailed => 2,
         RefusalKind::NotSupported => 3,
         RefusalKind::InputTooLarge => 4,
+        RefusalKind::OutputBlocked => 0,
+        RefusalKind::OutputTooLarge => 1,
     }
 }
 
@@ -349,6 +352,7 @@ fn refuse(d: &mut Decision, r: &CompiledRule, kind: RefusalKind, category: Categ
         detector: r.kind,
         scanned: true,
         retry_after: 0,
+        output: d.output,
     };
     if d.refusal.is_none_or(|c| rank(kind) < rank(c.kind)) {
         d.refusal = Some(refusal);
@@ -362,15 +366,6 @@ fn refuse(d: &mut Decision, r: &CompiledRule, kind: RefusalKind, category: Categ
         .find(|e| e.rule_id == r.id && e.category == category && e.action == action)
     {
         e.refuses = true;
-    }
-}
-/// The action a refusal of `kind` records.
-fn refusing_action(kind: RefusalKind) -> Action {
-    match kind {
-        RefusalKind::InputBlocked => Action::Blocked,
-        RefusalKind::NotSupported => Action::Skipped,
-        RefusalKind::DetectorFailed => Action::DetectorFailed,
-        RefusalKind::Unavailable | RefusalKind::InputTooLarge => Action::DetectorFailed,
     }
 }
 
@@ -795,6 +790,8 @@ pub(super) fn owned(v: &Value, part: Part, input: &mut Inspection<'_>) {
 
 mod model_rules;
 mod output;
+mod refusal;
+use refusal::refusing_action;
 mod redact;
 pub use model_rules::{ModelText, inspected_text, new_content};
 

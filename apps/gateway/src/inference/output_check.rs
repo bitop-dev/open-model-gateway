@@ -28,7 +28,7 @@
 //!   pool, as on input), waiting at most `limits::WAIT`; without one every
 //!   output rule records `skipped`. Custom patterns and personal data scan
 //!   within the decision budget (250 ms). At most one insert per ten
-//!   database connections runs at once (`EngineLimits::guardrail_output_records`,
+//!   database connections runs at once (`OutputLimits::records`,
 //!   at least one; waiting at most `limits::WAIT`), each within
 //!   `RECORD_DEADLINE`, so output rows never take more of the database pool
 //!   that settlement and authentication share. A workspace has at most
@@ -47,16 +47,19 @@ use std::time::Duration;
 
 use uuid::Uuid;
 
+use super::error::InferenceError;
 use super::guardrails::{GuardrailRecord, LARGE_INPUT, PERSONAL_INLINE, rows};
-use super::repository::InferenceRepository;
 use super::types::{ApiProtocol, ChatEvent, ChatResponse};
 use crate::auth::Principal;
 use crate::guardrails::enforce::{Decision, Policy};
-use crate::guardrails::limits::{self, LOCAL_OUTPUT_SCANS, OUTPUT_CHECKS, OUTPUT_SCANS};
+use crate::guardrails::limits::{self, HeldBytes, LOCAL_OUTPUT_SCANS, OUTPUT_CHECKS, OUTPUT_SCANS};
 use crate::guardrails::output::OutputText;
 
 /// The longest an output check's insert may take.
 const RECORD_DEADLINE: Duration = Duration::from_secs(3);
+/// The longest a check after the response may take: a rule's largest
+/// `timeout_ms` (`guardrails::write`).
+const MONITOR_BOUND: Duration = Duration::from_secs(30);
 /// How long after the request's deadline a stream's check is handed off if
 /// the stream has not ended: the deadline watchdog (`deadline_stream`) has
 /// taken the upstream by then, so no event is forwarded unread.
@@ -67,29 +70,39 @@ const AFTER_DEADLINE: Duration = Duration::from_secs(1);
 pub(super) struct OutputWatch {
     pub(super) policy: Arc<Policy>,
     pub(super) cap: usize,
+    /// A streamed request under a block rule: the first chunk of held output,
+    /// reserved before its attempt is sent; taken by the delivered attempt.
+    pub(super) held: Mutex<Option<HeldBytes>>,
+    /// Its block rules let it run unheld (fail-open, no room in the
+    /// held-output budget): they record `skipped`.
+    pub(super) released: bool,
 }
 
 /// The facts the check records with its decision.
-struct Facts {
-    repository: Arc<dyn InferenceRepository>,
-    policy: Arc<Policy>,
-    principal: Principal,
+pub(super) struct Facts {
+    pub(super) engine: super::Engine,
+    pub(super) policy: Arc<Policy>,
+    pub(super) principal: Principal,
     request_id: Uuid,
     operation: &'static str,
     model: String,
     streamed: bool,
-    records: Arc<tokio::sync::Semaphore>,
 }
 
 /// What is handed off: the copy and the facts.
-struct Collected {
-    text: OutputText,
-    facts: Facts,
+pub(super) struct Collected {
+    pub(super) text: OutputText,
+    pub(super) facts: Facts,
+    /// The output was not held although a block rule applies (released
+    /// fail-open): those rules record `skipped`.
+    pub(super) released: bool,
 }
 impl Collected {
     /// Start the check (once).
     fn hand_off(mut self) {
-        if self.text.is_empty() && !self.text.overflowed() {
+        // An empty output is not checked, unless its block rules let it
+        // through unheld (they record that).
+        if self.text.is_empty() && !self.text.overflowed() && !self.released {
             return;
         }
         let Some(pending) = OUTPUT_CHECKS.try_enter(self.facts.principal.workspace_id) else {
@@ -103,7 +116,7 @@ impl Collected {
         runtime.spawn(async move {
             let _pending = pending;
             self.text.shrink();
-            check(self.facts, self.text).await;
+            check(self.facts, self.text, self.released).await;
         });
     }
 }
@@ -111,7 +124,9 @@ impl Collected {
 /// One delivered attempt's output check: collects its text, and hands it
 /// off when dropped (or at the deadline, whichever comes first).
 pub(super) struct OutputCheck {
-    collected: Arc<Mutex<Option<Collected>>>,
+    pub(super) collected: Arc<Mutex<Option<Collected>>>,
+    /// The held events of a stream under a block rule (`output_hold`).
+    pub(super) hold: Option<super::output_hold::Hold>,
     deadline: Option<tokio::task::JoinHandle<()>>,
     /// An event was forwarded after the deadline hand-off took the copy
     /// (counted once per stream).
@@ -136,6 +151,7 @@ impl OutputCheck {
         });
         Self {
             collected,
+            hold: None,
             deadline,
             late: false,
         }
@@ -154,11 +170,26 @@ impl OutputCheck {
             None => {}
         }
     }
-    /// Read a complete response the client receives, and hand it off.
-    pub(super) fn complete(self, response: &ChatResponse) {
-        if let Some(c) = lock(&self.collected).as_mut() {
-            c.text.read_response(response);
-        }
+    /// Read a complete response the client receives, and hand it off; under
+    /// a block rule, decide on it first (within `deadline`): `Err` withholds
+    /// it (the attempt was settled and is charged).
+    pub(super) async fn complete(
+        self,
+        response: &ChatResponse,
+        deadline: tokio::time::Instant,
+    ) -> Result<(), InferenceError> {
+        let taken = {
+            let mut slot = lock(&self.collected);
+            if let Some(c) = slot.as_mut() {
+                c.text.read_response(response);
+            }
+            slot.take_if(|c| c.facts.policy.holds_output() && !c.released)
+        };
+        let Some(Collected { text, facts, .. }) = taken else {
+            return Ok(());
+        };
+        let refusal = super::output_hold::decided(facts, text, deadline).await;
+        refusal.map_or(Ok(()), |r| Err(InferenceError::Guardrail(r)))
     }
 }
 
@@ -174,40 +205,120 @@ impl Drop for OutputCheck {
     }
 }
 
-fn lock(slot: &Mutex<Option<Collected>>) -> std::sync::MutexGuard<'_, Option<Collected>> {
+pub(super) fn lock(
+    slot: &Mutex<Option<Collected>>,
+) -> std::sync::MutexGuard<'_, Option<Collected>> {
     slot.lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
-/// Scan `text` under the output rules and record what they found.
-async fn check(facts: Facts, text: OutputText) {
-    let policy = Arc::clone(&facts.policy);
-    let large = text.len() > LARGE_INPUT
-        || policy.output_has_custom()
-        || (policy.output_has_personal() && text.len() > PERSONAL_INLINE);
-    let decision = if large {
+/// Scan `text` under the output rules and record what they found, after
+/// the response: what a block rule finds here was not withheld (the client
+/// left, the upstream failed, or the rule let it through fail-open), so it is
+/// recorded as `monitored` and refuses nothing; a block rule that let the
+/// output through records `skipped`.
+async fn check(facts: Facts, text: OutputText, released: bool) {
+    let overflowed = text.overflowed();
+    // After the response: bounded like a rule's longest timeout, so a hung
+    // detector never keeps a pending check.
+    let bound = tokio::time::Instant::now() + MONITOR_BOUND;
+    let mut decision = facts
+        .engine
+        .decide_output(
+            &facts.policy,
+            facts.principal.workspace_id,
+            Arc::new(text),
+            bound,
+            &super::output_hold::Audience::default(),
+        )
+        .await;
+    if facts.policy.holds_output() {
+        decision = decision.undelivered();
+        if released && !overflowed {
+            // Once per block rule (a decision without a slot has its own).
+            let released: Vec<_> = facts
+                .policy
+                .output_released()
+                .into_iter()
+                .filter(|r| {
+                    !decision
+                        .events
+                        .iter()
+                        .any(|e| e.rule_id == r.rule_id && e.action == r.action)
+                })
+                .collect();
+            decision.events.extend(released);
+        }
+    }
+    record(&facts, &decision).await;
+}
+
+impl super::Engine {
+    /// The output rules' decision on what one attempt delivered: the one
+    /// call through which output is decided, after the response (monitor) or
+    /// before it is released (block), within `deadline` (past it, as without
+    /// a slot). Pattern rules run inline when the scan is small, else in an
+    /// output scan slot (never an input slot), waiting at most
+    /// `limits::WAIT`; without one the decision is `Policy::output_skipped`
+    /// (a fail-closed block rule refuses). `audience` says whether the
+    /// client is still there: once it left, no work that costs money (a
+    /// detector model's call) may start.
+    pub(super) async fn decide_output(
+        &self,
+        policy: &Arc<Policy>,
+        workspace: Uuid,
+        text: Arc<OutputText>,
+        deadline: tokio::time::Instant,
+        // Pattern rules cost nothing to run; a model rule's call checks it.
+        _audience: &super::output_hold::Audience,
+    ) -> Decision {
+        tokio::time::timeout_at(deadline, self.decide_patterns(policy, workspace, text))
+            .await
+            .unwrap_or_else(|_| policy.output_skipped())
+    }
+    async fn decide_patterns(
+        &self,
+        policy: &Arc<Policy>,
+        workspace: Uuid,
+        text: Arc<OutputText>,
+    ) -> Decision {
+        #[cfg(all(test, feature = "integration-tests"))]
+        {
+            let gate = DECIDING
+                .lock()
+                .unwrap()
+                .take_if(|(of, _, _)| *of == workspace);
+            if let Some((_, entered, proceed)) = gate {
+                entered.notify_one();
+                proceed.notified().await;
+            }
+        }
+        let large = text.len() > LARGE_INPUT
+            || policy.output_has_custom()
+            || (policy.output_has_personal() && text.len() > PERSONAL_INLINE);
+        if !large {
+            return timed(|| policy.decide_output(&text));
+        }
         let slots = if policy.output_is_local() {
             &LOCAL_OUTPUT_SCANS
         } else {
             &OUTPUT_SCANS
         };
-        match slots.acquire(facts.principal.workspace_id).await {
+        match slots.acquire(workspace).await {
             Ok(slot) => {
-                let scan = tokio::task::spawn_blocking(move || {
+                let scan = Arc::clone(policy);
+                let decided = tokio::task::spawn_blocking(move || {
                     let _slot = slot;
-                    timed(|| policy.decide_output(&text))
+                    timed(|| scan.decide_output(&text))
                 });
-                scan.await.unwrap_or_else(|_| facts.policy.output_skipped())
+                decided.await.unwrap_or_else(|_| policy.output_skipped())
             }
             Err(limits::NoSlot) => {
                 crate::metrics::METRICS.guardrail_output_unrecorded("no_slot");
                 policy.output_skipped()
             }
         }
-    } else {
-        timed(|| policy.decide_output(&text))
-    };
-    record(&facts, &decision).await;
+    }
 }
 
 fn timed(decide: impl FnOnce() -> Decision) -> Decision {
@@ -217,12 +328,19 @@ fn timed(decide: impl FnOnce() -> Decision) -> Decision {
     decision
 }
 
+/// Record a decision now (the caller's task).
+pub(super) async fn record_now(facts: &Facts, decision: &Decision) {
+    record(facts, decision).await;
+}
+
 async fn record(facts: &Facts, decision: &Decision) {
     let (events, omitted) = rows(decision, "output");
     if events.is_empty() {
         return;
     }
-    let Ok(Ok(_writing)) = tokio::time::timeout(limits::WAIT, facts.records.acquire()).await else {
+    let Ok(Ok(_writing)) =
+        tokio::time::timeout(limits::WAIT, facts.engine.output_records.acquire()).await
+    else {
         crate::metrics::METRICS.guardrail_output_unrecorded("busy");
         return;
     };
@@ -236,8 +354,11 @@ async fn record(facts: &Facts, decision: &Decision) {
         events: &events,
         omitted,
     };
-    let written =
-        tokio::time::timeout(RECORD_DEADLINE, facts.repository.record_guardrails(&record)).await;
+    let written = tokio::time::timeout(
+        RECORD_DEADLINE,
+        facts.engine.repository.record_guardrails(&record),
+    )
+    .await;
     if !matches!(written, Ok(Ok(()))) {
         crate::metrics::METRICS.guardrail_output_unrecorded("record_failed");
         tracing::warn!(
@@ -253,11 +374,51 @@ impl super::Engine {
     pub(super) fn output_watch(&self, policy: &Arc<Policy>) -> Option<OutputWatch> {
         policy.watches_output().then(|| OutputWatch {
             policy: Arc::clone(policy),
-            cap: self.limits.guardrail_max_output_bytes,
+            cap: self.limits.guardrail_output.max_output_bytes,
+            held: Mutex::new(None),
+            released: false,
         })
     }
+    /// For a streamed request under a block rule, before any attempt is
+    /// sent: the first chunk of held output. Without room in the budget, a
+    /// fail-closed block rule refuses the request (retryable
+    /// `guardrail_unavailable`; nothing reserved, sent or charged, and no
+    /// row written, as when no input scan slot is free); otherwise it runs
+    /// unheld and its block rules record `skipped`.
+    pub(super) fn hold_output(
+        &self,
+        watch: Option<&mut OutputWatch>,
+        principal: &Principal,
+        streamed: bool,
+    ) -> Result<(), InferenceError> {
+        let Some(watch) = watch.filter(|w| streamed && w.policy.holds_output()) else {
+            return Ok(());
+        };
+        if let Some(held) = self.held_output.reserve(principal.workspace_id) {
+            *watch
+                .held
+                .get_mut()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(held);
+            return Ok(());
+        }
+        crate::metrics::METRICS.guardrail_unscanned("held_full");
+        // Before anything is sent: a refusal of the request (stage `input`,
+        // retryable), not of output, which was never generated.
+        if let Some(refusal) = watch.policy.output_skipped().refusal {
+            return Err(InferenceError::Guardrail(
+                crate::guardrails::enforce::Refusal {
+                    output: false,
+                    ..refusal
+                },
+            ));
+        }
+        watch.released = true;
+        Ok(())
+    }
     /// The output check of the attempt `scope` delivers; a stream's is
-    /// handed off at the request's deadline at the latest.
+    /// handed off at the request's deadline at the latest, held or not: a
+    /// held stream's hold ends before then, and one released unchecked
+    /// (`fail_open`) mid-stream then holds its copy like a monitor stream.
     pub(super) fn output_check(
         &self,
         scope: &super::attempt::RequestScope<'_>,
@@ -269,19 +430,35 @@ impl super::Engine {
         let collected = Collected {
             text: OutputText::new(watch.cap).reading_reasoning(reasoning),
             facts: Facts {
-                repository: self.repository.clone(),
+                engine: self.clone(),
                 policy: Arc::clone(&watch.policy),
                 principal: scope.principal,
                 request_id: scope.request_id,
                 operation: scope.operation,
                 model: scope.request.model.clone(),
                 streamed: scope.streamed,
-                records: Arc::clone(&self.output_records),
             },
+            released: watch.released,
         };
-        Some(OutputCheck::new(
-            collected,
-            scope.streamed.then_some(scope.deadline),
-        ))
+        let held = scope
+            .streamed
+            .then(|| lock_held(&watch.held).take())
+            .flatten();
+        let mut check = OutputCheck::new(collected, scope.streamed.then_some(scope.deadline));
+        let fallback = watch.policy.output_skipped().refusal;
+        check.hold = held.map(|held| super::output_hold::Hold::new(held, watch.cap, fallback));
+        Some(check)
     }
+}
+
+/// Tests: the next output decision of the workspace says it began, then
+/// waits to be let go (a stub where a model detector's call would be made).
+#[cfg(all(test, feature = "integration-tests"))]
+pub(super) type Gate = (Uuid, Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>);
+#[cfg(all(test, feature = "integration-tests"))]
+pub(super) static DECIDING: std::sync::Mutex<Option<Gate>> = std::sync::Mutex::new(None);
+
+fn lock_held(held: &Mutex<Option<HeldBytes>>) -> std::sync::MutexGuard<'_, Option<HeldBytes>> {
+    held.lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
 }

@@ -15,6 +15,11 @@ pub(super) fn model_rule(rule: &crate::guardrails::policy::Rule) -> Option<Model
                 .threshold
                 .unwrap_or(crate::guardrails::systemone::DEFAULT_THRESHOLD),
         },
+        DetectorKind::LlmJudge => ModelDetector::Judge {
+            threshold: rule
+                .threshold
+                .unwrap_or(crate::guardrails::judge::DEFAULT_THRESHOLD),
+        },
         _ => return None,
     };
     Some(ModelRule {
@@ -154,6 +159,7 @@ impl Decision {
                 detector: r.kind,
                 scanned: false,
                 retry_after: 0,
+                output: self.output,
             });
         }
     }

@@ -170,9 +170,11 @@ pub mod available {
         InputAction::Redact,
         InputAction::Block,
     ];
-    /// Output rules run on generation output only, after the response
-    /// (#842); stop and block are #845.
-    pub const OUTPUT_MODES: &[OutputMode] = &[OutputMode::Off, OutputMode::Monitor];
+    /// Output rules run on generation output only: monitor after the
+    /// response (#842), block before it is released (#845); stop is #845's
+    /// next part.
+    pub const OUTPUT_MODES: &[OutputMode] =
+        &[OutputMode::Off, OutputMode::Monitor, OutputMode::Block];
     pub const WORKLOADS: &[Workload] = &[
         Workload::Generation,
         Workload::Embeddings,
@@ -206,6 +208,27 @@ pub mod available {
                 Protection::PersonalData => Category::PersonalData,
                 _ => return None,
             })
+        }
+    }
+    /// What an LLM-judge rule may be, with the built-in rubrics
+    /// (`guardrails::judge::rubric`).
+    pub mod judge {
+        use super::super::*;
+        pub const PROTECTIONS: &[Protection] = &[
+            Protection::Moderation,
+            Protection::PromptInjection,
+            Protection::PersonalData,
+        ];
+        pub const CATEGORIES: &[Category] = &[
+            Category::Moderation,
+            Category::PromptInjection,
+            Category::PersonalData,
+        ];
+        pub const INPUT_ACTIONS: &[InputAction] =
+            &[InputAction::Off, InputAction::Monitor, InputAction::Block];
+        /// The category a judge protection is about.
+        pub fn category(protection: Protection) -> Option<Category> {
+            super::systemone::category(protection)
         }
     }
 }

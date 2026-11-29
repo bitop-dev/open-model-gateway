@@ -475,12 +475,12 @@ impl Metrics {
         );
         registry.register(
             "guardrail_unscanned",
-            "Requests the guardrail step refused without inspecting them (no decision row is written), by reason (rate_limited: the key's bound of unadmitted recorded requests; no_slot: no scan slot was free in time)",
+            "Requests the guardrail step refused without inspecting them (no decision row is written), by reason (rate_limited: the key's bound of unadmitted recorded requests; no_slot: no scan slot was free in time; held_full: a request under an output block rule found no room in the held-output budget)",
             self.guardrails.unscanned.clone(),
         );
         registry.register(
             "guardrail_output_unrecorded",
-            "Output checks whose output was not scanned or whose decisions were not recorded, by reason (busy: the replica's bound of pending output checks; no_slot: no output scan slot in time, recorded as skipped; record_failed: the insert failed; no_runtime; late: a stream forwarded an event after its copy was handed off at the deadline, counted once per stream)",
+            "Output checks whose output was not scanned or whose decisions were not recorded, by reason (busy: the replica's bound of pending output checks; no_slot: no output scan slot in time, recorded as skipped; record_failed: the insert failed; no_runtime; late: a stream forwarded an event after its copy was handed off at the deadline, counted once per stream; held_full: a held stream found no room in the held-output budget)",
             self.guardrails.output_unrecorded.clone(),
         );
         registry.register(

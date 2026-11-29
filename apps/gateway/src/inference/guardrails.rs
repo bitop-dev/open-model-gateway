@@ -29,6 +29,7 @@ mod model_stage;
 use crate::guardrails::policy::{Workload, compose};
 use crate::guardrails::stored::{self, Heads};
 use crate::store::Store;
+pub use model_stage::DetectorParent;
 
 /// What the engine records for one request's decision.
 pub struct GuardrailRecord<'a> {
@@ -209,10 +210,31 @@ impl Store {
         request: Guarded<'_>,
     ) -> Result<(), InferenceError> {
         let policy = self.guardrail_policy(principal.workspace_id).await?;
-        if !policy.applies_to(request.workload) {
+        // A block rule withholds output until it is checked; a native batch's
+        // results are never read, so such a rule refuses it (#845).
+        let output = (request.workload == Workload::Generation)
+            .then(|| policy.output_unread())
+            .flatten();
+        if !policy.applies_to(request.workload) && output.is_none() {
             return Ok(());
         }
         throttled(principal)?;
+        if let Some(decision) = output {
+            let (events, omitted) = rows(&decision, "output");
+            self.record_guardrail_events(&GuardrailRecord {
+                root_request_id: request.request_id,
+                principal: *principal,
+                operation: request.operation,
+                model: request.model,
+                streamed: request.streamed,
+                stage: "output",
+                events: &events,
+                omitted,
+            })
+            .await?;
+            RECORDED.note(principal.key_id, limits::now());
+            return verdict(&decision);
+        }
         let decision = policy.decide_unread(request.workload);
         let (events, omitted) = rows(&decision, "input");
         if !events.is_empty() {
@@ -417,16 +439,20 @@ impl super::Engine {
         InferenceError,
     > {
         let model = request.model.clone();
+        let streamed = request.stream && operation != "count_tokens";
         let facts = Guarded {
             request_id,
             operation,
             model: &model,
-            streamed: request.stream && operation != COUNT_OPERATION,
+            streamed,
             workload: Workload::Generation,
         };
         tokio::time::timeout_at(deadline, async {
             let policy = self.repository.guardrails(principal.workspace_id).await?;
-            let output = self.output_watch(&policy);
+            let mut output = self.output_watch(&policy);
+            // Output held until it is checked (a block rule): its first
+            // chunk before any attempt is sent.
+            self.hold_output(output.as_mut(), principal, streamed)?;
             if !policy.applies_to(Workload::Generation) {
                 return Ok((request, Unadmitted::new(None), output, false));
             }

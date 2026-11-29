@@ -8,6 +8,7 @@ mod embeddings;
 pub mod error;
 pub(crate) mod evidence;
 use evidence::valid_usage;
+mod generation;
 mod guardrail_share;
 pub mod guardrails;
 mod hand_off;
@@ -15,7 +16,9 @@ pub mod image_buffer;
 pub mod image_edits;
 pub mod images;
 pub mod json_weight;
+mod judge;
 mod output_check;
+mod output_hold;
 pub mod realtime;
 pub mod repository;
 mod request_telemetry;
@@ -88,12 +91,8 @@ pub struct EngineLimits {
     pub image_input: image_buffer::ImageInputLimits,
     /// `POST /v1/images/edits` (`image_edits::ImageEditLimits`).
     pub image_edits: image_edits::ImageEditLimits,
-    /// How much of a delivered attempt's output the output rules read
-    /// (`GATEWAY_GUARDRAIL_MAX_OUTPUT_BYTES`).
-    pub guardrail_max_output_bytes: usize,
-    /// Inserts of output decisions this process runs at once: one in ten of
-    /// the database pool's connections, at least one.
-    pub guardrail_output_records: usize,
+    /// The output checks' settings (`guardrails::output::OutputLimits`).
+    pub guardrail_output: crate::guardrails::output::OutputLimits,
     /// Guardrail detector calls this process runs at once, from a pool
     /// separate from `max_concurrent` (`Engine::detect`): the client request
     /// a detector inspects already holds a permit of that one.
@@ -127,8 +126,7 @@ impl Default for EngineLimits {
             count_concurrency: count::COUNT_CONCURRENCY,
             image_input: image_buffer::ImageInputLimits::default(),
             image_edits: image_edits::ImageEditLimits::default(),
-            guardrail_max_output_bytes: crate::guardrails::output::DEFAULT_MAX_OUTPUT_BYTES,
-            guardrail_output_records: 1,
+            guardrail_output: crate::guardrails::output::OutputLimits::default(),
             guardrail_concurrency: GUARDRAIL_CONCURRENCY,
         }
     }
@@ -157,6 +155,8 @@ pub struct Engine {
     counts: Arc<count::Counts>,
     /// Inserts of output decisions running at once (`output_check`).
     output_records: Arc<Semaphore>,
+    /// Output held until its check (block rules), this process's budget.
+    held_output: Arc<crate::guardrails::limits::HeldOutput>,
     /// Whether the guardrail step applies its per-key bound (not to
     /// gateway-run batch lines: their batch was accepted with a bounded line
     /// count, and a clean line never fails because others were refused).
@@ -228,7 +228,7 @@ impl Engine {
                 && limits.counts_per_connection_per_minute > 0
                 && limits.count_concurrency > 0
                 && limits.count_concurrency <= Semaphore::MAX_PERMITS
-                && (1..=Semaphore::MAX_PERMITS).contains(&limits.guardrail_output_records)
+                && (1..=Semaphore::MAX_PERMITS).contains(&limits.guardrail_output.records)
                 && limits.guardrail_concurrency > 0
                 && limits.guardrail_concurrency <= Semaphore::MAX_PERMITS,
             "invalid inference limits"
@@ -244,7 +244,8 @@ impl Engine {
             realtime: realtime::RealtimeLimits::default(),
             recorder: None,
             counts: Arc::new(count::Counts::new(limits.count_concurrency)),
-            output_records: Arc::new(Semaphore::new(limits.guardrail_output_records)),
+            output_records: Arc::new(Semaphore::new(limits.guardrail_output.records)),
+            held_output: limits.guardrail_output.held(),
             per_key_bound: true,
             health_write_bound: HEALTH_WRITE_BOUND,
         })
@@ -291,6 +292,7 @@ impl Engine {
             counts: self.counts.clone(),
             // Batch lines' output rows share the process's insert bound.
             output_records: self.output_records.clone(),
+            held_output: self.held_output.clone(),
             per_key_bound: false,
             health_write_bound: self.health_write_bound,
         }
@@ -330,108 +332,13 @@ impl Engine {
                 .try_acquire_owned()
                 .map_err(|_| crate::metrics::capacity_denied())?,
         )));
-        let started = Instant::now();
-        let deadline = started + self.limits.request_timeout;
-        let labels = client::current();
-        // Reserved before anything else: routing/admission/attempt/
-        // settlement spans all name this as `parent`. Export never happens
-        // without a later shared-workspace admission commit (#98).
-        let mut telemetry = RequestTelemetry::new(
-            self.recorder.as_ref(),
-            request_id,
-            operation_of(protocol),
-            request.stream,
-        );
-        let routing_start = telemetry.active().then(telemetry::now_unix_nanos);
-        let deployments = timeout_at(
-            deadline,
-            self.repository
-                .candidate_deployments(&principal, &request.model, request_id),
-        )
-        .await
-        .map_err(|_| InferenceError::Timeout)??;
-        if deployments.is_empty() {
-            return Err(InferenceError::ModelUnavailable);
-        }
-        let (candidates, refused) = self.eligible_candidates(deployments, &request, protocol);
-        if candidates.is_empty() {
-            if refused.is_empty() {
-                return Err(InferenceError::Unsupported);
-            }
-            return self
-                .refuse(&principal, &request, &refused, request_id, deadline)
-                .await;
-        }
-        // Guardrails, once per root request, before the route plan and any
-        // admission: a refused input reserves nothing and reaches no provider.
-        let op = guardrails::operation(protocol);
-        // The workspace's output rules come from the same policy: the
-        // delivered attempt's output is checked after it.
-        let checked = self.guard_generation(&principal, request, request_id, op, deadline);
-        let (request, unadmitted, output, _) = checked
-            .await
-            .inspect_err(|&e| telemetry.finish(telemetry::Outcome::Error, Some(e)))?;
-        let plan = timeout_at(
-            deadline,
-            self.repository
-                .route_plan_probing(&principal, &request.model, &candidates, request_id),
-        )
-        .await
-        .map_err(|_| InferenceError::Timeout)??;
-        if !(1..=3).contains(&plan.max_attempts) {
-            return Err(InferenceError::Configuration);
-        }
-        record_routing_span(&mut telemetry, routing_start, protocol);
-        let streamed = request.stream;
-        let scope = RequestScope {
-            unadmitted: &unadmitted,
-            principal,
-            request: &request,
-            request_id,
-            deadline,
-            labels: &labels,
-            permit: &permit,
-            plan: &plan,
-            protocol,
-            streamed,
-            output: output.as_ref(),
-            operation: op,
+        let call = generation::Generation {
+            permit,
+            deadline: Instant::now() + self.limits.request_timeout,
+            guardrail_parent: None,
         };
-        let (mut attempt, mut passed, mut failed_over) = (0, Passed::default(), None);
-        for id in &plan.deployment_ids {
-            if attempt == plan.max_attempts {
-                break;
-            }
-            // An early return must still finish telemetry explicitly,
-            // exactly like every other terminal path of an attempt
-            // (`Engine::attempt`), so Drop never mislabels a real denial
-            // `cancelled` with no `error.type`.
-            let route = match self.route_of(&candidates, *id) {
-                Ok(route) => self
-                    .usable(&plan, *id, request_id, deadline, attempt > 0, &mut passed)
-                    .await
-                    .map(|probe| probe.map(|probe| (route, probe))),
-                Err(error) => Err(error),
-            };
-            let (deployment, adapter, probe) = match route {
-                Ok(Some(((deployment, adapter), probe))) => (deployment, adapter, probe),
-                Ok(None) => continue,
-                Err(error) => {
-                    telemetry.finish(telemetry::Outcome::Error, Some(error));
-                    return Err(error);
-                }
-            };
-            let end = self.attempt(&scope, telemetry, attempt, deployment, adapter, probe);
-            match after(end.await, &mut passed, &mut failed_over) {
-                std::ops::ControlFlow::Continue((next, spent)) => {
-                    (telemetry, attempt) = (next, attempt + usize::from(spent));
-                }
-                std::ops::ControlFlow::Break(result) => return result,
-            }
-        }
-        let error = exhausted(passed, attempt, failed_over);
-        telemetry.finish(telemetry::Outcome::Error, Some(error));
-        Err(error)
+        self.generate(call, principal, request, request_id, protocol)
+            .await
     }
 
     /// A planned route and its adapter; a plan naming a route that is not a
@@ -815,6 +722,10 @@ mod guardrail_output_db_tests;
 mod guardrail_redact_db_tests;
 #[cfg(all(test, feature = "integration-tests"))]
 mod guardrail_unread_db_tests;
+#[cfg(all(test, feature = "integration-tests"))]
+mod judge_call_tests;
+#[cfg(all(test, feature = "integration-tests"))]
+mod judge_guard_tests;
 #[cfg(all(test, feature = "integration-tests"))]
 mod residency_race_tests;
 mod route_use;
