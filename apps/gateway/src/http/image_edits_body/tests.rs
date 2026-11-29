@@ -492,10 +492,15 @@ async fn every_refusal_answers_before_admission_and_sends_nothing(pool: PgPool) 
         assert_eq!(status, StatusCode::BAD_REQUEST, "{value}");
         assert_eq!(named(&value).as_deref(), Some("image"));
     }
-    // Not multipart: refused before a byte is read.
+    // Neither multipart nor JSON: refused before a byte is read.
     let (status, _, _, pulled) =
-        send_as(&w, Some(&w.token), "application/json", vec![b'{'; 3 * MIB]).await;
+        send_as(&w, Some(&w.token), "text/plain", vec![b'{'; 3 * MIB]).await;
     assert_eq!((status, pulled), (StatusCode::BAD_REQUEST, 0));
+    // A large JSON body that is not image data is refused by the pre-parse
+    // bound (413), before any parser runs.
+    let (status, _, _, _) =
+        send_as(&w, Some(&w.token), "application/json", vec![b'{'; 3 * MIB]).await;
+    assert_eq!(status, StatusCode::PAYLOAD_TOO_LARGE);
     // No key, or a management token: refused before a byte is read.
     let (status, _, _, pulled) = send_as(&w, None, &multipart(), edit("p", &[&image])).await;
     assert_eq!((status, pulled), (StatusCode::UNAUTHORIZED, 0));
@@ -863,4 +868,211 @@ async fn an_edit_with_an_unknown_image_count_keeps_its_hold(pool: PgPool) {
         ("unknown", 4000, None, None),
         "an edit whose image tokens are unknown is never valued as all text"
     );
+}
+
+/// A world with a file store, user files on.
+async fn files_world(pool: PgPool) -> World {
+    let mut w = default_world(pool).await;
+    sqlx::query(
+        "UPDATE installation_settings SET file_batch_enabled=true,file_user_files_enabled=true",
+    )
+    .execute(&w.f.store.pool)
+    .await
+    .unwrap();
+    w.router = w
+        .router
+        .clone()
+        .layer(axum::Extension(crate::filestore::FileStoreRuntime::memory()));
+    w
+}
+
+async fn upload(w: &World, filename: &str, data: &[u8]) -> String {
+    let mut body = format!(
+        "--{BOUNDARY}\r\nContent-Disposition: form-data; name=\"purpose\"\r\n\r\nuser_data\r\n--{BOUNDARY}\r\nContent-Disposition: form-data; name=\"file\"; filename=\"{filename}\"\r\nContent-Type: application/octet-stream\r\n\r\n"
+    )
+    .into_bytes();
+    body.extend_from_slice(data);
+    body.extend_from_slice(format!("\r\n--{BOUNDARY}--\r\n").as_bytes());
+    let response = w
+        .router
+        .clone()
+        .oneshot(
+            Request::post("/v1/files")
+                .header(header::CONTENT_TYPE, multipart())
+                .header(header::AUTHORIZATION, format!("Bearer {}", w.token))
+                .body(Body::from(body))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    serde_json::from_slice::<Value>(&bytes).unwrap()["id"]
+        .as_str()
+        .unwrap()
+        .to_owned()
+}
+
+fn data_url(bytes: &[u8]) -> String {
+    format!(
+        "data:image/png;base64,{}",
+        crate::inference::images::fixtures::encode_base64(bytes)
+    )
+}
+
+async fn send_json(w: &World, body: Value) -> (StatusCode, Option<String>, Value, usize) {
+    send_as(
+        w,
+        Some(&w.token),
+        "application/json",
+        serde_json::to_vec(&body).unwrap(),
+    )
+    .await
+}
+
+/// The JSON form with an inline image and a stored one: both reach the
+/// upstream form unchanged, the file read under the image buffer and the
+/// key's share, which come back with the response.
+#[dbtest::test]
+async fn the_json_form_takes_inline_and_stored_images(pool: PgPool) {
+    let w = files_world(pool).await;
+    let (inline, stored) = (png(2048, "inline"), png(3000, "stored"));
+    let name = format!("secret-{}.png", Uuid::new_v4().simple());
+    let id = upload(&w, &name, &stored).await;
+    let (status, _, value, _) = send_json(
+        &w,
+        json!({"model":"company/smart","prompt":"add a hat",
+            "images":[{"image_url":data_url(&inline)},{"file_id":id}]}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{value}");
+    assert_eq!(value["data"][0]["b64_json"], PNG_1X1);
+    let (path, upstream) = w.upstream.requests.lock().unwrap().last().unwrap().clone();
+    assert_eq!(path, "/v1/images/edits");
+    for image in [&inline, &stored] {
+        assert!(upstream.windows(image.len()).any(|w| w == image.as_slice()));
+    }
+    let text = String::from_utf8_lossy(&upstream);
+    assert!(text.contains("filename=\"image-2.png\""));
+    assert!(!text.contains(&name) && !text.contains(&id));
+    assert_eq!(executions(&w).await, 1);
+    assert_eq!(in_use(), 0, "the files' share is back");
+}
+
+/// A stored file the edit may not take is refused naming the field, before
+/// admission and before anything is sent: one the key may not have, text,
+/// a PDF. Nothing of the id or the name is in the refusal.
+#[dbtest::test]
+async fn a_file_an_edit_cannot_take_is_refused_before_admission(pool: PgPool) {
+    let w = files_world(pool).await;
+    let text = upload(&w, "notes.txt", b"plain words, not an image").await;
+    let pdf = upload(
+        &w,
+        "doc.pdf",
+        b"%PDF-1.7\n1 0 obj<</Type/Catalog>>endobj\ntrailer<</Root 1 0 R>>\n%%EOF\n",
+    )
+    .await;
+    let missing = "file-00000000000000000000000000000000".to_owned();
+    for (id, field) in [
+        (missing.clone(), "images"),
+        (text.clone(), "images"),
+        (pdf.clone(), "images"),
+    ] {
+        let (status, _, value, _) = send_json(
+            &w,
+            json!({"model":"company/smart","prompt":"p","images":[{"file_id":id}]}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{value}");
+        let message = value["error"]["message"].as_str().unwrap();
+        assert!(message.starts_with(&format!("{field}:")), "{value}");
+        assert!(!value.to_string().contains(&id), "{value}");
+    }
+    // As the mask, the field named is `mask`.
+    let image = upload(&w, "a.png", &png(2048, "m")).await;
+    let (status, _, value, _) = send_json(
+        &w,
+        json!({"model":"company/smart","prompt":"p","images":[{"file_id":image}],"mask":{"file_id":text}}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{value}");
+    assert!(
+        value["error"]["message"]
+            .as_str()
+            .unwrap()
+            .starts_with("mask:"),
+        "{value}"
+    );
+    // A request refused on its fields reads no file at all.
+    let (status, _, value, _) = send_json(
+        &w,
+        json!({"model":"company/smart","prompt":" ","images":[{"file_id":missing}]}),
+    )
+    .await;
+    assert_eq!(
+        (status, value["error"]["message"].as_str()),
+        (StatusCode::BAD_REQUEST, Some("prompt"))
+    );
+    assert_eq!((executions(&w).await, sent(&w)), (0, 0));
+    assert_eq!(in_use(), 0);
+}
+
+/// The JSON form is held to the edits cap too, refused from its length
+/// before a byte is read, naming the limit.
+#[dbtest::test]
+async fn the_json_form_is_held_to_the_edits_cap(pool: PgPool) {
+    let w = world(
+        pool,
+        ImageInputLimits::default(),
+        2 * MIB + MIB / 2,
+        &["gpt-image-1.5"],
+    )
+    .await;
+    let body = json!({"model":"company/smart","prompt":"p",
+        "images":[{"image_url":data_url(&png(2 * MIB, "j"))}]});
+    let (status, retry, value, pulled) = send_json(&w, body).await;
+    assert_eq!(
+        (status, retry, pulled),
+        (StatusCode::PAYLOAD_TOO_LARGE, None, 0)
+    );
+    assert!(
+        value["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains(&(2 * MIB + MIB / 2).to_string()),
+        "{value}"
+    );
+    assert_eq!((executions(&w).await, sent(&w), in_use()), (0, 0, 0));
+}
+
+/// A JSON edit over axum's default body limit (2 MiB) is served: the
+/// route's own limit applies to the extractor, not the default. An inline
+/// image that makes the body about 3 MiB, alone and beside a stored one,
+/// reaches the upstream form.
+#[dbtest::test]
+async fn a_json_edit_over_two_mib_is_served(pool: PgPool) {
+    let w = files_world(pool).await;
+    let large = png(2 * MIB + MIB / 4, "large");
+    let stored = png(3000, "beside");
+    let id = upload(&w, "beside.png", &stored).await;
+    for (images, expected) in [
+        (json!([{"image_url":data_url(&large)}]), vec![&large]),
+        (
+            json!([{"image_url":data_url(&large)},{"file_id":id}]),
+            vec![&large, &stored],
+        ),
+    ] {
+        let body = json!({"model":"company/smart","prompt":"add a hat","images":images});
+        assert!(serde_json::to_vec(&body).unwrap().len() > 3 * MIB - MIB / 8);
+        let (status, _, value, _) = send_json(&w, body).await;
+        assert_eq!(status, StatusCode::OK, "{value}");
+        let (_, upstream) = w.upstream.requests.lock().unwrap().last().unwrap().clone();
+        for image in expected {
+            assert!(upstream.windows(image.len()).any(|w| w == image.as_slice()));
+        }
+    }
+    assert_eq!(executions(&w).await, 2);
+    assert_eq!(in_use(), 0);
 }
