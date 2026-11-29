@@ -67,7 +67,7 @@ pub enum ModelText {
 }
 impl ModelText {
     /// The text's length in bytes of UTF-8.
-    pub fn len(&self) -> usize {
+    pub fn bytes(&self) -> usize {
         match self {
             Self::Text(t) => t.len(),
             Self::TooLarge(n) => *n,

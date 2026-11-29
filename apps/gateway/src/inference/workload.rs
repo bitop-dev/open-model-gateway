@@ -453,7 +453,7 @@ impl Engine {
         .map_err(DetectError::Failed)
     }
     /// [`Engine::try_detect`] with a call not made answered as `Busy`.
-    #[cfg(test)]
+    #[cfg(all(test, feature = "integration-tests"))]
     pub(crate) async fn detect<W: Workload>(
         &self,
         principal: Principal,

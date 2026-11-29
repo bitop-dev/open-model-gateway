@@ -97,7 +97,7 @@ impl crate::inference::Engine {
         let text = text?;
         let (fits, too_large): (Vec<_>, Vec<_>) = policy
             .model_rules(stage.workload)
-            .partition(|(_, m)| text.len() <= m.detector.max_input_bytes());
+            .partition(|(_, m)| text.bytes() <= m.detector.max_input_bytes());
         for (r, _) in too_large {
             decision.model_verdict(r, Err(RefusalKind::InputTooLarge));
         }
