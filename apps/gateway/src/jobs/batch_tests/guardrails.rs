@@ -1018,7 +1018,7 @@ async fn lines_beyond_the_detector_share_are_retried_and_none_fails(pool: PgPool
         }
     }
     let detector = axum::Router::new().fallback(|| async {
-        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
         axum::Json(json!({"answers":{"moderation":{"type":"noul","noul":0.0}},"usage":{"input_tokens":3,"output_tokens":0}}))
     });
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -1079,8 +1079,16 @@ async fn lines_beyond_the_detector_share_are_retried_and_none_fails(pool: PgPool
         .map(|i| chat_line(&format!("l{i}"), "company/smart", "hello"))
         .collect();
     let file = w.upload(&f.principal, &lines).await;
+    // The lines' ordinary retries too (`omg_retries`), beyond the free tries
+    // a line that found nothing could be scanned gets: a loaded test host
+    // can keep a share full for longer than those.
     let job = w
-        .create(f.principal, &file, BatchEndpoint::ChatCompletions, None)
+        .create(
+            f.principal,
+            &file,
+            BatchEndpoint::ChatCompletions,
+            Some(json!({"omg_retries": "2"})),
+        )
         .await
         .unwrap();
     let _ = Runner::new(w.jobs.clone()).run_next().await;

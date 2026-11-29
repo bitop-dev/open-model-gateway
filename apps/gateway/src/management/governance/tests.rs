@@ -1636,8 +1636,10 @@ mod db {
         .unwrap();
         let header = csv.lines().next().unwrap();
         assert!(header.starts_with("id,root_request_id,attempt_number,public_model,provider,state,workload_kind,started_at,input_tokens,output_tokens,billing_usage,cost_components,price_id,pricing_version,cost_microusd,reserved_microusd,active_held_microusd,unresolved_reason,cost_status,unbounded_cost,cost_center_id,cost_center_name,cost_center_code,"));
-        assert!(header.ends_with(",meter_usage,output_image_variant,provider_cost_microusd"));
-        assert!(csv.lines().skip(1).any(|l| l.ends_with(",\"\",\"5\"")));
+        assert!(header.ends_with(
+            ",meter_usage,output_image_variant,provider_cost_microusd,guardrail_parent_request_id"
+        ));
+        assert!(csv.lines().skip(1).any(|l| l.contains(",\"\",\"5\",")));
         let (_, rows) = call(
             &f,
             &admin,

@@ -73,7 +73,10 @@ export function HoldsTab({ session, workspace }: { session: Session; workspace?:
   const reconcile = async (row: HoldRow, opener: HTMLElement) => {
     setBusy(row.execution_id);
     try {
-      const detail = await api<RequestDetail>(workspace ? `${wsPath(workspace.id)}/requests/${enc(row.root_request_id)}` : `${platformPath}/logs/requests/${enc(row.root_request_id)}`);
+      // A guardrail detector call's own page (#843) is a workspace-wide view's: whoever may reconcile it without one
+      // (a Platform Admin outside the workspace) reads it as a platform reader of a shared workspace.
+      const platform = !workspace || (!!row.guardrail_parent_request_id && !workspace.capabilities.view_all_activity && row.workspace.kind !== "personal");
+      const detail = await api<RequestDetail>(platform ? `${platformPath}/logs/requests/${enc(row.root_request_id)}` : `${wsPath(workspace!.id)}/requests/${enc(row.root_request_id)}`);
       const attempt = detail.attempts.find(a => a.execution_id === row.execution_id);
       if (!attempt) { toast.error("Can't reconcile this hold", "Its attempt record couldn't be found. Reload and try again."); return; }
       ask({ ...reconcileAction(wsPath(row.workspace.id), { id: attempt.execution_id, input_tokens: attempt.input_tokens, output_tokens: attempt.output_tokens, billing_usage: attempt.billing_usage as BillingUsage | null }), returnFocus: opener });
