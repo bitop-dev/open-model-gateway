@@ -227,7 +227,13 @@ async fn error_rate_conditions(
     ) else {
         return Ok(vec![]);
     };
-    let (finished, failed): (i64, i64) = sqlx::query_as("SELECT count(*) FILTER(WHERE state<>'started'),count(*) FILTER(WHERE state='failed') FROM inference_executions WHERE started_at>=$1 AND started_at<$2 AND ($3::uuid IS NULL OR workspace_id=$3)")
+    // A request a guardrail refused because its detector failed (its
+    // refusing `detector_failed` decision, #843) is a failed, finished
+    // request too: it has no execution row, and a broken detector under
+    // `fail_closed` refuses every request it would judge. A call that was
+    // never made (a full detector pool or share) writes no decision: busy,
+    // not broken.
+    let (finished, failed): (i64, i64) = sqlx::query_as("WITH refused AS (SELECT count(DISTINCT root_request_id) n FROM guardrail_events WHERE refused AND action='detector_failed' AND created_at>=$1 AND created_at<$2 AND ($3::uuid IS NULL OR workspace_id=$3)) SELECT count(*) FILTER(WHERE state<>'started')+(SELECT n FROM refused),count(*) FILTER(WHERE state='failed')+(SELECT n FROM refused) FROM inference_executions WHERE started_at>=$1 AND started_at<$2 AND ($3::uuid IS NULL OR workspace_id=$3)")
         .bind(now - TimeDelta::minutes(i64::from(window)))
         .bind(now)
         .bind(rule.workspace_id)

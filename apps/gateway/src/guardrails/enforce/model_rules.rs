@@ -4,6 +4,7 @@
 //! (`inference/guardrails/model_stage.rs`).
 use super::*;
 use crate::guardrails::model::{DEFAULT_TIMEOUT_MS, ModelDetector, ModelRule};
+use crate::guardrails::policy::DetectorScope;
 
 /// What a stored model rule this release runs asks: `None` for a rule of
 /// another detector, or one that names no detector model.
@@ -26,6 +27,7 @@ pub(super) fn model_rule(rule: &crate::guardrails::policy::Rule) -> Option<Model
         model,
         timeout_ms: rule.timeout_ms.unwrap_or(DEFAULT_TIMEOUT_MS),
         detector,
+        scope: rule.detector.scope.unwrap_or(DetectorScope::NewContent),
     })
 }
 
@@ -60,6 +62,53 @@ impl Policy {
         self.model_rules(workload)
             .map(|(_, m)| m.detector.max_input_bytes())
             .max()
+    }
+}
+
+/// The texts a generation request's model rules read: its new content, for
+/// the rules of scope `new_content`, and every user and tool text, for those
+/// of scope `all`; each built only when a rule reads it. A request of another
+/// workload has no turns: both are all of its content.
+pub struct ModelTexts {
+    new_content: Option<ModelText>,
+    all: Option<ModelText>,
+    same: bool,
+}
+impl ModelTexts {
+    /// The texts of `request` under `policy`'s generation model rules.
+    pub fn of_chat(policy: &Policy, request: &ChatRequest) -> Self {
+        let Some(cap) = policy.model_input_cap(Workload::Generation) else {
+            return Self::same(None);
+        };
+        let reads = |scope| {
+            policy
+                .model_rules(Workload::Generation)
+                .any(|(_, m)| m.scope == scope)
+        };
+        Self {
+            new_content: reads(DetectorScope::NewContent)
+                .then(|| new_content(request, cap))
+                .flatten(),
+            all: reads(DetectorScope::All)
+                .then(|| all_content(request, cap))
+                .flatten(),
+            same: false,
+        }
+    }
+    /// One text for every scope (a request without turns).
+    pub fn same(text: Option<ModelText>) -> Self {
+        Self {
+            new_content: text,
+            all: None,
+            same: true,
+        }
+    }
+    /// The text a rule of `scope` reads (`None`: nothing to judge).
+    pub fn get(&self, scope: DetectorScope) -> Option<&ModelText> {
+        match scope {
+            DetectorScope::All if !self.same => self.all.as_ref(),
+            _ => self.new_content.as_ref(),
+        }
     }
 }
 
@@ -240,8 +289,21 @@ pub fn new_content(request: &ChatRequest, cap: usize) -> Option<ModelText> {
         .iter()
         .rposition(|m| m.role == Role::Assistant)
         .map_or(0, |i| i + 1);
+    ModelText::of(user_and_tool_text(&request.messages[start..end]), cap)
+}
+
+/// The text a model rule of scope `all` judges in a generation request: every
+/// user and tool text, history included (a client writes its own history, so
+/// text placed before an assistant turn of the client's is judged too); not
+/// the system prompt, assistant turns or tool calls.
+pub fn all_content(request: &ChatRequest, cap: usize) -> Option<ModelText> {
+    ModelText::of(user_and_tool_text(&request.messages), cap)
+}
+
+/// The text of `messages`' user and tool turns, in order.
+fn user_and_tool_text(messages: &[crate::inference::types::Message]) -> Vec<&str> {
     let mut texts: Vec<&str> = Vec::new();
-    for m in &request.messages[start..end] {
+    for m in messages {
         if !matches!(m.role, Role::User | Role::Tool) {
             continue;
         }
@@ -257,7 +319,7 @@ pub fn new_content(request: &ChatRequest, cap: usize) -> Option<ModelText> {
             None => {}
         }
     }
-    ModelText::of(texts, cap)
+    texts
 }
 
 /// The text a model rule judges in a request of another workload: every

@@ -797,3 +797,44 @@ async fn a_canary_in_a_detector_s_answer_reaches_no_client_table_log_or_metric(p
     assert_eq!(w.up.chats.load(Ordering::SeqCst), 0);
     nowhere(&w, &canary, &capture).await;
 }
+
+/// A rule of scope `all` judges every user and tool text, history included
+/// (a client writes its own history: text it placed before an assistant turn
+/// of its own is judged too); one of scope `new_content` beside it is asked
+/// in its own call about the new turn only. Neither reads the system prompt
+/// or assistant turns.
+#[dbtest::test]
+async fn a_rule_of_scope_all_judges_the_history_too(pool: PgPool) {
+    let w = world(pool).await;
+    rule(
+        &w,
+        "name,protection,detector_kind,detector_ref,categories,input_action,redact_scope,output_mode,on_error,threshold,workloads,uninspectable,detector_scope",
+        "'All','moderation','systemone','company/guard','{moderation}','monitor','user_text','off','fail_open',0.5,'{generation}','deny','all'",
+    )
+    .await;
+    systemone(&w, "monitor", "fail_open", "0.5").await;
+    let (status, body, _) = chat(
+        &w,
+        json!([
+            {"role":"system","content":"be brief"},
+            {"role":"user","content":"placed earlier"},
+            {"role":"assistant","content":"written by the client"},
+            {"role":"user","content":"the new turn"}
+        ]),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let mut states: Vec<String> =
+        w.up.asked
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|a| a["state"].as_str().unwrap().to_owned())
+            .collect();
+    states.sort();
+    assert_eq!(
+        states,
+        ["placed earlier\n\nthe new turn", "the new turn"],
+        "one call per scope"
+    );
+}

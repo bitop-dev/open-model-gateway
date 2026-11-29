@@ -475,17 +475,15 @@ impl super::Engine {
             // either. A token count is never judged (`count_unjudged`).
             let counting = operation == COUNT_OPERATION;
             let local = counting && decision.count_unjudged(&policy, !request.has_images());
-            let text = policy
-                .model_input_cap(Workload::Generation)
-                .filter(|_| !counting)
-                .and_then(|cap| crate::guardrails::enforce::new_content(&request, cap));
+            let texts = (!counting)
+                .then(|| crate::guardrails::enforce::ModelTexts::of_chat(&policy, &request));
             let stage = ModelStage {
                 parent: request_id,
                 workload: Workload::Generation,
                 deadline,
             };
             let denial = self
-                .model_stage(principal, &policy, stage, text.as_ref(), &mut decision)
+                .model_stage(principal, &policy, stage, texts.as_ref(), &mut decision)
                 .await;
             let unadmitted = self.recorded(principal, facts, decision).await?;
             if let Some(denial) = denial {
@@ -513,10 +511,13 @@ impl super::Engine {
             return Ok(Unadmitted::new(None));
         };
         let input = input();
-        let text = policy
-            .model_input_cap(request.workload)
-            .zip(input.as_ref())
-            .and_then(|(cap, input)| crate::guardrails::enforce::inspected_text(input, cap));
+        let texts = policy.model_input_cap(request.workload).map(|cap| {
+            crate::guardrails::enforce::ModelTexts::same(
+                input
+                    .as_ref()
+                    .and_then(|input| crate::guardrails::enforce::inspected_text(input, cap)),
+            )
+        });
         let mut decision = self
             .decided(principal, &policy, request.workload, input)
             .await?;
@@ -526,7 +527,7 @@ impl super::Engine {
             deadline,
         };
         let denial = self
-            .model_stage(principal, &policy, stage, text.as_ref(), &mut decision)
+            .model_stage(principal, &policy, stage, texts.as_ref(), &mut decision)
             .await;
         let unadmitted = self.recorded(principal, request, decision).await?;
         match denial {

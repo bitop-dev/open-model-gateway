@@ -247,7 +247,8 @@ GRANT EXECUTE ON FUNCTION public.omg_access_review_start_scheduled(uuid,uuid,uui
 GRANT SELECT ON public.guardrail_rule_sets,public.guardrail_rules TO gateway_runtime;
 GRANT INSERT(id,layer,kind,workspace_id,local_only,updated_by),UPDATE(revision,local_only,updated_by),DELETE ON public.guardrail_rule_sets TO gateway_runtime;
 -- #841 (0099): a personal-data rule's kinds are written with the rule.
-GRANT INSERT(id,rule_set_id,position,tightens_rule_id,name,protection,detector_kind,detector_ref,categories,input_action,redact_scope,output_mode,threshold,on_error,timeout_ms,workloads,uninspectable,patterns,kinds),DELETE ON public.guardrail_rules TO gateway_runtime;
+-- #843 (0106): a model rule's scope (detector_scope) is written with it.
+GRANT INSERT(id,rule_set_id,position,tightens_rule_id,name,protection,detector_kind,detector_ref,categories,input_action,redact_scope,output_mode,threshold,on_error,timeout_ms,workloads,uninspectable,patterns,kinds,detector_scope),DELETE ON public.guardrail_rules TO gateway_runtime;
 GRANT EXECUTE ON FUNCTION public.guardrail_patterns_valid(text[]) TO gateway_runtime;
 -- #841 (0099): the kinds CHECK of guardrail_rules runs as the writer.
 GRANT EXECUTE ON FUNCTION public.guardrail_kinds_valid(text[]) TO gateway_runtime;

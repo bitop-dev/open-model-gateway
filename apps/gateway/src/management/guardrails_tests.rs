@@ -430,6 +430,12 @@ async fn local_only_makes_an_earlier_egress_rule_inactive_when_composing(pool: P
     .await
     .unwrap();
     let egress = Uuid::now_v7();
+    // A model rule in a local layer, as one stored before 0106 could be
+    // (its trigger refuses one from then on).
+    sqlx::query("ALTER TABLE guardrail_rules DISABLE TRIGGER guardrail_model_rules_platform")
+        .execute(&pool)
+        .await
+        .unwrap();
     let mut tx = pool.begin().await.unwrap();
     sqlx::query("UPDATE guardrail_rule_sets SET revision=revision+1,updated_by=$2 WHERE id=$1")
         .bind(set)
@@ -440,6 +446,10 @@ async fn local_only_makes_an_earlier_egress_rule_inactive_when_composing(pool: P
     sqlx::query("INSERT INTO guardrail_rules(id,rule_set_id,position,name,protection,detector_kind,categories,input_action,redact_scope,output_mode,on_error,workloads,uninspectable) VALUES($1,$2,1,'Moderation','moderation','systemone','{moderation}','block','user_text','off','fail_closed','{generation}','deny')")
         .bind(egress).bind(set).execute(&mut *tx).await.unwrap();
     tx.commit().await.unwrap();
+    sqlx::query("ALTER TABLE guardrail_rules ENABLE TRIGGER guardrail_model_rules_platform")
+        .execute(&pool)
+        .await
+        .unwrap();
     let (_, open) = call(&f.s, &f.owner, "GET", &local(f.team), Value::Null).await;
     // Allowed without `local_only`, but this release cannot run it: never
     // shown active, with the reason named.
@@ -1122,5 +1132,191 @@ async fn a_local_layer_may_refuse_what_a_platform_rule_lets_through_unread(pool:
     assert_eq!(
         err.as_database_error().and_then(|e| e.constraint()),
         Some("guardrail_rules_tightening")
+    );
+}
+
+/// A System One model in the catalog (#843), on an OpenRouter route.
+async fn guard_model(pool: &PgPool, name: &str, protocols: &str, enabled: bool) -> Uuid {
+    let (model, connection, deployment) = (Uuid::now_v7(), Uuid::now_v7(), Uuid::now_v7());
+    sqlx::query(&format!("INSERT INTO models(id,public_name,supported_protocols,enabled) VALUES($1,$2,ARRAY[{protocols}],$3)"))
+        .bind(model).bind(name).bind(enabled).execute(pool).await.unwrap();
+    sqlx::query("INSERT INTO provider_connections(id,name,provider,credential_ref,enabled) VALUES($1,$2,'openrouter','env:UNUSED',true)")
+        .bind(connection).bind(format!("{name} route")).execute(pool).await.unwrap();
+    sqlx::query("INSERT INTO deployments(id,model_id,provider_connection_id,upstream_model,enabled) VALUES($1,$2,$3,'guard-up',true)")
+        .bind(deployment).bind(model).bind(connection).execute(pool).await.unwrap();
+    model
+}
+fn systemone(model: &str) -> Value {
+    json!({"name":"Moderation","protection":"moderation","detector":{"kind":"systemone","categories":["moderation"],"model":model},"input":{"action":"block"}})
+}
+
+#[dbtest::test]
+async fn a_system_one_rule_is_written_to_a_platform_layer_and_its_model_is_checked(pool: PgPool) {
+    let f = fixture(&pool).await;
+    let guard = guard_model(&pool, "company/guard", "'systemone'", true).await;
+    guard_model(&pool, "company/chat", "'chat_completions'", true).await;
+    guard_model(&pool, "company/off", "'systemone'", false).await;
+    // The model must be in the catalog, enabled and serve System One.
+    for model in ["company/missing", "company/chat", "company/off"] {
+        let (status, body) = put(
+            &f.s,
+            &f.admin,
+            TYPE_TEAM,
+            json!({"local_only":false,"rules":[systemone(model)]}),
+        )
+        .await;
+        assert_eq!(
+            (status, reason(&body)),
+            (StatusCode::BAD_REQUEST, "guardrail_detector_unavailable"),
+            "{model}: {body}"
+        );
+        assert!(
+            body["error"]["message"]
+                .as_str()
+                .unwrap()
+                .contains("detector.model"),
+            "{body}"
+        );
+    }
+    let mut custom = systemone("company/guard");
+    custom["detector"]["categories"] = json!(["custom"]);
+    let (status, body) = put(
+        &f.s,
+        &f.admin,
+        TYPE_TEAM,
+        json!({"local_only":false,"rules":[custom]}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    assert!(
+        body["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("detector.categories"),
+        "{body}"
+    );
+    let mut all = systemone("company/guard");
+    all["scope"] = json!("all");
+    let (status, body) = put(
+        &f.s,
+        &f.admin,
+        TYPE_TEAM,
+        json!({"local_only":false,"rules":[systemone("company/guard"), all]}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let rules = body["rule_set"]["rules"].as_array().unwrap();
+    assert_eq!(rules[0]["detector"]["model"], "company/guard");
+    assert_eq!(
+        (
+            rules[0]["detector"]["scope"].clone(),
+            rules[1]["detector"]["scope"].clone()
+        ),
+        (json!("new_content"), json!("all"))
+    );
+    assert_eq!(rules[0]["threshold"], 0.5);
+    // A workspace's own layer may not add one.
+    let (status, body) = put(
+        &f.s,
+        &f.owner,
+        &local(f.team),
+        json!({"rules":[systemone("company/guard")]}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    assert!(
+        body["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("detector.kind"),
+        "{body}"
+    );
+    // ...and the database refuses one there too (0106).
+    let set: Option<Uuid> = sqlx::query_scalar(
+        "SELECT id FROM guardrail_rule_sets WHERE layer='workspace_local' AND workspace_id=$1",
+    )
+    .bind(f.team)
+    .fetch_optional(&pool)
+    .await
+    .unwrap();
+    let mut tx = pool.begin().await.unwrap();
+    let set = match set {
+        Some(set) => {
+            sqlx::query(
+                "UPDATE guardrail_rule_sets SET revision=revision+1,updated_by=$2 WHERE id=$1",
+            )
+            .bind(set)
+            .bind(f.owner.user_id)
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+            set
+        }
+        None => {
+            let set = Uuid::now_v7();
+            sqlx::query("INSERT INTO guardrail_rule_sets(id,layer,workspace_id,updated_by) VALUES($1,'workspace_local',$2,$3)").bind(set).bind(f.team).bind(f.owner.user_id).execute(&mut *tx).await.unwrap();
+            set
+        }
+    };
+    let refused = sqlx::query("INSERT INTO guardrail_rules(id,rule_set_id,position,name,protection,detector_kind,detector_ref,categories,input_action,redact_scope,output_mode,on_error,workloads,uninspectable,detector_scope) VALUES($1,$2,0,'Moderation','moderation','systemone','company/guard','{moderation}','block','user_text','off','fail_closed','{generation}','deny','new_content')")
+        .bind(Uuid::now_v7()).bind(set).execute(&mut *tx).await.unwrap_err();
+    assert!(
+        refused.to_string().contains("platform guardrail layer"),
+        "{refused}"
+    );
+    drop(tx);
+    // The workspace's view marks the rule until the workspace can use the
+    // model, and names where the text goes.
+    let status_of = |v: &Value| {
+        v["effective"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|r| r["detector"]["kind"] == "systemone")
+            .unwrap()["detector"]["model_status"]
+            .clone()
+    };
+    let (_, view) = call(&f.s, &f.owner, "GET", &local(f.team), Value::Null).await;
+    assert_eq!(
+        status_of(&view),
+        json!({"usable": false, "reason": "not_available", "providers": ["openrouter"]})
+    );
+    sqlx::query(
+        "INSERT INTO workspace_model_grants(workspace_id,model_id,source) VALUES($1,$2,'direct')",
+    )
+    .bind(f.team)
+    .bind(guard)
+    .execute(&pool)
+    .await
+    .unwrap();
+    let (_, view) = call(&f.s, &f.owner, "GET", &local(f.team), Value::Null).await;
+    assert_eq!(
+        status_of(&view),
+        json!({"usable": true, "reason": null, "providers": ["openrouter"]})
+    );
+    // A workspace may read a model rule in full (scope all), never back.
+    let target = rules[0]["id"].clone();
+    let (status, body) = put(
+        &f.s,
+        &f.owner,
+        &local(f.team),
+        json!({"rules":[{"tightens":target,"scope":"all"}]}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let (status, body) = put(
+        &f.s,
+        &f.owner,
+        &local(f.team),
+        json!({"rules":[{"tightens":target,"input":{"action":"redact"}}]}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    assert!(
+        body["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("input.action"),
+        "{body}"
     );
 }

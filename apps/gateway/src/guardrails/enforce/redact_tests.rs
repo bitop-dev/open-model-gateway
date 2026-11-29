@@ -17,6 +17,7 @@ fn rule(categories: &[Category], kinds: &[Kind], action: InputAction, scope: Red
             patterns: Vec::new(),
             kinds: kinds.iter().copied().collect(),
             reference: None,
+            scope: None,
         },
         input_action: action,
         redact_scope: scope,

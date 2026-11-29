@@ -35,6 +35,12 @@ pub(super) const LOOSEN_NOT_ALLOWED: &str =
     "A workspace may tighten a platform guardrail rule, never weaken, replace or remove it";
 pub(super) const REDACT_GENERATION_ONLY: &str =
     "A redact rule rewrites the text of generation requests only: name no other workload";
+pub(super) const MODEL_UNAVAILABLE: &str = "detector.model must name an enabled model in the catalog that serves this detector's protocol (System One: systemone)";
+pub(super) const MODEL_CATEGORIES: &str = "detector.categories names a category this detector has no question for: a model rule looks for moderation, prompt_injection or personal_data";
+pub(super) const MODEL_RULE_LOCAL: &str = "detector.kind names a model detector, whose rules are the platform's: a workspace's own layer may tighten one, never add one";
+pub(super) const MODEL_ACTION: &str = "input.action names an action this rule's detector does not take (a model rule monitors or blocks)";
+pub(super) const SCOPE_NOT_MODEL: &str =
+    "scope is a model rule's: what its detector model reads (new_content or all)";
 pub(super) const LAYER_CHANGED: &str =
     "This guardrail layer changed since it was read; read it again and retry";
 
@@ -127,7 +133,44 @@ fn refused(r: Refusal) -> GuardrailError {
             GuardrailError::Api(ApiError(StatusCode::BAD_REQUEST, REDACT_GENERATION_ONLY))
         }
         Refusal::LoosenNotAllowed(rule) => GuardrailError::Loosen(rule),
+        Refusal::DetectorField(field) => {
+            use policy::DetectorField as F;
+            let message = match field {
+                F::Model => MODEL_UNAVAILABLE,
+                F::Categories => MODEL_CATEGORIES,
+                F::Kind => MODEL_RULE_LOCAL,
+                F::InputAction => MODEL_ACTION,
+                F::Scope => SCOPE_NOT_MODEL,
+            };
+            GuardrailError::Api(ApiError(StatusCode::BAD_REQUEST, message))
+        }
     }
+}
+
+/// The models a body's model rules name that a rule of each model detector
+/// may name: in the catalog, enabled, serving the detector's protocol. Read
+/// in the write transaction, so a model disabled meanwhile is not written.
+async fn eligible_models(
+    tx: &mut Transaction<'_, Postgres>,
+    body: &LayerIn,
+) -> Result<HashSet<(String, policy::DetectorKind)>> {
+    let named: Vec<String> = body.models().into_iter().collect();
+    if named.is_empty() {
+        return Ok(HashSet::new());
+    }
+    let mut eligible = HashSet::new();
+    for kind in policy::available::MODEL_WRITES {
+        let Some(protocol) = kind.model_protocol() else {
+            continue;
+        };
+        let names: Vec<String> = sqlx::query_scalar("SELECT public_name FROM models WHERE public_name=ANY($1) AND enabled AND $2=ANY(supported_protocols)")
+            .bind(&named)
+            .bind(protocol)
+            .fetch_all(&mut **tx)
+            .await?;
+        eligible.extend(names.into_iter().map(|n| (n, *kind)));
+    }
+    Ok(eligible)
 }
 
 pub(super) fn routes() -> Router<Store> {
@@ -149,6 +192,7 @@ pub(super) fn routes() -> Router<Store> {
         )
 }
 
+mod models;
 mod store;
 use store::{Platform, Scope, foreign_ids, load, platform, store};
 
@@ -207,6 +251,7 @@ async fn validated(
 ) -> Result<(Option<bool>, Vec<StoredRule>)> {
     let wanted: Vec<Uuid> = body.ids();
     let foreign = foreign_ids(tx, current, &wanted).await?;
+    let eligible = eligible_models(tx, &body).await?;
     policy::validate(
         body,
         &policy::WriteContext {
@@ -215,6 +260,7 @@ async fn validated(
             current,
             foreign_ids: &foreign,
             compile: &|p| compiled.contains(p),
+            model: &|name, kind| eligible.contains(&(name.to_owned(), kind)),
         },
     )
     .map_err(refused)
@@ -543,6 +589,7 @@ async fn platform_view(tx: &mut Transaction<'_, Postgres>, ws: Uuid) -> Result<V
         None
     };
     let mut v = workspace_json(ws, &p, local.as_ref(), local_visible, true, true);
+    models::mark(tx, ws, &mut v).await?;
     v["type_default"] = set_json(p.type_default.as_ref(), true);
     v["override"] = set_json(p.workspace_override.as_ref(), true);
     Ok(v)
@@ -650,7 +697,7 @@ async fn workspace_view(
     // layer's writers, and platform staff for the platform layer (and for a
     // shared workspace's local layer). Everyone else sees a count.
     let shared = a.kind != "personal";
-    let v = workspace_json(
+    let mut v = workspace_json(
         ws,
         &p,
         local.as_ref(),
@@ -658,6 +705,7 @@ async fn workspace_view(
         a.platform_reader,
         a.admin || (a.platform_reader && shared),
     );
+    models::mark(tx, ws, &mut v).await?;
     Ok(v)
 }
 

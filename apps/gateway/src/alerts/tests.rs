@@ -2765,3 +2765,33 @@ fn lock_wait_p95_is_the_largest_bound_five_percent_reached() {
     assert_eq!(p95_at_least_ms(&[1; 8], 0), None);
     assert_eq!(p95_at_least_ms(&[1; 8], 20), Some(2500));
 }
+
+/// A request refused because its detector failed (#843: its refusing
+/// `detector_failed` decision; it has no execution row) is a failed,
+/// finished request of the workspace's error rate, so a broken detector under
+/// `fail_closed` is seen.
+#[dbtest::test]
+async fn requests_refused_by_a_failing_detector_count_in_the_error_rate(pool: PgPool) {
+    let s = seed(pool).await;
+    rule(
+        &s,
+        "scope,kind,window_minutes,error_rate_percent,min_requests",
+        "'installation','error_rate',15,50,4",
+    )
+    .await;
+    let refused = |root: Uuid| {
+        sqlx::query("INSERT INTO guardrail_events(id,root_request_id,workspace_id,api_key_id,rule_set_id,rule_id,revision,layer,stage,operation,model,streamed,detector_kind,category,action,count,refused,refuses,created_at) VALUES($1,$2,$3,$4,$5,$6,1,'type_default','input','chat_completions','m',false,'systemone','moderation','detector_failed',1,true,true,now()-interval '1 minute')")
+            .bind(Uuid::now_v7())
+            .bind(root)
+            .bind(s.team)
+            .bind(s.key)
+            .bind(Uuid::now_v7())
+            .bind(Uuid::now_v7())
+    };
+    for _ in 0..3 {
+        refused(Uuid::now_v7()).execute(&s.pool).await.unwrap();
+    }
+    attempt(&s, s.team, s.key, "succeeded", None, "settled", Some(0), 1).await;
+    // Three refused of four finished: over 50%.
+    assert_eq!(evaluate(&s).await.fired, 1);
+}

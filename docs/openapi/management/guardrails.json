@@ -546,7 +546,7 @@
   "schemas": {
     "GuardrailRuleInput": {
       "additionalProperties": false,
-      "description": "A rule. Rules the schema cannot state: categories include custom exactly when patterns are given (1 to 50, at most 50 per layer, each at most 512 bytes and compiling within the pattern limits: guardrail_pattern_invalid).",
+      "description": "A rule. Rules the schema cannot state: categories include custom exactly when patterns are given (1 to 50, at most 50 per layer, each at most 512 bytes and compiling within the pattern limits: guardrail_pattern_invalid). A systemone rule (#843) names detector.model, looks for moderation, prompt_injection or personal_data (its protection is one of them; secret and custom are pattern categories: 400 guardrail_detector_unavailable), monitors or blocks input (output mode off), and is a platform layer's rule only; llm_judge rules are not written through this API yet.",
       "properties": {
         "detector": {
           "additionalProperties": false,
@@ -556,6 +556,8 @@
                 "enum": [
                   "secret",
                   "personal_data",
+                  "moderation",
+                  "prompt_injection",
                   "custom"
                 ]
               },
@@ -565,8 +567,10 @@
             },
             "kind": {
               "enum": [
-                "pattern"
-              ]
+                "pattern",
+                "systemone"
+              ],
+              "description": "#843: systemone asks its detector model (detector.model) one fixed question per category; a platform layer's rule only (a workspace's own layer may tighten one: 400 guardrail_detector_unavailable)."
             },
             "patterns": {
               "items": {
@@ -591,6 +595,12 @@
               },
               "type": "array",
               "uniqueItems": true
+            },
+            "model": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 200,
+              "description": "#843: a systemone rule's detector model, required: an enabled model in the catalog that serves systemone (checked at write; 400 guardrail_detector_unavailable). Whether a workspace can use it is not checked: the workspace's view marks it (detector.model_status)."
             }
           },
           "required": [
@@ -663,14 +673,36 @@
           "enum": [
             "secrets",
             "personal_data",
+            "moderation",
+            "prompt_injection",
             "custom"
           ]
         },
         "threshold": {
-          "type": "null"
+          "anyOf": [
+            {
+              "type": "null"
+            },
+            {
+              "type": "number",
+              "minimum": 0,
+              "maximum": 1,
+              "description": "A model rule's threshold, in thousandths (default 0.5); a pattern rule names none."
+            }
+          ]
         },
         "timeout_ms": {
-          "type": "null"
+          "anyOf": [
+            {
+              "type": "null"
+            },
+            {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 30000,
+              "description": "A model rule's timeout (default 5000); a pattern rule names none."
+            }
+          ]
         },
         "uninspectable": {
           "description": "What an enforcing rule does with content it cannot read: deny refuses the request (guardrail_not_supported); allow lets it through recorded as skipped. Under allow the text beside an image in a generation request is still checked; an image prompt, an audio file and a realtime session are not read at all (the images, transcription and realtime workloads are never read). A native batch is refused by an enforcing rule under either value: its lines are text a gateway-run batch reads (#841). Default deny.",
@@ -692,6 +724,13 @@
           "minItems": 1,
           "type": "array",
           "uniqueItems": true
+        },
+        "scope": {
+          "enum": [
+            "new_content",
+            "all"
+          ],
+          "description": "#843: a model rule's scope (default new_content): what its detector model reads of a generation request. new_content is what follows the last assistant turn, and a client writes its own history: a Block rule with new_content does not stop a client that places text before an assistant turn of its own; all judges every user and tool text, at a cost that grows with the conversation."
         }
       },
       "required": [
@@ -704,7 +743,7 @@
     },
     "GuardrailTighteningInput": {
       "additionalProperties": false,
-      "description": "A tightening entry (local layers only). Rules the schema cannot state: tightens names a rule of the workspace's current platform layer, once; at least one of input.action, output.mode, on_error and uninspectable is given; each is at least as strict as the platform rule's (guardrail_loosen_not_allowed). uninspectable is only ever deny: allow is the weaker value, so a tightening that names it is refused as a loosening (403 guardrail_loosen_not_allowed), whatever the platform rule says (#841).",
+      "description": "A tightening entry (local layers only). Rules the schema cannot state: tightens names a rule of the workspace's current platform layer, once; at least one of input.action, output.mode, on_error, threshold, uninspectable and scope is given; a model rule's tightening never names redact (400 guardrail_detector_unavailable); each is at least as strict as the platform rule's (guardrail_loosen_not_allowed). uninspectable is only ever deny: allow is the weaker value, so a tightening that names it is refused as a loosening (403 guardrail_loosen_not_allowed), whatever the platform rule says (#841).",
       "properties": {
         "id": {
           "$ref": "#/components/schemas/IdentityUuid"
@@ -743,7 +782,17 @@
           "type": "object"
         },
         "threshold": {
-          "type": "null"
+          "anyOf": [
+            {
+              "type": "null"
+            },
+            {
+              "type": "number",
+              "minimum": 0,
+              "maximum": 1,
+              "description": "A lower threshold of a model rule."
+            }
+          ]
         },
         "tightens": {
           "$ref": "#/components/schemas/IdentityUuid"
@@ -752,6 +801,12 @@
           "enum": [
             "deny"
           ]
+        },
+        "scope": {
+          "enum": [
+            "all"
+          ],
+          "description": "#843: a model rule read in full (all is the stricter scope; new_content is refused as a loosening). Of a model rule only."
         }
       },
       "required": [
@@ -920,6 +975,56 @@
                         "maxItems": 6,
                         "uniqueItems": true,
                         "type": "array"
+                      },
+                      "model": {
+                        "type": "string",
+                        "minLength": 1,
+                        "maxLength": 200,
+                        "description": "#843: a model rule's detector model (a public model name); absent for a pattern rule."
+                      },
+                      "scope": {
+                        "enum": [
+                          "new_content",
+                          "all"
+                        ],
+                        "description": "#843: what a model rule's detector model reads of a generation request: new_content (after the last assistant turn; the client writes its own history, so text it places before an assistant turn of its own is not judged) or all (every user and tool text, at a cost that grows with the conversation); absent for a pattern rule."
+                      },
+                      "model_status": {
+                        "type": "object",
+                        "additionalProperties": false,
+                        "description": "#843: whether the workspace can use the rule's detector model now (a write checks only the catalog); a rule whose model it cannot use fails under its on_error.",
+                        "properties": {
+                          "usable": {
+                            "type": "boolean"
+                          },
+                          "reason": {
+                            "anyOf": [
+                              {
+                                "type": "null"
+                              },
+                              {
+                                "enum": [
+                                  "missing",
+                                  "disabled",
+                                  "unsupported",
+                                  "not_available"
+                                ]
+                              }
+                            ]
+                          },
+                          "providers": {
+                            "type": "array",
+                            "items": {
+                              "type": "string"
+                            },
+                            "description": "The providers of the model's enabled routes: where the rule sends the text it reads."
+                          }
+                        },
+                        "required": [
+                          "usable",
+                          "reason",
+                          "providers"
+                        ]
                       }
                     },
                     "required": [
@@ -1221,6 +1326,19 @@
                                 "maxItems": 6,
                                 "uniqueItems": true,
                                 "type": "array"
+                              },
+                              "model": {
+                                "type": "string",
+                                "minLength": 1,
+                                "maxLength": 200,
+                                "description": "#843: a model rule's detector model (a public model name); absent for a pattern rule."
+                              },
+                              "scope": {
+                                "enum": [
+                                  "new_content",
+                                  "all"
+                                ],
+                                "description": "#843: what a model rule's detector model reads of a generation request: new_content (after the last assistant turn; the client writes its own history, so text it places before an assistant turn of its own is not judged) or all (every user and tool text, at a cost that grows with the conversation); absent for a pattern rule."
                               }
                             },
                             "required": [
@@ -1419,6 +1537,11 @@
                             "enum": [
                               "deny"
                             ]
+                          },
+                          "scope": {
+                            "enum": [
+                              "all"
+                            ]
                           }
                         },
                         "required": [
@@ -1539,6 +1662,19 @@
                                 "maxItems": 6,
                                 "uniqueItems": true,
                                 "type": "array"
+                              },
+                              "model": {
+                                "type": "string",
+                                "minLength": 1,
+                                "maxLength": 200,
+                                "description": "#843: a model rule's detector model (a public model name); absent for a pattern rule."
+                              },
+                              "scope": {
+                                "enum": [
+                                  "new_content",
+                                  "all"
+                                ],
+                                "description": "#843: what a model rule's detector model reads of a generation request: new_content (after the last assistant turn; the client writes its own history, so text it places before an assistant turn of its own is not judged) or all (every user and tool text, at a cost that grows with the conversation); absent for a pattern rule."
                               }
                             },
                             "required": [
@@ -1790,6 +1926,19 @@
                             "maxItems": 6,
                             "uniqueItems": true,
                             "type": "array"
+                          },
+                          "model": {
+                            "type": "string",
+                            "minLength": 1,
+                            "maxLength": 200,
+                            "description": "#843: a model rule's detector model (a public model name); absent for a pattern rule."
+                          },
+                          "scope": {
+                            "enum": [
+                              "new_content",
+                              "all"
+                            ],
+                            "description": "#843: what a model rule's detector model reads of a generation request: new_content (after the last assistant turn; the client writes its own history, so text it places before an assistant turn of its own is not judged) or all (every user and tool text, at a cost that grows with the conversation); absent for a pattern rule."
                           }
                         },
                         "required": [
@@ -2039,6 +2188,16 @@
                   ]
                 },
                 "type": "array"
+              },
+              "scopes": {
+                "type": "array",
+                "items": {
+                  "enum": [
+                    "new_content",
+                    "all"
+                  ]
+                },
+                "description": "#843: the scopes a model detector's rule may read; empty for the pattern detector."
               }
             },
             "required": [
@@ -2048,7 +2207,8 @@
               "categories",
               "input_actions",
               "output_modes",
-              "workloads"
+              "workloads",
+              "scopes"
             ],
             "type": "object"
           },
@@ -2186,6 +2346,19 @@
                             "maxItems": 6,
                             "uniqueItems": true,
                             "type": "array"
+                          },
+                          "model": {
+                            "type": "string",
+                            "minLength": 1,
+                            "maxLength": 200,
+                            "description": "#843: a model rule's detector model (a public model name); absent for a pattern rule."
+                          },
+                          "scope": {
+                            "enum": [
+                              "new_content",
+                              "all"
+                            ],
+                            "description": "#843: what a model rule's detector model reads of a generation request: new_content (after the last assistant turn; the client writes its own history, so text it places before an assistant turn of its own is not judged) or all (every user and tool text, at a cost that grows with the conversation); absent for a pattern rule."
                           }
                         },
                         "required": [
@@ -2510,6 +2683,56 @@
                         "maxItems": 6,
                         "uniqueItems": true,
                         "type": "array"
+                      },
+                      "model": {
+                        "type": "string",
+                        "minLength": 1,
+                        "maxLength": 200,
+                        "description": "#843: a model rule's detector model (a public model name); absent for a pattern rule."
+                      },
+                      "scope": {
+                        "enum": [
+                          "new_content",
+                          "all"
+                        ],
+                        "description": "#843: what a model rule's detector model reads of a generation request: new_content (after the last assistant turn; the client writes its own history, so text it places before an assistant turn of its own is not judged) or all (every user and tool text, at a cost that grows with the conversation); absent for a pattern rule."
+                      },
+                      "model_status": {
+                        "type": "object",
+                        "additionalProperties": false,
+                        "description": "#843: whether the workspace can use the rule's detector model now (a write checks only the catalog); a rule whose model it cannot use fails under its on_error.",
+                        "properties": {
+                          "usable": {
+                            "type": "boolean"
+                          },
+                          "reason": {
+                            "anyOf": [
+                              {
+                                "type": "null"
+                              },
+                              {
+                                "enum": [
+                                  "missing",
+                                  "disabled",
+                                  "unsupported",
+                                  "not_available"
+                                ]
+                              }
+                            ]
+                          },
+                          "providers": {
+                            "type": "array",
+                            "items": {
+                              "type": "string"
+                            },
+                            "description": "The providers of the model's enabled routes: where the rule sends the text it reads."
+                          }
+                        },
+                        "required": [
+                          "usable",
+                          "reason",
+                          "providers"
+                        ]
                       }
                     },
                     "required": [
@@ -2811,6 +3034,19 @@
                                 "maxItems": 6,
                                 "uniqueItems": true,
                                 "type": "array"
+                              },
+                              "model": {
+                                "type": "string",
+                                "minLength": 1,
+                                "maxLength": 200,
+                                "description": "#843: a model rule's detector model (a public model name); absent for a pattern rule."
+                              },
+                              "scope": {
+                                "enum": [
+                                  "new_content",
+                                  "all"
+                                ],
+                                "description": "#843: what a model rule's detector model reads of a generation request: new_content (after the last assistant turn; the client writes its own history, so text it places before an assistant turn of its own is not judged) or all (every user and tool text, at a cost that grows with the conversation); absent for a pattern rule."
                               }
                             },
                             "required": [
@@ -3009,6 +3245,11 @@
                             "enum": [
                               "deny"
                             ]
+                          },
+                          "scope": {
+                            "enum": [
+                              "all"
+                            ]
                           }
                         },
                         "required": [
@@ -3123,6 +3364,19 @@
                             "maxItems": 6,
                             "uniqueItems": true,
                             "type": "array"
+                          },
+                          "model": {
+                            "type": "string",
+                            "minLength": 1,
+                            "maxLength": 200,
+                            "description": "#843: a model rule's detector model (a public model name); absent for a pattern rule."
+                          },
+                          "scope": {
+                            "enum": [
+                              "new_content",
+                              "all"
+                            ],
+                            "description": "#843: what a model rule's detector model reads of a generation request: new_content (after the last assistant turn; the client writes its own history, so text it places before an assistant turn of its own is not judged) or all (every user and tool text, at a cost that grows with the conversation); absent for a pattern rule."
                           }
                         },
                         "required": [
@@ -3370,6 +3624,19 @@
                                 "maxItems": 6,
                                 "uniqueItems": true,
                                 "type": "array"
+                              },
+                              "model": {
+                                "type": "string",
+                                "minLength": 1,
+                                "maxLength": 200,
+                                "description": "#843: a model rule's detector model (a public model name); absent for a pattern rule."
+                              },
+                              "scope": {
+                                "enum": [
+                                  "new_content",
+                                  "all"
+                                ],
+                                "description": "#843: what a model rule's detector model reads of a generation request: new_content (after the last assistant turn; the client writes its own history, so text it places before an assistant turn of its own is not judged) or all (every user and tool text, at a cost that grows with the conversation); absent for a pattern rule."
                               }
                             },
                             "required": [
@@ -3624,6 +3891,19 @@
                             "maxItems": 6,
                             "uniqueItems": true,
                             "type": "array"
+                          },
+                          "model": {
+                            "type": "string",
+                            "minLength": 1,
+                            "maxLength": 200,
+                            "description": "#843: a model rule's detector model (a public model name); absent for a pattern rule."
+                          },
+                          "scope": {
+                            "enum": [
+                              "new_content",
+                              "all"
+                            ],
+                            "description": "#843: what a model rule's detector model reads of a generation request: new_content (after the last assistant turn; the client writes its own history, so text it places before an assistant turn of its own is not judged) or all (every user and tool text, at a cost that grows with the conversation); absent for a pattern rule."
                           }
                         },
                         "required": [
@@ -3875,6 +4155,56 @@
                     "maxItems": 6,
                     "uniqueItems": true,
                     "type": "array"
+                  },
+                  "model": {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": 200,
+                    "description": "#843: a model rule's detector model (a public model name); absent for a pattern rule."
+                  },
+                  "scope": {
+                    "enum": [
+                      "new_content",
+                      "all"
+                    ],
+                    "description": "#843: what a model rule's detector model reads of a generation request: new_content (after the last assistant turn; the client writes its own history, so text it places before an assistant turn of its own is not judged) or all (every user and tool text, at a cost that grows with the conversation); absent for a pattern rule."
+                  },
+                  "model_status": {
+                    "type": "object",
+                    "additionalProperties": false,
+                    "description": "#843: whether the workspace can use the rule's detector model now (a write checks only the catalog); a rule whose model it cannot use fails under its on_error.",
+                    "properties": {
+                      "usable": {
+                        "type": "boolean"
+                      },
+                      "reason": {
+                        "anyOf": [
+                          {
+                            "type": "null"
+                          },
+                          {
+                            "enum": [
+                              "missing",
+                              "disabled",
+                              "unsupported",
+                              "not_available"
+                            ]
+                          }
+                        ]
+                      },
+                      "providers": {
+                        "type": "array",
+                        "items": {
+                          "type": "string"
+                        },
+                        "description": "The providers of the model's enabled routes: where the rule sends the text it reads."
+                      }
+                    },
+                    "required": [
+                      "usable",
+                      "reason",
+                      "providers"
+                    ]
                   }
                 },
                 "required": [
@@ -4174,6 +4504,19 @@
                                 "maxItems": 6,
                                 "uniqueItems": true,
                                 "type": "array"
+                              },
+                              "model": {
+                                "type": "string",
+                                "minLength": 1,
+                                "maxLength": 200,
+                                "description": "#843: a model rule's detector model (a public model name); absent for a pattern rule."
+                              },
+                              "scope": {
+                                "enum": [
+                                  "new_content",
+                                  "all"
+                                ],
+                                "description": "#843: what a model rule's detector model reads of a generation request: new_content (after the last assistant turn; the client writes its own history, so text it places before an assistant turn of its own is not judged) or all (every user and tool text, at a cost that grows with the conversation); absent for a pattern rule."
                               }
                             },
                             "required": [
@@ -4372,6 +4715,11 @@
                             "enum": [
                               "deny"
                             ]
+                          },
+                          "scope": {
+                            "enum": [
+                              "all"
+                            ]
                           }
                         },
                         "required": [
@@ -4492,6 +4840,19 @@
                                 "maxItems": 6,
                                 "uniqueItems": true,
                                 "type": "array"
+                              },
+                              "model": {
+                                "type": "string",
+                                "minLength": 1,
+                                "maxLength": 200,
+                                "description": "#843: a model rule's detector model (a public model name); absent for a pattern rule."
+                              },
+                              "scope": {
+                                "enum": [
+                                  "new_content",
+                                  "all"
+                                ],
+                                "description": "#843: what a model rule's detector model reads of a generation request: new_content (after the last assistant turn; the client writes its own history, so text it places before an assistant turn of its own is not judged) or all (every user and tool text, at a cost that grows with the conversation); absent for a pattern rule."
                               }
                             },
                             "required": [
@@ -4827,6 +5188,19 @@
                         "maxItems": 6,
                         "uniqueItems": true,
                         "type": "array"
+                      },
+                      "model": {
+                        "type": "string",
+                        "minLength": 1,
+                        "maxLength": 200,
+                        "description": "#843: a model rule's detector model (a public model name); absent for a pattern rule."
+                      },
+                      "scope": {
+                        "enum": [
+                          "new_content",
+                          "all"
+                        ],
+                        "description": "#843: what a model rule's detector model reads of a generation request: new_content (after the last assistant turn; the client writes its own history, so text it places before an assistant turn of its own is not judged) or all (every user and tool text, at a cost that grows with the conversation); absent for a pattern rule."
                       }
                     },
                     "required": [
@@ -5192,6 +5566,56 @@
                         "maxItems": 6,
                         "uniqueItems": true,
                         "type": "array"
+                      },
+                      "model": {
+                        "type": "string",
+                        "minLength": 1,
+                        "maxLength": 200,
+                        "description": "#843: a model rule's detector model (a public model name); absent for a pattern rule."
+                      },
+                      "scope": {
+                        "enum": [
+                          "new_content",
+                          "all"
+                        ],
+                        "description": "#843: what a model rule's detector model reads of a generation request: new_content (after the last assistant turn; the client writes its own history, so text it places before an assistant turn of its own is not judged) or all (every user and tool text, at a cost that grows with the conversation); absent for a pattern rule."
+                      },
+                      "model_status": {
+                        "type": "object",
+                        "additionalProperties": false,
+                        "description": "#843: whether the workspace can use the rule's detector model now (a write checks only the catalog); a rule whose model it cannot use fails under its on_error.",
+                        "properties": {
+                          "usable": {
+                            "type": "boolean"
+                          },
+                          "reason": {
+                            "anyOf": [
+                              {
+                                "type": "null"
+                              },
+                              {
+                                "enum": [
+                                  "missing",
+                                  "disabled",
+                                  "unsupported",
+                                  "not_available"
+                                ]
+                              }
+                            ]
+                          },
+                          "providers": {
+                            "type": "array",
+                            "items": {
+                              "type": "string"
+                            },
+                            "description": "The providers of the model's enabled routes: where the rule sends the text it reads."
+                          }
+                        },
+                        "required": [
+                          "usable",
+                          "reason",
+                          "providers"
+                        ]
                       }
                     },
                     "required": [
@@ -5493,6 +5917,19 @@
                                 "maxItems": 6,
                                 "uniqueItems": true,
                                 "type": "array"
+                              },
+                              "model": {
+                                "type": "string",
+                                "minLength": 1,
+                                "maxLength": 200,
+                                "description": "#843: a model rule's detector model (a public model name); absent for a pattern rule."
+                              },
+                              "scope": {
+                                "enum": [
+                                  "new_content",
+                                  "all"
+                                ],
+                                "description": "#843: what a model rule's detector model reads of a generation request: new_content (after the last assistant turn; the client writes its own history, so text it places before an assistant turn of its own is not judged) or all (every user and tool text, at a cost that grows with the conversation); absent for a pattern rule."
                               }
                             },
                             "required": [
@@ -5691,6 +6128,11 @@
                             "enum": [
                               "deny"
                             ]
+                          },
+                          "scope": {
+                            "enum": [
+                              "all"
+                            ]
                           }
                         },
                         "required": [
@@ -5800,6 +6242,19 @@
                         "maxItems": 6,
                         "uniqueItems": true,
                         "type": "array"
+                      },
+                      "model": {
+                        "type": "string",
+                        "minLength": 1,
+                        "maxLength": 200,
+                        "description": "#843: a model rule's detector model (a public model name); absent for a pattern rule."
+                      },
+                      "scope": {
+                        "enum": [
+                          "new_content",
+                          "all"
+                        ],
+                        "description": "#843: what a model rule's detector model reads of a generation request: new_content (after the last assistant turn; the client writes its own history, so text it places before an assistant turn of its own is not judged) or all (every user and tool text, at a cost that grows with the conversation); absent for a pattern rule."
                       }
                     },
                     "required": [
@@ -6037,6 +6492,19 @@
                             "maxItems": 6,
                             "uniqueItems": true,
                             "type": "array"
+                          },
+                          "model": {
+                            "type": "string",
+                            "minLength": 1,
+                            "maxLength": 200,
+                            "description": "#843: a model rule's detector model (a public model name); absent for a pattern rule."
+                          },
+                          "scope": {
+                            "enum": [
+                              "new_content",
+                              "all"
+                            ],
+                            "description": "#843: what a model rule's detector model reads of a generation request: new_content (after the last assistant turn; the client writes its own history, so text it places before an assistant turn of its own is not judged) or all (every user and tool text, at a cost that grows with the conversation); absent for a pattern rule."
                           }
                         },
                         "required": [
@@ -6286,6 +6754,19 @@
                             "maxItems": 6,
                             "uniqueItems": true,
                             "type": "array"
+                          },
+                          "model": {
+                            "type": "string",
+                            "minLength": 1,
+                            "maxLength": 200,
+                            "description": "#843: a model rule's detector model (a public model name); absent for a pattern rule."
+                          },
+                          "scope": {
+                            "enum": [
+                              "new_content",
+                              "all"
+                            ],
+                            "description": "#843: what a model rule's detector model reads of a generation request: new_content (after the last assistant turn; the client writes its own history, so text it places before an assistant turn of its own is not judged) or all (every user and tool text, at a cost that grows with the conversation); absent for a pattern rule."
                           }
                         },
                         "required": [
@@ -6582,6 +7063,56 @@
                     "maxItems": 6,
                     "uniqueItems": true,
                     "type": "array"
+                  },
+                  "model": {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": 200,
+                    "description": "#843: a model rule's detector model (a public model name); absent for a pattern rule."
+                  },
+                  "scope": {
+                    "enum": [
+                      "new_content",
+                      "all"
+                    ],
+                    "description": "#843: what a model rule's detector model reads of a generation request: new_content (after the last assistant turn; the client writes its own history, so text it places before an assistant turn of its own is not judged) or all (every user and tool text, at a cost that grows with the conversation); absent for a pattern rule."
+                  },
+                  "model_status": {
+                    "type": "object",
+                    "additionalProperties": false,
+                    "description": "#843: whether the workspace can use the rule's detector model now (a write checks only the catalog); a rule whose model it cannot use fails under its on_error.",
+                    "properties": {
+                      "usable": {
+                        "type": "boolean"
+                      },
+                      "reason": {
+                        "anyOf": [
+                          {
+                            "type": "null"
+                          },
+                          {
+                            "enum": [
+                              "missing",
+                              "disabled",
+                              "unsupported",
+                              "not_available"
+                            ]
+                          }
+                        ]
+                      },
+                      "providers": {
+                        "type": "array",
+                        "items": {
+                          "type": "string"
+                        },
+                        "description": "The providers of the model's enabled routes: where the rule sends the text it reads."
+                      }
+                    },
+                    "required": [
+                      "usable",
+                      "reason",
+                      "providers"
+                    ]
                   }
                 },
                 "required": [
@@ -6877,6 +7408,19 @@
                             "maxItems": 6,
                             "uniqueItems": true,
                             "type": "array"
+                          },
+                          "model": {
+                            "type": "string",
+                            "minLength": 1,
+                            "maxLength": 200,
+                            "description": "#843: a model rule's detector model (a public model name); absent for a pattern rule."
+                          },
+                          "scope": {
+                            "enum": [
+                              "new_content",
+                              "all"
+                            ],
+                            "description": "#843: what a model rule's detector model reads of a generation request: new_content (after the last assistant turn; the client writes its own history, so text it places before an assistant turn of its own is not judged) or all (every user and tool text, at a cost that grows with the conversation); absent for a pattern rule."
                           }
                         },
                         "required": [
@@ -7075,6 +7619,11 @@
                         "enum": [
                           "deny"
                         ]
+                      },
+                      "scope": {
+                        "enum": [
+                          "all"
+                        ]
                       }
                     },
                     "required": [
@@ -7193,6 +7742,19 @@
                                 "maxItems": 6,
                                 "uniqueItems": true,
                                 "type": "array"
+                              },
+                              "model": {
+                                "type": "string",
+                                "minLength": 1,
+                                "maxLength": 200,
+                                "description": "#843: a model rule's detector model (a public model name); absent for a pattern rule."
+                              },
+                              "scope": {
+                                "enum": [
+                                  "new_content",
+                                  "all"
+                                ],
+                                "description": "#843: what a model rule's detector model reads of a generation request: new_content (after the last assistant turn; the client writes its own history, so text it places before an assistant turn of its own is not judged) or all (every user and tool text, at a cost that grows with the conversation); absent for a pattern rule."
                               }
                             },
                             "required": [

@@ -16,6 +16,9 @@ struct DetectorIn {
     patterns: Option<Vec<String>>,
     #[serde(default, deserialize_with = "not_null")]
     kinds: Option<Vec<String>>,
+    /// A model rule's detector model: a public model name (#843).
+    #[serde(default, deserialize_with = "not_null")]
+    model: Option<String>,
 }
 #[derive(Deserialize, Default)]
 #[serde(deny_unknown_fields)]
@@ -58,6 +61,10 @@ struct EntryIn {
     workloads: Option<Vec<String>>,
     #[serde(default, deserialize_with = "not_null")]
     uninspectable: Option<String>,
+    /// What a model rule reads: `new_content` (the default) or `all`; a
+    /// tightening may name only `all`.
+    #[serde(default, deserialize_with = "not_null")]
+    scope: Option<String>,
 }
 /// An optional object field: present means a JSON object (never null, never a
 /// positional array, which serde would otherwise read into a struct).
@@ -163,6 +170,16 @@ impl LayerIn {
             .collect()
     }
 
+    /// The detector models the body's rules name (to check before
+    /// validating, as patterns are compiled).
+    pub fn models(&self) -> BTreeSet<String> {
+        self.rules
+            .iter()
+            .filter_map(|r| Some(r.get("detector")?.get("model")?.as_str()?.to_owned()))
+            .take(MAX_RULES)
+            .collect()
+    }
+
     /// The first `limit` custom pattern strings, in body order (the order in
     /// which `validate` reaches them).
     pub fn patterns(&self, limit: usize) -> Vec<String> {
@@ -231,6 +248,15 @@ fn parse_rule(e: EntryIn) -> Result<Rule, Refusal> {
         .collect::<Result<BTreeSet<_>, _>>()?;
     if categories.is_empty() || categories.len() != d.categories.len() {
         return Err(Refusal::Invalid);
+    }
+    // Before the pattern checks: `custom` and `secret` are pattern categories
+    // a model detector has no question for (#843).
+    if kind.model()
+        && !categories
+            .iter()
+            .all(|c| model_categories(kind).contains(c))
+    {
+        return Err(Refusal::DetectorField(DetectorField::Categories));
     }
     let input = e.input.unwrap_or_default();
     let input_action = name_of(
@@ -303,6 +329,8 @@ fn parse_rule(e: EntryIn) -> Result<Rule, Refusal> {
         // The pattern detector neither scores nor waits.
         return Err(Refusal::Invalid);
     }
+    let (reference, scope, threshold) =
+        model_fields(kind, &categories, d.model, e.scope, threshold)?;
     Ok(Rule {
         name,
         protection,
@@ -311,7 +339,8 @@ fn parse_rule(e: EntryIn) -> Result<Rule, Refusal> {
             categories,
             patterns,
             kinds,
-            reference: None,
+            reference,
+            scope,
         },
         input_action,
         redact_scope,
@@ -322,6 +351,56 @@ fn parse_rule(e: EntryIn) -> Result<Rule, Refusal> {
         workloads,
         uninspectable,
     })
+}
+
+/// A model rule's detector model, scope and threshold (#843): the model is
+/// 1 to 200 characters (`validate` requires one, after the egress check, and
+/// checks it against the catalog), every category is one the detector asks
+/// about, the scope defaults to `new_content` and the threshold to the
+/// detector's (stored, so a workspace can tighten it). A pattern rule names
+/// none of them.
+fn model_fields(
+    kind: DetectorKind,
+    categories: &BTreeSet<Category>,
+    model: Option<String>,
+    scope: Option<String>,
+    threshold: Option<Threshold>,
+) -> Result<(Option<String>, Option<DetectorScope>, Option<Threshold>), Refusal> {
+    let field = |f| Err(Refusal::DetectorField(f));
+    if !kind.model() {
+        return match (model, scope) {
+            (None, None) => Ok((None, None, threshold)),
+            (Some(_), _) => field(DetectorField::Model),
+            (None, Some(_)) => field(DetectorField::Scope),
+        };
+    }
+    if model
+        .as_ref()
+        .is_some_and(|m| !(1..=200).contains(&m.chars().count()))
+    {
+        return field(DetectorField::Model);
+    }
+    if !categories
+        .iter()
+        .all(|c| model_categories(kind).contains(c))
+    {
+        return field(DetectorField::Categories);
+    }
+    let default = super::systemone::DEFAULT_THRESHOLD;
+    let scope = scope
+        .as_deref()
+        .map_or(Ok(DetectorScope::NewContent), |v| {
+            name_of(DetectorScope::parse, v)
+        })?;
+    Ok((model, Some(scope), Some(threshold.unwrap_or(default))))
+}
+
+/// The categories a model detector asks about.
+fn model_categories(kind: DetectorKind) -> &'static [Category] {
+    match kind {
+        DetectorKind::Systemone => available::systemone::CATEGORIES,
+        _ => available::judge::CATEGORIES,
+    }
 }
 
 fn parse_tightening(e: &EntryIn) -> Result<Tightening, Refusal> {
@@ -358,6 +437,11 @@ fn parse_tightening(e: &EntryIn) -> Result<Tightening, Refusal> {
             .uninspectable
             .as_deref()
             .map(|v| name_of(Uninspectable::parse, v))
+            .transpose()?,
+        scope: e
+            .scope
+            .as_deref()
+            .map(|v| name_of(DetectorScope::parse, v))
             .transpose()?,
     };
     if t == Tightening::default() {
@@ -480,6 +564,12 @@ pub struct WriteContext<'a> {
     pub foreign_ids: &'a HashSet<Uuid>,
     /// Compiles a custom pattern within the limits.
     pub compile: &'a dyn Fn(&str) -> bool,
+    /// Whether a model is one a rule of the detector may name: in the
+    /// catalog, enabled, serving the detector's protocol (#843). Whether a
+    /// workspace may use it is not checked here: the effective view marks a
+    /// rule whose model a workspace cannot use, and the rule then fails under
+    /// its `on_error`.
+    pub model: &'a dyn Fn(&str, DetectorKind) -> bool,
 }
 
 /// Validate a layer's PUT body into its entries (new ids for new entries) and
@@ -559,6 +649,16 @@ pub fn validate(
                 {
                     return Err(Refusal::DetectorUnavailable);
                 }
+                if t.input_action
+                    .is_some_and(|a| !base.detector.kind.input_actions().contains(&a))
+                {
+                    // An action the rule's detector does not take (redact
+                    // of a model rule).
+                    return Err(Refusal::DetectorField(DetectorField::InputAction));
+                }
+                if t.scope.is_some() && !base.detector.kind.model() {
+                    return Err(Refusal::DetectorField(DetectorField::Scope));
+                }
                 if t.input_action == Some(InputAction::Redact) && !redacts_only_generation(base) {
                     return Err(Refusal::RedactGenerationOnly);
                 }
@@ -575,6 +675,19 @@ pub fn validate(
                 let rule = parse_rule(e)?;
                 if egress_closed && rule.detector.kind.egress() != Egress::Local {
                     return Err(Refusal::EgressNotAllowed);
+                }
+                if rule.detector.kind.model() {
+                    // A model rule is the platform's: a workspace's own
+                    // layer may tighten one, never add one (the 0106 trigger
+                    // holds the same).
+                    if !platform_layer {
+                        return Err(Refusal::DetectorField(DetectorField::Kind));
+                    }
+                    needs(available::MODEL_WRITES, &rule.detector.kind)?;
+                    let named = rule.detector.reference.as_deref();
+                    if !named.is_some_and(|m| (cx.model)(m, rule.detector.kind)) {
+                        return Err(Refusal::DetectorField(DetectorField::Model));
+                    }
                 }
                 availability(&rule)?;
                 patterns += rule.detector.patterns.len();
@@ -603,6 +716,7 @@ fn redacts_only_generation(r: &Rule) -> bool {
 /// the platform rule says.
 fn loosens(base: &Rule, t: &Tightening) -> bool {
     t.uninspectable == Some(Uninspectable::Allow)
+        || t.scope == Some(DetectorScope::NewContent)
         || t.input_action.is_some_and(|a| a < base.input_action)
         || t.output_mode.is_some_and(|m| m < base.output_mode)
         || t.on_error.is_some_and(|o| o < base.on_error)
