@@ -215,6 +215,9 @@ async fn spike_conditions(
     }])
 }
 
+/// The error rate of client attempts: a guardrail detector call's failure
+/// (#843) is counted by its connection's health conditions, not as the
+/// workspace's own request failing.
 async fn error_rate_conditions(
     tx: &mut Transaction<'_, Postgres>,
     rule: &Rule,
@@ -227,7 +230,7 @@ async fn error_rate_conditions(
     ) else {
         return Ok(vec![]);
     };
-    let (finished, failed): (i64, i64) = sqlx::query_as("SELECT count(*) FILTER(WHERE state<>'started'),count(*) FILTER(WHERE state='failed') FROM inference_executions WHERE started_at>=$1 AND started_at<$2 AND ($3::uuid IS NULL OR workspace_id=$3)")
+    let (finished, failed): (i64, i64) = sqlx::query_as("SELECT count(*) FILTER(WHERE state<>'started'),count(*) FILTER(WHERE state='failed') FROM inference_executions WHERE started_at>=$1 AND started_at<$2 AND ($3::uuid IS NULL OR workspace_id=$3) AND guardrail_parent_request_id IS NULL")
         .bind(now - TimeDelta::minutes(i64::from(window)))
         .bind(now)
         .bind(rule.workspace_id)
