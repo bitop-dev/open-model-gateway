@@ -948,33 +948,6 @@ async fn a_stream_past_the_cap_is_stopped_and_settled_as_a_cancelled_one(pool: P
     limits.guardrail_output.max_output_bytes = crate::guardrails::output::MIN_MAX_OUTPUT_BYTES;
     let w = world_with(pool, Wire::Chat, limits).await;
     w.block_rule(&["NEVER-[0-9]{9}"], "fail_closed").await;
-    // Cancelled: the client leaves a held stream.
-    w.hang.on.store(true, Ordering::SeqCst);
-    let response = w.request(Wire::Chat, true).send().await.unwrap();
-    let cancelled: Uuid = response.headers()["x-request-id"]
-        .to_str()
-        .unwrap()
-        .parse()
-        .unwrap();
-    tokio::time::sleep(Duration::from_millis(200)).await;
-    drop(response);
-    tokio::time::timeout(Duration::from_secs(5), w.hang.closed.notified())
-        .await
-        .unwrap();
-    // Stopped: the first piece is past the cap; the upstream stays open
-    // until the gateway drops it.
-    w.hang.on.store(true, Ordering::SeqCst);
-    w.hang.big.store(
-        crate::guardrails::output::MIN_MAX_OUTPUT_BYTES + 1,
-        Ordering::SeqCst,
-    );
-    let (status, stopped, body) = w.raw(Wire::Chat, true).await;
-    assert_eq!(status, 200);
-    assert!(body.contains("guardrail_output_too_large") && !body.contains("[DONE]"));
-    assert!(!body.contains("xxxx"), "nothing of the held output");
-    tokio::time::timeout(Duration::from_secs(5), w.hang.closed.notified())
-        .await
-        .expect("the upstream is dropped");
     let settled = |id: Uuid| {
         let pool = w.f.store.pool.clone();
         async move {
@@ -994,7 +967,42 @@ async fn a_stream_past_the_cap_is_stopped_and_settled_as_a_cancelled_one(pool: P
             panic!("{id} was not settled");
         }
     };
+
+    // Cancelled: the client leaves a held stream.
+    w.hang.on.store(true, Ordering::SeqCst);
+    let response = w.request(Wire::Chat, true).send().await.unwrap();
+    let cancelled: Uuid = response.headers()["x-request-id"]
+        .to_str()
+        .unwrap()
+        .parse()
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    drop(response);
+    tokio::time::timeout(Duration::from_secs(5), w.hang.closed.notified())
+        .await
+        .unwrap();
+    // Settled before the next request: a cancelled stream settles in a task
+    // of its own, holding its key's scope rows, and an admission that waits
+    // for them past its bound (`ADMISSION_LOCK_WAIT`, which a loaded run
+    // can pass) is shed with `scope_busy` (503).
     assert_eq!(settled(cancelled).await, ("cancelled".into(), None));
+    // Stopped: the first piece is past the cap; the upstream stays open
+    // until the gateway drops it.
+    w.hang.on.store(true, Ordering::SeqCst);
+    w.hang.big.store(
+        crate::guardrails::output::MIN_MAX_OUTPUT_BYTES + 1,
+        Ordering::SeqCst,
+    );
+    let (status, stopped, body) = w.raw(Wire::Chat, true).await;
+    let code = serde_json::from_str::<Value>(&body)
+        .ok()
+        .map(|v| v["error"]["code"].clone());
+    assert_eq!(status, 200, "{code:?}");
+    assert!(body.contains("guardrail_output_too_large") && !body.contains("[DONE]"));
+    assert!(!body.contains("xxxx"), "nothing of the held output");
+    tokio::time::timeout(Duration::from_secs(5), w.hang.closed.notified())
+        .await
+        .expect("the upstream is dropped");
     assert_eq!(
         settled(stopped).await,
         ("failed".into(), Some("guardrail_output_too_large".into()))
@@ -1048,8 +1056,11 @@ async fn an_upstream_error_while_held_reaches_the_client_alone(pool: PgPool) {
 /// as found.
 #[dbtest::test]
 async fn the_deadline_while_held_ends_the_stream_with_nothing_held(pool: PgPool) {
+    // Long enough that a loaded run opens the stream well within it (the
+    // guardrail step, admission and the upstream's first piece), short
+    // enough to wait out.
     let limits = crate::inference::EngineLimits {
-        request_timeout: Duration::from_secs(1),
+        request_timeout: Duration::from_secs(5),
         ..Default::default()
     };
     let w = world_with(pool, Wire::Chat, limits).await;
