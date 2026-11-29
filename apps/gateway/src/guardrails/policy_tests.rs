@@ -132,7 +132,6 @@ fn rules_that_need_a_later_phase_are_refused_not_stored() {
         json!({"detector":{"kind":"llm_judge","categories":["moderation"]},"protection":"moderation"}),
         json!({"detector":{"kind":"external","categories":["secret"]}}),
         json!({"output":{"mode":"stop"}}),
-        json!({"output":{"mode":"block"}}),
         json!({"workloads":["audio_speech"]}),
         json!({"workloads":["generation","rerank"]}),
     ];

@@ -35,10 +35,11 @@ fn inference_openapi_vocabulary_covers_every_variant_and_renderer() {
     );
     let anthropic_types = strings(&doc, "AnthropicErrorType");
     // 19 plain variants, 4 scoped ones in both scopes, 2 guardrail variants,
-    // 5 guardrail refusal kinds and 2 drains (with and without an end).
+    // 9 guardrail refusals (5 on input, 4 on output) and 2 drains (with and
+    // without an end).
     assert_eq!(
         e::all().len(),
-        19 + 2 * 4 + 2 + 5 + 2,
+        19 + 2 * 4 + 2 + 9 + 2,
         "variant list is not exhaustive"
     );
     // `guard` is exhaustive over InferenceError (a new variant does not compile);

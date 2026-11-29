@@ -210,3 +210,138 @@ fn a_workspace_without_output_rules_collects_nothing() {
     assert!(!policy(vec![r]).watches_output());
     assert!(!Policy::default().watches_output());
 }
+
+fn blocking(categories: &[Category], kinds: &[Kind], patterns: &[&str], on_error: OnError) -> Rule {
+    let mut r = rule(categories, kinds, patterns);
+    r.output_mode = OutputMode::Block;
+    r.on_error = on_error;
+    r
+}
+
+#[test]
+fn a_block_rule_refuses_the_output_it_finds_something_in() {
+    let p = policy(vec![
+        blocking(&[Category::Secret], &[], &[], OnError::FailClosed),
+        rule(&[Category::PersonalData], &[Kind::Email], &[]),
+    ]);
+    assert!(p.holds_output() && p.holds_fail_closed());
+    let s = secret();
+    let d = p.decide_output(&streamed(&["mail ana.lima@acme-corp.io and ", &s]));
+    let refusal = d.refusal.expect("blocked");
+    assert_eq!(refusal.kind, RefusalKind::OutputBlocked);
+    assert!(refusal.output);
+    assert_eq!(refusal.json()["stage"], "output");
+    // The block rule's finding is the refused one; the monitor rule's is monitored.
+    assert_eq!(
+        actions(&d),
+        vec![
+            (Action::Blocked, Category::Secret, None, 1),
+            (
+                Action::Monitored,
+                Category::PersonalData,
+                Some(Kind::Email),
+                1
+            ),
+        ]
+    );
+    assert!(d.events[0].refused && d.events[0].refuses);
+    assert!(!d.events[1].refused && !d.events[1].refuses);
+    // Nothing found: released, nothing refused.
+    assert!(p.decide_output(&streamed(&["all clear"])).refusal.is_none());
+}
+
+#[test]
+fn a_fail_closed_block_rule_refuses_what_it_could_not_check_a_fail_open_one_releases_it() {
+    let cap = crate::guardrails::output::MIN_MAX_OUTPUT_BYTES;
+    let mut over = OutputText::new(cap);
+    over.observe(&ChatEvent::Delta {
+        text: Some("x".repeat(cap + 1)),
+        tool_calls: Vec::new(),
+    });
+    for (on_error, refused) in [(OnError::FailClosed, true), (OnError::FailOpen, false)] {
+        let p = policy(vec![blocking(
+            &[Category::Custom],
+            &[],
+            &["PROJECT-[A-Z]{4}"],
+            on_error,
+        )]);
+        // Past the cap.
+        let d = p.decide_output(&over);
+        assert_eq!(
+            d.refusal.map(|r| r.kind),
+            refused.then_some(RefusalKind::OutputTooLarge)
+        );
+        assert_eq!(actions(&d)[0].0, Action::Skipped);
+        // A spent budget.
+        let d = p.decide_output_with(&streamed(&["PROJECT-ABCD"]), &Budget::steps(0));
+        assert_eq!(
+            d.refusal.map(|r| r.kind),
+            refused.then_some(RefusalKind::Unavailable)
+        );
+        // No slot, or no room to hold it: retryable, and says nothing was scanned.
+        let d = p.output_skipped();
+        assert_eq!(
+            d.refusal.map(|r| (r.kind, r.scanned)),
+            refused.then_some((RefusalKind::Unavailable, false))
+        );
+        // Every refused decision is a refusing one (the 0100 CHECK).
+        assert!(d.events.iter().all(|e| !e.refused || e.refuses));
+    }
+}
+
+#[test]
+fn output_that_never_reached_the_client_refuses_nothing() {
+    let p = policy(vec![blocking(
+        &[Category::Secret],
+        &[],
+        &[],
+        OnError::FailClosed,
+    )]);
+    let d = p.decide_output(&streamed(&[&secret()])).undelivered();
+    assert!(d.refusal.is_none());
+    assert_eq!(
+        actions(&d),
+        vec![(Action::Monitored, Category::Secret, None, 1)]
+    );
+    assert!(d.events.iter().all(|e| !e.refused && !e.refuses));
+    assert_eq!(p.output_released().len(), 1);
+}
+
+#[test]
+fn a_native_batch_under_a_block_rule_is_refused_unread() {
+    let p = policy(vec![blocking(
+        &[Category::Secret],
+        &[],
+        &[],
+        OnError::FailOpen,
+    )]);
+    let d = p.output_unread().expect("a block rule refuses it");
+    assert_eq!(
+        d.refusal.map(|r| (r.kind, r.output)),
+        Some((RefusalKind::NotSupported, true))
+    );
+    assert!(d.events[0].refused && d.events[0].refuses);
+    assert!(
+        policy(vec![rule(&[Category::Secret], &[], &[])])
+            .output_unread()
+            .is_none()
+    );
+}
+
+#[test]
+fn output_past_the_cap_while_held_is_stopped_without_a_scan() {
+    for (on_error, refused) in [(OnError::FailClosed, true), (OnError::FailOpen, false)] {
+        let p = policy(vec![
+            blocking(&[Category::Secret], &[], &[], on_error),
+            rule(&[Category::Secret], &[], &[]),
+        ]);
+        let d = p.output_too_large();
+        assert_eq!(
+            d.refusal.map(|r| (r.kind, r.output)),
+            refused.then_some((RefusalKind::OutputTooLarge, true))
+        );
+        assert!(d.events.iter().all(|e| e.action == Action::Skipped));
+        assert_eq!(d.events.len(), 2);
+        assert!(d.events.iter().all(|e| !e.refused || e.refuses));
+    }
+}

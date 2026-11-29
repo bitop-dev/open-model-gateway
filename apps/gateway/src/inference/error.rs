@@ -186,6 +186,12 @@ impl InferenceError {
                 crate::guardrails::enforce::RefusalKind::InputTooLarge => {
                     "guardrail_input_too_large"
                 }
+                crate::guardrails::enforce::RefusalKind::OutputBlocked => {
+                    "guardrail_output_blocked"
+                }
+                crate::guardrails::enforce::RefusalKind::OutputTooLarge => {
+                    "guardrail_output_too_large"
+                }
             },
             Self::GuardrailUnavailable => "guardrail_unavailable",
             Self::GuardrailThrottled(_) => "guardrail_rate_limited",
@@ -209,8 +215,11 @@ impl InferenceError {
                     | Self::ImageEditNotPriced
             )
             // A guardrail decision does not change on retry, and a retry
-            // would run the detectors again; an unavailable scan may succeed.
-            || matches!(self, Self::Guardrail(r) if r.kind != crate::guardrails::enforce::RefusalKind::Unavailable)
+            // would run the detectors again; an unavailable scan of the input
+            // may succeed. An output refusal comes after the response was
+            // generated and charged: a retry would generate (and charge) it
+            // again, so none is ever invited.
+            || matches!(self, Self::Guardrail(r) if r.output || r.kind != crate::guardrails::enforce::RefusalKind::Unavailable)
     }
     /// Seconds a client should wait before retrying (`Retry-After`), if known.
     pub fn retry_after_seconds(self) -> Option<u32> {
@@ -220,7 +229,7 @@ impl InferenceError {
             Self::ScopeBusy => Some(SCOPE_BUSY_RETRY_SECONDS),
             Self::GuardrailUnavailable => Some(GUARDRAIL_RETRY_SECONDS),
             Self::Guardrail(r)
-                if r.kind == crate::guardrails::enforce::RefusalKind::Unavailable =>
+                if r.kind == crate::guardrails::enforce::RefusalKind::Unavailable && !r.output =>
             {
                 Some(GUARDRAIL_RETRY_SECONDS.max(r.retry_after))
             }
@@ -285,8 +294,24 @@ impl InferenceError {
             Self::UpstreamUnavailable => "The provider is unavailable",
             Self::InvalidUpstream => "The provider returned an invalid or incomplete response",
             Self::Storage => "Inference accounting is unavailable",
+            Self::Guardrail(r) if r.output => match r.kind {
+                crate::guardrails::enforce::RefusalKind::DetectorFailed => {
+                    "The response was generated and charged, but a guardrail detector could not check it and its rule fails closed, so it was not delivered; error.guardrail names the rule"
+                }
+                crate::guardrails::enforce::RefusalKind::Unavailable => {
+                    "The response was generated and charged, but a guardrail rule that holds it could not check it, so it was not delivered; error.guardrail names the rule"
+                }
+                crate::guardrails::enforce::RefusalKind::OutputTooLarge => {
+                    "The response is larger than a fail-closed guardrail rule checks; it was not delivered in full (the provider's work is charged); error.guardrail names the rule"
+                }
+                _ => {
+                    "The response was blocked by a guardrail policy (the provider's work is charged); error.guardrail names the rule and the category"
+                }
+            },
             Self::Guardrail(r) => match r.kind {
-                crate::guardrails::enforce::RefusalKind::InputBlocked => {
+                crate::guardrails::enforce::RefusalKind::InputBlocked
+                | crate::guardrails::enforce::RefusalKind::OutputBlocked
+                | crate::guardrails::enforce::RefusalKind::OutputTooLarge => {
                     "Blocked by a guardrail policy; error.guardrail names the rule and the category"
                 }
                 crate::guardrails::enforce::RefusalKind::DetectorFailed => {

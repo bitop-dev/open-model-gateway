@@ -612,3 +612,37 @@ async fn mid_stream_failure_after_text_never_stops() {
     assert!(!b.contains("event: message_delta"));
     assert!(!b.contains("event: message_stop"));
 }
+
+/// An output check that could not finish comes after the response was
+/// generated and charged: it is an `api_error`, never the `overloaded_error`
+/// Anthropic clients retry (on a stream its 200 was sent already); the
+/// input's stays `overloaded_error`. On the stream and in the body alike.
+#[tokio::test]
+async fn an_output_refusal_is_never_an_overloaded_error() {
+    use crate::guardrails::enforce::{Refusal, RefusalKind};
+    use crate::guardrails::policy::{Category, DetectorKind};
+    let unavailable = |output| {
+        InferenceError::Guardrail(Refusal {
+            kind: RefusalKind::Unavailable,
+            rule_set_id: uuid::Uuid::nil(),
+            rule_id: uuid::Uuid::nil(),
+            category: Category::Custom,
+            detector: DetectorKind::Pattern,
+            scanned: false,
+            retry_after: 0,
+            output,
+        })
+    };
+    for (output, kind) in [(true, "api_error"), (false, "overloaded_error")] {
+        let e = unavailable(output);
+        let b = body(render(stream(vec![Err(e)]), "id".into(), "m".into())).await;
+        assert_eq!(
+            sse_data(&b, "error")["error"]["type"],
+            kind,
+            "stream, output {output}"
+        );
+        let b = body(error_response(e)).await;
+        let v: Value = serde_json::from_str(&b).unwrap();
+        assert_eq!(v["error"]["type"], kind, "body, output {output}");
+    }
+}

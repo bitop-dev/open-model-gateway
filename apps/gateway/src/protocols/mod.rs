@@ -99,7 +99,9 @@ fn http_status(error: InferenceError) -> StatusCode {
             }
             crate::guardrails::enforce::RefusalKind::InputBlocked
             | crate::guardrails::enforce::RefusalKind::NotSupported
-            | crate::guardrails::enforce::RefusalKind::InputTooLarge => StatusCode::BAD_REQUEST,
+            | crate::guardrails::enforce::RefusalKind::InputTooLarge
+            | crate::guardrails::enforce::RefusalKind::OutputBlocked
+            | crate::guardrails::enforce::RefusalKind::OutputTooLarge => StatusCode::BAD_REQUEST,
         },
     }
 }
@@ -195,6 +197,18 @@ pub(crate) fn batch_line_error(anthropic: bool, error: InferenceError) -> (u16, 
         responses::status(error)
     };
     (status.as_u16(), body)
+}
+
+/// A Responses stream's terminal `error` event: the error's code and
+/// message, and a guardrail refusal's `guardrail` object (a blocked output,
+/// #845), as the other protocols' error bodies carry it.
+fn responses_stream_error(error: InferenceError) -> serde_json::Value {
+    let mut v =
+        serde_json::json!({"code": error.code(), "message": error.message(), "param": null});
+    if let InferenceError::Guardrail(r) = error {
+        v["guardrail"] = r.json();
+    }
+    v
 }
 
 /// OpenAI-wire error envelope. Budget denials use `insufficient_quota` as the
@@ -416,5 +430,49 @@ mod tests {
         };
         assert!(!crate::routing::may_failover(&plan, error));
         assert!(!crate::routing::may_fail_over_unsent(&plan, error));
+    }
+
+    /// #845: an output refusal comes after the response was generated and
+    /// charged: it never invites a retry (a retry would generate it again);
+    /// the refusal before an attempt is sent stays retryable.
+    #[test]
+    fn an_output_refusal_never_invites_a_retry() {
+        use crate::guardrails::enforce::{Refusal, RefusalKind};
+        use crate::guardrails::policy::{Category, DetectorKind};
+        let refusal = |kind, output| {
+            InferenceError::Guardrail(Refusal {
+                kind,
+                rule_set_id: uuid::Uuid::nil(),
+                rule_id: uuid::Uuid::nil(),
+                category: Category::Secret,
+                detector: DetectorKind::Pattern,
+                scanned: false,
+                retry_after: 7,
+                output,
+            })
+        };
+        for kind in [
+            RefusalKind::Unavailable,
+            RefusalKind::DetectorFailed,
+            RefusalKind::OutputBlocked,
+            RefusalKind::OutputTooLarge,
+        ] {
+            let e = refusal(kind, true);
+            let response = error_with_body(e, openai_error_body(e));
+            assert_eq!(response.headers()["x-should-retry"], "false", "{kind:?}");
+            assert!(response.headers().get("retry-after").is_none(), "{kind:?}");
+            if kind == RefusalKind::Unavailable {
+                assert!(e.message().contains("generated and charged"));
+            }
+        }
+        let before = refusal(RefusalKind::Unavailable, false);
+        let response = error_with_body(before, openai_error_body(before));
+        assert!(response.headers().get("x-should-retry").is_none());
+        assert!(response.headers().get("retry-after").is_some());
+        assert!(before.message().contains("nothing was sent"));
+        assert_eq!(
+            openai_error_body(before)["error"]["guardrail"]["stage"],
+            "input"
+        );
     }
 }

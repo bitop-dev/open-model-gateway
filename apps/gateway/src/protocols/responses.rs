@@ -619,11 +619,11 @@ fn render(output: ProviderOutput, id: String, model: String, created: u64) -> Re
                             }
                             if finished { done = true; break; }
                         }
-                        Err(e) => { yield Ok(numbered("error", json!({"code":e.code(),"message":e.message(),"param":null}), &mut seq)); return; }
+                        Err(e) => { yield Ok(numbered("error", super::responses_stream_error(e), &mut seq)); return; }
                     }
                 }
-                if !done { let e = InferenceError::InvalidUpstream; yield Ok(numbered("error", json!({"code":e.code(),"message":e.message(),"param":null}), &mut seq)); return; }
-                let response = match accumulator.finish() { Ok(r) => r, Err(e) => { yield Ok(numbered("error", json!({"code":e.code(),"message":e.message(),"param":null}), &mut seq)); return; } };
+                if !done { let e = InferenceError::InvalidUpstream; yield Ok(numbered("error", super::responses_stream_error(e), &mut seq)); return; }
+                let response = match accumulator.finish() { Ok(r) => r, Err(e) => { yield Ok(numbered("error", super::responses_stream_error(e), &mut seq)); return; } };
                 let terminal = snapshot(&id, &model, created, &response);
                 for (i, item) in terminal["output"].as_array().unwrap().iter().enumerate() {
                     if item["type"] == "message" {

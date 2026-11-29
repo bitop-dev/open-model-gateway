@@ -18,6 +18,7 @@ pub mod images;
 pub mod json_weight;
 mod judge;
 mod output_check;
+mod output_hold;
 pub mod realtime;
 pub mod repository;
 mod request_telemetry;
@@ -90,12 +91,8 @@ pub struct EngineLimits {
     pub image_input: image_buffer::ImageInputLimits,
     /// `POST /v1/images/edits` (`image_edits::ImageEditLimits`).
     pub image_edits: image_edits::ImageEditLimits,
-    /// How much of a delivered attempt's output the output rules read
-    /// (`GATEWAY_GUARDRAIL_MAX_OUTPUT_BYTES`).
-    pub guardrail_max_output_bytes: usize,
-    /// Inserts of output decisions this process runs at once: one in ten of
-    /// the database pool's connections, at least one.
-    pub guardrail_output_records: usize,
+    /// The output checks' settings (`guardrails::output::OutputLimits`).
+    pub guardrail_output: crate::guardrails::output::OutputLimits,
     /// Guardrail detector calls this process runs at once, from a pool
     /// separate from `max_concurrent` (`Engine::detect`): the client request
     /// a detector inspects already holds a permit of that one.
@@ -129,8 +126,7 @@ impl Default for EngineLimits {
             count_concurrency: count::COUNT_CONCURRENCY,
             image_input: image_buffer::ImageInputLimits::default(),
             image_edits: image_edits::ImageEditLimits::default(),
-            guardrail_max_output_bytes: crate::guardrails::output::DEFAULT_MAX_OUTPUT_BYTES,
-            guardrail_output_records: 1,
+            guardrail_output: crate::guardrails::output::OutputLimits::default(),
             guardrail_concurrency: GUARDRAIL_CONCURRENCY,
         }
     }
@@ -159,6 +155,8 @@ pub struct Engine {
     counts: Arc<count::Counts>,
     /// Inserts of output decisions running at once (`output_check`).
     output_records: Arc<Semaphore>,
+    /// Output held until its check (block rules), this process's budget.
+    held_output: Arc<crate::guardrails::limits::HeldOutput>,
     /// Whether the guardrail step applies its per-key bound (not to
     /// gateway-run batch lines: their batch was accepted with a bounded line
     /// count, and a clean line never fails because others were refused).
@@ -230,7 +228,7 @@ impl Engine {
                 && limits.counts_per_connection_per_minute > 0
                 && limits.count_concurrency > 0
                 && limits.count_concurrency <= Semaphore::MAX_PERMITS
-                && (1..=Semaphore::MAX_PERMITS).contains(&limits.guardrail_output_records)
+                && (1..=Semaphore::MAX_PERMITS).contains(&limits.guardrail_output.records)
                 && limits.guardrail_concurrency > 0
                 && limits.guardrail_concurrency <= Semaphore::MAX_PERMITS,
             "invalid inference limits"
@@ -246,7 +244,8 @@ impl Engine {
             realtime: realtime::RealtimeLimits::default(),
             recorder: None,
             counts: Arc::new(count::Counts::new(limits.count_concurrency)),
-            output_records: Arc::new(Semaphore::new(limits.guardrail_output_records)),
+            output_records: Arc::new(Semaphore::new(limits.guardrail_output.records)),
+            held_output: limits.guardrail_output.held(),
             per_key_bound: true,
             health_write_bound: HEALTH_WRITE_BOUND,
         })
@@ -293,6 +292,7 @@ impl Engine {
             counts: self.counts.clone(),
             // Batch lines' output rows share the process's insert bound.
             output_records: self.output_records.clone(),
+            held_output: self.held_output.clone(),
             per_key_bound: false,
             health_write_bound: self.health_write_bound,
         }
