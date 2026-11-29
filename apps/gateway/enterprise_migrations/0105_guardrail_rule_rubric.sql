@@ -4,11 +4,12 @@
 -- or paragraph separator or invisible format character, so it is one line
 -- and reads as what it is), on a judge rule only, never on a tightening
 -- entry; a custom rule carries either its patterns (the pattern detector)
--- or its rubric (the judge), never both.
+-- or its rubric (the judge), never both, and a judge rule carries no
+-- patterns.
 --
 -- The column is nullable with no default: a catalog-only change, no table
 -- rewrite. Every existing row has no rubric.
-SET lock_timeout = '10s';
+SET LOCAL lock_timeout = '10s';
 
 ALTER TABLE guardrail_rules ADD COLUMN rubric text;
 
@@ -25,7 +26,7 @@ BEGIN
   n := n + 1;
  END LOOP;
  IF n <> 1 THEN
-  RAISE EXCEPTION '0106: expected one custom-patterns CHECK on guardrail_rules, found %', n
+  RAISE EXCEPTION '0105: expected one custom-patterns CHECK on guardrail_rules, found %', n
    USING ERRCODE = '23514',
    HINT = 'Compare with SELECT conname, pg_get_constraintdef(oid) FROM pg_constraint WHERE conrelid = ''public.guardrail_rules''::regclass AND contype = ''c''; the 0092 CHECK says a custom rule carries its patterns.';
  END IF;
@@ -47,3 +48,9 @@ ALTER TABLE guardrail_rules ADD CONSTRAINT guardrail_rules_rubric CHECK (
   AND char_length(rubric) BETWEEN 1 AND 2000
   AND rubric ~ '[^[:space:]\u00a0\u1680\u2000-\u200a\u202f\u205f\u3000]'
   AND rubric !~ '[\x01-\x1f\x7f-\x9f\u00ad\u061c\u180e\u200b-\u200f\u2028-\u202e\u2060-\u206f\ufeff]'));
+
+-- A judge rule carries no patterns: a custom judge rule judges by its
+-- rubric. No judge rule is stored yet (none can be written), so validation
+-- cannot fail.
+ALTER TABLE guardrail_rules ADD CONSTRAINT guardrail_rules_judge_patterns CHECK (
+ detector_kind IS DISTINCT FROM 'llm_judge' OR cardinality(patterns) = 0);

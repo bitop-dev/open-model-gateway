@@ -617,7 +617,7 @@ async fn the_judge_s_cap_counts_the_text_as_it_is_sent(pool: PgPool) {
 }
 
 /// A custom judge rule with its own rubric (stored as the write API will
-/// store it, 0106) blocks what its rubric flags, asked in a call of its
+/// store it, 0105) blocks what its rubric flags, asked in a call of its
 /// own beside a built-in judge rule naming the same model.
 #[dbtest::test]
 async fn a_rule_s_own_rubric_is_asked_in_its_own_call(pool: PgPool) {
@@ -670,7 +670,7 @@ async fn a_rule_s_own_rubric_is_asked_in_its_own_call(pool: PgPool) {
     );
 }
 
-/// Migration 0106's CHECK and the gateway's `valid_rubric` accept and
+/// Migration 0105's CHECK and the gateway's `valid_rubric` accept and
 /// refuse the same rubrics.
 #[dbtest::test]
 async fn the_database_and_the_gateway_agree_on_a_rubric(pool: PgPool) {

@@ -246,7 +246,7 @@ pub struct Detector {
     pub kinds: BTreeSet<Kind>,
     /// A later phase's detector model or service.
     pub reference: Option<String>,
-    /// An LLM-judge rule's own rubric (category `custom` only, 0106):
+    /// An LLM-judge rule's own rubric (category `custom` only, 0105):
     /// configuration, like custom patterns.
     pub rubric: Option<String>,
 }

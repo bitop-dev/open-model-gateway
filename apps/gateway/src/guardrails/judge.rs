@@ -50,7 +50,7 @@ pub const MAX_RUBRIC_CHARS: usize = 2_000;
 /// paragraph separator, or an invisible format character (bidi controls,
 /// zero-width characters, the soft hyphen, the byte-order mark), so a
 /// rubric is one line and reads as what it is. The same set as migration
-/// 0106's CHECK.
+/// 0105's CHECK.
 pub fn refused_in_rubric(c: char) -> bool {
     c.is_control()
         || matches!(
@@ -67,7 +67,7 @@ pub fn refused_in_rubric(c: char) -> bool {
 
 /// Whether `rubric` is one a rule may hold: 1 to [`MAX_RUBRIC_CHARS`]
 /// characters, not only whitespace, none of them [`refused_in_rubric`], as
-/// migration 0106's CHECK says.
+/// migration 0105's CHECK says.
 pub fn valid_rubric(rubric: &str) -> bool {
     (1..=MAX_RUBRIC_CHARS).contains(&rubric.chars().count())
         && rubric.chars().any(|c| !c.is_whitespace())

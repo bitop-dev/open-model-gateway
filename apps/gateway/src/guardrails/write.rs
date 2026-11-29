@@ -437,7 +437,7 @@ fn systemone_runnable(r: &Rule) -> Result<(), Refusal> {
 /// Whether this release runs a stored LLM-judge rule: one naming its
 /// detector model, monitoring or blocking input, and either looking only for
 /// the categories its built-in rubrics cover, or only for `custom` by a
-/// rubric of its own (0106). No write sends a detector model yet, so a judge
+/// rubric of its own (0105). No write sends a detector model yet, so a judge
 /// rule written through the API is never runnable.
 fn judge_runnable(r: &Rule) -> Result<(), Refusal> {
     use super::policy::{Category, OutputMode, Protection, available::judge};
