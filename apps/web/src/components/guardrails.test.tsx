@@ -16,6 +16,9 @@ import { attemptFilters, logsSearch, requestFilters, requestQuery } from "../lib
 import { dashboardHref, parseDashboardLocation } from "../lib/locations";
 import { admin, auditor, markup, member, team, testClient } from "../lib/test-fixtures";
 
+// Dialog flows type and pick through several fields: more than the default 5 s under a full parallel run.
+vi.setConfig({ testTimeout: 15_000 });
+
 beforeEach(() => {
   document.cookie = "omg_csrf=test-csrf; Path=/";
   vi.stubGlobal("ResizeObserver", class { observe() {} unobserve() {} disconnect() {} });
@@ -856,8 +859,10 @@ describe("System One rules (#843)", () => {
   it("sends a model rule back with its model and scope, and a tightening with its scope", () => {
     expect(toInput({ ...guard, scope: "all" })).toMatchObject({ detector: { kind: "systemone", categories: ["moderation"], model: "company/guard" }, scope: "all", threshold: 0.5, timeout_ms: 5000 });
     expect(toInput({ id: "t", tightens: "r-guard", scope: "all", threshold: 0.3 })).toEqual({ id: "t", tightens: "r-guard", scope: "all", threshold: 0.3 });
-    // A tightening to redact or an output mode never applies to a model rule; a scope never to a pattern rule.
-    expect(stricterPart({ tightens: "r-guard", input: { action: "redact" }, output: { mode: "monitor" }, scope: "all" }, guard)).toEqual({ tightens: "r-guard", scope: "all" });
+    // A tightening to redact, or to stop responses, never applies to a model rule; monitor and block do (#844); a scope never to a pattern rule.
+    expect(stricterPart({ tightens: "r-guard", input: { action: "redact" }, output: { mode: "monitor" }, scope: "all" }, guard)).toEqual({ tightens: "r-guard", output: { mode: "monitor" }, scope: "all" });
+    expect(stricterPart({ tightens: "r-guard", output: { mode: "stop" } }, guard)).toBeNull();
+    expect(stricterPart({ tightens: "r-guard", output: { mode: "block" } }, guard)).toEqual({ tightens: "r-guard", output: { mode: "block" } });
     expect(stricterPart({ tightens: "r-secrets", scope: "all" }, secrets)).toBeNull();
   });
   it("adds a System One rule to a type default, choosing only among models that serve System One", async () => {
@@ -918,6 +923,32 @@ describe("System One rules (#843)", () => {
       name: "Falcon", protection: "custom", detector: { kind: "llm_judge", categories: ["custom"], model: "company/chat", rubric: "Flag the text if it names Project Falcon." },
       input: { action: "monitor" }, output: { mode: "block" }, scope: "new_content", threshold: 0.5, timeout_ms: 5000, workloads: ["generation", "embeddings"],
     }]);
+  });
+  it("tightens a model rule to block its responses, and says so", async () => {
+    const monitor = { ...guard, input: { action: "monitor" as const }, scope: "all" as const, threshold: 0, on_error: "fail_closed" as const, workloads: ["generation" as Workload] };
+    const fetch = serve({ [guardrailsPath(team.id)]: () => view({ platform: { source: "type_default", rule_set: { ...platformSet, rules: [monitor] } }, effective: [inEffect(monitor)] }) });
+    const user = mount(<WorkspaceGuardrailsTab workspace={team} />);
+    await user.click(await screen.findByRole("button", { name: "Tighten Moderation" }));
+    await user.selectOptions(screen.getByLabelText(/^On responses/), "block");
+    await user.click(screen.getByRole("button", { name: "Tighten" }));
+    await waitFor(() => expect(writes(fetch)).toHaveLength(1));
+    expect(writes(fetch)[0]![2].rules).toEqual([toInput(codes), { tightens: "r-guard", output: { mode: "block" } }]);
+    expect(inspectionSentence(inEffect({ ...monitor, output: { mode: "block" } }))).toContain("On responses: holds each response until it ended and was checked");
+  });
+  it("says a judge rule judges by its own rubric, and edits it with its rubric", async () => {
+    const judge: StoredRule = { ...guard, id: "r-judge", name: "Falcon", protection: "custom", detector: { kind: "llm_judge", categories: ["custom"], model: "company/chat", egress: "model", rubric: "Flag the text if it names Project Falcon.", has_rubric: true } };
+    expect(inspectionSentence(inEffect(judge))).toContain("fall under its own rubric (“Flag the text if it names Project Falcon.”)");
+    expect(inspectionSentence(inEffect({ ...judge, detector: { ...judge.detector, rubric: undefined } }))).toContain("fall under its own rubric (found at a probability");
+    const data: TypeDefault = { kind: "team", rule_set: { ...platformSet, rules: [judge] }, inspected_workloads: ["generation", "embeddings"] };
+    const fetch = serve({ [typeDefaultPath("team")]: () => data, [`/api/v1/platform/models`]: () => models });
+    const user = mount(<AdminGuardrails session={admin} tab="team" onTabChange={() => {}} />);
+    await user.click(await screen.findByRole("button", { name: "Edit Falcon" }));
+    expect((screen.getByLabelText("Judges by") as HTMLSelectElement).value).toBe("custom");
+    expect((screen.getByLabelText(/^Rubric/) as HTMLInputElement).value).toBe("Flag the text if it names Project Falcon.");
+    await user.selectOptions(screen.getByLabelText(/^On responses/), "monitor");
+    await user.click(screen.getByRole("button", { name: "Save rule" }));
+    await waitFor(() => expect(writes(fetch)).toHaveLength(1));
+    expect(writes(fetch)[0]![2].rules[0]).toMatchObject({ id: "r-judge", protection: "custom", detector: { kind: "llm_judge", categories: ["custom"], model: "company/chat", rubric: "Flag the text if it names Project Falcon." }, output: { mode: "monitor" } });
   });
   it("writes a judge rule back with its rubric when its layer is saved", async () => {
     const judge: StoredRule = { ...guard, id: "r-judge", name: "Falcon", protection: "custom", output: { mode: "block" }, detector: { kind: "llm_judge", categories: ["custom"], model: "company/chat", egress: "model", rubric: "Flag the text if it names Project Falcon.", has_rubric: true } };
@@ -990,7 +1021,7 @@ describe("System One rules (#843)", () => {
     const stale = { id: "t-r", tightens: "r-guard", input: { action: "redact" as const } };
     const fetch = serve({ [guardrailsPath(team.id)]: () => view({ platform: { source: "type_default", rule_set: { ...platformSet, rules: [guard] } }, local: { ...localSet, rules: [codes, stale] }, effective: [inEffect(guard), effective(codes, "workspace_local", "set-l")] }) });
     const user = mount(<WorkspaceGuardrailsTab workspace={team} />);
-    expect(await screen.findByText(/“Moderation” is a System One rule, which monitors or blocks input only: redaction doesn't apply to it/)).toBeTruthy();
+    expect(await screen.findByText(/“Moderation” is a model rule, which monitors or blocks: redaction doesn't apply to it/)).toBeTruthy();
     await user.click(screen.getByRole("button", { name: "Edit Code names" }));
     await user.click(screen.getByRole("button", { name: "Save rule" }));
     await waitFor(() => expect(writes(fetch)).toHaveLength(1));

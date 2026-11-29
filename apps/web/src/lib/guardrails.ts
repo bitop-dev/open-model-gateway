@@ -162,12 +162,15 @@ function modelSentence(e: Partial<StoredRule>): string {
   ];
   const how = e.input?.action === "block" ? "and refuses a request where it finds one" : "and records what it finds; the request goes on";
   const threshold = typeof e.threshold === "number" ? ` (found at a probability of ${e.threshold} or more)` : "";
-  const asks = read.length ? `Asks ${e.detector?.model ?? "its detector model"} whether ${list(read)} contain ${list(cats)}${threshold}, ${how}.` : "";
+  // A judge rule's own rubric (#844): what it flags is the rubric's, shown to its readers only.
+  const own = e.detector?.kind === "llm_judge" && (e.detector.rubric !== undefined || e.detector.has_rubric);
+  const flags = own ? (e.detector?.rubric ? `fall under its own rubric (“${e.detector.rubric}”)` : "fall under its own rubric") : `contain ${list(cats)}`;
+  const asks = read.length ? `Asks ${e.detector?.model ?? "its detector model"} whether ${list(read)} ${flags}${threshold}, ${how}.` : "";
   const cost = scope === "all" ? " It reads every user and tool text of the conversation on every request, so its cost grows with the conversation." : " A client can place its own text before an assistant turn of its own, where this scope doesn't read it; All turns reads that too.";
   const failure = e.on_error === "fail_closed" ? " If the detector can't answer, the request is refused." : ` ${failOpenNote}`;
   // Content it can't read is decided by `uninspectable`, as for every rule.
   const unreadable = e.input?.action === "block" && e.uninspectable !== "allow" ? " It also refuses a request it can't read (one with an image, audio or a document that isn't plain text)." : "";
-  return `${asks}${workloads.includes("generation") ? cost : ""}${unreadable} ${neverRead} ${billedNote}${failure} ${egressSentence(e)}`.trim();
+  return `${asks}${workloads.includes("generation") ? cost : ""}${unreadable}${outputNote(e)} ${neverRead} ${billedNote}${failure} ${egressSentence(e)}`.trim();
 }
 
 /**
@@ -339,11 +342,11 @@ export function stricterPart(t: Record<string, unknown>, base: StoredRule): Reco
   const input = (t.input as { action?: InputAction } | undefined)?.action, output = (t.output as { mode?: string } | undefined)?.mode as "off" | "monitor" | "stop" | "block" | undefined;
   const onError = t.on_error as "fail_open" | "fail_closed" | undefined, threshold = t.threshold as number | undefined;
   // Redact applies only while the platform rule covers generation alone (the server then runs the rule as the platform set it),
-  // and never to a model rule, whose detector monitors or blocks and reads input only (#843).
+  // and never to a model rule, whose detector monitors or blocks (#843); nor does a stop of a model rule's responses (#844).
   const model = isModelRule(base), redactable = !model && (base.workloads ?? ["generation", "embeddings"]).every(w => w === "generation");
   const keep = {
     ...(input !== undefined && actionRank(input) >= actionRank(base.input.action) && (input !== "redact" || redactable) ? { input: { action: input } } : {}),
-    ...(output !== undefined && (!model || output === "off") && outputRank(output) >= outputRank((base.output?.mode ?? "off") as "off") ? { output: { mode: output } } : {}),
+    ...(output !== undefined && (!model || output !== "stop") && outputRank(output) >= outputRank((base.output?.mode ?? "off") as "off") ? { output: { mode: output } } : {}),
     // A model rule read in full; a scope on a pattern rule does not apply.
     ...(t.scope === "all" && model ? { scope: "all" } : {}),
     ...(onError !== undefined && base.on_error !== undefined && errorRank(onError) >= errorRank(base.on_error) ? { on_error: onError } : {}),

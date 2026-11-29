@@ -52,12 +52,6 @@ pub(super) fn model_categories(kind: DetectorKind) -> &'static [Category] {
     }
 }
 
-/// A stored model rule's output modes. A model judges the whole output
-/// once, after it is generated (the output check), so there is no point in a
-/// stream at which to `stop` it: `stop` is not runnable for one.
-const MODEL_OUTPUT_MODES: &[OutputMode] =
-    &[OutputMode::Off, OutputMode::Monitor, OutputMode::Block];
-
 /// Whether this release runs a stored System One rule: one naming its
 /// detector model, looking only for the categories its fixed questions
 /// cover, monitoring or blocking input. A platform layer's write checks the
@@ -80,7 +74,7 @@ pub(super) fn systemone_runnable(r: &Rule) -> Result<(), Refusal> {
         return Err(Refusal::DetectorUnavailable);
     }
     needs(systemone::INPUT_ACTIONS, &r.input_action)?;
-    needs(MODEL_OUTPUT_MODES, &r.output_mode)?;
+    needs(available::MODEL_WRITE_OUTPUT_MODES, &r.output_mode)?;
     for w in &r.workloads {
         needs(available::WORKLOADS, w)?;
     }
@@ -123,7 +117,7 @@ pub(super) fn judge_runnable(r: &Rule) -> Result<(), Refusal> {
         }
     }
     needs(judge::INPUT_ACTIONS, &r.input_action)?;
-    needs(MODEL_OUTPUT_MODES, &r.output_mode)?;
+    needs(available::MODEL_WRITE_OUTPUT_MODES, &r.output_mode)?;
     for w in &r.workloads {
         needs(available::WORKLOADS, w)?;
     }
@@ -155,7 +149,6 @@ pub(super) fn writable(r: &Rule) -> bool {
         || (available::MODEL_WRITES.contains(&r.detector.kind)
             && r.detector.kinds.is_empty()
             && (r.detector.rubric.is_none() || r.detector.kind == DetectorKind::LlmJudge)
-            && available::MODEL_WRITE_OUTPUT_MODES.contains(&r.output_mode)
             && runnable(r).is_ok())
 }
 
@@ -216,13 +209,8 @@ pub(super) fn model_rule_fits(
         return Err(Refusal::DetectorField(DetectorField::Kind));
     }
     needs(available::MODEL_WRITES, &rule.detector.kind)?;
-    // A model rule never runs `stop` (`MODEL_OUTPUT_MODES`): a rule this
-    // release cannot run. It runs `monitor` and `block` when stored, but the
-    // API writes one with output `off` only, until it takes those modes.
-    needs(MODEL_OUTPUT_MODES, &rule.output_mode)?;
-    if !available::MODEL_WRITE_OUTPUT_MODES.contains(&rule.output_mode) {
-        return Err(Refusal::DetectorField(DetectorField::OutputMode));
-    }
+    // A model rule never runs `stop`: a rule this release cannot run.
+    needs(available::MODEL_WRITE_OUTPUT_MODES, &rule.output_mode)?;
     let named = rule.detector.reference.as_deref();
     match named.and_then(|m| (cx.model)(m, rule.detector.kind)) {
         Some(true) => Ok(()),

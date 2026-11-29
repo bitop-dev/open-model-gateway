@@ -1619,6 +1619,22 @@ async fn a_judge_rule_is_written_with_its_rubric_and_its_model_is_checked(pool: 
     let written = &body["rule_set"]["rules"][0];
     assert_eq!(written["detector"]["rubric"], rubric);
     assert_eq!(written["output"]["mode"], "block");
+    // A workspace's own layer never holds one (its owner may tighten one).
+    let (status, body) = put(
+        &f.s,
+        &f.owner,
+        &local(f.team),
+        json!({"rules":[judge("company/judge", rubric)]}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    assert!(
+        body["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("detector.kind"),
+        "{body}"
+    );
     // Written back as it is: a PUT keeping the rule keeps its rubric.
     let mut kept = judge("company/judge", rubric);
     kept["id"] = written["id"].clone();

@@ -59723,7 +59723,7 @@
                       "additionalProperties": false,
                       "properties": {
                         "categories": {
-                          "description": "custom only alone, with detector.rubric; secret is a pattern category (400 guardrail_detector_unavailable, the message naming detector.categories).",
+                          "description": "custom only alone and with detector.rubric (custom beside another category, or a rubric on any other, is 400 guardrail_detector_unavailable naming detector.rubric; custom without a rubric names detector.categories); secret is a pattern category.",
                           "items": {
                             "enum": [
                               "moderation",
@@ -60781,7 +60781,7 @@
                       "additionalProperties": false,
                       "properties": {
                         "categories": {
-                          "description": "custom only alone, with detector.rubric; secret is a pattern category (400 guardrail_detector_unavailable, the message naming detector.categories).",
+                          "description": "custom only alone and with detector.rubric (custom beside another category, or a rubric on any other, is 400 guardrail_detector_unavailable naming detector.rubric; custom without a rubric names detector.categories); secret is a pattern category.",
                           "items": {
                             "enum": [
                               "moderation",

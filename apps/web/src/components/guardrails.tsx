@@ -36,7 +36,7 @@ export async function guardrailWrite<T>(write: () => Promise<T>, names: Record<s
     // A PUT that would drop a stored rule this release can't write back (#843) names it.
     if (error instanceof ApiError && error.reason === "guardrail_detector_unavailable" && error.detail?.rule) {
       const name = names[error.detail.rule];
-      throw new ApiError(error.status, error.code, `This layer holds ${name ? `“${name}”` : "a rule"}, which this release can't write back (a model judge rule, or a System One rule naming personal-data kinds): saving the layer would drop it, so the save is refused.`, error.reason, error.detail);
+      throw new ApiError(error.status, error.code, `This layer holds ${name ? `“${name}”` : "a rule"}, which this release can't write back (a model rule naming personal-data kinds, or one this release can't run): saving the layer would drop it, so the save is refused.`, error.reason, error.detail);
     }
     if (error instanceof ApiError && error.reason && refusalMessages[error.reason]) throw new ApiError(error.status, error.code, refusalMessages[error.reason]!, error.reason, error.detail);
     throw error;
@@ -162,7 +162,7 @@ const servesSystemone = (m: Model) => m.supported_protocols.includes("systemone"
 /** A model a judge rule may name: one that serves Chat Completions (the judge's protocol, checked again at write). */
 const servesChat = (m: Model) => m.supported_protocols.includes("chat_completions");
 /** A judge rule's own rubric as the server stores it: one line of 1 to 2,000 characters, not only whitespace (`judge::valid_rubric`). */
-export const rubricError = (v: string) => !v.trim() ? "Write the rubric: what the judge flags." : [...v].length > 2000 ? "A rubric is at most 2,000 characters." : /[\u0000-\u001f\u007f-\u009f\u2028\u2029\u200b-\u200f\u202a-\u202e\u2060-\u2064\u2066-\u206f\u00ad\ufeff]/.test(v) ? "A rubric is one line, with no control or invisible character." : undefined;
+export const rubricError = (v: string) => !v.trim() ? "Write the rubric: what the judge flags." : [...v].length > 2000 ? "A rubric is at most 2,000 characters." : /[\u0000-\u001f\u007f-\u009f\u2028\u2029\u200b-\u200f\u202a-\u202e\u2060-\u206f\u00ad\ufeff\u061c\u180e]/.test(v) ? "A rubric is one line, with no control or invisible character." : undefined;
 /**
  * A model rule's fields (#843, #844, platform layers): the detector model
  * (only models in the catalog that serve the detector's protocol; the server
@@ -192,7 +192,11 @@ const modelFields = (rule: StoredRule | undefined, model: (v: Record<string, str
     // A model judges the whole response once, after it is generated: it monitors or blocks it, never stops it mid-stream.
     { name: "model_output", label: "On responses", type: "select", required: true, value: rule?.output?.mode ?? "off", visibleWhen: model,
       help: "Monitor sends the response's text to the model after the client has it, and records what it finds. Block holds the response until the model answers, then sends or withholds it; the response is charged either way, and the model's call is billed too.",
-      validate: (v, all) => model(all) && !rule && v === "off" && all.model_action === "off" ? "A rule that is off on input checks only responses: choose a mode here, or an action on input." : undefined,
+      validate: (v, all) => {
+        if (!model(all)) return undefined;
+        if (!rule && v === "off" && all.model_action === "off") return "A rule that is off on input checks only responses: choose a mode here, or an action on input.";
+        try { return v !== "off" && !parseCheckboxValues(all.workloads ?? "[]").includes("generation") ? "Responses are checked on generation requests only: tick Generation, or turn this off." : undefined; } catch { return undefined; }
+      },
       options: [{ value: "off", label: "Off: responses are not checked" }, { value: "monitor", label: "Monitor: recorded after the response" }, { value: "block", label: "Block: held until the model answers" }] },
     { name: "threshold", label: "Threshold", inputMode: "decimal", value: String(rule?.threshold ?? 0.5), visibleWhen: model, requiredWhen: model, validate: (v, all) => model(all) ? thresholdError(v) : undefined,
       help: "A category is found when the model's score reaches this, from 0 to 1 in thousandths. Lower finds more; a workspace can lower it, never raise it." },
