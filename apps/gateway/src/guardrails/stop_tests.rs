@@ -19,6 +19,7 @@ fn policy(categories: &[Category], kinds: &[Kind], patterns: &[&str], on_error: 
             kinds: kinds.iter().copied().collect(),
             reference: None,
             rubric: None,
+            scope: None,
         },
         input_action: InputAction::Off,
         redact_scope: RedactScope::UserText,
