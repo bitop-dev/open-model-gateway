@@ -106,7 +106,8 @@ test("a workspace rule blocks a request and the admin pages show the layers", as
     const blocked = requests.data.find((r: { key?: { id: string } }) => r.key?.id === key.id);
     expect(blocked).toMatchObject({ status: "blocked", attempts: 0, guardrail: { refused: true } });
     await blair.page.goto(`/workspaces/${ws}/requests/${blocked.root_request_id}`);
-    await expect(blair.page.getByText("Refused by guardrails before any attempt: nothing was sent or charged.")).toBeVisible();
+    // Refused by a pattern rule: no detector call was made, so nothing of it was sent or charged.
+    await expect(blair.page.getByText("Refused by guardrails before any attempt: nothing of this request was sent to its model or charged.", { exact: true })).toBeVisible();
     const decisions = blair.page.getByRole("table", { name: "Guardrail decisions" });
     await expect(decisions.getByText("Blocked")).toBeVisible();
     await expect(decisions.getByText("Custom patterns")).toBeVisible();

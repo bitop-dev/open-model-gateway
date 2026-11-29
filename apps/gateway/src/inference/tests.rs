@@ -1885,6 +1885,7 @@ async fn a_fail_open_release_hands_off_its_copy_at_the_deadline() {
             kinds: Default::default(),
             reference: None,
             scope: None,
+            rubric: None,
         },
         input_action: InputAction::Off,
         redact_scope: RedactScope::UserText,

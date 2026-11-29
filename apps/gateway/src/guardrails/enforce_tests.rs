@@ -24,6 +24,7 @@ fn rule(categories: &[Category], patterns: &[&str], action: InputAction) -> Rule
             kinds: Default::default(),
             reference: None,
             scope: None,
+            rubric: None,
         },
         input_action: action,
         redact_scope: RedactScope::UserText,

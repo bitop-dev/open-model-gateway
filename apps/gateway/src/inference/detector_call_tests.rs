@@ -582,6 +582,8 @@ async fn a_detector_call_runs_no_guardrails(pool: PgPool) {
 async fn a_detector_call_counts_against_rates_and_snapshots_the_cost_center(pool: PgPool) {
     let w = world(pool, 4, answered()).await;
     let f = &w.f;
+    // Both calls in one requests-per-minute window, whenever the test runs.
+    f.store.freeze_admission_clock().await.unwrap();
     let center = Uuid::now_v7();
     sqlx::query("INSERT INTO cost_centers(id,name,code) VALUES($1,'Research','R-1')")
         .bind(center)
@@ -716,4 +718,113 @@ async fn a_workspace_at_its_share_is_busy_while_another_s_call_runs(pool: PgPool
         .unwrap();
     held.await.unwrap().unwrap();
     assert_eq!(w.hits.load(Ordering::SeqCst), 2);
+}
+
+/// A detector call's hold is leased until its own deadline (plus the
+/// settlement margin), never a whole request timeout: one cancelled while its
+/// admission commits stops counting toward requests at once that soon (its
+/// hold, if its cost is unknown, is kept by lease reconciliation).
+#[dbtest::test]
+async fn a_detector_call_s_lease_ends_with_its_deadline(pool: PgPool) {
+    let w = world(pool, 4, answered()).await;
+    let f = &w.f;
+    let parent = Uuid::now_v7();
+    w.engine
+        .detect(
+            f.principal,
+            parent,
+            request(),
+            Instant::now() + Duration::from_secs(2),
+        )
+        .await
+        .unwrap();
+    let leased: f64 = sqlx::query_scalar("SELECT extract(epoch FROM r.lease_expires_at-r.admitted_at)::float8 FROM governance_reservations r JOIN inference_executions e ON e.id=r.execution_id WHERE e.guardrail_parent_request_id=$1")
+        .bind(parent)
+        .fetch_one(&f.store.pool)
+        .await
+        .unwrap();
+    assert!(leased <= 8.0, "leased {leased} s for a 2 s detector call");
+    assert!(leased >= 5.0, "the settlement margin: {leased} s");
+}
+
+/// A detector call's workspace share is given back with its pool permit: a
+/// call whose settlement outlives its deadline keeps both until it is
+/// settled, so its workspace cannot start another call beyond its share
+/// meanwhile.
+#[dbtest::test]
+async fn a_timed_out_call_s_share_is_held_until_it_is_settled(pool: PgPool) {
+    // The detector model never answers in time.
+    let w = world_on(pool, 4, answered(), false, Duration::from_secs(5)).await;
+    let f = &w.f;
+    // The timed-out call's settlement takes a while.
+    slow_settlements(&f.store.pool).await;
+    let soon = || Instant::now() + Duration::from_millis(500);
+    let first = w
+        .engine
+        .detect(f.principal, Uuid::now_v7(), request(), soon())
+        .await;
+    assert!(
+        matches!(first, Err(InferenceError::Timeout)),
+        "{:?}",
+        first.err()
+    );
+    // Its settlement is still running, with the workspace's share (one).
+    let second = w
+        .engine
+        .detect(f.principal, Uuid::now_v7(), request(), soon())
+        .await;
+    assert!(
+        matches!(second, Err(InferenceError::Busy)),
+        "{:?}",
+        second.err()
+    );
+    assert_eq!(
+        w.hits.load(Ordering::SeqCst),
+        1,
+        "the second call was not made"
+    );
+}
+
+/// Every reservation settlement takes 1.5 s (a slow write).
+async fn slow_settlements(pool: &PgPool) {
+    sqlx::raw_sql("CREATE FUNCTION slow_settle() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN IF NEW.state<>OLD.state THEN PERFORM pg_sleep(1.5); END IF; RETURN NEW; END $$; CREATE TRIGGER slow_settle BEFORE UPDATE ON governance_reservations FOR EACH ROW EXECUTE FUNCTION slow_settle();")
+        .execute(pool)
+        .await
+        .unwrap();
+}
+
+/// A detector call dropped mid-attempt (its client went away) is settled in
+/// the background as cancelled: that settlement keeps the call's pool permit
+/// and its workspace's share until it ends, as a timed-out call's does.
+#[dbtest::test]
+async fn a_dropped_call_s_share_is_held_until_it_is_settled(pool: PgPool) {
+    let w = world_on(pool, 4, answered(), false, Duration::from_secs(5)).await;
+    let f = &w.f;
+    slow_settlements(&f.store.pool).await;
+    let (engine, principal) = (w.engine.clone(), f.principal);
+    let call = tokio::spawn(async move {
+        engine
+            .detect(principal, Uuid::now_v7(), request(), deadline())
+            .await
+    });
+    while w.hits.load(Ordering::SeqCst) == 0 {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    call.abort();
+    let _ = call.await;
+    let soon = Instant::now() + Duration::from_millis(500);
+    let second = w
+        .engine
+        .detect(f.principal, Uuid::now_v7(), request(), soon)
+        .await;
+    assert!(
+        matches!(second, Err(InferenceError::Busy)),
+        "{:?}",
+        second.err()
+    );
+    assert_eq!(
+        w.hits.load(Ordering::SeqCst),
+        1,
+        "the second call was not made"
+    );
 }

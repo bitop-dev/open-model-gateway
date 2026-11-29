@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { chartLabeler, chartNumber, compareDecimal, customRangeError, decimalChange, dimensionOptions, divideExact, exactInteger, exploreCsv, exploreQuery, formatDecimalMicroUsd, formatMetric, formatRatioPercent, groupStats, meanDecimal, parseDecimal, periodLabel, periodToSearch, pivotFromUsageSearch, pivotToUsageSearch, recordCostText, recordStatusText, recordsQuery, statusList, usageContext, usageFilters, usagePeriod, usageQuery, visibleBudgets, type ExploreResponse } from "./usage";
+import { chartLabeler, chartNumber, compareDecimal, customRangeError, decimalChange, dimensionOptions, divideExact, exactInteger, exploreCsv, exploreQuery, formatDecimalMicroUsd, formatMetric, formatRatioPercent, groupName, groupStats, meanDecimal, parseDecimal, periodLabel, periodToSearch, pivotFromUsageSearch, pivotToUsageSearch, recordCostText, recordStatusText, recordsQuery, statusList, usageContext, usageFilters, usagePeriod, usageQuery, visibleBudgets, type ExploreResponse } from "./usage";
 import { dashboardHref, parseDashboardLocation } from "./locations";
 import { personal, team, member } from "./test-fixtures";
 
@@ -125,13 +125,17 @@ describe("records and privacy", () => {
     expect(usageFilters(search, usageContext(personal)).member).toBeUndefined();
     expect(exploreQuery({ start_date: "a", end_date: "b" }, { metric: "spend", groupBy: "model", thenBy: "none", top: 10 }, "w", usageFilters(search, usageContext(member)))).not.toContain("member");
   });
+  it("names the purpose breakdown's groups: client requests and their guardrail detector calls", () => {
+    expect(groupName({ id: "client", name: "client" }, "purpose")).toBe("Client requests");
+    expect(groupName({ id: "guardrail", name: "guardrail" }, "purpose")).toBe("Guardrail detectors");
+  });
   it("never offers member breakdowns to members or in Personal", () => {
     expect(usageContext(personal).members).toBe(false);
     expect(usageContext(member).members).toBe(false);
     expect(usageContext(team).members).toBe(true);
     expect(usageContext()).toEqual({ platform: true, members: true });
-    expect(dimensionOptions(usageContext(member)).map(d => d.value)).toEqual(["model", "key", "provider", "day"]);
-    expect(dimensionOptions(usageContext(team)).map(d => d.value)).toEqual(["model", "key", "member", "provider", "day"]);
+    expect(dimensionOptions(usageContext(member)).map(d => d.value)).toEqual(["model", "key", "provider", "purpose", "day"]);
+    expect(dimensionOptions(usageContext(team)).map(d => d.value)).toEqual(["model", "key", "member", "provider", "purpose", "day"]);
     const pivot = pivotFromUsageSearch({ group: "member", then: "member", metric: "tokens", top: "25" }, usageContext(member));
     expect(pivot).toEqual({ metric: "tokens", groupBy: "model", thenBy: "none", top: 25 });
     expect(exploreQuery({ start_date: "a", end_date: "b" }, pivot)).not.toContain("member");

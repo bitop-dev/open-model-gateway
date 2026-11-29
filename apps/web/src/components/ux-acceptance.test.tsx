@@ -70,7 +70,7 @@ describe("D-2 blended $/M", () => {
     // Unknown cache hit rate stays Unknown, never 0%.
     expect(text(exploreHtml)).toMatch(/Cache hit rate\s*Unknown/);
     // Plurals: "1 request", never "1 requests".
-    expect(text(html)).toContain("1 request didn't report tokens"); expect(text(html)).not.toMatch(/\b1 requests\b/);
+    expect(text(html)).toContain("1 call didn't report tokens"); expect(text(html)).not.toMatch(/\b1 calls\b/);
     expect(countLabel("2", "request")).toBe("2 requests");
   });
 });

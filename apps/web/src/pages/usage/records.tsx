@@ -24,7 +24,7 @@ import { DataTable, type DataTableColumn } from "../../components/ui/data-table/
 import { useStoredColumns } from "../../components/templates/table-view";
 import { EmptyState } from "../../components/ui/empty-state/empty-state";
 import { meterSummary } from "./accounting";
-import { tokensText } from "../../lib/requests";
+import { attemptRecord, tokensText } from "../../lib/requests";
 import { tableTime } from "../../lib/format";
 import { TableTime } from "../../components/templates/when";
 import { ResourceLink } from "../../components/navigation-link";
@@ -67,7 +67,9 @@ export function WorkspaceRecords({ session, workspace, ctx, period, nav }: { ses
     run: async (_, signal) => { const blob = await usageCsv(workspace.id, EXPORT_MAX_ROWS, 0, signal, recordsQuery(period, filters, { platform: false })); signal.throwIfAborted(); saveCsv(blob, 0); } });
   const columns: DataTableColumn<Cost>[] = [
     // The time opens the request's page (records and Requests share formatters: "Oct 8, 2:30 AM", "145 in · 0 out").
-    { id: "time", header: "Time", rowHeader: true, cell: c => <><ResourceLink search={{ page: "request-detail", ws: workspace.id, record: c.root_request_id }} aria-label={`Request ${c.root_request_id.slice(0, 8)}, ${tableTime(c.started_at)}`}><TableTime value={c.started_at} fallback={c.started_at} /></ResourceLink><span className={s.secondary}>{workloadLabels[c.workload_kind] ?? c.workload_kind}{c.attempt_number > 1 ? ` · attempt ${c.attempt_number}` : ""}</span></> },
+    // A guardrail detector call (#843) opens its own page for a workspace-wide view, else the request it inspected
+    // when that has a page; otherwise the time is text.
+    { id: "time", header: "Time", rowHeader: true, cell: c => { const record = attemptRecord(c, workspace.capabilities.view_all_activity), time = <TableTime value={c.started_at} fallback={c.started_at} />; return <>{record ? <ResourceLink search={{ page: "request-detail", ws: workspace.id, record }} aria-label={`Request ${record.slice(0, 8)}, ${tableTime(c.started_at)}`}>{time}</ResourceLink> : time}<span className={s.secondary}>{c.guardrail_parent_request_id ? "Guardrail detector call" : workloadLabels[c.workload_kind] ?? c.workload_kind}{c.attempt_number > 1 ? ` · attempt ${c.attempt_number}` : ""}</span></>; } },
     { id: "model", header: "Model", cell: c => <>{c.public_model}<span className={s.secondary}>{c.provider}</span></> },
     { id: "cost_status", header: "Cost status", cell: c => <>{recordStatusText(c)}{c.cost_microusd == null && c.unbounded_cost && c.unresolved_reason !== "unbounded_cost_or_unknown_rate" ? <span className={s.secondary}>No upper limit known</span> : null}</> },
     { id: "tokens", header: "Tokens", numeric: true, defaultHiddenNarrow: true, cell: c => tokensText(c.input_tokens, c.output_tokens, c.workload_kind) },

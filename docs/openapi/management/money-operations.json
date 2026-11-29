@@ -684,6 +684,7 @@
               "enum": [
                 "model",
                 "provider",
+                "purpose",
                 "workspace",
                 "cost_center",
                 "key",
@@ -701,6 +702,7 @@
               "enum": [
                 "model",
                 "provider",
+                "purpose",
                 "workspace",
                 "cost_center",
                 "key",
@@ -3181,6 +3183,7 @@
               "enum": [
                 "model",
                 "provider",
+                "purpose",
                 "workspace",
                 "cost_center",
                 "key",
@@ -3198,6 +3201,7 @@
               "enum": [
                 "model",
                 "provider",
+                "purpose",
                 "workspace",
                 "cost_center",
                 "key",

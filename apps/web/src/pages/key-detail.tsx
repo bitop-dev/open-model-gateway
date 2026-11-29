@@ -56,7 +56,7 @@ import k from "./keys.module.css";
 const layerNames = { platform: "Platform", local: "Workspace", key: "Key" } as const;
 function totalsHint(t: KeyTotals) {
   const held = t.held_microusd !== "0" ? `${formatUsd(t.held_microusd)} on hold · ` : "";
-  return `${held}${countText(t.requests)} request${t.requests === "1" ? "" : "s"}${t.unresolved_attempts !== "0" ? ` · ${countText(t.unresolved_attempts)} cost unknown` : ""}`;
+  return `${held}${countText(t.requests)} request${t.requests === "1" ? "" : "s"}${t.unresolved_attempts !== "0" ? ` · ${countText(t.unresolved_attempts)} call${t.unresolved_attempts === "1" ? "" : "s"} with cost unknown` : ""}`;
 }
 /** Micro-USD as a Number only to size bars; labels format the exact integer string. */
 const microNumber = (value: string) => /^\d{1,15}$/.test(value) ? Number(value) : Number.NaN;

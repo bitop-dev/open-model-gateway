@@ -21,6 +21,7 @@ fn rule(categories: &[Category], kinds: &[Kind], patterns: &[&str]) -> Rule {
             kinds: kinds.iter().copied().collect(),
             reference: None,
             scope: None,
+            rubric: None,
         },
         input_action: InputAction::Off,
         redact_scope: RedactScope::UserText,

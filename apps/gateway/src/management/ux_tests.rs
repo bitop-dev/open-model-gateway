@@ -1,6 +1,8 @@
 //! UX program endpoints: Home (/me), key detail/disable, request logs and usage analytics.
 use super::*;
 use gateway_datetime_compat::UtcInstant;
+#[path = "detector_visibility_tests.rs"]
+mod detector_visibility;
 #[path = "logs_tests.rs"]
 mod logs_tests;
 #[path = "usage_rollup_tests.rs"]

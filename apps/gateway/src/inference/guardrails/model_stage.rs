@@ -207,13 +207,25 @@ impl crate::inference::Engine {
                 Err(DetectError::Failed(InferenceError::ContextLength))
             }
             ModelDetector::Judge { .. } => {
-                let request = judge::request(&model.model, &call.categories, text, &judge::tag());
+                let request = judge::request(
+                    &model.model,
+                    &call.categories,
+                    text,
+                    &judge::tag(),
+                    model.rubric.as_deref(),
+                );
                 // The verdict is read for the call's categories; the
                 // response, and anything else the model wrote, goes no
                 // further.
                 self.try_judge(*principal, parent, request, until)
                     .await
-                    .map(|response| Answers::Judge(judge::verdict(&call.categories, &response)))
+                    .map(|response| {
+                        Answers::Judge(judge::verdict(
+                            &call.categories,
+                            model.rubric.is_some(),
+                            &response,
+                        ))
+                    })
             }
         };
         if !matches!(answers, Err(DetectError::NotMade)) {

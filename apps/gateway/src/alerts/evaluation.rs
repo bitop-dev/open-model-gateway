@@ -215,6 +215,9 @@ async fn spike_conditions(
     }])
 }
 
+/// The error rate of client attempts: a guardrail detector call's failure
+/// (#843) is counted by its connection's health conditions, not as the
+/// workspace's own request failing.
 async fn error_rate_conditions(
     tx: &mut Transaction<'_, Postgres>,
     rule: &Rule,
@@ -233,7 +236,7 @@ async fn error_rate_conditions(
     // `fail_closed` refuses every request it would judge. A call that was
     // never made (a full detector pool or share) writes no decision: busy,
     // not broken.
-    let (finished, failed): (i64, i64) = sqlx::query_as("WITH refused AS (SELECT count(DISTINCT root_request_id) n FROM guardrail_events WHERE refused AND action='detector_failed' AND created_at>=$1 AND created_at<$2 AND ($3::uuid IS NULL OR workspace_id=$3)) SELECT count(*) FILTER(WHERE state<>'started')+(SELECT n FROM refused),count(*) FILTER(WHERE state='failed')+(SELECT n FROM refused) FROM inference_executions WHERE started_at>=$1 AND started_at<$2 AND ($3::uuid IS NULL OR workspace_id=$3)")
+    let (finished, failed): (i64, i64) = sqlx::query_as("WITH refused AS (SELECT count(DISTINCT root_request_id) n FROM guardrail_events WHERE refused AND action='detector_failed' AND created_at>=$1 AND created_at<$2 AND ($3::uuid IS NULL OR workspace_id=$3)) SELECT count(*) FILTER(WHERE state<>'started')+(SELECT n FROM refused),count(*) FILTER(WHERE state='failed')+(SELECT n FROM refused) FROM inference_executions WHERE started_at>=$1 AND started_at<$2 AND ($3::uuid IS NULL OR workspace_id=$3) AND guardrail_parent_request_id IS NULL")
         .bind(now - TimeDelta::minutes(i64::from(window)))
         .bind(now)
         .bind(rule.workspace_id)

@@ -99,7 +99,7 @@ pub(super) async fn store(
         }
     };
     for (position, r) in rules.iter().enumerate() {
-        let q = sqlx::query("INSERT INTO guardrail_rules(id,rule_set_id,position,tightens_rule_id,name,protection,detector_kind,detector_ref,categories,input_action,redact_scope,output_mode,threshold,on_error,timeout_ms,workloads,uninspectable,patterns,kinds,detector_scope) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13::numeric/1000,$14,$15,$16,$17,$18,$19,$20)")
+        let q = sqlx::query("INSERT INTO guardrail_rules(id,rule_set_id,position,tightens_rule_id,name,protection,detector_kind,detector_ref,categories,input_action,redact_scope,output_mode,threshold,on_error,timeout_ms,workloads,uninspectable,patterns,kinds,rubric,detector_scope) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13::numeric/1000,$14,$15,$16,$17,$18,$19,$20,$21)")
             .bind(r.id)
             .bind(id)
             .bind(i16::try_from(position).map_err(|_| invalid())?);
@@ -121,6 +121,7 @@ pub(super) async fn store(
                 .bind(t.uninspectable.map(|u| u.as_str()))
                 .bind(Vec::<String>::new())
                 .bind(Vec::<String>::new())
+                .bind(None::<String>)
                 .bind(t.scope.map(|s| s.as_str())),
             Entry::Rule(rule) => q
                 .bind(None::<Uuid>)
@@ -156,6 +157,7 @@ pub(super) async fn store(
                         .map(|k| k.as_str().to_owned())
                         .collect::<Vec<_>>(),
                 )
+                .bind(rule.detector.rubric.as_deref())
                 .bind(rule.detector.scope.map(|s| s.as_str())),
         };
         q.execute(&mut **tx).await?;
