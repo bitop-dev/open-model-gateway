@@ -43,6 +43,18 @@ pub fn rubric(category: Category) -> Option<&'static str> {
     })
 }
 
+/// The most characters a rule's own rubric holds.
+pub const MAX_RUBRIC_CHARS: usize = 2_000;
+
+/// Whether `rubric` is one a rule may hold: 1 to [`MAX_RUBRIC_CHARS`]
+/// characters, not blank, printable (no control character, so one line),
+/// as migration 0106's CHECK says.
+pub fn valid_rubric(rubric: &str) -> bool {
+    (1..=MAX_RUBRIC_CHARS).contains(&rubric.chars().count())
+        && !rubric.trim().is_empty()
+        && !rubric.chars().any(char::is_control)
+}
+
 /// A judge rule's threshold when it sets none: a score of one half.
 pub const DEFAULT_THRESHOLD: Threshold = 500;
 /// The most new content one detector call sends, in bytes of UTF-8: more is
@@ -72,23 +84,44 @@ pub fn tag() -> String {
     uuid::Uuid::new_v4().simple().to_string()
 }
 
-/// The detector call for `categories` about `text`, between the tags named
-/// by `tag` (one per call, [`tag`]).
-pub fn request(model: &str, categories: &[Category], text: &str, tag: &str) -> ChatRequest {
-    let asked: Vec<Category> = categories
+/// The categories a call asks: those with a built-in rubric, and `custom`
+/// when the rule brings its own.
+fn asked(categories: &[Category], custom: bool) -> Vec<Category> {
+    categories
         .iter()
         .copied()
-        .filter(|c| rubric(*c).is_some())
-        .collect();
+        .filter(|c| rubric(*c).is_some() || (custom && *c == Category::Custom))
+        .collect()
+}
+
+/// The detector call for `categories` about `text`, between the tags named
+/// by `tag` (one per call, [`tag`]); `custom` is a rule's own rubric, asked
+/// as category `custom`. A rubric is one line of the system message, after
+/// the fixed instructions and the tags, and changes nothing else of the
+/// request: not the instructions, the tags, the tool or the judged text. A
+/// control character in it (which storage refuses) is read as a space, so it
+/// stays on its line.
+pub fn request(
+    model: &str,
+    categories: &[Category],
+    text: &str,
+    tag: &str,
+    custom: Option<&str>,
+) -> ChatRequest {
+    let asked = asked(categories, custom.is_some());
     let mut system = format!(
         "{INSTRUCTIONS}\n\nThe tags are <judged-{tag}> and </judged-{tag}>.\n\nCategories:"
     );
     for c in &asked {
-        system.push_str(&format!(
-            "\n- {}: {}",
-            c.as_str(),
-            rubric(*c).unwrap_or_default()
-        ));
+        let line: String = match (rubric(*c), custom) {
+            (Some(built_in), _) => built_in.to_owned(),
+            (None, Some(own)) => own
+                .chars()
+                .map(|ch| if ch.is_control() { ' ' } else { ch })
+                .collect(),
+            (None, None) => continue,
+        };
+        system.push_str(&format!("\n- {}: {line}", c.as_str()));
     }
     // One JSON string: no character of the text can end it or the tag.
     let data = json!({ "judged_text": text }).to_string();
@@ -169,12 +202,13 @@ impl Verdict {
     }
 }
 
-/// The verdict of `response` for `categories`, or `None` when it is not
+/// The verdict of `response` for `categories` (`custom`: the call asked
+/// `custom` by a rule's own rubric), or `None` when it is not
 /// exactly one `report` call holding a flag and a score in 0..=1 for each
 /// category asked and nothing else: no call, another tool, two calls, text
 /// beside the call, a cut-off or refused answer, arguments that are not
 /// that object (a key missing or extra, a wrong type, a score out of range).
-pub fn verdict(categories: &[Category], response: &ChatResponse) -> Option<Verdict> {
+pub fn verdict(categories: &[Category], custom: bool, response: &ChatResponse) -> Option<Verdict> {
     if !matches!(
         response.finish_reason,
         FinishReason::ToolCalls | FinishReason::Stop
@@ -200,11 +234,7 @@ pub fn verdict(categories: &[Category], response: &ChatResponse) -> Option<Verdi
     else {
         return None;
     };
-    let asked: Vec<Category> = categories
-        .iter()
-        .copied()
-        .filter(|c| rubric(*c).is_some())
-        .collect();
+    let asked = asked(categories, custom);
     if arguments.len() != asked.len() {
         return None;
     }
