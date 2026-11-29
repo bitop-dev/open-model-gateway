@@ -35,7 +35,7 @@ pub(super) fn family(path: &str) -> Option<&'static str> {
         "/v1/embeddings" => "embeddings",
         "/v1/rerank" => "rerank",
         "/v1/systemone" => "systemone",
-        "/v1/images/generations" => "images",
+        "/v1/images/generations" | "/v1/images/edits" => "images",
         "/v1/audio/speech" => "audio",
         "/v1/videos" => "videos",
         "/v1/batches" => "batches",

@@ -306,7 +306,7 @@ async fn image_input_body(
 /// Whether `Content-Type` is JSON exactly as Axum 0.8's `Json` extractor
 /// decides it (`axum::json::json_content_type`, not exported): a parsed
 /// `application/json`, or an `application/*` type with a `json` suffix.
-fn json_content_type(headers: &HeaderMap) -> bool {
+pub(crate) fn json_content_type(headers: &HeaderMap) -> bool {
     let Some(mime) = headers
         .get(header::CONTENT_TYPE)
         .and_then(|v| v.to_str().ok())

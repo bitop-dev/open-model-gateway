@@ -3,8 +3,15 @@
 //! the replica's image buffer (`inference::image_buffer`), shared with the
 //! image input routes, so one key's share covers both.
 //!
-//! In order, before a byte of the body is read: authentication and the
-//! client labels; a type other than `multipart/form-data` is refused (400);
+//! The JSON form (`application/json`) goes through the image input routes'
+//! own body step (`http::image_input_body`): their cap
+//! (`GATEWAY_MAX_BODY_BYTES_IMAGE_INPUT`), the pre-parse bound that sets
+//! aside at most 20 image data URLs of at most 5 MiB decoded each, and the
+//! extensions `protocols::file_input` resolves `file_id` images with.
+//!
+//! For the multipart form, in order, before a byte of the body is read:
+//! authentication and the client labels; a type other than
+//! `multipart/form-data` or JSON is refused (400);
 //! a declared length over the cap is refused for good (413, the limit
 //! named), as is a length the cap allows but no buffer could hold. A body
 //! up to the shared text limit, or without `Content-Length`, takes nothing
@@ -96,6 +103,12 @@ async fn image_edits_body(
     else {
         return crate::protocols::invalid_request();
     };
+    // The JSON form carries its images as data URLs or file references,
+    // like the image input routes: the same budget, deadlines, structure
+    // bound and buffer, and the extensions `file_input` resolves with.
+    if super::json_content_type(request.headers()) {
+        return super::image_input_body(State((buffer, request_timeout)), request, next).await;
+    }
     if !multipart(&request) {
         return crate::protocols::invalid_request();
     }
