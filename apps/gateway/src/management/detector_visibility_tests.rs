@@ -189,3 +189,59 @@ async fn detector_calls_are_reached_from_their_parent_and_never_counted_as_reque
         .count();
     assert_eq!(linked, 2, "{costs}");
 }
+
+/// An LLM judge's detector call (#844) is a chat-shaped row: a generation
+/// on a chat route, as a client's request is. It is told apart by its link
+/// alone (`guardrail_parent_request_id`), never by its workload: not listed
+/// as a client request, not counted in Logs' or Usage's requests, its
+/// spend still counted, split as the guardrail purpose.
+#[dbtest::test]
+async fn a_judge_s_chat_shaped_detector_call_is_no_client_request(pool: PgPool) {
+    let f = fixture(&pool).await;
+    let chat = route(&pool, "chat-model", "openai").await;
+    let judge = route(&pool, "judge-model", "openai").await;
+    let (_, owner_key) = key(&f, &f.owner, f.team, Value::Null).await;
+    let today = UtcInstant::now().date_naive();
+    let range = format!(
+        "start_date={}&end_date={}",
+        today - gateway_datetime_compat::SignedDuration::days(6),
+        today + gateway_datetime_compat::SignedDuration::days(1)
+    );
+    let parent = simple(f.team, id(&owner_key), "chat-model", "now()", 12);
+    attempt(&pool, &chat, parent).await;
+    let call = simple(f.team, id(&owner_key), "judge-model", "now()", 5);
+    detector(&pool, &judge, call, parent.root).await;
+    // The same shape as the client's request but for the link.
+    let shapes: Vec<(String, String, bool)> = sqlx::query_as(
+        "SELECT workload_kind,provider,guardrail_parent_request_id IS NOT NULL FROM inference_executions ORDER BY public_model",
+    )
+    .fetch_all(&pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        shapes,
+        [
+            ("generation".into(), "openai".into(), false),
+            ("generation".into(), "openai".into(), true)
+        ]
+    );
+    let ws = format!("/api/v1/workspaces/{}", f.team);
+    let (_, page) = get(&f, &f.owner, &format!("{ws}/requests")).await;
+    let roots: Vec<_> = page["data"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|r| r["root_request_id"].clone())
+        .collect();
+    assert_eq!(roots, [json!(parent.root)], "{page}");
+    let (_, gens) = get(&f, &f.owner, &format!("{ws}/generations")).await;
+    assert_eq!(gens["data"].as_array().unwrap().len(), 1, "{gens}");
+    let (_, m) = get(&f, &f.owner, &format!("{ws}/logs/metrics")).await;
+    assert_eq!(m["requests"], "1", "{m}");
+    let (status, v) = get(&f, &f.owner, &format!("{ws}/usage/overview?{range}")).await;
+    assert_eq!(status, StatusCode::OK, "{v}");
+    assert_eq!(v["tiles"]["requests"]["value"], "1");
+    assert_eq!(v["tiles"]["requests"]["guardrail_requests"], "1");
+    assert_eq!(v["tiles"]["spend"]["value"], "17");
+    assert_eq!(v["tiles"]["spend"]["guardrail_spend"], "5");
+}
