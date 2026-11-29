@@ -62,3 +62,43 @@ pub(super) async fn mark(
     }
     Ok(())
 }
+
+/// Refuse renaming model `id` to `name` while a guardrail rule names it
+/// (409 `model_named_by_guardrail`, naming the layers): a rule stores the
+/// model's name, so a rename would leave it naming no model, and a model
+/// given that name later would receive the text. Disabling stays allowed:
+/// the rule then fails under its `on_error`, and `model_status` shows why.
+/// Runs in the model write's transaction, under the exclusive catalog lock
+/// that a guardrail write's model check waits for.
+pub(in crate::management) async fn refuse_rename(
+    tx: &mut Transaction<'_, Postgres>,
+    id: Uuid,
+    name: &str,
+) -> std::result::Result<(), ManagementError> {
+    let layers: Vec<(String, Option<String>, Option<Uuid>)> = sqlx::query_as("SELECT DISTINCT s.layer,s.kind,s.workspace_id FROM guardrail_rules r JOIN guardrail_rule_sets s ON s.id=r.rule_set_id JOIN models m ON m.public_name=r.detector_ref WHERE m.id=$1 AND m.public_name<>$2 AND r.tightens_rule_id IS NULL AND r.detector_kind IN ('systemone','llm_judge') ORDER BY 1,2,3")
+        .bind(id)
+        .bind(name)
+        .fetch_all(&mut **tx)
+        .await?;
+    if layers.is_empty() {
+        return Ok(());
+    }
+    let named: Vec<String> = layers
+        .into_iter()
+        .map(|(layer, kind, ws)| match (layer.as_str(), kind, ws) {
+            ("type_default", Some(k), _) => format!("the {k} workspace type's default"),
+            ("workspace_override", _, Some(w)) => format!("the platform override of workspace {w}"),
+            (_, _, Some(w)) => format!("workspace {w}'s own layer"),
+            (l, ..) => l.to_owned(),
+        })
+        .collect();
+    Err(ManagementError::detailed(
+        StatusCode::CONFLICT,
+        "model_named_by_guardrail",
+        format!(
+            "A guardrail rule names this model in {}: point those rules at another model before renaming it.",
+            named.join(", ")
+        ),
+        json!({}),
+    ))
+}
