@@ -249,8 +249,7 @@ pub struct Event {
     pub refuses: bool,
     /// The rule was a platform rule a local tightening made stricter.
     pub tightened: bool,
-    /// Why a `detector_failed` decision's detector could not answer (#843,
-    /// [`CompiledRule::failed_event`]); `None` on other decisions.
+    /// Why a detector failed (#843, `CompiledRule::failed_event`).
     pub failure: Option<&'static str>,
 }
 
