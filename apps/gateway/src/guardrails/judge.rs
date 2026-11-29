@@ -46,13 +46,32 @@ pub fn rubric(category: Category) -> Option<&'static str> {
 /// The most characters a rule's own rubric holds.
 pub const MAX_RUBRIC_CHARS: usize = 2_000;
 
+/// A character a rubric may not hold: a control character, a line or
+/// paragraph separator, or an invisible format character (bidi controls,
+/// zero-width characters, the soft hyphen, the byte-order mark), so a
+/// rubric is one line and reads as what it is. The same set as migration
+/// 0106's CHECK.
+pub fn refused_in_rubric(c: char) -> bool {
+    c.is_control()
+        || matches!(
+            c,
+            '\u{ad}'
+                | '\u{61c}'
+                | '\u{180e}'
+                | '\u{200b}'..='\u{200f}'
+                | '\u{2028}'..='\u{202e}'
+                | '\u{2060}'..='\u{206f}'
+                | '\u{feff}'
+        )
+}
+
 /// Whether `rubric` is one a rule may hold: 1 to [`MAX_RUBRIC_CHARS`]
-/// characters, not blank, printable (no control character, so one line),
-/// as migration 0106's CHECK says.
+/// characters, not only whitespace, none of them [`refused_in_rubric`], as
+/// migration 0106's CHECK says.
 pub fn valid_rubric(rubric: &str) -> bool {
     (1..=MAX_RUBRIC_CHARS).contains(&rubric.chars().count())
-        && !rubric.trim().is_empty()
-        && !rubric.chars().any(char::is_control)
+        && rubric.chars().any(|c| !c.is_whitespace())
+        && !rubric.chars().any(refused_in_rubric)
 }
 
 /// A judge rule's threshold when it sets none: a score of one half.
@@ -99,8 +118,8 @@ fn asked(categories: &[Category], custom: bool) -> Vec<Category> {
 /// as category `custom`. A rubric is one line of the system message, after
 /// the fixed instructions and the tags, and changes nothing else of the
 /// request: not the instructions, the tags, the tool or the judged text. A
-/// control character in it (which storage refuses) is read as a space, so it
-/// stays on its line.
+/// character storage refuses ([`refused_in_rubric`]) is read as a space, so
+/// it stays on its line.
 pub fn request(
     model: &str,
     categories: &[Category],
@@ -117,7 +136,7 @@ pub fn request(
             (Some(built_in), _) => built_in.to_owned(),
             (None, Some(own)) => own
                 .chars()
-                .map(|ch| if ch.is_control() { ' ' } else { ch })
+                .map(|ch| if refused_in_rubric(ch) { ' ' } else { ch })
                 .collect(),
             (None, None) => continue,
         };

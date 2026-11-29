@@ -324,6 +324,12 @@ fn a_rubric_is_one_printable_line_of_at_most_two_thousand_characters() {
         "tab\there".to_owned(),
         "bell\u{7}".to_owned(),
         "c1\u{85}".to_owned(),
+        "line\u{2028}separator".to_owned(),
+        "paragraph\u{2029}separator".to_owned(),
+        "bidi\u{202e}override".to_owned(),
+        "zero\u{200b}width".to_owned(),
+        "byte\u{feff}order".to_owned(),
+        "\u{a0}\u{3000}".to_owned(),
     ] {
         assert!(!valid_rubric(&bad), "{bad:?}");
     }
@@ -343,4 +349,67 @@ fn a_rule_with_its_own_rubric_is_asked_alone() {
     assert!(!custom.same_call(custom));
     assert!(!custom.same_call(built_in) && !built_in.same_call(custom));
     assert!(built_in.same_call(built_in));
+}
+
+#[test]
+fn a_stored_rule_with_its_own_rubric_runs_only_as_custom_alone() {
+    use crate::guardrails::policy::{
+        Detector, DetectorKind, InputAction, OnError, OutputMode, Protection, RedactScope, Rule,
+        Uninspectable, Workload,
+    };
+    let rule = |protection: Protection, categories: &[Category], rubric: Option<&str>| Rule {
+        name: "Own".into(),
+        protection,
+        detector: Detector {
+            reference: Some("company/judge".into()),
+            rubric: rubric.map(str::to_owned),
+            ..Detector::written(
+                DetectorKind::LlmJudge,
+                categories.iter().copied().collect(),
+                vec![],
+                Default::default(),
+            )
+        },
+        input_action: InputAction::Block,
+        redact_scope: RedactScope::UserText,
+        output_mode: OutputMode::Off,
+        threshold: None,
+        on_error: OnError::FailClosed,
+        timeout_ms: None,
+        workloads: [Workload::Generation].into(),
+        uninspectable: Uninspectable::Deny,
+    };
+    let runs = |r: Rule| crate::guardrails::write::runnable(&r).is_ok();
+    assert!(runs(rule(
+        Protection::Custom,
+        &[Category::Custom],
+        Some(OWN)
+    )));
+    assert!(runs(rule(
+        Protection::Moderation,
+        &[Category::Moderation],
+        None
+    )));
+    // Custom alone, its own protection, a valid rubric.
+    assert!(!runs(rule(
+        Protection::Custom,
+        &[Category::Custom, Category::Moderation],
+        Some(OWN)
+    )));
+    assert!(!runs(rule(
+        Protection::Moderation,
+        &[Category::Custom],
+        Some(OWN)
+    )));
+    assert!(!runs(rule(
+        Protection::Custom,
+        &[Category::Custom],
+        Some("a\u{2028}b")
+    )));
+    assert!(!runs(rule(Protection::Custom, &[Category::Custom], None)));
+    assert!(!runs(rule(
+        Protection::Moderation,
+        &[Category::Moderation],
+        Some(OWN)
+    )));
 }

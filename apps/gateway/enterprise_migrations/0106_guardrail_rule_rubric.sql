@@ -1,8 +1,10 @@
 -- #844: an LLM-judge rule of category `custom` judges by a rubric of the
 -- Platform Admin's own, stored with the rule. A rubric is one line of text
--- (1 to 2,000 characters, printable: no control character, so no line
--- break), on a judge rule only; a custom rule carries either its patterns
--- (the pattern detector) or its rubric (the judge), never both.
+-- (1 to 2,000 characters, not only whitespace; no control character, line
+-- or paragraph separator or invisible format character, so it is one line
+-- and reads as what it is), on a judge rule only, never on a tightening
+-- entry; a custom rule carries either its patterns (the pattern detector)
+-- or its rubric (the judge), never both.
 --
 -- The column is nullable with no default: a catalog-only change, no table
 -- rewrite. Every existing row has no rubric.
@@ -38,8 +40,10 @@ ALTER TABLE guardrail_rules ADD CONSTRAINT guardrail_rules_custom CHECK (
   ('custom' = ANY(categories)) = (cardinality(patterns) > 0 OR rubric IS NOT NULL)
   AND NOT (cardinality(patterns) > 0 AND rubric IS NOT NULL)));
 
+-- The same rules as the gateway's (`guardrails::judge::valid_rubric`): a
+-- character that is not whitespace, and none of the refused ones.
 ALTER TABLE guardrail_rules ADD CONSTRAINT guardrail_rules_rubric CHECK (
- rubric IS NULL OR (detector_kind = 'llm_judge'
+ rubric IS NULL OR (tightens_rule_id IS NULL AND detector_kind = 'llm_judge'
   AND char_length(rubric) BETWEEN 1 AND 2000
-  AND btrim(rubric) <> ''
-  AND rubric !~ '[\x01-\x1f\x7f-\x9f]'));
+  AND rubric ~ '[^[:space:]\u00a0\u1680\u2000-\u200a\u202f\u205f\u3000]'
+  AND rubric !~ '[\x01-\x1f\x7f-\x9f\u00ad\u061c\u180e\u200b-\u200f\u2028-\u202e\u2060-\u206f\ufeff]'));

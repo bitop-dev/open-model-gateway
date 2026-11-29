@@ -669,3 +669,61 @@ async fn a_rule_s_own_rubric_is_asked_in_its_own_call(pool: PgPool) {
             .ends_with("\n- custom: Flag the text if it names Project Falcon.")
     );
 }
+
+/// Migration 0106's CHECK and the gateway's `valid_rubric` accept and
+/// refuse the same rubrics.
+#[dbtest::test]
+async fn the_database_and_the_gateway_agree_on_a_rubric(pool: PgPool) {
+    let w = world(pool).await;
+    judge_rule(&w, "moderation", "monitor", "fail_open", "0.5", false).await;
+    let set: Uuid =
+        sqlx::query_scalar("SELECT id FROM guardrail_rule_sets WHERE layer='type_default'")
+            .fetch_one(&w.f.store.pool)
+            .await
+            .unwrap();
+    let cases = [
+        "Flag the text if it names Project Falcon.".to_owned(),
+        "é".repeat(2000),
+        "a".repeat(2001),
+        String::new(),
+        "   ".to_owned(),
+        "\u{a0}\u{3000}\u{2009}".to_owned(),
+        " a ".to_owned(),
+        "a\u{7f}".to_owned(),
+        "a\u{85}b".to_owned(),
+        "a\nb".to_owned(),
+        "a\u{2028}b".to_owned(),
+        "a\u{2029}b".to_owned(),
+        "a\u{202e}b".to_owned(),
+        "a\u{2066}b".to_owned(),
+        "a\u{200b}b".to_owned(),
+        "a\u{feff}b".to_owned(),
+        "a\u{ad}b".to_owned(),
+        "日本語の基準".to_owned(),
+    ];
+    for (n, rubric) in cases.iter().enumerate() {
+        let mut tx = w.f.store.pool.begin().await.unwrap();
+        sqlx::query("UPDATE guardrail_rule_sets SET revision=revision+1,updated_by=$2 WHERE id=$1")
+            .bind(set)
+            .bind(w.f.owner)
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+        let stored = sqlx::query("INSERT INTO guardrail_rules(id,rule_set_id,position,name,protection,detector_kind,detector_ref,categories,input_action,redact_scope,output_mode,on_error,workloads,uninspectable,rubric) VALUES($1,$2,$3,'Own','custom','llm_judge','company/judge','{custom}','block','user_text','off','fail_closed','{generation}','deny',$4)")
+            .bind(Uuid::now_v7())
+            .bind(set)
+            .bind(50 + n as i16)
+            .bind(rubric)
+            .execute(&mut *tx)
+            .await;
+        if let Err(e) = &stored {
+            assert!(e.to_string().contains("guardrail_rules_rubric"), "{e}");
+        }
+        assert_eq!(
+            stored.is_ok(),
+            crate::guardrails::judge::valid_rubric(rubric),
+            "{rubric:?}"
+        );
+        tx.rollback().await.unwrap();
+    }
+}

@@ -306,14 +306,7 @@ fn parse_rule(e: EntryIn) -> Result<Rule, Refusal> {
     Ok(Rule {
         name,
         protection,
-        detector: Detector {
-            kind,
-            categories,
-            patterns,
-            kinds,
-            reference: None,
-            rubric: None,
-        },
+        detector: Detector::written(kind, categories, patterns, kinds),
         input_action,
         redact_scope,
         output_mode,
