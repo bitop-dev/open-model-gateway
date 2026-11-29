@@ -239,9 +239,20 @@ impl StopScan {
         self.read_whole(&due, policy)
     }
     fn read_whole(&mut self, due: &Due, policy: &Policy) -> Option<Decision> {
+        let budget = super::detector::Budget::time(super::enforce::CUSTOM_BUDGET);
         let check = policy
-            .stop_window(due, self.holdback, StopPart::Inline { personal: true })
-            .merge(policy.stop_window(due, self.holdback, StopPart::Slot { personal: true }));
+            .stop_window(
+                due,
+                self.holdback,
+                StopPart::Inline { personal: true },
+                &budget,
+            )
+            .merge(policy.stop_window(
+                due,
+                self.holdback,
+                StopPart::Slot { personal: true },
+                &budget,
+            ));
         self.apply(due, check)
     }
     pub fn holdback(&self) -> usize {

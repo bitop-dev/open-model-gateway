@@ -177,6 +177,21 @@ pub(super) enum Step {
     Stop(Box<Stopped>),
 }
 
+/// A stop's decision with its facts, and the text that arrived before it
+/// when a rule that does not enforce will check it (else it is dropped
+/// now).
+fn kept(
+    collected: Collected,
+    decision: Decision,
+) -> (super::output_check::Facts, Decision, Option<OutputText>) {
+    let text = collected
+        .facts
+        .policy
+        .has_unenforced_output()
+        .then_some(collected.text);
+    (collected.facts, decision, text)
+}
+
 /// What a release has not sent yet, with its held bytes; `None` once it
 /// ended (sent, or the deadline).
 type Left = Option<(VecDeque<HeldEvent>, Option<HeldBytes>)>;
@@ -190,7 +205,7 @@ pub(super) struct Stopped {
     record: Option<(
         super::output_check::Facts,
         crate::guardrails::enforce::Decision,
-        OutputText,
+        Option<OutputText>,
     )>,
 }
 impl Stopped {
@@ -218,7 +233,9 @@ impl Stopped {
         runtime.spawn(async move {
             super::output_check::record_now(&facts, &decision).await;
             let _ = done.send(());
-            super::output_check::check_unenforced(facts, text).await;
+            if let Some(text) = text {
+                super::output_check::check_unenforced(facts, text).await;
+            }
         });
         let _ = recorded.await;
         self.error
@@ -443,7 +460,7 @@ impl OutputCheck {
             let error = decision.refusal.or(fallback).map(InferenceError::Guardrail);
             return Step::Stop(Box::new(Stopped {
                 error: error.unwrap_or(InferenceError::Unsupported),
-                record: Some((collected.facts, decision, collected.text)),
+                record: Some(kept(collected, decision)),
             }));
         }
         // Fail-open: forward what is held (its bytes kept until it is sent,
@@ -472,7 +489,7 @@ impl OutputCheck {
         Step::Stop(Box::new(match lock(&self.collected).take() {
             Some(collected) => Stopped {
                 error,
-                record: Some((collected.facts, decision, collected.text)),
+                record: Some(kept(collected, decision)),
             },
             // The copy is gone (it never is while holding): stopped all the
             // same, unrecorded.

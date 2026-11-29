@@ -391,7 +391,7 @@ impl Detector for PatternDetector {
     /// or why a scan stopped first (the budget, or its cap of `MAX_FINDINGS`
     /// occurrences): what came after would be left in clear.
     fn spans(&self, input: &Inspection<'_>, budget: &Budget) -> Result<Spans, DetectorError> {
-        Ok(self.spans_of(input, budget, true, true))
+        Ok(self.spans_of(input, budget, [true, true, true]))
     }
     fn cheap_spans(
         &self,
@@ -399,7 +399,15 @@ impl Detector for PatternDetector {
         budget: &Budget,
         personal: bool,
     ) -> Result<Spans, DetectorError> {
-        Ok(self.spans_of(input, budget, personal, false))
+        Ok(self.spans_of(input, budget, [true, personal, false]))
+    }
+    fn costly_spans(
+        &self,
+        input: &Inspection<'_>,
+        budget: &Budget,
+        personal: bool,
+    ) -> Result<Spans, DetectorError> {
+        Ok(self.spans_of(input, budget, [false, personal, true]))
     }
 
     /// Distinct values per category: the shared built-in findings for
@@ -449,17 +457,17 @@ impl Detector for PatternDetector {
 }
 
 impl PatternDetector {
-    /// Every occurrence of the built-in shapes, the personal-data kinds when
-    /// `personal` and the custom patterns when `custom`.
+    /// Every occurrence of what `[secrets, personal, custom]` names of the
+    /// rule's: its built-in shapes, its personal-data kinds, its custom
+    /// patterns.
     fn spans_of(
         &self,
         input: &Inspection<'_>,
         budget: &Budget,
-        personal: bool,
-        custom: bool,
+        [secrets, personal, custom]: [bool; 3],
     ) -> Spans {
         let mut found = Vec::new();
-        if self.secrets {
+        if secrets && self.secrets {
             let secrets = builtin(input).0;
             if secrets.len() >= MAX_FINDINGS {
                 return Spans::Capped;

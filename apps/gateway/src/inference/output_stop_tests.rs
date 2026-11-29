@@ -357,6 +357,13 @@ async fn a_mebibyte_delta_is_read_in_slices() {
     marked(&mut stop, &text(&"plain words ".repeat(1_000)), &p).await;
     let bound = DEFAULT_HOLDBACK * 3 / 2 + 2 * crate::guardrails::stop::CONTEXT;
     assert!(stop.widest() <= bound, "{} > {bound}", stop.widest());
+    // The mebibyte was read on the blocking pool: the stream's task read at
+    // most a few windows of any one event.
+    assert!(
+        stop.inline_most() <= super::INLINE_WINDOWS,
+        "{}",
+        stop.inline_most()
+    );
     assert!(stop.len() <= bound);
 }
 

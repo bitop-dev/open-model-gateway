@@ -1,9 +1,7 @@
 //! The `stop` rules' decision on one window of streamed text
 //! (`guardrails::stop`, docs/guardrails-design.md §14 "Output stopping
 //! (#845)").
-use super::{
-    Action, Budget, CUSTOM_BUDGET, Decision, Event, Policy, RefusalKind, mark_refused, refuse,
-};
+use super::{Action, Budget, Decision, Event, Policy, RefusalKind, mark_refused, refuse};
 use crate::guardrails::detector::{Inspection, Part, Spans};
 use crate::guardrails::policy::{Category, OnError, OutputMode};
 use crate::guardrails::stop::{CONTEXT, Due, fits_reach};
@@ -94,10 +92,15 @@ impl Policy {
     /// longer than the window holds with `holdback`, or its scan could not
     /// finish) stops the stream before anything unread leaves; a fail-open
     /// one lets the window go unread by it (`skipped`).
-    pub fn stop_window(&self, due: &Due, holdback: usize, part: StopPart) -> StopCheck {
+    pub fn stop_window(
+        &self,
+        due: &Due,
+        holdback: usize,
+        part: StopPart,
+        budget: &Budget,
+    ) -> StopCheck {
         let mut window = Inspection::default();
         window.push(&due.text, Part::Content);
-        let budget = Budget::time(CUSTOM_BUDGET);
         let mut pending: Option<usize> = None;
         let mut skipped = Vec::new();
         let mut hold = |at: usize| pending = Some(pending.map_or(at, |p| p.min(at)));
@@ -112,12 +115,19 @@ impl Policy {
                 (true, true) => r
                     .detector
                     .as_ref()
-                    .map(|d| d.cheap_spans(&window, &budget, !personal)),
-                _ => r
+                    .map(|d| d.cheap_spans(&window, budget, !personal)),
+                // The rest of a slot rule (its custom patterns, its personal
+                // data on large windows), read nowhere else.
+                (false, true) => r
                     .detector
                     .as_ref()
                     .filter(|d| fits_reach(d.reach(), holdback))
-                    .map(|d| d.spans(&window, &budget)),
+                    .map(|d| d.costly_spans(&window, budget, personal)),
+                (true, false) => r
+                    .detector
+                    .as_ref()
+                    .filter(|d| fits_reach(d.reach(), holdback))
+                    .map(|d| d.spans(&window, budget)),
             };
             let found = match read {
                 Some(Ok(Spans::Found(found))) => found,

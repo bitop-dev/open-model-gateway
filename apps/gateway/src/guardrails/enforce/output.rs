@@ -225,6 +225,29 @@ impl Policy {
     }
 }
 
+impl Policy {
+    /// Whether an output rule does not enforce (a monitor rule), and those
+    /// rules as a policy of their own (`unenforced_output`): what checks the
+    /// text that arrived before another rule stopped a stream. Without one,
+    /// nothing is left to check.
+    pub fn has_unenforced_output(&self) -> bool {
+        self.output.iter().any(|r| !enforces(r))
+    }
+    /// See [`Policy::has_unenforced_output`].
+    pub fn unenforced_output(&self) -> Option<Policy> {
+        let output: Vec<_> = self
+            .output
+            .iter()
+            .filter(|r| !enforces(r))
+            .cloned()
+            .collect();
+        (!output.is_empty()).then(|| Policy {
+            rules: Vec::new(),
+            output,
+        })
+    }
+}
+
 impl Decision {
     /// This decision with only the rules that do not enforce on output
     /// (monitor rules): what they found in output another rule cut.

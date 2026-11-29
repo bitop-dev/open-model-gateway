@@ -237,6 +237,16 @@ pub trait Detector: Send + Sync {
     ) -> Result<Spans, DetectorError> {
         Ok(Spans::Found(Findings::default()))
     }
+    /// The rest of [`Detector::spans`]: the custom patterns, and the
+    /// personal-data kinds when `personal` (what `cheap_spans` leaves out).
+    fn costly_spans(
+        &self,
+        input: &Inspection<'_>,
+        budget: &Budget,
+        _personal: bool,
+    ) -> Result<Spans, DetectorError> {
+        self.spans(input, budget)
+    }
 }
 
 /// Every occurrence a scan found, or why it stopped before the end (what

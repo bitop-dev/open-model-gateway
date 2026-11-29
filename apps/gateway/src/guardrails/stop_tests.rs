@@ -302,9 +302,19 @@ fn a_fail_open_rule_that_cannot_read_a_window_is_skipped() {
         &due,
         DEFAULT_HOLDBACK,
         crate::guardrails::enforce::StopPart::Slot { personal: true },
+        &crate::guardrails::detector::Budget::time(crate::guardrails::enforce::CUSTOM_BUDGET),
     ) else {
         panic!("fail-open never stops");
     };
     assert_eq!(skipped.len(), 1);
     assert_eq!(skipped[0].action, Action::Skipped);
+}
+
+/// A cut's after-check reads only the rules that do not enforce, and runs
+/// only when there are some: a stop-only policy's cut reads nothing more.
+#[test]
+fn a_cut_is_checked_after_only_by_rules_that_do_not_enforce() {
+    let stop_only = secrets();
+    assert!(!stop_only.has_unenforced_output());
+    assert!(stop_only.unenforced_output().is_none());
 }

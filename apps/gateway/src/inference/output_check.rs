@@ -219,9 +219,16 @@ pub(super) fn lock(
 /// before another rule stopped the stream, as after a monitored response;
 /// held to one of the replica's pending output checks (none free: counted).
 pub(super) async fn check_unenforced(facts: Facts, mut text: OutputText) {
-    if text.is_empty() {
+    // Only those rules are read; without any, nothing is (no pending place,
+    // no scan slot).
+    let Some(monitors) = facts
+        .policy
+        .unenforced_output()
+        .filter(|_| !text.is_empty())
+    else {
         return;
-    }
+    };
+    let monitors = Arc::new(monitors);
     let Some(_pending) = OUTPUT_CHECKS.try_enter(facts.principal.workspace_id) else {
         crate::metrics::METRICS.guardrail_output_unrecorded("busy");
         return;
@@ -231,14 +238,14 @@ pub(super) async fn check_unenforced(facts: Facts, mut text: OutputText) {
     let decision = facts
         .engine
         .decide_output(
-            &facts.policy,
+            &monitors,
             facts.principal.workspace_id,
             Arc::new(text),
             bound,
             &super::output_hold::Audience::default(),
         )
         .await
-        .unenforced(&facts.policy);
+        .unenforced(&monitors);
     let facts = Facts {
         skipped: Vec::new(),
         ..facts

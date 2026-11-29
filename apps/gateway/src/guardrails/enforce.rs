@@ -64,8 +64,8 @@ pub struct CompiledRule {
 #[derive(Default)]
 pub struct Policy {
     rules: Vec<CompiledRule>,
-    /// Runnable rules with an output mode that cover generation (only
-    /// `monitor` is runnable in this release): `enforce::output`.
+    /// Runnable rules with an output mode (`monitor`, `stop`, `block`) that
+    /// cover generation: `enforce::output`.
     output: Vec<CompiledRule>,
 }
 impl Policy {
