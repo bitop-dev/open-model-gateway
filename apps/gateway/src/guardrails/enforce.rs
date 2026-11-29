@@ -599,10 +599,7 @@ pub fn chat_inspection(request: &ChatRequest) -> Inspection<'_> {
             input.push(&call.arguments, Part::ToolArguments);
             // Adapters may decode the arguments: read every string decoded
             // too (`json_strings`: duplicates kept, a lone surrogate read).
-            for decoded in super::json_strings::decoded_strings(&call.arguments)
-                .into_iter()
-                .flatten()
-            {
+            for decoded in super::json_strings::decoded_strings(&call.arguments) {
                 input.push_owned(decoded, Part::ToolArguments);
             }
         }

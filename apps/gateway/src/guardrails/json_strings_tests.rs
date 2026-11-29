@@ -45,9 +45,33 @@ fn every_string_is_read_decoded_also_beside_a_lone_surrogate() {
         "a tree reads nothing"
     );
     assert_eq!(
-        super::decoded_strings(raw).unwrap(),
+        super::decoded_strings(raw),
         ["key", "sk-proj", "z", "\u{fffd}", "key", "two", "n", "A"]
     );
-    assert_eq!(super::decoded_strings("not json"), None);
-    assert_eq!(super::decoded_strings("12"), Some(vec![]));
+    assert!(super::decoded_strings("not json").is_empty());
+    assert!(super::decoded_strings("12").is_empty());
+    // A literal left open (a cut stream) ends the scan.
+    assert_eq!(
+        super::decoded_strings(r#"{"a":"\u0041","b":"cu"#),
+        ["a", "A", "b"]
+    );
+}
+
+/// No depth or size keeps an escaped value from being read: past serde's
+/// recursion limit, and past the parse budget a tree would be refused at,
+/// every literal is still decoded.
+#[test]
+fn no_depth_or_size_hides_an_escaped_value() {
+    let secret = r#""\u0073\u006b-proj""#;
+    let deep = format!("{}{secret}{}", "[".repeat(1_000), "]".repeat(1_000));
+    assert!(
+        serde_json::from_str::<serde_json::Value>(&deep).is_err(),
+        "past the limit"
+    );
+    assert_eq!(super::decoded_strings(&deep), ["sk-proj"]);
+    let padded = format!(r#"{{"k":{secret},"pad":[{}0]}}"#, "0,".repeat(400_000));
+    assert!(!crate::inference::json_weight::within_budget(
+        padded.as_bytes()
+    ));
+    assert_eq!(super::decoded_strings(&padded), ["k", "sk-proj", "pad"]);
 }

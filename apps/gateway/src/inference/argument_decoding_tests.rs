@@ -1,6 +1,6 @@
 //! Pattern rules read tool-call arguments decoded string by string beside
-//! the raw text (`guardrails::json_strings`), so a lone surrogate no longer
-//! leaves the whole document raw; and the input stage asks a detector call
+//! the raw text (`guardrails::json_strings`), so a lone surrogate never leaves
+//! a document read raw only; and the input stage asks a detector call
 //! again only when its admission refused it before any attempt was admitted.
 //! On the world of `judge_output_tests`.
 use axum::http::StatusCode;

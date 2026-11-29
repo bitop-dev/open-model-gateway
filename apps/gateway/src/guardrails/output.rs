@@ -274,9 +274,9 @@ impl OutputText {
 
     /// The kept text, for the output rules: the answer, the reasoning, and
     /// each tool call's id, name and arguments, raw and decoded. Decoding
-    /// parses the arguments (within the same bound input parses them with,
-    /// `json_weight::parse_document`), so this runs in the output check,
-    /// never on the request path. A value found raw and decoded is one value.
+    /// scans the arguments for their string literals (`json_strings`, one
+    /// pass, linear in what was kept), in the output check, never on the
+    /// request path. A value found raw and decoded is one value.
     pub fn inspection(&self) -> Inspection<'_> {
         let mut input = Inspection::default();
         input.push(&self.text, Part::Content);
@@ -285,10 +285,7 @@ impl OutputText {
             input.push(&call.id, Part::ToolArguments);
             input.push(&call.name, Part::ToolArguments);
             input.push(&call.arguments, Part::ToolArguments);
-            for decoded in super::json_strings::decoded_strings(&call.arguments)
-                .into_iter()
-                .flatten()
-            {
+            for decoded in super::json_strings::decoded_strings(&call.arguments) {
                 input.push_owned(decoded, Part::ToolArguments);
             }
         }

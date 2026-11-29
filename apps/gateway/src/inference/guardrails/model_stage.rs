@@ -46,7 +46,8 @@ const RECORDING_TIME: std::time::Duration = std::time::Duration::from_millis(250
 mod output;
 pub(in crate::inference) use output::{Judged, OutputCalls, OutputStage};
 
-/// What an output detector call's admissions said: whether any attempt was
+/// What a detector call's admissions said (one asked through
+/// `Engine::noted_call`, on input or output): whether any attempt was
 /// admitted (then something may have been sent), and whether the last was
 /// refused as `Busy`.
 #[derive(Clone, Copy, Default)]
@@ -66,11 +67,12 @@ impl Admissions {
 }
 
 tokio::task_local! {
-    /// Within an output detector call: what its admissions said.
+    /// Within a detector call asked through `Engine::noted_call` (input or
+    /// output): what its admissions said.
     static ADMISSIONS: std::cell::Cell<Admissions>;
 }
 
-/// Note a detector call attempt's admission (outside an output call,
+/// Note a detector call attempt's admission (outside `Engine::noted_call`,
 /// nothing): admitted, or refused (as `Busy` or otherwise).
 pub(in crate::inference) fn note_admission<T>(result: &Result<T, InferenceError>) {
     let _ = ADMISSIONS.try_with(|noted| {

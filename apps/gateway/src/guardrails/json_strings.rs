@@ -1,8 +1,9 @@
 //! JSON text decoded string by string, as a client decodes it (#844):
 //! for detectors reading tool-call arguments. A tree (`serde_json::Value`)
 //! drops a duplicate key's first value and fails a whole document on one
-//! lone surrogate, which JavaScript and Python accept; these read every
-//! string, in document order, a lone surrogate as U+FFFD.
+//! lone surrogate (which JavaScript and Python accept), on a depth past its
+//! recursion limit, or past the parse budget; these read every string, in
+//! document order, a lone surrogate as U+FFFD.
 
 /// Whether `raw` is one JSON document within the parse budget.
 fn valid(raw: &str) -> bool {
@@ -10,29 +11,33 @@ fn valid(raw: &str) -> bool {
         && serde_json::from_str::<serde::de::IgnoredAny>(raw).is_ok()
 }
 
-/// Every string of a JSON document (keys and values, duplicates kept, in
-/// document order), decoded as a client decodes it: what pattern rules read
-/// beside the raw text. `None` when it is not one JSON document within the
-/// parse budget.
-pub(crate) fn decoded_strings(raw: &str) -> Option<Vec<String>> {
-    if !valid(raw) {
-        return None;
-    }
+/// Every string literal of JSON text (keys and values, duplicates kept, in
+/// order), decoded as a client decodes it: what pattern rules read beside the
+/// raw text. A lenient scan, one pass over the text and never more bytes
+/// than it: no document check, so no depth, size or one odd escape keeps an
+/// escaped value from being read. In a valid document every quote outside a
+/// string opens one, so it reads exactly the document's strings; of text that
+/// is not one (a cut stream), it reads the literals it finds, and none past
+/// one left open.
+pub(crate) fn decoded_strings(raw: &str) -> Vec<String> {
     let mut out = Vec::new();
     let mut rest = raw;
-    // In a valid document every quote outside a string opens one.
     while let Some(open) = rest.find('"') {
-        let close = open + 1 + string_end(&rest[open + 1..])?;
-        out.push(unescaped(&rest[open + 1..close])?);
+        let Some(end) = string_end(&rest[open + 1..]) else {
+            break;
+        };
+        let close = open + 1 + end;
+        out.extend(unescaped(&rest[open + 1..close]));
         rest = &rest[close + 1..];
     }
-    Some(out)
+    out
 }
 
-/// A JSON document (tool-call arguments) with every string decoded and written again in its
-/// shortest JSON form (`\u0041` is `A`, `\/` is `/`; a quote, a backslash
-/// and a control character stay escaped), and nothing else changed: keys stay in document order
-/// with duplicates kept, numbers as written, so a model detector reads what
+/// A JSON document (tool-call arguments) with every string decoded and
+/// written again in its shortest JSON form (`\u0041` is `A`, `\/` is `/`; a
+/// quote, a backslash and a control character stay escaped), and nothing
+/// else changed: keys stay in document order with duplicates kept, numbers
+/// as written, so a model detector reads what
 /// the client decodes and nothing a tree would drop (a duplicate key's first
 /// value, a number past what a float holds). One pass over the text once it
 /// is known to be one JSON document within the parse budget; `None` when it
@@ -54,6 +59,7 @@ pub(crate) fn decoded_document(raw: &str) -> Option<String> {
     out.push_str(rest);
     Some(out)
 }
+
 /// A JSON string's body (between its quotes, already validated) decoded as
 /// a client decodes it: a surrogate pair is its character, and a lone
 /// surrogate (which JavaScript and Python accept) is U+FFFD, so one odd
@@ -123,6 +129,7 @@ fn unescaped(body: &str) -> Option<String> {
     }
     Some(out)
 }
+
 /// The byte offset of the quote that ends a JSON string whose body is
 /// `body` (after its opening quote).
 fn string_end(body: &str) -> Option<usize> {
