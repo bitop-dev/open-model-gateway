@@ -19,6 +19,7 @@ pub(super) fn model_rule(rule: &crate::guardrails::policy::Rule) -> Option<Model
             threshold: rule
                 .threshold
                 .unwrap_or(crate::guardrails::judge::DEFAULT_THRESHOLD),
+            custom: rule.detector.rubric.is_some(),
         },
         _ => return None,
     };
@@ -26,6 +27,7 @@ pub(super) fn model_rule(rule: &crate::guardrails::policy::Rule) -> Option<Model
         model,
         timeout_ms: rule.timeout_ms.unwrap_or(DEFAULT_TIMEOUT_MS),
         detector,
+        rubric: rule.detector.rubric.clone(),
     })
 }
 

@@ -34,10 +34,15 @@ impl SecretResolver for Resolver {
     }
 }
 
+/// An answer made from what a judge request asked.
+type Answering = Box<dyn Fn(&Value) -> Value + Send>;
+
 /// What the mock judge answers next, and what it was asked.
 #[derive(Default)]
 struct Upstream {
     judge: Mutex<Option<Value>>,
+    /// When set, the answer to each judge request, made from it.
+    answer_by: Mutex<Option<Answering>>,
     /// Each judge request's body, in order.
     asked: Mutex<Vec<Value>>,
     chats: AtomicUsize,
@@ -55,7 +60,11 @@ fn mock(up: Arc<Upstream>) -> Router {
             }
             let request: Value = serde_json::from_str(&body).unwrap_or(Value::Null);
             if request["tool_choice"]["function"]["name"] == "report" {
+                let made = up.answer_by.lock().unwrap().as_ref().map(|f| f(&request));
                 up.asked.lock().unwrap().push(request);
+                if let Some(answer) = made {
+                    return axum::Json(answer).into_response();
+                }
                 let delay = up.delay_ms.load(Ordering::SeqCst) as u64;
                 tokio::time::sleep(std::time::Duration::from_millis(delay)).await;
                 let answer = up.judge.lock().unwrap().clone().unwrap_or_else(|| {
@@ -605,4 +614,116 @@ async fn the_judge_s_cap_counts_the_text_as_it_is_sent(pool: PgPool) {
     assert_eq!(body["error"]["code"], "guardrail_input_too_large");
     assert!(w.up.asked.lock().unwrap().is_empty(), "never sent");
     assert_eq!(w.up.chats.load(Ordering::SeqCst), 0);
+}
+
+/// A custom judge rule with its own rubric (stored as the write API will
+/// store it, 0105) blocks what its rubric flags, asked in a call of its
+/// own beside a built-in judge rule naming the same model.
+#[dbtest::test]
+async fn a_rule_s_own_rubric_is_asked_in_its_own_call(pool: PgPool) {
+    let w = world(pool).await;
+    judge_rule(&w, "moderation", "monitor", "fail_open", "0.5", false).await;
+    let set: Uuid =
+        sqlx::query_scalar("SELECT id FROM guardrail_rule_sets WHERE layer='type_default'")
+            .fetch_one(&w.f.store.pool)
+            .await
+            .unwrap();
+    let mut tx = w.f.store.pool.begin().await.unwrap();
+    sqlx::query("UPDATE guardrail_rule_sets SET revision=revision+1,updated_by=$2 WHERE id=$1")
+        .bind(set)
+        .bind(w.f.owner)
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    sqlx::query("INSERT INTO guardrail_rules(id,rule_set_id,position,name,protection,detector_kind,detector_ref,categories,input_action,redact_scope,output_mode,on_error,threshold,workloads,uninspectable,rubric) VALUES($1,$2,9,'Falcon','custom','llm_judge','company/judge','{custom}','block','user_text','off','fail_closed',0.5,'{generation}','deny',$3)")
+        .bind(Uuid::now_v7())
+        .bind(set)
+        .bind("Flag the text if it names Project Falcon.")
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    tx.commit().await.unwrap();
+    // The mock answers each call for what it asked.
+    let answer = |asked: &Value| -> Value {
+        let required = &asked["tools"][0]["function"]["parameters"]["required"];
+        if required == &json!(["custom"]) {
+            verdict(&[("custom", true, 0.9)])
+        } else {
+            verdict(&[("moderation", false, 0.0)])
+        }
+    };
+    *w.up.answer_by.lock().unwrap() = Some(Box::new(answer));
+    let (status, body, _) = chat(&w, said("about Project Falcon")).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    assert_eq!(body["error"]["guardrail"]["category"], "custom");
+    let asked = w.up.asked.lock().unwrap().clone();
+    assert_eq!(asked.len(), 2, "its own call, beside the built-in rule's");
+    let custom = asked
+        .iter()
+        .find(|a| a["tools"][0]["function"]["parameters"]["required"] == json!(["custom"]))
+        .expect("the custom call");
+    assert!(
+        custom["messages"][0]["content"]
+            .as_str()
+            .unwrap()
+            .ends_with("\n- custom: Flag the text if it names Project Falcon.")
+    );
+}
+
+/// Migration 0105's CHECK and the gateway's `valid_rubric` accept and
+/// refuse the same rubrics.
+#[dbtest::test]
+async fn the_database_and_the_gateway_agree_on_a_rubric(pool: PgPool) {
+    let w = world(pool).await;
+    judge_rule(&w, "moderation", "monitor", "fail_open", "0.5", false).await;
+    let set: Uuid =
+        sqlx::query_scalar("SELECT id FROM guardrail_rule_sets WHERE layer='type_default'")
+            .fetch_one(&w.f.store.pool)
+            .await
+            .unwrap();
+    let cases = [
+        "Flag the text if it names Project Falcon.".to_owned(),
+        "é".repeat(2000),
+        "a".repeat(2001),
+        String::new(),
+        "   ".to_owned(),
+        "\u{a0}\u{3000}\u{2009}".to_owned(),
+        " a ".to_owned(),
+        "a\u{7f}".to_owned(),
+        "a\u{85}b".to_owned(),
+        "a\nb".to_owned(),
+        "a\u{2028}b".to_owned(),
+        "a\u{2029}b".to_owned(),
+        "a\u{202e}b".to_owned(),
+        "a\u{2066}b".to_owned(),
+        "a\u{200b}b".to_owned(),
+        "a\u{feff}b".to_owned(),
+        "a\u{ad}b".to_owned(),
+        "日本語の基準".to_owned(),
+    ];
+    for (n, rubric) in cases.iter().enumerate() {
+        let mut tx = w.f.store.pool.begin().await.unwrap();
+        sqlx::query("UPDATE guardrail_rule_sets SET revision=revision+1,updated_by=$2 WHERE id=$1")
+            .bind(set)
+            .bind(w.f.owner)
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+        let stored = sqlx::query("INSERT INTO guardrail_rules(id,rule_set_id,position,name,protection,detector_kind,detector_ref,categories,input_action,redact_scope,output_mode,on_error,workloads,uninspectable,rubric) VALUES($1,$2,$3,'Own','custom','llm_judge','company/judge','{custom}','block','user_text','off','fail_closed','{generation}','deny',$4)")
+            .bind(Uuid::now_v7())
+            .bind(set)
+            .bind(50 + n as i16)
+            .bind(rubric)
+            .execute(&mut *tx)
+            .await;
+        if let Err(e) = &stored {
+            assert!(e.to_string().contains("guardrail_rules_rubric"), "{e}");
+        }
+        assert_eq!(
+            stored.is_ok(),
+            crate::guardrails::judge::valid_rubric(rubric),
+            "{rubric:?}"
+        );
+        tx.rollback().await.unwrap();
+    }
 }

@@ -15,6 +15,9 @@ pub struct ModelRule {
     pub model: String,
     pub timeout_ms: u32,
     pub detector: ModelDetector,
+    /// A judge rule's own rubric (category `custom`), asked in a call of
+    /// its own.
+    pub rubric: Option<String>,
 }
 
 /// The model detector a rule asks, with its own settings.
@@ -26,7 +29,9 @@ pub enum ModelDetector {
     /// A chat model asked by a rubric per category, answering with the
     /// `report` tool (`guardrails::judge`); a category is found flagged at
     /// `threshold` (thousandths).
-    Judge { threshold: Threshold },
+    /// `custom`: the rule judges by its own rubric ([`ModelRule::rubric`]),
+    /// in a call of its own.
+    Judge { threshold: Threshold, custom: bool },
 }
 impl ModelDetector {
     /// The most new content one detector call sends, in bytes of UTF-8.
@@ -48,8 +53,9 @@ impl ModelDetector {
     /// with its own settings.
     pub fn same_call(self, other: Self) -> bool {
         match (self, other) {
-            (Self::Systemone { .. }, Self::Systemone { .. })
-            | (Self::Judge { .. }, Self::Judge { .. }) => true,
+            (Self::Systemone { .. }, Self::Systemone { .. }) => true,
+            // A rule with its own rubric is never asked with another's.
+            (Self::Judge { custom: a, .. }, Self::Judge { custom: b, .. }) => !a && !b,
             (Self::Systemone { .. }, Self::Judge { .. })
             | (Self::Judge { .. }, Self::Systemone { .. }) => false,
         }
@@ -61,7 +67,7 @@ impl ModelDetector {
             (Self::Systemone { threshold }, Answers::Systemone(r)) => {
                 super::systemone::found(threshold, categories, r)
             }
-            (Self::Judge { threshold }, Answers::Judge(verdict)) => {
+            (Self::Judge { threshold, .. }, Answers::Judge(verdict)) => {
                 verdict.as_ref().map(|v| v.found(threshold, categories))
             }
             // A call's answer is of the detector that made it.
