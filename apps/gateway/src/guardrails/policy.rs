@@ -389,6 +389,9 @@ pub enum Refusal {
     /// 400 `guardrail_detector_unavailable`, naming the field a model rule
     /// cannot have (#843).
     DetectorField(DetectorField),
+    /// 400 `guardrail_detector_unavailable`, naming a stored rule this API
+    /// cannot write back, which the PUT would drop.
+    Unwritable(Uuid),
 }
 
 /// The field of a model rule's write that is refused.

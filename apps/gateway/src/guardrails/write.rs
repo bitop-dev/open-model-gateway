@@ -171,12 +171,16 @@ impl LayerIn {
     }
 
     /// The detector models the body's rules name (to check before
-    /// validating, as patterns are compiled).
+    /// validating, as patterns are compiled): only well-formed names
+    /// ([`valid_model_name`]), so nothing else is ever bound to a query;
+    /// `validate` refuses the rest.
     pub fn models(&self) -> BTreeSet<String> {
         self.rules
             .iter()
-            .filter_map(|r| Some(r.get("detector")?.get("model")?.as_str()?.to_owned()))
             .take(MAX_RULES)
+            .filter_map(|r| r.get("detector")?.get("model")?.as_str())
+            .filter(|m| valid_model_name(m))
+            .map(str::to_owned)
             .collect()
     }
 
@@ -385,10 +389,7 @@ fn model_fields(
             (None, Some(_)) => field(DetectorField::Scope),
         };
     }
-    if model
-        .as_ref()
-        .is_some_and(|m| !(1..=200).contains(&m.chars().count()))
-    {
+    if model.as_deref().is_some_and(|m| !valid_model_name(m)) {
         return field(DetectorField::Model);
     }
     let default = super::systemone::DEFAULT_THRESHOLD;
@@ -398,6 +399,12 @@ fn model_fields(
             name_of(DetectorScope::parse, v)
         })?;
     Ok((model, Some(scope), Some(threshold.unwrap_or(default))))
+}
+
+/// A detector model's name as a write may give it: 1 to 200 characters,
+/// none of them a control character (a NUL cannot be stored at all).
+pub fn valid_model_name(m: &str) -> bool {
+    (1..=200).contains(&m.chars().count()) && !m.chars().any(char::is_control)
 }
 
 /// The categories a model detector asks about.
@@ -583,12 +590,12 @@ pub struct WriteContext<'a> {
     pub foreign_ids: &'a HashSet<Uuid>,
     /// Compiles a custom pattern within the limits.
     pub compile: &'a dyn Fn(&str) -> bool,
-    /// Whether a model is one a rule of the detector may name: in the
-    /// catalog, enabled, serving the detector's protocol (#843). Whether a
-    /// workspace may use it is not checked here: the effective view marks a
-    /// rule whose model a workspace cannot use, and the rule then fails under
-    /// its `on_error`.
-    pub model: &'a dyn Fn(&str, DetectorKind) -> bool,
+    /// Whether a model is one a rule of the detector may name (#843): in the
+    /// catalog and serving the detector's protocol (`Some`), and whether it
+    /// is enabled. Whether a workspace may use it is not checked here: the
+    /// effective view marks a rule whose model a workspace cannot use, and
+    /// the rule then fails under its `on_error`.
+    pub model: &'a dyn Fn(&str, DetectorKind) -> Option<bool>,
 }
 
 /// Validate a layer's PUT body into its entries (new ids for new entries) and
@@ -683,7 +690,7 @@ pub fn validate(
                     return Err(Refusal::EgressNotAllowed);
                 }
                 if rule.detector.kind.model() {
-                    model_rule_fits(&rule, platform_layer, cx)?;
+                    model_rule_fits(&rule, id, platform_layer, cx)?;
                 }
                 availability(&rule)?;
                 patterns += rule.detector.patterns.len();
@@ -698,7 +705,36 @@ pub fn validate(
         };
         out.push(StoredRule { id, entry });
     }
+    keeps_unwritable(cx, &seen)?;
     Ok((local_only, out))
+}
+
+/// A PUT replaces the whole layer: one that would drop a stored rule this
+/// API cannot write back (a judge rule and its rubric, a System One rule
+/// naming personal-data kinds, a model rule this release cannot run) is
+/// refused, naming the rule, so no write erases it silently.
+fn keeps_unwritable(cx: &WriteContext<'_>, kept: &HashSet<Uuid>) -> Result<(), Refusal> {
+    let Some(current) = cx.current else {
+        return Ok(());
+    };
+    for stored in &current.rules {
+        if let Entry::Rule(r) = &stored.entry
+            && !kept.contains(&stored.id)
+            && !writable(r)
+        {
+            return Err(Refusal::Unwritable(stored.id));
+        }
+    }
+    Ok(())
+}
+
+/// Whether a PUT could write a stored rule back as it is.
+fn writable(r: &Rule) -> bool {
+    !r.detector.kind.model()
+        || (available::MODEL_WRITES.contains(&r.detector.kind)
+            && r.detector.kinds.is_empty()
+            && r.detector.rubric.is_none()
+            && runnable(r).is_ok())
 }
 
 /// Whether a tightening entry fits the platform rule it names: an action and
@@ -748,6 +784,7 @@ fn tightening_fits(base: &Rule, t: &Tightening, target: Uuid) -> Result<(), Refu
 /// catalog serves it with.
 fn model_rule_fits(
     rule: &Rule,
+    id: Uuid,
     platform_layer: bool,
     cx: &WriteContext<'_>,
 ) -> Result<(), Refusal> {
@@ -756,10 +793,25 @@ fn model_rule_fits(
     }
     needs(available::MODEL_WRITES, &rule.detector.kind)?;
     let named = rule.detector.reference.as_deref();
-    if !named.is_some_and(|m| (cx.model)(m, rule.detector.kind)) {
-        return Err(Refusal::DetectorField(DetectorField::Model));
+    match named.and_then(|m| (cx.model)(m, rule.detector.kind)) {
+        Some(true) => Ok(()),
+        // A disabled model that the stored rule already names: the layer
+        // stays editable while its detector is down (to set the rule
+        // `fail_open`, say); the rule fails under its `on_error` meanwhile.
+        Some(false) if names_already(cx, id, rule) => Ok(()),
+        _ => Err(Refusal::DetectorField(DetectorField::Model)),
     }
-    Ok(())
+}
+
+/// Whether the layer's stored rule `id` names `rule`'s detector and model.
+fn names_already(cx: &WriteContext<'_>, id: Uuid, rule: &Rule) -> bool {
+    cx.current.is_some_and(|c| {
+        c.rules.iter().any(|s| {
+            s.id == id
+                && matches!(&s.entry, Entry::Rule(r) if r.detector.kind == rule.detector.kind
+                    && r.detector.reference == rule.detector.reference)
+        })
+    })
 }
 
 /// Whether a rule names generation and no other workload (the only one a

@@ -6570,6 +6570,7 @@
                   "logo_invalid_image",
                   "logo_too_large",
                   "logo_unsupported_type",
+                  "model_named_by_guardrail",
                   "model_request_queue_full",
                   "period_change_not_allowed",
                   "personal_alerts_built_in",

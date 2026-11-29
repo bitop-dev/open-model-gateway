@@ -1346,3 +1346,159 @@ async fn a_system_one_rule_is_written_to_a_platform_layer_and_its_model_is_check
         "{body}"
     );
 }
+
+/// A rule naming a model keeps its layer editable while the model is
+/// disabled, the model cannot be renamed under it, and what changes where
+/// the text goes or how a rule is enforced is audited.
+#[dbtest::test]
+async fn a_model_a_rule_names_stays_editable_disabled_and_is_never_renamed(pool: PgPool) {
+    let f = fixture(&pool).await;
+    let guard = guard_model(&pool, "company/guard", "'systemone'", true).await;
+    let (status, body) = put(
+        &f.s,
+        &f.admin,
+        TYPE_TEAM,
+        json!({"local_only":false,"rules":[systemone("company/guard")]}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let id = body["rule_set"]["rules"][0]["id"].clone();
+    let last_audit = || async {
+        let audits: Vec<Value> = sqlx::query_scalar("SELECT metadata FROM audit_events WHERE action='guardrail_policy.updated' ORDER BY created_at DESC LIMIT 1")
+            .fetch_all(&pool).await.unwrap();
+        audits[0]["rules"][0].clone()
+    };
+    assert_eq!(
+        last_audit().await,
+        json!({"id": id, "action": "block", "output_mode": "off", "uninspectable": "deny",
+            "workloads": ["generation", "embeddings"], "detector": "systemone", "model": "company/guard",
+            "scope": "new_content", "threshold": 0.5, "on_error": "fail_closed", "timeout_ms": null})
+    );
+    // The detector model is down: the administrator can still set the rule
+    // fail_open, and the change is audited.
+    sqlx::query("UPDATE models SET enabled=false WHERE id=$1")
+        .bind(guard)
+        .execute(&pool)
+        .await
+        .unwrap();
+    let mut open = systemone("company/guard");
+    open["id"] = id.clone();
+    open["on_error"] = json!("fail_open");
+    let (status, body) = put(
+        &f.s,
+        &f.admin,
+        TYPE_TEAM,
+        json!({"local_only":false,"rules":[open]}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(last_audit().await["on_error"], "fail_open");
+    // A new rule may not take the disabled model up.
+    let (status, body) = put(
+        &f.s,
+        &f.admin,
+        TYPE_TEAM,
+        json!({"local_only":false,"rules":[systemone("company/guard")]}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    // The model cannot be renamed while the rule names it; enabling it, or
+    // a "rename" to its own name, is a change like any other.
+    let model = format!("/api/v1/platform/models/{guard}");
+    let (status, body) = call(
+        &f.s,
+        &f.admin,
+        "PATCH",
+        &model,
+        json!({"public_name":"company/guard-2"}),
+    )
+    .await;
+    assert_eq!(
+        (status, reason(&body)),
+        (StatusCode::CONFLICT, "model_named_by_guardrail"),
+        "{body}"
+    );
+    assert!(
+        body["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("the team workspace type's default"),
+        "{body}"
+    );
+    for change in [
+        json!({"enabled": true}),
+        json!({"public_name":"company/guard"}),
+    ] {
+        let (status, body) = call(&f.s, &f.admin, "PATCH", &model, change).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+    }
+    let name: String = sqlx::query_scalar("SELECT public_name FROM models WHERE id=$1")
+        .bind(guard)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(name, "company/guard");
+    // A NUL in a model name is refused (never bound to a query), also from a
+    // workspace's own layer.
+    let mut nul = systemone("company/guard\u{0}");
+    nul["name"] = json!("Nul");
+    for (u, path, body) in [
+        (
+            &f.admin,
+            TYPE_TEAM.to_owned(),
+            json!({"local_only":false,"rules":[nul.clone()]}),
+        ),
+        (&f.owner, local(f.team), json!({"rules":[nul]})),
+    ] {
+        let (status, body) = put(&f.s, u, &path, body).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{path}: {body}");
+    }
+}
+
+/// A layer PUT never drops a stored rule the API cannot write back: a judge
+/// rule and its rubric (#844, 0105) stay until a write can carry them.
+#[dbtest::test]
+async fn a_put_that_would_drop_a_judge_rule_is_refused(pool: PgPool) {
+    let f = fixture(&pool).await;
+    guard_model(&pool, "company/guard", "'systemone'", true).await;
+    let (status, body) = put(
+        &f.s,
+        &f.admin,
+        TYPE_TEAM,
+        json!({"local_only":false,"rules":[secrets("block")]}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let set: Uuid = body["rule_set"]["id"].as_str().unwrap().parse().unwrap();
+    let judge = Uuid::now_v7();
+    let mut tx = pool.begin().await.unwrap();
+    sqlx::query("UPDATE guardrail_rule_sets SET revision=revision+1,updated_by=$2 WHERE id=$1")
+        .bind(set)
+        .bind(f.admin.user_id)
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    sqlx::query("INSERT INTO guardrail_rules(id,rule_set_id,position,name,protection,detector_kind,detector_ref,categories,input_action,redact_scope,output_mode,on_error,workloads,uninspectable,rubric) VALUES($1,$2,1,'Judge','custom','llm_judge','company/judge','{custom}','block','user_text','off','fail_closed','{generation}','deny','Flag text that names an internal project.')")
+        .bind(judge).bind(set).execute(&mut *tx).await.unwrap();
+    tx.commit().await.unwrap();
+    let (status, body) = put(
+        &f.s,
+        &f.admin,
+        TYPE_TEAM,
+        json!({"local_only":false,"rules":[secrets("monitor")]}),
+    )
+    .await;
+    assert_eq!(
+        (status, reason(&body)),
+        (StatusCode::BAD_REQUEST, "guardrail_detector_unavailable"),
+        "{body}"
+    );
+    assert_eq!(body["error"]["rule"], json!(judge));
+    let rubric: Option<String> =
+        sqlx::query_scalar("SELECT rubric FROM guardrail_rules WHERE id=$1")
+            .bind(judge)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert!(rubric.is_some(), "kept");
+}

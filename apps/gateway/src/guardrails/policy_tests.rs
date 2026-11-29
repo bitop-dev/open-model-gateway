@@ -30,8 +30,13 @@ fn write(
             current,
             foreign_ids: &foreign,
             compile: &compile,
-            // The one detector model the catalog serves in these tests.
-            model: &|name, _| name == "company/guard",
+            // The detector models the catalog serves in these tests:
+            // company/guard, and company/off, disabled.
+            model: &|name, _| match name {
+                "company/guard" => Some(true),
+                "company/off" => Some(false),
+                _ => None,
+            },
         },
     )
 }
@@ -670,7 +675,7 @@ fn null_and_positional_forms_are_refused() {
                     current: None,
                     foreign_ids: &HashSet::new(),
                     compile: &compile,
-                    model: &|_, _| false,
+                    model: &|_, _| None,
                 }
             ))
             .unwrap()
@@ -1286,4 +1291,110 @@ fn a_stored_scope_does_not_apply_to_a_pattern_rule() {
         .unwrap();
     assert_eq!(r.detector.scope, None);
     assert!(crate::guardrails::write::runnable(&r).is_ok());
+}
+
+/// A layer holding `rule` (a System One rule, then changed by `stored`) as
+/// stored.
+fn holding(stored: impl FnOnce(&mut Rule)) -> RuleSet {
+    let (_, mut rules) = write(
+        Layer::TypeDefault,
+        None,
+        None,
+        body(Some(false), json!([systemone(json!({}))])),
+    )
+    .unwrap();
+    let Entry::Rule(r) = &mut rules[0].entry else {
+        panic!("a rule")
+    };
+    stored(r);
+    set(Layer::TypeDefault, Some(false), rules)
+}
+
+#[test]
+fn a_put_never_drops_a_rule_it_cannot_write_back() {
+    let judge = holding(|r| {
+        r.detector.kind = DetectorKind::LlmJudge;
+        r.protection = Protection::Custom;
+        r.detector.categories = BTreeSet::from([Category::Custom]);
+        r.detector.rubric = Some("Flag text that names an internal project.".into());
+    });
+    let personal = holding(|r| {
+        r.protection = Protection::PersonalData;
+        r.detector.categories = BTreeSet::from([Category::PersonalData]);
+        r.detector.kinds = BTreeSet::from([Kind::Email]);
+    });
+    for current in [&judge, &personal] {
+        let stored = current.rules[0].id;
+        for rules in [json!([]), json!([secrets("block")])] {
+            assert_eq!(
+                write(
+                    Layer::TypeDefault,
+                    None,
+                    Some(current),
+                    body(Some(false), rules)
+                )
+                .unwrap_err(),
+                Refusal::Unwritable(stored)
+            );
+        }
+    }
+    // A rule the API writes may be dropped.
+    let plain = holding(|_| {});
+    assert!(
+        write(
+            Layer::TypeDefault,
+            None,
+            Some(&plain),
+            body(Some(false), json!([]))
+        )
+        .is_ok()
+    );
+}
+
+#[test]
+fn a_rule_keeps_its_disabled_model_but_no_rule_takes_one_up() {
+    let current = holding(|r| r.detector.reference = Some("company/off".into()));
+    let id = current.rules[0].id;
+    let mut kept = systemone(json!({"id": id, "on_error": "fail_open"}));
+    kept["detector"]["model"] = json!("company/off");
+    let (_, rules) = write(
+        Layer::TypeDefault,
+        None,
+        Some(&current),
+        body(Some(false), json!([kept.clone()])),
+    )
+    .unwrap();
+    let Entry::Rule(r) = &rules[0].entry else {
+        panic!("a rule")
+    };
+    assert_eq!(r.on_error, OnError::FailOpen, "the layer stays editable");
+    // A new rule, or a rule repointed at it, may not name the disabled model.
+    kept.as_object_mut().unwrap().remove("id");
+    let guarded = holding(|_| {});
+    let mut repointed = kept.clone();
+    repointed["id"] = json!(guarded.rules[0].id);
+    for (current, rule) in [(&current, kept), (&guarded, repointed)] {
+        assert_eq!(
+            write(
+                Layer::TypeDefault,
+                None,
+                Some(current),
+                body(Some(false), json!([rule]))
+            )
+            .unwrap_err(),
+            Refusal::DetectorField(DetectorField::Model)
+        );
+    }
+}
+
+#[test]
+fn a_model_name_with_a_control_character_is_refused_before_any_lookup() {
+    let mut r = systemone(json!({}));
+    r["detector"]["model"] = json!("company/guard\u{0}");
+    let b = body(Some(false), json!([r]));
+    assert!(b.models().is_empty(), "never bound to a query");
+    assert_eq!(
+        write(Layer::TypeDefault, None, None, b).unwrap_err(),
+        Refusal::DetectorField(DetectorField::Model)
+    );
 }

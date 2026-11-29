@@ -30,7 +30,10 @@ ALTER TABLE guardrail_rules ADD CONSTRAINT guardrail_rules_tightening CHECK (
        OR uninspectable IS NOT NULL OR detector_scope IS NOT NULL)));
 
 -- A model rule belongs to a platform layer (a workspace-type default or a
--- platform override). Rules are only ever inserted (0092's guard refuses an
+-- platform override). The detector kinds below are the model detectors this
+-- release knows (`DetectorKind::model`): a later model or service detector
+-- kind must be added to this list (and to guardrail_rules_scope and
+-- guardrail_rules_kinds) by its own migration. Rules are only ever inserted (0092's guard refuses an
 -- update), so this checks every rule from now on; a model rule in a local
 -- layer stored before (none was written through the API) stays as it was.
 CREATE FUNCTION guardrail_model_rules_platform() RETURNS trigger LANGUAGE plpgsql SET search_path = pg_catalog, public AS $$

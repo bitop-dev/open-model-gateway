@@ -24,7 +24,7 @@ use crate::guardrails::{
     patterns,
     policy::{self, Entry, Layer, LayerIn, Refusal, RuleSet, StoredRule},
 };
-use std::collections::{BTreeSet, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 
 pub(super) const DETECTOR_UNAVAILABLE: &str = "This guardrail rule needs a detector, action, output mode or workload this gateway does not provide yet";
 pub(super) const EGRESS_NOT_ALLOWED: &str =
@@ -39,6 +39,7 @@ pub(super) const MODEL_UNAVAILABLE: &str = "detector.model must name an enabled 
 pub(super) const MODEL_CATEGORIES: &str = "detector.categories names a category this detector has no question for: a model rule looks for moderation, prompt_injection or personal_data";
 pub(super) const MODEL_RULE_LOCAL: &str = "detector.kind names a model detector, whose rules are the platform's: a workspace's own layer may tighten one, never add one";
 pub(super) const MODEL_ACTION: &str = "input.action names an action this rule's detector does not take (a model rule monitors or blocks)";
+pub(super) const RULE_UNWRITABLE: &str = "the layer holds a rule this API cannot write back (an LLM-judge rule, or a System One rule naming personal-data kinds), named by rule; a PUT replaces the whole layer and would drop it";
 pub(super) const MODEL_OUTPUT: &str = "output.mode names an output mode this rule's detector does not run (a model rule reads input only: off)";
 pub(super) const SCOPE_NOT_MODEL: &str =
     "scope is a model rule's: what its detector model reads (new_content or all)";
@@ -86,10 +87,12 @@ impl ResetQuery {
     }
 }
 
-/// A management error, or the one refusal that names a rule.
+/// A management error, or a refusal that names a rule.
 pub(super) enum GuardrailError {
     Api(ApiError),
     Loosen(Uuid),
+    /// A stored rule this API cannot write back, which the PUT would drop.
+    Unwritable(Uuid),
 }
 impl<E: Into<ApiError>> From<E> for GuardrailError {
     fn from(e: E) -> Self {
@@ -100,23 +103,22 @@ impl IntoResponse for GuardrailError {
     fn into_response(self) -> Response {
         match self {
             Self::Api(e) => e.into_response(),
-            // The shared envelope (status, message, reason) plus the platform
-            // rule: its id only, never its content.
-            Self::Loosen(rule) => {
-                let mut body =
-                    json!({"error":{"code":"403","message":LOOSEN_NOT_ALLOWED,"rule":rule}});
-                if let Some((_, reason)) = super::errors::REASONS
-                    .iter()
-                    .find(|(m, _)| *m == LOOSEN_NOT_ALLOWED)
-                {
-                    body["error"]["reason"] = json!(reason);
-                }
-                (StatusCode::FORBIDDEN, Json(body)).into_response()
-            }
+            Self::Loosen(rule) => naming(StatusCode::FORBIDDEN, LOOSEN_NOT_ALLOWED, rule),
+            Self::Unwritable(rule) => naming(StatusCode::BAD_REQUEST, RULE_UNWRITABLE, rule),
         }
     }
 }
 type Result<T> = std::result::Result<T, GuardrailError>;
+
+/// The shared envelope (status, message, reason) plus the rule it names: its
+/// id only, never its content.
+fn naming(status: StatusCode, message: &'static str, rule: Uuid) -> Response {
+    let mut body = json!({"error":{"code":status.as_str(),"message":message,"rule":rule}});
+    if let Some((_, reason)) = super::errors::REASONS.iter().find(|(m, _)| *m == message) {
+        body["error"]["reason"] = json!(reason);
+    }
+    (status, Json(body)).into_response()
+}
 
 fn refused(r: Refusal) -> GuardrailError {
     match r {
@@ -134,6 +136,7 @@ fn refused(r: Refusal) -> GuardrailError {
             GuardrailError::Api(ApiError(StatusCode::BAD_REQUEST, REDACT_GENERATION_ONLY))
         }
         Refusal::LoosenNotAllowed(rule) => GuardrailError::Loosen(rule),
+        Refusal::Unwritable(rule) => GuardrailError::Unwritable(rule),
         Refusal::DetectorField(field) => {
             use policy::DetectorField as F;
             let message = match field {
@@ -150,27 +153,28 @@ fn refused(r: Refusal) -> GuardrailError {
 }
 
 /// The models a body's model rules name that a rule of each model detector
-/// may name: in the catalog, enabled, serving the detector's protocol. Read
-/// in the write transaction, so a model disabled meanwhile is not written.
+/// may name (in the catalog, serving the detector's protocol), and whether
+/// each is enabled. Read in the write transaction, so a model disabled
+/// meanwhile is not newly written.
 async fn eligible_models(
     tx: &mut Transaction<'_, Postgres>,
     body: &LayerIn,
-) -> Result<HashSet<(String, policy::DetectorKind)>> {
+) -> Result<HashMap<(String, policy::DetectorKind), bool>> {
     let named: Vec<String> = body.models().into_iter().collect();
     if named.is_empty() {
-        return Ok(HashSet::new());
+        return Ok(HashMap::new());
     }
-    let mut eligible = HashSet::new();
+    let mut eligible = HashMap::new();
     for kind in policy::available::MODEL_WRITES {
         let Some(protocol) = kind.model_protocol() else {
             continue;
         };
-        let names: Vec<String> = sqlx::query_scalar("SELECT public_name FROM models WHERE public_name=ANY($1) AND enabled AND $2=ANY(supported_protocols)")
+        let names: Vec<(String, bool)> = sqlx::query_as("SELECT public_name,enabled FROM models WHERE public_name=ANY($1) AND $2=ANY(supported_protocols)")
             .bind(&named)
             .bind(protocol)
             .fetch_all(&mut **tx)
             .await?;
-        eligible.extend(names.into_iter().map(|n| (n, *kind)));
+        eligible.extend(names.into_iter().map(|(n, on)| ((n, *kind), on)));
     }
     Ok(eligible)
 }
@@ -262,16 +266,58 @@ async fn validated(
             current,
             foreign_ids: &foreign,
             compile: &|p| compiled.contains(p),
-            model: &|name, kind| eligible.contains(&(name.to_owned(), kind)),
+            model: &|name, kind| eligible.get(&(name.to_owned(), kind)).copied(),
         },
     )
     .map_err(refused)
 }
 
+/// Refuse renaming model `id` to `name` while a guardrail rule names it
+/// (409 `model_named_by_guardrail`, naming the layers): a rule stores the
+/// model's name, so a rename would leave it naming no model, and a model
+/// given that name later would receive the text. Disabling stays allowed:
+/// the rule then fails under its `on_error`, and `model_status` shows why.
+/// Runs in the model write's transaction, under the exclusive catalog lock
+/// that a guardrail write's model check waits for.
+pub(super) async fn refuse_rename(
+    tx: &mut Transaction<'_, Postgres>,
+    id: Uuid,
+    name: &str,
+) -> std::result::Result<(), ManagementError> {
+    let layers: Vec<(String, Option<String>, Option<Uuid>)> = sqlx::query_as("SELECT DISTINCT s.layer,s.kind,s.workspace_id FROM guardrail_rules r JOIN guardrail_rule_sets s ON s.id=r.rule_set_id JOIN models m ON m.public_name=r.detector_ref WHERE m.id=$1 AND m.public_name<>$2 AND r.tightens_rule_id IS NULL AND r.detector_kind IN ('systemone','llm_judge') ORDER BY 1,2,3")
+        .bind(id)
+        .bind(name)
+        .fetch_all(&mut **tx)
+        .await?;
+    if layers.is_empty() {
+        return Ok(());
+    }
+    let named: Vec<String> = layers
+        .into_iter()
+        .map(|(layer, kind, ws)| match (layer.as_str(), kind, ws) {
+            ("type_default", Some(k), _) => format!("the {k} workspace type's default"),
+            ("workspace_override", _, Some(w)) => format!("the platform override of workspace {w}"),
+            (_, _, Some(w)) => format!("workspace {w}'s own layer"),
+            (l, ..) => l.to_owned(),
+        })
+        .collect();
+    Err(ManagementError::detailed(
+        StatusCode::CONFLICT,
+        "model_named_by_guardrail",
+        format!(
+            "A guardrail rule names this model in {}: point those rules at another model before renaming it.",
+            named.join(", ")
+        ),
+        json!({}),
+    ))
+}
+
 // --- Audit -------------------------------------------------------------------
 
 /// `guardrail_policy.updated`: the layer, its revision, and each entry's id,
-/// action and output mode; custom patterns only as a count.
+/// what it refuses and what changes where its text goes and how it is
+/// enforced (detector kind and model, scope, threshold, `on_error`,
+/// `timeout_ms`); custom patterns only as a count.
 async fn audit(
     tx: &mut Transaction<'_, Postgres>,
     u: &impl Actor,
@@ -287,10 +333,16 @@ async fn audit(
             // What a rule refuses: its actions, what it does with content it
             // cannot read, and the workloads it covers (naming a never-read
             // one with Block switches that workload off).
+            // Where its text goes and how it is enforced: the detector and its
+            // model (a catalog name, configuration), what the model reads,
+            // its threshold, `on_error` and timeout.
             Entry::Rule(rule) => json!({"id": r.id, "action": rule.input_action.as_str(), "output_mode": rule.output_mode.as_str(),
-                "uninspectable": rule.uninspectable.as_str(), "workloads": rule.workloads.iter().map(|w| w.as_str()).collect::<Vec<_>>()}),
+                "uninspectable": rule.uninspectable.as_str(), "workloads": rule.workloads.iter().map(|w| w.as_str()).collect::<Vec<_>>(),
+                "detector": rule.detector.kind.as_str(), "model": rule.detector.reference, "scope": rule.detector.scope.map(|s| s.as_str()),
+                "threshold": rule.threshold.map(|t| f64::from(t) / 1000.0), "on_error": rule.on_error.as_str(), "timeout_ms": rule.timeout_ms}),
             Entry::Tightens(target, t) => json!({"id": r.id, "tightens": target, "action": t.input_action.map(|a| a.as_str()), "output_mode": t.output_mode.map(|m| m.as_str()),
-                "uninspectable": t.uninspectable.map(|u| u.as_str())}),
+                "uninspectable": t.uninspectable.map(|u| u.as_str()), "scope": t.scope.map(|s| s.as_str()),
+                "threshold": t.threshold.map(|v| f64::from(v) / 1000.0), "on_error": t.on_error.map(|o| o.as_str())}),
         })
         .collect();
     let patterns: usize = rules
@@ -322,21 +374,14 @@ async fn audit(
 }
 
 /// `guardrail_policy.updated` audit metadata, key by key: each entry's id, the
-/// platform rule a tightening entry names, and its closed action and output
-/// mode codes; the layer, revision and flags; a pattern count. Never a rule's
-/// name or a custom pattern.
+/// platform rule a tightening entry names, its closed codes (action, output
+/// mode, uninspectable, workloads, detector, scope, `on_error`), its detector
+/// model's catalog name, threshold and timeout; the layer, revision and
+/// flags; a pattern count. Never a rule's name or a custom pattern.
 pub(super) fn audit_field(action: &str, k: &str, v: &Value) -> bool {
     if action != "guardrail_policy.updated" {
         return false;
     }
-
-    let closed = |v: Option<&Value>, allowed: &[&str]| {
-        v.is_none_or(|v| v.is_null() || v.as_str().is_some_and(|s| allowed.contains(&s)))
-    };
-    let id = |v: Option<&Value>| {
-        v.and_then(Value::as_str)
-            .is_some_and(|id| Uuid::parse_str(id).is_ok())
-    };
     match k {
         "layer" => v.as_str().is_some_and(|s| {
             matches!(s, "type_default" | "workspace_override" | "workspace_local")
@@ -346,38 +391,63 @@ pub(super) fn audit_field(action: &str, k: &str, v: &Value) -> bool {
         "local_only" | "reset" => v.is_boolean(),
         "rules" => v.as_array().is_some_and(|rules| {
             rules.len() <= crate::guardrails::policy::MAX_RULES
-                && rules.iter().all(|r| {
-                    r.as_object().is_some_and(|o| {
-                        o.keys().all(|k| {
-                            matches!(
-                                k.as_str(),
-                                "id" | "tightens"
-                                    | "action"
-                                    | "output_mode"
-                                    | "uninspectable"
-                                    | "workloads"
-                            )
-                        }) && id(o.get("id"))
-                            && (o.get("tightens").is_none() || id(o.get("tightens")))
-                            && closed(o.get("action"), &["off", "monitor", "redact", "block"])
-                            && closed(o.get("output_mode"), &["off", "monitor", "stop", "block"])
-                            && closed(o.get("uninspectable"), &["allow", "deny"])
-                            && o.get("workloads").is_none_or(|w| {
-                                w.as_array().is_some_and(|w| {
-                                    w.len() <= 8
-                                        && w.iter().all(|w| {
-                                            w.as_str().is_some_and(|w| {
-                                                crate::guardrails::policy::Workload::parse(w)
-                                                    .is_some()
-                                            })
-                                        })
-                                })
-                            })
-                    })
-                })
+                && rules.iter().all(|r| r.as_object().is_some_and(audit_rule))
         }),
         _ => false,
     }
+}
+
+/// One entry of `guardrail_policy.updated`'s `rules` ([`audit_field`]).
+fn audit_rule(o: &serde_json::Map<String, Value>) -> bool {
+    use crate::guardrails::policy::{DetectorKind, DetectorScope, OnError, Workload};
+    let closed = |k: &str, parse: fn(&str) -> bool| {
+        o.get(k)
+            .is_none_or(|v| v.is_null() || v.as_str().is_some_and(parse))
+    };
+    let id = |k: &str| {
+        o.get(k)
+            .and_then(Value::as_str)
+            .is_some_and(|id| Uuid::parse_str(id).is_ok())
+    };
+    o.keys().all(|k| {
+        matches!(
+            k.as_str(),
+            "id" | "tightens"
+                | "action"
+                | "output_mode"
+                | "uninspectable"
+                | "workloads"
+                | "detector"
+                | "model"
+                | "scope"
+                | "threshold"
+                | "on_error"
+                | "timeout_ms"
+        )
+    }) && id("id")
+        && (o.get("tightens").is_none() || id("tightens"))
+        && closed("action", |s| {
+            matches!(s, "off" | "monitor" | "redact" | "block")
+        })
+        && closed("output_mode", |s| {
+            matches!(s, "off" | "monitor" | "stop" | "block")
+        })
+        && closed("uninspectable", |s| matches!(s, "allow" | "deny"))
+        && closed("detector", |s| DetectorKind::parse(s).is_some())
+        && closed("scope", |s| DetectorScope::parse(s).is_some())
+        && closed("on_error", |s| OnError::parse(s).is_some())
+        && closed("model", crate::guardrails::write::valid_model_name)
+        && o.get("threshold")
+            .is_none_or(|v| v.is_null() || v.as_f64().is_some_and(|t| (0.0..=1.0).contains(&t)))
+        && o.get("timeout_ms")
+            .is_none_or(|v| v.is_null() || v.is_u64())
+        && o.get("workloads").is_none_or(|w| {
+            w.as_array().is_some_and(|w| {
+                w.len() <= 8
+                    && w.iter()
+                        .all(|w| w.as_str().is_some_and(|w| Workload::parse(w).is_some()))
+            })
+        })
 }
 
 // --- Responses ---------------------------------------------------------------
