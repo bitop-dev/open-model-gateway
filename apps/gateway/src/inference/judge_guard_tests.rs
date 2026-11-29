@@ -1,8 +1,7 @@
 //! The LLM judge enforcing input (#844), end to end: one gateway on
 //! PostgreSQL, the real HTTP router, a client chat model and a judge chat
 //! model on one mock OpenAI endpoint (a judge call is the one that forces
-//! the `report` tool). Rules are stored as the write API will store them
-//! (no API writes a judge rule yet).
+//! the `report` tool). Rules are stored as the write API stores them.
 use std::sync::{
     Arc, Mutex,
     atomic::{AtomicUsize, Ordering},

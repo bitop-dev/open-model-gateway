@@ -6,8 +6,9 @@ use uuid::Uuid;
 
 // --- Responses -----------------------------------------------------------------
 
-/// A rule as JSON. `patterns` are shown to callers who may read the layer's
-/// configuration, else only their count.
+/// A rule as JSON. `patterns` (and a judge rule's own rubric) are shown to
+/// callers who may read the layer's configuration, else only their count
+/// (and that it has one).
 pub fn rule_json(id: Uuid, entry: &Entry, show_patterns: bool) -> Value {
     match entry {
         Entry::Rule(r) => {
@@ -19,6 +20,14 @@ pub fn rule_json(id: Uuid, entry: &Entry, show_patterns: bool) -> Value {
             });
             if show_patterns {
                 detector["patterns"] = json!(r.detector.patterns);
+            }
+            // A judge rule's own rubric (#844): configuration text, shown to
+            // whom custom patterns are shown; to others only that it has one.
+            if let Some(rubric) = &r.detector.rubric {
+                detector["has_rubric"] = json!(true);
+                if show_patterns {
+                    detector["rubric"] = json!(rubric);
+                }
             }
             // A model rule's detector model (#843).
             if let Some(model) = r
@@ -125,6 +134,15 @@ pub fn effective_json(effective: &[EffectiveRule], show_patterns: impl Fn(Layer)
     )
 }
 
+/// The categories a judge rule is written with: its built-in rubrics', and
+/// `custom` alone by a rubric of its own.
+const JUDGE_CATEGORIES: &[Category] = &[
+    Category::Moderation,
+    Category::PromptInjection,
+    Category::PersonalData,
+    Category::Custom,
+];
+
 /// What the gateway can run, for `GET /platform/guardrails/detectors`.
 pub fn detectors_json() -> Value {
     let names = |v: &[&'static str]| json!(v);
@@ -133,14 +151,17 @@ pub fn detectors_json() -> Value {
             .iter()
             .map(|k| {
                 let pattern = available::DETECTORS.contains(k);
-                // A model detector a platform layer may name (#843): its
-                // categories and actions, on input only.
+                // A model detector a platform layer may name (#843, #844): its
+                // categories (a judge's also `custom`, by a rubric of its
+                // own), actions and output modes, as a write takes them.
                 let model = available::MODEL_WRITES.contains(k);
                 let (categories, actions, modes): (&[Category], &[InputAction], &[OutputMode]) =
                     if pattern {
                         (available::CATEGORIES, available::INPUT_ACTIONS, available::OUTPUT_MODES)
+                    } else if *k == DetectorKind::LlmJudge && model {
+                        (JUDGE_CATEGORIES, k.input_actions(), k.output_modes())
                     } else if model {
-                        (available::systemone::CATEGORIES, k.input_actions(), &[OutputMode::Off])
+                        (available::systemone::CATEGORIES, k.input_actions(), k.output_modes())
                     } else {
                         (&[], &[], &[])
                     };

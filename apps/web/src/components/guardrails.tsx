@@ -36,7 +36,7 @@ export async function guardrailWrite<T>(write: () => Promise<T>, names: Record<s
     // A PUT that would drop a stored rule this release can't write back (#843) names it.
     if (error instanceof ApiError && error.reason === "guardrail_detector_unavailable" && error.detail?.rule) {
       const name = names[error.detail.rule];
-      throw new ApiError(error.status, error.code, `This layer holds ${name ? `“${name}”` : "a rule"}, which this release can't write back (a model judge rule, or a System One rule naming personal-data kinds): saving the layer would drop it, so the save is refused.`, error.reason, error.detail);
+      throw new ApiError(error.status, error.code, `This layer holds ${name ? `“${name}”` : "a rule"}, which this release can't write back (a model rule naming personal-data kinds, or one this release can't run): saving the layer would drop it, so the save is refused.`, error.reason, error.detail);
     }
     if (error instanceof ApiError && error.reason && refusalMessages[error.reason]) throw new ApiError(error.status, error.code, refusalMessages[error.reason]!, error.reason, error.detail);
     throw error;
@@ -86,8 +86,8 @@ const coversGeneration = (e: Partial<StoredRule>) => (e.workloads ?? ["generatio
 const checksResponses = (e: Partial<StoredRule>) => (e.output?.mode ?? "off") !== "off" && coversGeneration(e);
 /** A platform rule in effect that a local entry can still make stricter: a stricter input action, refusing what it can't read, or checking responses. */
 const canTighten = (e: EffectiveEntry) => e.source !== "workspace_local" && e.active && (e.input?.action !== "block" || e.uninspectable === "allow"
-  // A model rule reads input only (no responses to check), and may be read in full or with a lower threshold (#843).
-  || (isModelRule(e) ? (e.scope ?? "new_content") === "new_content" || (e.threshold ?? 0) > 0 || e.on_error === "fail_open"
+  // A model rule may be read in full or with a lower threshold (#843), and check responses more strictly (monitor, then block: #844).
+  || (isModelRule(e) ? (e.scope ?? "new_content") === "new_content" || (e.threshold ?? 0) > 0 || e.on_error === "fail_open" || (coversGeneration(e) && (e.output?.mode ?? "off") !== "block")
     // A pattern rule that may check responses more strictly, or that stops or holds them and lets one it can't check go on.
     : coversGeneration(e) && ((e.output?.mode ?? "off") !== "block" || (e.on_error === "fail_open" && enforcesOutput(e.output?.mode)))));
 
@@ -110,14 +110,14 @@ const unreadableHelp = "Content the gateway can't read: an image, audio or a doc
  */
 const ruleFields = (rule: StoredRule | undefined, others: number, actions: InputAction[] = ["monitor", "redact", "block"], audience = "this workspace", models = false): Field[] => {
   const looks = rule ? looksFor(rule) : "secrets", left = LAYER_PATTERNS - others;
-  const detector = rule ? (rule.detector.kind === "systemone" ? "systemone" : "pattern") : "pattern";
-  const pattern = (v: Record<string, string | undefined>) => v.detector !== "systemone", model = (v: Record<string, string | undefined>) => v.detector === "systemone";
+  const detector = rule ? (isModelRule(rule) ? rule.detector.kind : "pattern") : "pattern";
+  const model = (v: Record<string, string | undefined>) => v.detector === "systemone" || v.detector === "llm_judge", pattern = (v: Record<string, string | undefined>) => !model(v);
   return [
     { name: "name", label: "Name", required: true, maxLength: 100, value: rule?.name ?? "" },
-    // A platform layer may hold a System One rule (#843); a new rule chooses its detector, an edited one keeps it.
+    // A platform layer may hold a model rule (#843, #844); a new rule chooses its detector, an edited one keeps it.
     { name: "detector", label: "Detector", type: "select", required: true, value: detector, visibleWhen: () => models && !rule,
-      help: "Patterns run inside the gateway. A System One rule asks a detector model you choose, so the text it reads leaves the gateway.",
-      options: [{ value: "pattern", label: "Patterns: checked inside the gateway" }, { value: "systemone", label: "System One model: sends the text it reads to a detector model" }] },
+      help: "Patterns run inside the gateway. A System One rule or a model judge asks a detector model you choose, so the text it reads leaves the gateway.",
+      options: [{ value: "pattern", label: "Patterns: checked inside the gateway" }, { value: "systemone", label: "System One model: sends the text it reads to a detector model" }, { value: "llm_judge", label: "Model judge: sends the text it reads to a chat model, which judges it by a rubric" }] },
     ...modelFields(rule, model),
     { name: "protection", label: "Looks for", type: "select", required: true, value: looks, visibleWhen: pattern, options: [
       { value: "secrets", label: "Secrets (keys, tokens, private keys, connection strings)" }, { value: "custom", label: "Custom patterns" },
@@ -159,32 +159,57 @@ const ruleFields = (rule: StoredRule | undefined, others: number, actions: Input
 
 /** A model served for System One: the dialog's choices (a catalog name). */
 const servesSystemone = (m: Model) => m.supported_protocols.includes("systemone");
+/** A model a judge rule may name: one that serves Chat Completions (the judge's protocol, checked again at write). */
+const servesChat = (m: Model) => m.supported_protocols.includes("chat_completions");
+/** A judge rule's own rubric as the server stores it: one line of 1 to 2,000 characters, not only whitespace (`judge::valid_rubric`). */
+export const rubricError = (v: string) => !v.trim() ? "Write the rubric: what the judge flags." : [...v].length > 2000 ? "A rubric is at most 2,000 characters." : /[\u0000-\u001f\u007f-\u009f\u2028\u2029\u200b-\u200f\u202a-\u202e\u2060-\u206f\u00ad\ufeff\u061c\u180e]/.test(v) ? "A rubric is one line, with no control or invisible character." : undefined;
 /**
- * A System One rule's fields (#843, platform layers): the detector model
- * (only models in the catalog that serve System One; the server checks again
- * at write), what it asks about, its action, threshold, timeout and scope,
- * each with what it reads, costs and where the text goes.
+ * A model rule's fields (#843, #844, platform layers): the detector model
+ * (only models in the catalog that serve the detector's protocol; the server
+ * checks again at write), what it asks about (for a judge, also a rubric of
+ * its own for custom alone), its action, output mode, threshold, timeout and
+ * scope, each with what it reads, costs and where the text goes.
  */
-const modelFields = (rule: StoredRule | undefined, model: (v: Record<string, string | undefined>) => boolean): Field[] => [
-  { name: "model", label: "Detector model", type: "search", value: rule?.detector.model ?? "", visibleWhen: model, requiredWhen: model, placeholder: "Search System One models",
-    help: `The text the rule reads is sent to this model, through its route's provider. ${billedNote} A model with no enabled route can be chosen, but the rule can't check until it has one: a workspace's rules in effect then show it as unavailable.`,
-    search: { path: `${platformPath}/models?type=systemone&enabled=true`, emptyText: "No enabled model serves System One.", initialLabel: rule?.detector.model, option: ((m: Model) => servesSystemone(m) ? { value: m.public_name, label: modelOptionLabel(m) } : undefined) as never } },
-  { name: "categories", label: "Asks about", type: "checkboxes", value: JSON.stringify(rule?.detector.categories ?? []), visibleWhen: model, requiredWhen: model,
-    validate: (v, all) => model(all) && parseCheckboxValues(v).length === 0 ? "Choose at least one: the model is asked about each." : undefined,
-    options: systemoneCategories.map(c => ({ value: c, label: `${modelCategoryLabels[c]}: ${modelCategoryNouns[c]}` })) },
-  { name: "model_action", label: "On input", type: "select", required: true, value: rule && rule.input.action !== "redact" ? rule.input.action : "monitor", visibleWhen: model,
-    options: [...(rule?.input.action === "off" ? [{ value: "off", label: `${actionLabels.off}: ${actionHelp.off}` }] : []), { value: "monitor", label: `${actionLabels.monitor}: ${actionHelp.monitor}` }, { value: "block", label: `${actionLabels.block}: the request is refused before it reaches its provider (the text the rule reads has gone to the detector model)` }] },
-  { name: "threshold", label: "Threshold", inputMode: "decimal", value: String(rule?.threshold ?? 0.5), visibleWhen: model, requiredWhen: model, validate: (v, all) => model(all) ? thresholdError(v) : undefined,
-    help: "A category is found when the model's probability reaches this, from 0 to 1 in thousandths. Lower finds more; a workspace can lower it, never raise it." },
-  { name: "timeout_ms", label: "Timeout (ms)", type: "number", min: 1, max: 30000, value: String(rule?.timeout_ms ?? 5000), visibleWhen: model, requiredWhen: model,
-    help: "How long one check may take: at most 30 s, and never past the request's own deadline. A check that runs out of time fails under “If the rule can't run”." },
-  { name: "scope", label: "Reads", type: "select", required: true, value: rule?.scope ?? "new_content", visibleWhen: model,
-    help: `${neverRead} Text past 64 KiB is more than the model reads: a rule that refuses then refuses the request, and one that lets it go on checks nothing, except that All turns then asks about the new content (when that fits).`,
-    options: [
-      { value: "new_content", label: `New content: ${scopeNouns.new_content} (the default: one short check per request; a client can place its own text before an assistant turn of its own, where this doesn't read it)` },
-      { value: "all", label: `All turns: ${scopeNouns.all} (each check reads every user and tool text so far, so its cost grows with the conversation)` },
-    ] },
-];
+const modelFields = (rule: StoredRule | undefined, model: (v: Record<string, string | undefined>) => boolean): Field[] => {
+  const systemone = (v: Record<string, string | undefined>) => v.detector === "systemone", judge = (v: Record<string, string | undefined>) => v.detector === "llm_judge";
+  const own = (v: Record<string, string | undefined>) => judge(v) && v.judge_looks === "custom";
+  const help = `The text the rule reads is sent to this model, through its route's provider. ${billedNote} A model with no enabled route can be chosen, but the rule can't check until it has one: a workspace's rules in effect then show it as unavailable.`;
+  return [
+    { name: "model", label: "Detector model", type: "search", value: rule?.detector.kind === "systemone" ? rule.detector.model ?? "" : "", visibleWhen: systemone, requiredWhen: systemone, placeholder: "Search System One models", help,
+      search: { path: `${platformPath}/models?type=systemone&enabled=true`, emptyText: "No enabled model serves System One.", initialLabel: rule?.detector.model, option: ((m: Model) => servesSystemone(m) ? { value: m.public_name, label: modelOptionLabel(m) } : undefined) as never } },
+    { name: "judge_model", label: "Judge model", type: "search", value: rule?.detector.kind === "llm_judge" ? rule.detector.model ?? "" : "", visibleWhen: judge, requiredWhen: judge, placeholder: "Search chat models",
+      help: `${help} Choose a model that answers a forced tool call directly: a model that reasons by default is cut off on every check (refused when the rule refuses, unjudged when it lets the request go on).`,
+      search: { path: `${platformPath}/models?type=generation&enabled=true`, emptyText: "No enabled model serves Chat Completions.", initialLabel: rule?.detector.model, option: ((m: Model) => servesChat(m) ? { value: m.public_name, label: modelOptionLabel(m) } : undefined) as never } },
+    { name: "judge_looks", label: "Judges by", type: "select", required: true, value: rule?.detector.rubric !== undefined || rule?.detector.has_rubric ? "custom" : "builtin", visibleWhen: judge,
+      options: [{ value: "builtin", label: "Built-in rubrics: moderation, prompt injection or personal data" }, { value: "custom", label: "A rubric of its own: what you write it to flag" }] },
+    { name: "rubric", label: "Rubric", value: rule?.detector.rubric ?? "", maxLength: 2000, visibleWhen: own, requiredWhen: own, validate: (v, all) => own(all) ? rubricError(v) : undefined,
+      help: "One line the judge reads beside its fixed instructions: “Flag the text if it names Project Falcon.” It can't change the instructions or what the judge answers. Platform Admins write it; auditors and this layer's writers read it, and the audit log counts it, never its text." },
+    { name: "categories", label: "Asks about", type: "checkboxes", value: JSON.stringify(rule?.detector.rubric !== undefined ? [] : rule?.detector.categories ?? []), visibleWhen: v => model(v) && !own(v), requiredWhen: v => model(v) && !own(v),
+      validate: (v, all) => model(all) && !own(all) && parseCheckboxValues(v).length === 0 ? "Choose at least one: the model is asked about each." : undefined,
+      options: systemoneCategories.map(c => ({ value: c, label: `${modelCategoryLabels[c]}: ${modelCategoryNouns[c]}` })) },
+    { name: "model_action", label: "On input", type: "select", required: true, value: rule && rule.input.action !== "redact" ? rule.input.action : "monitor", visibleWhen: model,
+      options: [{ value: "off", label: `${actionLabels.off}: ${actionHelp.off}` }, { value: "monitor", label: `${actionLabels.monitor}: ${actionHelp.monitor}` }, { value: "block", label: `${actionLabels.block}: the request is refused before it reaches its provider (the text the rule reads has gone to the detector model)` }] },
+    // A model judges the whole response once, after it is generated: it monitors or blocks it, never stops it mid-stream.
+    { name: "model_output", label: "On responses", type: "select", required: true, value: rule?.output?.mode ?? "off", visibleWhen: model,
+      help: "Monitor sends the response's text to the model after the client has it, and records what it finds. Block holds the response until the model answers, then sends or withholds it; the response is charged either way, and the model's call is billed too.",
+      validate: (v, all) => {
+        if (!model(all)) return undefined;
+        if (!rule && v === "off" && all.model_action === "off") return "A rule that is off on input checks only responses: choose a mode here, or an action on input.";
+        try { return v !== "off" && !parseCheckboxValues(all.workloads ?? "[]").includes("generation") ? "Responses are checked on generation requests only: tick Generation, or turn this off." : undefined; } catch { return undefined; }
+      },
+      options: [{ value: "off", label: "Off: responses are not checked" }, { value: "monitor", label: "Monitor: recorded after the response" }, { value: "block", label: "Block: held until the model answers" }] },
+    { name: "threshold", label: "Threshold", inputMode: "decimal", value: String(rule?.threshold ?? 0.5), visibleWhen: model, requiredWhen: model, validate: (v, all) => model(all) ? thresholdError(v) : undefined,
+      help: "A category is found when the model's score reaches this, from 0 to 1 in thousandths. Lower finds more; a workspace can lower it, never raise it." },
+    { name: "timeout_ms", label: "Timeout (ms)", type: "number", min: 1, max: 30000, value: String(rule?.timeout_ms ?? 5000), visibleWhen: model, requiredWhen: model,
+      help: "How long one check may take: at most 30 s, and never past the request's own deadline. A check that runs out of time fails under “If the rule can't run”." },
+    { name: "scope", label: "Reads", type: "select", required: true, value: rule?.scope ?? "new_content", visibleWhen: model,
+      help: `${neverRead} Text past 64 KiB is more than the model reads: a rule that refuses then refuses the request, and one that lets it go on checks nothing, except that All turns then asks about the new content (when that fits).`,
+      options: [
+        { value: "new_content", label: `New content: ${scopeNouns.new_content} (the default: one short check per request; a client can place its own text before an assistant turn of its own, where this doesn't read it)` },
+        { value: "all", label: `All turns: ${scopeNouns.all} (each check reads every user and tool text so far, so its cost grows with the conversation)` },
+      ] },
+  ];
+};
 
 const list = (items: string[]) => items.length <= 1 ? items.join("") : `${items.slice(0, -1).join(", ")} and ${items[items.length - 1]}`;
 
@@ -245,8 +270,9 @@ export function tightenRule(ask: ReturnType<typeof useAction>, rule: EffectiveEn
   // Refusing what it can't read is stricter than letting it through: offered when the rule lets it through.
   const unread = rule.uninspectable === "allow";
   // A stricter output mode: offered when the rule covers generation and doesn't hold responses whole yet.
-  const mode = (rule.output?.mode ?? "off") as OutputMode, modes = outputModes.slice(outputModes.indexOf(mode) + 1);
-  const outputs = !model && coversGeneration(rule) && modes.length > 0;
+  // A model rule judges a whole response once: monitor or block, never stop (#844).
+  const mode = (rule.output?.mode ?? "off") as OutputMode, modes = outputModes.slice(outputModes.indexOf(mode) + 1).filter(m => !model || m !== "stop");
+  const outputs = coversGeneration(rule) && modes.length > 0;
   // A tightening keeps the platform rule's failure mode: a fail-open rule
   // that stops or holds responses (already, or made to here) sends one it
   // can't check unchecked, unless the tightening makes it refuse, offered
@@ -259,13 +285,13 @@ export function tightenRule(ask: ReturnType<typeof useAction>, rule: EffectiveEn
   // A fail-open model rule is advisory under load: a workspace may make it refuse instead.
   const lower = model && base !== undefined && base > 0, closes = model && rule.on_error === "fail_open", more = outputs || widen || lower || closes || closesOutput;
   // A model rule's tightening must change something: an action, refusing what it can't read, the scope, the threshold or the failure mode.
-  const unchanged = (all: Record<string, string | undefined>) => model && !all.action && !all.scope && !all.threshold?.trim() && !all.on_error && !((current === "block" || all.action === "block") && all.uninspectable);
+  const unchanged = (all: Record<string, string | undefined>) => model && !all.action && !all.output && !all.scope && !all.threshold?.trim() && !all.on_error && !((current === "block" || all.action === "block") && all.uninspectable);
   // The first model setting offered says a choice is needed while none is made.
-  const first = [options.length ? "action" : "", widen ? "scope" : "", lower ? "threshold" : "", closes ? "on_error" : ""].find(Boolean);
+  const first = [options.length ? "action" : "", outputs && model ? "output" : "", widen ? "scope" : "", lower ? "threshold" : "", closes ? "on_error" : ""].find(Boolean);
   const needed = (name: string) => (all: Record<string, string | undefined>) => first === name && unchanged(all);
   // A rule that names a workload this release never reads refuses all of it once it blocks and refuses what it can't read.
   const warning = (v: Record<string, string | undefined>) => refusesWhole({ action: v.action || current, uninspectable: v.uninspectable || rule.uninspectable, workloads: rule.workloads }, "this workspace");
-  ask({ title: `Tighten ${rule.name}`, description: `This workspace can make a platform rule stricter, never weaker.${model ? " Choose at least one: a stricter action, reading all turns, a lower threshold or refusing when the detector can't answer. Redaction and checks of responses don't apply to a System One rule." : ""}`, fields: [
+  ask({ title: `Tighten ${rule.name}`, description: `This workspace can make a platform rule stricter, never weaker.${model ? " Choose at least one: a stricter action, a stricter check of responses, reading all turns, a lower threshold or refusing when the detector can't answer. A model rule is never redacted, and never stops a response mid-stream." : ""}`, fields: [
     // A rule that does not block has nothing else to tighten: its action is always chosen (only Block refuses what it can't read).
     // With responses to check as well, the input action may be kept.
     ...(options.length ? [{ name: "action", label: "On input", type: "select" as const, required: !more, value: more && model ? "" : options[options.length - 1] ?? "block", helpFor: warning,
@@ -285,11 +311,12 @@ export function tightenRule(ask: ReturnType<typeof useAction>, rule: EffectiveEn
       validate: (v: string) => thresholdError(v) ?? (Number(v) >= base! ? `Enter a threshold lower than the platform's ${base}: a workspace can only lower it.` : undefined) }] : []),
     ...(closes ? [{ name: "on_error", label: "If the detector can't answer", type: "select" as const, value: "", requiredWhen: needed("on_error"), help: failOpenNote,
       options: [{ value: "", label: "Keep: the request goes on unjudged, recorded" }, { value: "fail_closed", label: "Refuse the request (also when the gateway's guardrail capacity is full)" }] }] : []),
-    ...(outputs ? [{ name: "output", label: "On responses", type: "select" as const, value: options.length || unread || closesOutput ? "" : modes[0], help: outputHelp, required: !options.length && !unread && !closesOutput,
+    ...(outputs ? [{ name: "output", label: "On responses", type: "select" as const, value: model || options.length || unread || closesOutput ? "" : modes[0], help: outputHelp, required: !model && !options.length && !unread && !closesOutput,
       // A tightening that keeps everything would change nothing: then responses (or the failure mode) must be chosen.
       // A hidden "What it can't read" (shown only for a rule that blocks or is made to) counts for nothing.
-      requiredWhen: (all: Record<string, string | undefined>) => !all.action && !all.on_error && !((current === "block" || all.action === "block") && all.uninspectable),
-      options: [...(options.length || unread || closesOutput ? [{ value: "", label: mode === "off" ? "Keep: responses are not checked" : `Keep: ${outputModeLabels[mode].split(":")[0]}` }] : []), ...modes.map(m => ({ value: m, label: outputModeLabels[m] }))] }] : []),
+      // A model rule's: required as its first setting while nothing is chosen.
+      requiredWhen: model ? needed("output") : (all: Record<string, string | undefined>) => !all.action && !all.on_error && !((current === "block" || all.action === "block") && all.uninspectable),
+      options: [...(model || options.length || unread || closesOutput ? [{ value: "", label: mode === "off" ? "Keep: responses are not checked" : `Keep: ${outputModeLabels[mode].split(":")[0]}` }] : []), ...modes.map(m => ({ value: m, label: outputModeLabels[m] }))] }] : []),
     ...(closesOutput ? [{ name: "on_error", label: "If the rule can't check a response", type: "select" as const, value: "",
       visibleWhen: enforced,
       // The one change left: required while nothing else is chosen.

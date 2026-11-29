@@ -1210,13 +1210,18 @@ fn a_system_one_write_names_the_field_it_refuses() {
         refused(Layer::TypeDefault, patterned),
         field(DetectorField::Model)
     );
-    // The judge's rules are not written through this API yet: no PUT can
-    // rewrite a stored one (and drop what this API cannot express).
+    // A judge rule is written as a System One rule is (its model checked
+    // against the catalog by the judge's protocol: the management tests).
     let mut judge = systemone(json!({}));
     judge["detector"]["kind"] = json!("llm_judge");
-    assert_eq!(
-        refused(Layer::TypeDefault, judge),
-        Refusal::DetectorUnavailable
+    assert!(
+        write(
+            Layer::TypeDefault,
+            None,
+            None,
+            body(Some(false), json!([judge]))
+        )
+        .is_ok()
     );
     for name in [String::new(), "m".repeat(201)] {
         let mut r = systemone(json!({}));
@@ -1278,9 +1283,13 @@ fn a_workspace_tightens_a_model_rule_only_as_its_detector_allows() {
         Refusal::DetectorField(DetectorField::InputAction)
     );
     assert_eq!(
-        tighten(json!({"output":{"mode":"monitor"}})).unwrap_err(),
+        tighten(json!({"output":{"mode":"stop"}})).unwrap_err(),
         Refusal::DetectorField(DetectorField::OutputMode),
         "a tightening sets only the output modes its detector takes (`output_modes`)"
+    );
+    assert!(
+        tighten(json!({"output":{"mode":"block"}})).is_ok(),
+        "monitor or block, as a write"
     );
     assert_eq!(
         tighten(json!({"scope":"new_content"})).unwrap_err(),
@@ -1315,7 +1324,7 @@ fn a_workspace_tightens_a_model_rule_only_as_its_detector_allows() {
                 target,
                 Tightening {
                     input_action: Some(InputAction::Redact),
-                    output_mode: Some(OutputMode::Block),
+                    output_mode: Some(OutputMode::Stop),
                     ..Tightening::default()
                 },
             ),
@@ -1400,7 +1409,17 @@ fn a_put_never_drops_a_rule_it_cannot_write_back() {
         r.detector.categories = BTreeSet::from([Category::PersonalData]);
         r.detector.kinds = BTreeSet::from([Kind::Email]);
     });
-    for current in [&judge, &personal] {
+    // A judge rule with its own rubric is written back by a PUT (#844).
+    assert!(
+        write(
+            Layer::TypeDefault,
+            None,
+            Some(&judge),
+            body(Some(false), json!([]))
+        )
+        .is_ok()
+    );
+    for current in [&personal] {
         let stored = current.rules[0].id;
         for rules in [json!([]), json!([secrets("block")])] {
             assert_eq!(
@@ -1591,38 +1610,43 @@ fn a_tightening_never_makes_a_model_rule_unrunnable() {
     }
 }
 
-/// The API writes a model rule with output `off` only for now, though a
-/// stored one runs `monitor` and `block` too (pinned by
-/// `a_model_rule_runs_on_output_in_monitor_or_block_never_stop`): a write
-/// with either is refused by its field; `stop`, which no model rule runs,
-/// as a rule this release cannot run
-/// (`rules_that_need_a_later_phase_are_refused_not_stored`).
+/// A model rule is written with output `off`, `monitor` or `block`, what a
+/// stored one runs (pinned by
+/// `a_model_rule_runs_on_output_in_monitor_or_block_never_stop`), for both
+/// detectors; `stop`, which no model rule runs, is refused as a rule this
+/// release cannot run (`rules_that_need_a_later_phase_are_refused_not_stored`).
 #[test]
-fn a_model_rule_is_written_with_output_off_only() {
-    for mode in ["monitor", "block"] {
-        let rule = systemone(json!({"output":{"mode":mode}}));
+fn a_model_rule_is_written_with_monitor_or_block_never_stop() {
+    for kind in ["systemone", "llm_judge"] {
+        for mode in ["off", "monitor", "block"] {
+            let mut rule = systemone(json!({"output":{"mode":mode}}));
+            rule["detector"]["kind"] = json!(kind);
+            let (_, rules) = write(
+                Layer::TypeDefault,
+                None,
+                None,
+                body(Some(false), json!([rule])),
+            )
+            .unwrap();
+            let Entry::Rule(r) = &rules[0].entry else {
+                panic!("a rule")
+            };
+            assert_eq!(r.output_mode.as_str(), mode, "{kind}");
+        }
+        let mut stop = systemone(json!({"output":{"mode":"stop"}}));
+        stop["detector"]["kind"] = json!(kind);
         assert_eq!(
             write(
                 Layer::TypeDefault,
                 None,
                 None,
-                body(Some(false), json!([rule]))
+                body(Some(false), json!([stop]))
             )
             .unwrap_err(),
-            Refusal::DetectorField(DetectorField::OutputMode),
-            "{mode}"
+            Refusal::DetectorUnavailable,
+            "{kind}"
         );
     }
-    let off = systemone(json!({"output":{"mode":"off"}}));
-    assert!(
-        write(
-            Layer::TypeDefault,
-            None,
-            None,
-            body(Some(false), json!([off]))
-        )
-        .is_ok()
-    );
 }
 
 /// A tightening and a write take the same output modes of a model rule:
@@ -1639,25 +1663,90 @@ fn a_model_rule_s_output_modes_are_the_same_to_write_and_to_tighten() {
     }
 }
 
-/// A stored model rule with an output mode the API does not write yet is
-/// neither dropped nor rewritten by a PUT: keeping it could only set its
-/// output `off`, so the PUT is refused naming it either way.
+/// A stored model rule with an output mode is written back by a PUT that
+/// keeps it with that mode (the API writes `monitor` and `block`).
 #[test]
-fn a_put_never_turns_off_a_stored_model_rule_s_output_check() {
+fn a_put_writes_back_a_stored_model_rule_s_output_mode() {
     let monitoring = holding(|r| r.output_mode = OutputMode::Monitor);
     let stored = monitoring.rules[0].id;
-    let mut kept = systemone(json!({}));
+    let mut kept = systemone(json!({"output":{"mode":"monitor"}}));
     kept["id"] = json!(stored);
-    for rules in [json!([]), json!([kept])] {
-        assert_eq!(
-            write(
-                Layer::TypeDefault,
-                None,
-                Some(&monitoring),
-                body(Some(false), rules)
-            )
-            .unwrap_err(),
-            Refusal::Unwritable(stored)
-        );
+    let (_, rules) = write(
+        Layer::TypeDefault,
+        None,
+        Some(&monitoring),
+        body(Some(false), json!([kept])),
+    )
+    .unwrap();
+    let Entry::Rule(r) = &rules[0].entry else {
+        panic!("a rule")
+    };
+    assert_eq!(r.output_mode, OutputMode::Monitor);
+}
+
+/// A judge rule's own rubric (#844): written on an LLM-judge rule of
+/// protection and category `custom` alone, one valid line; refused by its
+/// field on any other rule, beside other categories, or when not valid; a
+/// judge rule of `custom` without one names a category the judge has no
+/// rubric for.
+#[test]
+fn a_rubric_is_written_on_a_custom_judge_rule_only() {
+    let rubric = "Flag the text if it names Project Falcon.";
+    let custom = |kind: &str, rubric: Value, categories: Value| json!({"name":"Falcon","protection":"custom","detector":{"kind":kind,"categories":categories,"model":"company/guard","rubric":rubric},"input":{"action":"block"}});
+    let written = |rule: Value| {
+        write(
+            Layer::TypeDefault,
+            None,
+            None,
+            body(Some(false), json!([rule])),
+        )
+    };
+    let (_, rules) = written(custom("llm_judge", json!(rubric), json!(["custom"]))).unwrap();
+    let Entry::Rule(r) = &rules[0].entry else {
+        panic!("a rule")
+    };
+    assert_eq!(r.detector.rubric.as_deref(), Some(rubric));
+    assert!(crate::guardrails::write::runnable(r).is_ok());
+    let field = Refusal::DetectorField(DetectorField::Rubric);
+    for (rule, why) in [
+        (
+            custom("systemone", json!(rubric), json!(["custom"])),
+            "System One",
+        ),
+        (
+            custom("llm_judge", json!(rubric), json!(["custom", "moderation"])),
+            "beside another category",
+        ),
+        (
+            custom("llm_judge", json!("a\nb"), json!(["custom"])),
+            "two lines",
+        ),
+        (
+            custom("llm_judge", json!("   "), json!(["custom"])),
+            "blank",
+        ),
+        (
+            custom("llm_judge", json!("a".repeat(2001)), json!(["custom"])),
+            "too long",
+        ),
+    ] {
+        assert_eq!(written(rule).unwrap_err(), field, "{why}");
     }
+    let mut pattern = custom("pattern", json!(rubric), json!(["custom"]));
+    pattern["detector"].as_object_mut().unwrap().remove("model");
+    pattern["detector"]["patterns"] = json!(["falcon"]);
+    assert_eq!(written(pattern).unwrap_err(), field, "a pattern rule");
+    let mut none = custom("llm_judge", json!(null), json!(["custom"]));
+    none["detector"].as_object_mut().unwrap().remove("rubric");
+    assert_eq!(
+        written(none).unwrap_err(),
+        Refusal::DetectorField(DetectorField::Categories)
+    );
+    let mut both = custom("llm_judge", json!(rubric), json!(["custom"]));
+    both["detector"]["patterns"] = json!(["falcon"]);
+    assert_eq!(
+        written(both).unwrap_err(),
+        Refusal::Invalid,
+        "patterns and a rubric"
+    );
 }

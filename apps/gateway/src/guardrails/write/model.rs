@@ -52,12 +52,6 @@ pub(super) fn model_categories(kind: DetectorKind) -> &'static [Category] {
     }
 }
 
-/// A stored model rule's output modes. A model judges the whole output
-/// once, after it is generated (the output check), so there is no point in a
-/// stream at which to `stop` it: `stop` is not runnable for one.
-const MODEL_OUTPUT_MODES: &[OutputMode] =
-    &[OutputMode::Off, OutputMode::Monitor, OutputMode::Block];
-
 /// Whether this release runs a stored System One rule: one naming its
 /// detector model, looking only for the categories its fixed questions
 /// cover, monitoring or blocking input. A platform layer's write checks the
@@ -80,7 +74,7 @@ pub(super) fn systemone_runnable(r: &Rule) -> Result<(), Refusal> {
         return Err(Refusal::DetectorUnavailable);
     }
     needs(systemone::INPUT_ACTIONS, &r.input_action)?;
-    needs(MODEL_OUTPUT_MODES, &r.output_mode)?;
+    needs(available::MODEL_WRITE_OUTPUT_MODES, &r.output_mode)?;
     for w in &r.workloads {
         needs(available::WORKLOADS, w)?;
     }
@@ -90,8 +84,8 @@ pub(super) fn systemone_runnable(r: &Rule) -> Result<(), Refusal> {
 /// Whether this release runs a stored LLM-judge rule: one naming its
 /// detector model, monitoring or blocking input, and either looking only for
 /// the categories its built-in rubrics cover, or only for `custom` by a
-/// rubric of its own (0105). The API writes no judge rule yet
-/// (`available::MODEL_WRITES`).
+/// rubric of its own (0105). A platform layer's write checks the same before
+/// storing one (`validate`).
 pub(super) fn judge_runnable(r: &Rule) -> Result<(), Refusal> {
     use crate::guardrails::policy::{Category, Protection, available::judge};
     if r.detector.reference.is_none()
@@ -123,7 +117,7 @@ pub(super) fn judge_runnable(r: &Rule) -> Result<(), Refusal> {
         }
     }
     needs(judge::INPUT_ACTIONS, &r.input_action)?;
-    needs(MODEL_OUTPUT_MODES, &r.output_mode)?;
+    needs(available::MODEL_WRITE_OUTPUT_MODES, &r.output_mode)?;
     for w in &r.workloads {
         needs(available::WORKLOADS, w)?;
     }
@@ -131,20 +125,17 @@ pub(super) fn judge_runnable(r: &Rule) -> Result<(), Refusal> {
 }
 
 /// A PUT replaces the whole layer: one that would drop a stored rule this
-/// API cannot write back (a judge rule and its rubric, a System One rule
-/// naming personal-data kinds, a model rule this release cannot run) is
-/// refused, naming the rule, so no write erases it silently. So is one that
-/// keeps a stored model rule whose output mode the API does not write
-/// (`MODEL_WRITE_OUTPUT_MODES`): the PUT could only set it `off`.
+/// API cannot write back (a model rule naming personal-data kinds, or one
+/// this release cannot run) is refused, naming the rule, so no write erases
+/// it silently.
 pub(super) fn keeps_unwritable(cx: &WriteContext<'_>, kept: &HashSet<Uuid>) -> Result<(), Refusal> {
     let Some(current) = cx.current else {
         return Ok(());
     };
     for stored in &current.rules {
         if let Entry::Rule(r) = &stored.entry
-            && (!kept.contains(&stored.id) && !writable(r)
-                || r.detector.kind.model()
-                    && !available::MODEL_WRITE_OUTPUT_MODES.contains(&r.output_mode))
+            && !kept.contains(&stored.id)
+            && !writable(r)
         {
             return Err(Refusal::Unwritable(stored.id));
         }
@@ -157,9 +148,51 @@ pub(super) fn writable(r: &Rule) -> bool {
     !r.detector.kind.model()
         || (available::MODEL_WRITES.contains(&r.detector.kind)
             && r.detector.kinds.is_empty()
-            && r.detector.rubric.is_none()
-            && available::MODEL_WRITE_OUTPUT_MODES.contains(&r.output_mode)
+            && (r.detector.rubric.is_none() || r.detector.kind == DetectorKind::LlmJudge)
             && runnable(r).is_ok())
+}
+
+/// Before the pattern checks: `custom` and `secret` are pattern categories
+/// a model detector has no question for (#843), except a judge rule's
+/// `custom` by a rubric of its own (`own_rubric`, #844).
+pub(super) fn categories_fit(
+    kind: DetectorKind,
+    own_rubric: bool,
+    categories: &BTreeSet<Category>,
+) -> Result<(), Refusal> {
+    if kind.model()
+        && !own_rubric
+        && !categories
+            .iter()
+            .all(|c| model_categories(kind).contains(c))
+    {
+        return Err(Refusal::DetectorField(DetectorField::Categories));
+    }
+    Ok(())
+}
+
+/// A rule's own rubric as written (#844, 0105): an LLM-judge rule's, for
+/// `custom` alone, one line of 1 to 2,000 characters
+/// (`judge::valid_rubric`, the same rule as the database's CHECK). Written
+/// by Platform Admins only: a model rule belongs to a platform layer
+/// (`model_rule_fits`, and 0106's trigger), whose writers are the
+/// platform's.
+pub(super) fn rubric_of(
+    kind: DetectorKind,
+    rubric: Option<String>,
+    categories: &BTreeSet<Category>,
+) -> Result<Option<String>, Refusal> {
+    let Some(rubric) = rubric else {
+        return Ok(None);
+    };
+    let custom_only = categories.len() == 1 && categories.contains(&Category::Custom);
+    if kind != DetectorKind::LlmJudge
+        || !custom_only
+        || !crate::guardrails::judge::valid_rubric(&rubric)
+    {
+        return Err(Refusal::DetectorField(DetectorField::Rubric));
+    }
+    Ok(Some(rubric))
 }
 
 /// Whether a model rule may be written here: a model rule is the platform's
@@ -176,13 +209,8 @@ pub(super) fn model_rule_fits(
         return Err(Refusal::DetectorField(DetectorField::Kind));
     }
     needs(available::MODEL_WRITES, &rule.detector.kind)?;
-    // A model rule never runs `stop` (`MODEL_OUTPUT_MODES`): a rule this
-    // release cannot run. It runs `monitor` and `block` when stored, but the
-    // API writes one with output `off` only, until it takes those modes.
-    needs(MODEL_OUTPUT_MODES, &rule.output_mode)?;
-    if !available::MODEL_WRITE_OUTPUT_MODES.contains(&rule.output_mode) {
-        return Err(Refusal::DetectorField(DetectorField::OutputMode));
-    }
+    // A model rule never runs `stop`: a rule this release cannot run.
+    needs(available::MODEL_WRITE_OUTPUT_MODES, &rule.output_mode)?;
     let named = rule.detector.reference.as_deref();
     match named.and_then(|m| (cx.model)(m, rule.detector.kind)) {
         Some(true) => Ok(()),

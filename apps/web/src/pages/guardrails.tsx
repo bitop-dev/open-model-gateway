@@ -99,10 +99,10 @@ function tighteningMarks(g: WorkspaceGuardrails): Map<string, string> {
     const rule = base.get(e.tightens), stored = toInput(e), part = rule ? stricterPart(stored, rule) : null;
     // A tightening to redact stops applying once its platform rule covers a workload other than generation.
     const redactGone = e.input?.action === "redact" && rule && (rule.workloads ?? ["generation", "embeddings"]).some(w => w !== "generation");
-    // A model rule never redacts nor checks responses (#843): a stored tightening to either doesn't apply.
-    const unfit = rule && isModelRule(rule) && (e.input?.action === "redact" || (e.output?.mode ?? "off") !== "off");
+    // A model rule never redacts, nor stops a response mid-stream (#843, #844): a stored tightening to either doesn't apply.
+    const unfit = rule && isModelRule(rule) && (e.input?.action === "redact" || e.output?.mode === "stop");
     if (!rule) marks.set(e.id, "Its platform rule was removed: it no longer applies, and the next save of this layer removes it.");
-    else if (unfit) marks.set(e.id, `“${rule.name}” is a System One rule, which monitors or blocks input only: ${e.input?.action === "redact" ? "redaction" : "a check of responses"} doesn't apply to it, and ${part ? "the next save of this layer keeps only the rest" : "the next save of this layer removes this tightening"}.`);
+    else if (unfit) marks.set(e.id, `“${rule.name}” is a model rule, which monitors or blocks: ${e.input?.action === "redact" ? "redaction" : "stopping a response mid-stream"} doesn't apply to it, and ${part ? "the next save of this layer keeps only the rest" : "the next save of this layer removes this tightening"}.`);
     else if (redactGone) marks.set(e.id, `“${rule.name}” now covers requests other than generation, which can't be redacted: ${part ? "its redaction no longer applies, and the next save of this layer keeps only the rest" : "it no longer applies, and the next save of this layer removes it"}.`);
     else if (!part) marks.set(e.id, `“${rule.name}” is now stricter than this: it no longer applies, and the next save of this layer removes it.`);
     else if (Object.keys(part).length < Object.keys(stored).length) marks.set(e.id, `“${rule.name}” is now stricter than part of this: the next save of this layer keeps only the rest.`);

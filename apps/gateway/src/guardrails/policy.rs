@@ -172,7 +172,7 @@ impl DetectorKind {
     pub fn output_modes(self) -> &'static [OutputMode] {
         match self {
             Self::Pattern => available::OUTPUT_MODES,
-            Self::Systemone | Self::LlmJudge => &[OutputMode::Off],
+            Self::Systemone | Self::LlmJudge => available::MODEL_WRITE_OUTPUT_MODES,
             Self::External => &[],
         }
     }
@@ -199,13 +199,14 @@ impl DetectorKind {
 pub mod available {
     use super::*;
     pub const DETECTORS: &[DetectorKind] = &[DetectorKind::Pattern];
-    /// The model detectors a platform layer's write may name (#843): their
-    /// rules are the platform's, and a workspace may only tighten one.
-    pub const MODEL_WRITES: &[DetectorKind] = &[DetectorKind::Systemone];
-    /// The output modes a model rule is written with. A stored model rule
-    /// runs `monitor` and `block` too (`write::runnable`); the API does not
-    /// write them yet.
-    pub const MODEL_WRITE_OUTPUT_MODES: &[OutputMode] = &[OutputMode::Off];
+    /// The model detectors a platform layer's write may name (#843, #844):
+    /// their rules are the platform's, and a workspace may only tighten one.
+    pub const MODEL_WRITES: &[DetectorKind] = &[DetectorKind::Systemone, DetectorKind::LlmJudge];
+    /// The output modes a model rule is written with, and tightened to: what
+    /// a stored one runs (`write::runnable`). A model judges the whole output
+    /// once, after it is generated, so it never runs `stop`.
+    pub const MODEL_WRITE_OUTPUT_MODES: &[OutputMode] =
+        &[OutputMode::Off, OutputMode::Monitor, OutputMode::Block];
     pub const PROTECTIONS: &[Protection] = &[
         Protection::Secrets,
         Protection::PersonalData,
@@ -420,6 +421,10 @@ pub enum DetectorField {
     OutputMode,
     /// `detector.scope` or `scope`: on a rule that is not a model rule.
     Scope,
+    /// `detector.rubric`: on a rule that is not an LLM-judge rule of
+    /// category `custom` alone, or not a valid rubric (one line of 1 to
+    /// 2,000 characters, `judge::valid_rubric`).
+    Rubric,
 }
 
 /// The rule with a tightening entry applied: the stricter value of each field.

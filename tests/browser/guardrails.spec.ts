@@ -264,11 +264,11 @@ test("a platform admin adds a System One rule and the workspace sees where its t
     await expect(effective.getByText(`The text it reads is sent out of the gateway to ${model}.`, { exact: false })).toBeVisible();
     await expect(effective.getByText("Model unavailable")).toBeVisible();
     await expect(effective.getByText(/^Can't check: .*Requests go on unjudged, recorded\.$/)).toBeVisible();
-    // Tightened by reading all turns: no redaction, no check of responses.
+    // Tightened by reading all turns: no redaction; responses may be checked more strictly, never stopped (#844).
     await alex.page.getByRole("button", { name: `Tighten Moderation ${unique}` }).click();
     const tighten = alex.page.getByRole("dialog", { name: `Tighten Moderation ${unique}` });
     await expect(tighten.getByRole("combobox", { name: /^On input/ }).locator("option", { hasText: /^Redact/ })).toHaveCount(0);
-    await expect(tighten.getByRole("combobox", { name: /^On responses/ })).toHaveCount(0);
+    await expect(tighten.getByRole("combobox", { name: /^On responses/ }).locator("option", { hasText: /^Stop/ })).toHaveCount(0);
     await tighten.getByRole("combobox", { name: /^Reads/ }).selectOption("all");
     await tighten.getByRole("button", { name: "Tighten" }).click();
     await expect(tighten).toBeHidden();
@@ -281,6 +281,63 @@ test("a platform admin adds a System One rule and the workspace sees where its t
     expect((await api(alex.page, "PUT", local, { expected: await built(alex.page, local, "local"), rules: [] })).status()).toBe(200);
     await api(operator.page, "DELETE", `${platform}${await resetQuery(operator.page, platform)}`);
     for (const id of [guard, other]) await api(operator.page, "PATCH", `/platform/models/${id}`, { enabled: false });
+    for (const session of [alex, operator]) await session.context.close();
+  }
+});
+
+/*
+ * LLM-judge rules (#844): a Platform Admin adds one with a rubric of its own
+ * to a Team's override through the rule dialog (the model picker offers only
+ * models that serve Chat Completions, and says a model that reasons by
+ * default is cut off), checking responses too; the Team's admin sees the
+ * rule and that it has a rubric, never the rubric's text. No detector call
+ * is made: the model has no route, and the rule is a fail-open monitor rule.
+ */
+test("a platform admin adds a judge rule with its own rubric and the workspace never reads it", async ({ browser }) => {
+  const ws = readFixture().product!, unique = Date.now().toString(36), model = `judge/${unique}`, guardName = `judge-guard/${unique}`;
+  const rubric = `Flag the text if it names Project ${unique}.`;
+  const local = `/workspaces/${ws}/guardrails`, platform = `/platform/workspaces/${ws}/guardrails`;
+  const operator = await signIn(browser, "operator"), alex = await signIn(browser, "alex");
+  const create = async (body: unknown) => { const r = await api(operator.page, "POST", "/platform/models", body); expect(r.status(), await r.text()).toBe(200); return (await r.json()).id as string; };
+  const judge = await create({ public_name: model, display_name: `Judge ${unique}`, enabled: true, supported_protocols: ["chat_completions"] });
+  const guard = await create({ public_name: guardName, display_name: `Guard ${unique}`, enabled: true, supported_protocols: ["systemone"] });
+  try {
+    await operator.page.goto(`/admin/teams/${ws}?tab=guardrails`);
+    await operator.page.getByRole("button", { name: "Override the default" }).click();
+    await operator.page.getByRole("dialog", { name: "Override the default for this workspace?" }).getByRole("button", { name: "Create override" }).click();
+    await expect(operator.page.getByRole("heading", { name: "Platform override" })).toBeVisible();
+    await operator.page.getByRole("button", { name: "Add rule" }).click();
+    const add = operator.page.getByRole("dialog", { name: "Add a rule to platform override" });
+    await add.getByRole("textbox", { name: "Name" }).fill(`Projects ${unique}`);
+    await add.getByRole("combobox", { name: "Detector", exact: true }).selectOption("llm_judge");
+    await add.getByRole("combobox", { name: /^Judge model/ }).fill(unique);
+    await expect(operator.page.getByRole("option", { name: `Judge ${unique} · ${model}` })).toBeVisible();
+    await expect(operator.page.getByRole("option", { name: new RegExp(guardName) })).toHaveCount(0);
+    await operator.page.getByRole("option", { name: `Judge ${unique} · ${model}` }).click();
+    await expect(add.getByText(/a model that reasons by default is cut off on every check/)).toBeVisible();
+    await add.getByRole("combobox", { name: "Judges by" }).selectOption("custom");
+    await add.getByRole("textbox", { name: /^Rubric/ }).fill(rubric);
+    await add.getByRole("combobox", { name: /^On responses/ }).selectOption("monitor");
+    await add.getByRole("combobox", { name: "If the rule can't run" }).selectOption("fail_open");
+    await expectAccessible(operator.page, "judge rule dialog");
+    await add.getByRole("button", { name: "Add rule" }).click();
+    await expect(add).toBeHidden();
+    const stored = (await (await api(operator.page, "GET", platform)).json()).override.rules;
+    expect(stored.at(-1)).toEqual(expect.objectContaining({ name: `Projects ${unique}`, protection: "custom", output: { mode: "monitor" }, detector: expect.objectContaining({ kind: "llm_judge", model, categories: ["custom"], rubric }) }));
+
+    // The Team's admin: the rule and that it has a rubric, never the rubric.
+    await alex.page.goto(`/workspaces/${ws}/settings?tab=guardrails`);
+    const effective = alex.page.getByRole("table", { name: /^Guardrails in effect for / });
+    await expect(effective.getByText(`Projects ${unique}`)).toBeVisible();
+    const view = await (await api(alex.page, "GET", local)).json();
+    const seen = view.effective.find((e: { name?: string }) => e.name === `Projects ${unique}`);
+    expect(seen.detector).toEqual(expect.objectContaining({ kind: "llm_judge", has_rubric: true }));
+    expect(JSON.stringify(view)).not.toContain(`Project ${unique}.`);
+    await expect(alex.page.getByText(rubric)).toHaveCount(0);
+    await expectAccessible(alex.page, "workspace guardrails with a judge rule");
+  } finally {
+    await api(operator.page, "DELETE", `${platform}${await resetQuery(operator.page, platform)}`);
+    for (const id of [judge, guard]) await api(operator.page, "PATCH", `/platform/models/${id}`, { enabled: false });
     for (const session of [alex, operator]) await session.context.close();
   }
 });

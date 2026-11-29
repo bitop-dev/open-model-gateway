@@ -46405,6 +46405,10 @@
                             "service"
                           ]
                         },
+                        "has_rubric": {
+                          "description": "A judge rule with its own rubric; the rubric itself is shown where patterns are.",
+                          "type": "boolean"
+                        },
                         "kind": {
                           "enum": [
                             "pattern",
@@ -46487,6 +46491,12 @@
                           },
                           "maxItems": 50,
                           "type": "array"
+                        },
+                        "rubric": {
+                          "description": "An LLM-judge rule's own rubric (category custom alone, #844): one line of 1 to 2,000 characters, not only whitespace, with no control, line or paragraph separator or invisible format character. Present for readers of the layer's configuration; has_rubric otherwise.",
+                          "maxLength": 2000,
+                          "minLength": 1,
+                          "type": "string"
                         }
                       },
                       "required": [
@@ -46771,6 +46781,10 @@
                                     "service"
                                   ]
                                 },
+                                "has_rubric": {
+                                  "description": "A judge rule with its own rubric; the rubric itself is shown where patterns are.",
+                                  "type": "boolean"
+                                },
                                 "kind": {
                                   "enum": [
                                     "pattern",
@@ -46815,6 +46829,12 @@
                                   },
                                   "maxItems": 50,
                                   "type": "array"
+                                },
+                                "rubric": {
+                                  "description": "An LLM-judge rule's own rubric (category custom alone, #844): one line of 1 to 2,000 characters, not only whitespace, with no control, line or paragraph separator or invisible format character. Present for readers of the layer's configuration; has_rubric otherwise.",
+                                  "maxLength": 2000,
+                                  "minLength": 1,
+                                  "type": "string"
                                 }
                               },
                               "required": [
@@ -47107,6 +47127,10 @@
                                     "service"
                                   ]
                                 },
+                                "has_rubric": {
+                                  "description": "A judge rule with its own rubric; the rubric itself is shown where patterns are.",
+                                  "type": "boolean"
+                                },
                                 "kind": {
                                   "enum": [
                                     "pattern",
@@ -47151,6 +47175,12 @@
                                   },
                                   "maxItems": 50,
                                   "type": "array"
+                                },
+                                "rubric": {
+                                  "description": "An LLM-judge rule's own rubric (category custom alone, #844): one line of 1 to 2,000 characters, not only whitespace, with no control, line or paragraph separator or invisible format character. Present for readers of the layer's configuration; has_rubric otherwise.",
+                                  "maxLength": 2000,
+                                  "minLength": 1,
+                                  "type": "string"
                                 }
                               },
                               "required": [
@@ -47370,6 +47400,10 @@
                                 "service"
                               ]
                             },
+                            "has_rubric": {
+                              "description": "A judge rule with its own rubric; the rubric itself is shown where patterns are.",
+                              "type": "boolean"
+                            },
                             "kind": {
                               "enum": [
                                 "pattern",
@@ -47414,6 +47448,12 @@
                               },
                               "maxItems": 50,
                               "type": "array"
+                            },
+                            "rubric": {
+                              "description": "An LLM-judge rule's own rubric (category custom alone, #844): one line of 1 to 2,000 characters, not only whitespace, with no control, line or paragraph separator or invisible format character. Present for readers of the layer's configuration; has_rubric otherwise.",
+                              "maxLength": 2000,
+                              "minLength": 1,
+                              "type": "string"
                             }
                           },
                           "required": [
@@ -50700,6 +50740,10 @@
                                 "service"
                               ]
                             },
+                            "has_rubric": {
+                              "description": "A judge rule with its own rubric; the rubric itself is shown where patterns are.",
+                              "type": "boolean"
+                            },
                             "kind": {
                               "enum": [
                                 "pattern",
@@ -50744,6 +50788,12 @@
                               },
                               "maxItems": 50,
                               "type": "array"
+                            },
+                            "rubric": {
+                              "description": "An LLM-judge rule's own rubric (category custom alone, #844): one line of 1 to 2,000 characters, not only whitespace, with no control, line or paragraph separator or invisible format character. Present for readers of the layer's configuration; has_rubric otherwise.",
+                              "maxLength": 2000,
+                              "minLength": 1,
+                              "type": "string"
                             }
                           },
                           "required": [
@@ -51099,6 +51149,10 @@
                             "service"
                           ]
                         },
+                        "has_rubric": {
+                          "description": "A judge rule with its own rubric; the rubric itself is shown where patterns are.",
+                          "type": "boolean"
+                        },
                         "kind": {
                           "enum": [
                             "pattern",
@@ -51181,6 +51235,12 @@
                           },
                           "maxItems": 50,
                           "type": "array"
+                        },
+                        "rubric": {
+                          "description": "An LLM-judge rule's own rubric (category custom alone, #844): one line of 1 to 2,000 characters, not only whitespace, with no control, line or paragraph separator or invisible format character. Present for readers of the layer's configuration; has_rubric otherwise.",
+                          "maxLength": 2000,
+                          "minLength": 1,
+                          "type": "string"
                         }
                       },
                       "required": [
@@ -51465,6 +51525,10 @@
                                     "service"
                                   ]
                                 },
+                                "has_rubric": {
+                                  "description": "A judge rule with its own rubric; the rubric itself is shown where patterns are.",
+                                  "type": "boolean"
+                                },
                                 "kind": {
                                   "enum": [
                                     "pattern",
@@ -51509,6 +51573,12 @@
                                   },
                                   "maxItems": 50,
                                   "type": "array"
+                                },
+                                "rubric": {
+                                  "description": "An LLM-judge rule's own rubric (category custom alone, #844): one line of 1 to 2,000 characters, not only whitespace, with no control, line or paragraph separator or invisible format character. Present for readers of the layer's configuration; has_rubric otherwise.",
+                                  "maxLength": 2000,
+                                  "minLength": 1,
+                                  "type": "string"
                                 }
                               },
                               "required": [
@@ -51795,6 +51865,10 @@
                                 "service"
                               ]
                             },
+                            "has_rubric": {
+                              "description": "A judge rule with its own rubric; the rubric itself is shown where patterns are.",
+                              "type": "boolean"
+                            },
                             "kind": {
                               "enum": [
                                 "pattern",
@@ -51839,6 +51913,12 @@
                               },
                               "maxItems": 50,
                               "type": "array"
+                            },
+                            "rubric": {
+                              "description": "An LLM-judge rule's own rubric (category custom alone, #844): one line of 1 to 2,000 characters, not only whitespace, with no control, line or paragraph separator or invisible format character. Present for readers of the layer's configuration; has_rubric otherwise.",
+                              "maxLength": 2000,
+                              "minLength": 1,
+                              "type": "string"
                             }
                           },
                           "required": [
@@ -52054,6 +52134,10 @@
                                     "service"
                                   ]
                                 },
+                                "has_rubric": {
+                                  "description": "A judge rule with its own rubric; the rubric itself is shown where patterns are.",
+                                  "type": "boolean"
+                                },
                                 "kind": {
                                   "enum": [
                                     "pattern",
@@ -52098,6 +52182,12 @@
                                   },
                                   "maxItems": 50,
                                   "type": "array"
+                                },
+                                "rubric": {
+                                  "description": "An LLM-judge rule's own rubric (category custom alone, #844): one line of 1 to 2,000 characters, not only whitespace, with no control, line or paragraph separator or invisible format character. Present for readers of the layer's configuration; has_rubric otherwise.",
+                                  "maxLength": 2000,
+                                  "minLength": 1,
+                                  "type": "string"
                                 }
                               },
                               "required": [
@@ -52320,6 +52410,10 @@
                                 "service"
                               ]
                             },
+                            "has_rubric": {
+                              "description": "A judge rule with its own rubric; the rubric itself is shown where patterns are.",
+                              "type": "boolean"
+                            },
                             "kind": {
                               "enum": [
                                 "pattern",
@@ -52364,6 +52458,12 @@
                               },
                               "maxItems": 50,
                               "type": "array"
+                            },
+                            "rubric": {
+                              "description": "An LLM-judge rule's own rubric (category custom alone, #844): one line of 1 to 2,000 characters, not only whitespace, with no control, line or paragraph separator or invisible format character. Present for readers of the layer's configuration; has_rubric otherwise.",
+                              "maxLength": 2000,
+                              "minLength": 1,
+                              "type": "string"
                             }
                           },
                           "required": [
@@ -52840,6 +52940,10 @@
                         "service"
                       ]
                     },
+                    "has_rubric": {
+                      "description": "A judge rule with its own rubric; the rubric itself is shown where patterns are.",
+                      "type": "boolean"
+                    },
                     "kind": {
                       "enum": [
                         "pattern",
@@ -52922,6 +53026,12 @@
                       },
                       "maxItems": 50,
                       "type": "array"
+                    },
+                    "rubric": {
+                      "description": "An LLM-judge rule's own rubric (category custom alone, #844): one line of 1 to 2,000 characters, not only whitespace, with no control, line or paragraph separator or invisible format character. Present for readers of the layer's configuration; has_rubric otherwise.",
+                      "maxLength": 2000,
+                      "minLength": 1,
+                      "type": "string"
                     }
                   },
                   "required": [
@@ -53204,6 +53314,10 @@
                                     "service"
                                   ]
                                 },
+                                "has_rubric": {
+                                  "description": "A judge rule with its own rubric; the rubric itself is shown where patterns are.",
+                                  "type": "boolean"
+                                },
                                 "kind": {
                                   "enum": [
                                     "pattern",
@@ -53248,6 +53362,12 @@
                                   },
                                   "maxItems": 50,
                                   "type": "array"
+                                },
+                                "rubric": {
+                                  "description": "An LLM-judge rule's own rubric (category custom alone, #844): one line of 1 to 2,000 characters, not only whitespace, with no control, line or paragraph separator or invisible format character. Present for readers of the layer's configuration; has_rubric otherwise.",
+                                  "maxLength": 2000,
+                                  "minLength": 1,
+                                  "type": "string"
                                 }
                               },
                               "required": [
@@ -53540,6 +53660,10 @@
                                     "service"
                                   ]
                                 },
+                                "has_rubric": {
+                                  "description": "A judge rule with its own rubric; the rubric itself is shown where patterns are.",
+                                  "type": "boolean"
+                                },
                                 "kind": {
                                   "enum": [
                                     "pattern",
@@ -53584,6 +53708,12 @@
                                   },
                                   "maxItems": 50,
                                   "type": "array"
+                                },
+                                "rubric": {
+                                  "description": "An LLM-judge rule's own rubric (category custom alone, #844): one line of 1 to 2,000 characters, not only whitespace, with no control, line or paragraph separator or invisible format character. Present for readers of the layer's configuration; has_rubric otherwise.",
+                                  "maxLength": 2000,
+                                  "minLength": 1,
+                                  "type": "string"
                                 }
                               },
                               "required": [
@@ -59426,7 +59556,7 @@
                 },
                 {
                   "additionalProperties": false,
-                  "description": "#843: a System One rule, of a platform layer only (a workspace's own layer may tighten one, never add one: 400 guardrail_detector_unavailable). It asks its detector model one fixed noul question per category. Rules the schema cannot state: the protection is one of the categories; detector.model is an enabled model in the catalog that serves systemone, checked at write (400 guardrail_detector_unavailable, the message naming detector.model); whether a workspace can use it is not checked (its view marks the rule: detector.model_status). llm_judge rules are not written through this API yet.",
+                  "description": "#843: a System One rule, of a platform layer only (a workspace's own layer may tighten one, never add one: 400 guardrail_detector_unavailable). It asks its detector model one fixed noul question per category. Rules the schema cannot state: the protection is one of the categories; detector.model is an enabled model in the catalog that serves systemone, checked at write (400 guardrail_detector_unavailable, the message naming detector.model); whether a workspace can use it is not checked (its view marks the rule: detector.model_status).",
                   "properties": {
                     "detector": {
                       "additionalProperties": false,
@@ -59503,8 +59633,11 @@
                       "additionalProperties": false,
                       "properties": {
                         "mode": {
+                          "description": "#844: a model rule judges what the client receives with its own detector call, after the response (monitor) or before it is released (block); never stop.",
                           "enum": [
-                            "off"
+                            "off",
+                            "monitor",
+                            "block"
                           ]
                         }
                       },
@@ -59516,6 +59649,175 @@
                         "moderation",
                         "prompt_injection",
                         "personal_data"
+                      ]
+                    },
+                    "scope": {
+                      "description": "#843: a model rule's scope (default new_content): what its detector model reads of a generation request. new_content is what follows the last assistant turn, and a client writes its own history: a Block rule with new_content does not stop a client that places text before an assistant turn of its own; all judges every user and tool text, at a cost that grows with the conversation.",
+                      "enum": [
+                        "new_content",
+                        "all"
+                      ]
+                    },
+                    "threshold": {
+                      "anyOf": [
+                        {
+                          "type": "null"
+                        },
+                        {
+                          "maximum": 1,
+                          "minimum": 0,
+                          "type": "number"
+                        }
+                      ],
+                      "description": "The probability at which a category is found, in thousandths (a finer value is refused; default 0.5, stored, so a workspace can lower it)."
+                    },
+                    "timeout_ms": {
+                      "anyOf": [
+                        {
+                          "type": "null"
+                        },
+                        {
+                          "maximum": 30000,
+                          "minimum": 1,
+                          "type": "integer"
+                        }
+                      ],
+                      "description": "Default 5000, never beyond the request's deadline."
+                    },
+                    "uninspectable": {
+                      "description": "What an enforcing rule does with content it cannot read: deny refuses the request (guardrail_not_supported); allow lets it through recorded as skipped. Under allow the text beside an image in a generation request is still checked; an image prompt, an audio file and a realtime session are not read at all (the images, transcription and realtime workloads are never read). A native batch is refused by an enforcing rule under either value: its lines are text a gateway-run batch reads (#841). Default deny.",
+                      "enum": [
+                        "allow",
+                        "deny"
+                      ]
+                    },
+                    "workloads": {
+                      "items": {
+                        "enum": [
+                          "generation",
+                          "embeddings",
+                          "images",
+                          "audio_transcriptions",
+                          "realtime"
+                        ]
+                      },
+                      "minItems": 1,
+                      "type": "array",
+                      "uniqueItems": true
+                    }
+                  },
+                  "required": [
+                    "name",
+                    "protection",
+                    "detector",
+                    "input"
+                  ],
+                  "type": "object",
+                  "x-omg-unprobed-location": "A platform layer's write vectors flip local_only, and under local_only a System One rule is the egress refusal, a 403 no vector can take as an input verdict; its fields are written and refused end to end in guardrails_tests::a_system_one_rule_is_written_to_a_platform_layer_and_its_model_is_checked, and their tightening is walked by the local vectors."
+                },
+                {
+                  "additionalProperties": false,
+                  "description": "#844: an LLM-judge rule, of a platform layer only (a workspace's own layer may tighten one, never add one: 400 guardrail_detector_unavailable). It asks a chat model whether the text falls under each category, by a built-in rubric per category, or by a rubric of its own for custom alone (detector.rubric). Rules the schema cannot state: the protection is one of the categories (custom with a rubric); detector.model is an enabled model in the catalog that serves chat_completions, checked at write (400 guardrail_detector_unavailable, the message naming detector.model); whether a workspace can use it is not checked (its view marks the rule: detector.model_status). Choose a model that answers a forced tool call directly: one that reasons by default is cut off on every call.",
+                  "properties": {
+                    "detector": {
+                      "additionalProperties": false,
+                      "properties": {
+                        "categories": {
+                          "description": "custom only alone and with detector.rubric (custom beside another category, or a rubric on any other, is 400 guardrail_detector_unavailable naming detector.rubric; custom without a rubric names detector.categories); secret is a pattern category.",
+                          "items": {
+                            "enum": [
+                              "moderation",
+                              "prompt_injection",
+                              "personal_data",
+                              "custom"
+                            ]
+                          },
+                          "minItems": 1,
+                          "type": "array",
+                          "uniqueItems": true
+                        },
+                        "kind": {
+                          "const": "llm_judge"
+                        },
+                        "model": {
+                          "description": "The detector model's public name.",
+                          "maxLength": 200,
+                          "minLength": 1,
+                          "type": "string"
+                        },
+                        "rubric": {
+                          "description": "An LLM-judge rule's own rubric (category custom alone, #844): one line of 1 to 2,000 characters, not only whitespace, with no control, line or paragraph separator or invisible format character.",
+                          "maxLength": 2000,
+                          "minLength": 1,
+                          "type": "string"
+                        }
+                      },
+                      "required": [
+                        "kind",
+                        "categories",
+                        "model"
+                      ],
+                      "type": "object"
+                    },
+                    "id": {
+                      "$ref": "#/components/schemas/IdentityUuid"
+                    },
+                    "input": {
+                      "additionalProperties": false,
+                      "properties": {
+                        "action": {
+                          "enum": [
+                            "off",
+                            "monitor",
+                            "block"
+                          ]
+                        }
+                      },
+                      "required": [
+                        "action"
+                      ],
+                      "type": "object"
+                    },
+                    "name": {
+                      "allOf": [
+                        {
+                          "pattern": "\\S"
+                        },
+                        {
+                          "pattern": "^[^\\x00-\\x1f\\x7f-\\x9f]+$"
+                        }
+                      ],
+                      "maxLength": 100,
+                      "minLength": 1,
+                      "type": "string"
+                    },
+                    "on_error": {
+                      "enum": [
+                        "fail_open",
+                        "fail_closed"
+                      ]
+                    },
+                    "output": {
+                      "additionalProperties": false,
+                      "properties": {
+                        "mode": {
+                          "description": "#844: a model rule judges what the client receives with its own detector call, after the response (monitor) or before it is released (block); never stop.",
+                          "enum": [
+                            "off",
+                            "monitor",
+                            "block"
+                          ]
+                        }
+                      },
+                      "required": [],
+                      "type": "object"
+                    },
+                    "protection": {
+                      "enum": [
+                        "moderation",
+                        "prompt_injection",
+                        "personal_data",
+                        "custom"
                       ]
                     },
                     "scope": {
@@ -59662,6 +59964,10 @@
                             "service"
                           ]
                         },
+                        "has_rubric": {
+                          "description": "A judge rule with its own rubric; the rubric itself is shown where patterns are.",
+                          "type": "boolean"
+                        },
                         "kind": {
                           "enum": [
                             "pattern",
@@ -59706,6 +60012,12 @@
                           },
                           "maxItems": 50,
                           "type": "array"
+                        },
+                        "rubric": {
+                          "description": "An LLM-judge rule's own rubric (category custom alone, #844): one line of 1 to 2,000 characters, not only whitespace, with no control, line or paragraph separator or invisible format character. Present for readers of the layer's configuration; has_rubric otherwise.",
+                          "maxLength": 2000,
+                          "minLength": 1,
+                          "type": "string"
                         }
                       },
                       "required": [
@@ -60302,7 +60614,7 @@
                 },
                 {
                   "additionalProperties": false,
-                  "description": "#843: a System One rule, of a platform layer only (a workspace's own layer may tighten one, never add one: 400 guardrail_detector_unavailable). It asks its detector model one fixed noul question per category. Rules the schema cannot state: the protection is one of the categories; detector.model is an enabled model in the catalog that serves systemone, checked at write (400 guardrail_detector_unavailable, the message naming detector.model); whether a workspace can use it is not checked (its view marks the rule: detector.model_status). llm_judge rules are not written through this API yet.",
+                  "description": "#843: a System One rule, of a platform layer only (a workspace's own layer may tighten one, never add one: 400 guardrail_detector_unavailable). It asks its detector model one fixed noul question per category. Rules the schema cannot state: the protection is one of the categories; detector.model is an enabled model in the catalog that serves systemone, checked at write (400 guardrail_detector_unavailable, the message naming detector.model); whether a workspace can use it is not checked (its view marks the rule: detector.model_status).",
                   "properties": {
                     "detector": {
                       "additionalProperties": false,
@@ -60379,8 +60691,11 @@
                       "additionalProperties": false,
                       "properties": {
                         "mode": {
+                          "description": "#844: a model rule judges what the client receives with its own detector call, after the response (monitor) or before it is released (block); never stop.",
                           "enum": [
-                            "off"
+                            "off",
+                            "monitor",
+                            "block"
                           ]
                         }
                       },
@@ -60392,6 +60707,175 @@
                         "moderation",
                         "prompt_injection",
                         "personal_data"
+                      ]
+                    },
+                    "scope": {
+                      "description": "#843: a model rule's scope (default new_content): what its detector model reads of a generation request. new_content is what follows the last assistant turn, and a client writes its own history: a Block rule with new_content does not stop a client that places text before an assistant turn of its own; all judges every user and tool text, at a cost that grows with the conversation.",
+                      "enum": [
+                        "new_content",
+                        "all"
+                      ]
+                    },
+                    "threshold": {
+                      "anyOf": [
+                        {
+                          "type": "null"
+                        },
+                        {
+                          "maximum": 1,
+                          "minimum": 0,
+                          "type": "number"
+                        }
+                      ],
+                      "description": "The probability at which a category is found, in thousandths (a finer value is refused; default 0.5, stored, so a workspace can lower it)."
+                    },
+                    "timeout_ms": {
+                      "anyOf": [
+                        {
+                          "type": "null"
+                        },
+                        {
+                          "maximum": 30000,
+                          "minimum": 1,
+                          "type": "integer"
+                        }
+                      ],
+                      "description": "Default 5000, never beyond the request's deadline."
+                    },
+                    "uninspectable": {
+                      "description": "What an enforcing rule does with content it cannot read: deny refuses the request (guardrail_not_supported); allow lets it through recorded as skipped. Under allow the text beside an image in a generation request is still checked; an image prompt, an audio file and a realtime session are not read at all (the images, transcription and realtime workloads are never read). A native batch is refused by an enforcing rule under either value: its lines are text a gateway-run batch reads (#841). Default deny.",
+                      "enum": [
+                        "allow",
+                        "deny"
+                      ]
+                    },
+                    "workloads": {
+                      "items": {
+                        "enum": [
+                          "generation",
+                          "embeddings",
+                          "images",
+                          "audio_transcriptions",
+                          "realtime"
+                        ]
+                      },
+                      "minItems": 1,
+                      "type": "array",
+                      "uniqueItems": true
+                    }
+                  },
+                  "required": [
+                    "name",
+                    "protection",
+                    "detector",
+                    "input"
+                  ],
+                  "type": "object",
+                  "x-omg-unprobed-location": "A platform layer's write vectors flip local_only, and under local_only a System One rule is the egress refusal, a 403 no vector can take as an input verdict; its fields are written and refused end to end in guardrails_tests::a_system_one_rule_is_written_to_a_platform_layer_and_its_model_is_checked, and their tightening is walked by the local vectors."
+                },
+                {
+                  "additionalProperties": false,
+                  "description": "#844: an LLM-judge rule, of a platform layer only (a workspace's own layer may tighten one, never add one: 400 guardrail_detector_unavailable). It asks a chat model whether the text falls under each category, by a built-in rubric per category, or by a rubric of its own for custom alone (detector.rubric). Rules the schema cannot state: the protection is one of the categories (custom with a rubric); detector.model is an enabled model in the catalog that serves chat_completions, checked at write (400 guardrail_detector_unavailable, the message naming detector.model); whether a workspace can use it is not checked (its view marks the rule: detector.model_status). Choose a model that answers a forced tool call directly: one that reasons by default is cut off on every call.",
+                  "properties": {
+                    "detector": {
+                      "additionalProperties": false,
+                      "properties": {
+                        "categories": {
+                          "description": "custom only alone and with detector.rubric (custom beside another category, or a rubric on any other, is 400 guardrail_detector_unavailable naming detector.rubric; custom without a rubric names detector.categories); secret is a pattern category.",
+                          "items": {
+                            "enum": [
+                              "moderation",
+                              "prompt_injection",
+                              "personal_data",
+                              "custom"
+                            ]
+                          },
+                          "minItems": 1,
+                          "type": "array",
+                          "uniqueItems": true
+                        },
+                        "kind": {
+                          "const": "llm_judge"
+                        },
+                        "model": {
+                          "description": "The detector model's public name.",
+                          "maxLength": 200,
+                          "minLength": 1,
+                          "type": "string"
+                        },
+                        "rubric": {
+                          "description": "An LLM-judge rule's own rubric (category custom alone, #844): one line of 1 to 2,000 characters, not only whitespace, with no control, line or paragraph separator or invisible format character.",
+                          "maxLength": 2000,
+                          "minLength": 1,
+                          "type": "string"
+                        }
+                      },
+                      "required": [
+                        "kind",
+                        "categories",
+                        "model"
+                      ],
+                      "type": "object"
+                    },
+                    "id": {
+                      "$ref": "#/components/schemas/IdentityUuid"
+                    },
+                    "input": {
+                      "additionalProperties": false,
+                      "properties": {
+                        "action": {
+                          "enum": [
+                            "off",
+                            "monitor",
+                            "block"
+                          ]
+                        }
+                      },
+                      "required": [
+                        "action"
+                      ],
+                      "type": "object"
+                    },
+                    "name": {
+                      "allOf": [
+                        {
+                          "pattern": "\\S"
+                        },
+                        {
+                          "pattern": "^[^\\x00-\\x1f\\x7f-\\x9f]+$"
+                        }
+                      ],
+                      "maxLength": 100,
+                      "minLength": 1,
+                      "type": "string"
+                    },
+                    "on_error": {
+                      "enum": [
+                        "fail_open",
+                        "fail_closed"
+                      ]
+                    },
+                    "output": {
+                      "additionalProperties": false,
+                      "properties": {
+                        "mode": {
+                          "description": "#844: a model rule judges what the client receives with its own detector call, after the response (monitor) or before it is released (block); never stop.",
+                          "enum": [
+                            "off",
+                            "monitor",
+                            "block"
+                          ]
+                        }
+                      },
+                      "required": [],
+                      "type": "object"
+                    },
+                    "protection": {
+                      "enum": [
+                        "moderation",
+                        "prompt_injection",
+                        "personal_data",
+                        "custom"
                       ]
                     },
                     "scope": {
@@ -60593,6 +61077,10 @@
                             "service"
                           ]
                         },
+                        "has_rubric": {
+                          "description": "A judge rule with its own rubric; the rubric itself is shown where patterns are.",
+                          "type": "boolean"
+                        },
                         "kind": {
                           "enum": [
                             "pattern",
@@ -60675,6 +61163,12 @@
                           },
                           "maxItems": 50,
                           "type": "array"
+                        },
+                        "rubric": {
+                          "description": "An LLM-judge rule's own rubric (category custom alone, #844): one line of 1 to 2,000 characters, not only whitespace, with no control, line or paragraph separator or invisible format character. Present for readers of the layer's configuration; has_rubric otherwise.",
+                          "maxLength": 2000,
+                          "minLength": 1,
+                          "type": "string"
                         }
                       },
                       "required": [
@@ -60959,6 +61453,10 @@
                                     "service"
                                   ]
                                 },
+                                "has_rubric": {
+                                  "description": "A judge rule with its own rubric; the rubric itself is shown where patterns are.",
+                                  "type": "boolean"
+                                },
                                 "kind": {
                                   "enum": [
                                     "pattern",
@@ -61003,6 +61501,12 @@
                                   },
                                   "maxItems": 50,
                                   "type": "array"
+                                },
+                                "rubric": {
+                                  "description": "An LLM-judge rule's own rubric (category custom alone, #844): one line of 1 to 2,000 characters, not only whitespace, with no control, line or paragraph separator or invisible format character. Present for readers of the layer's configuration; has_rubric otherwise.",
+                                  "maxLength": 2000,
+                                  "minLength": 1,
+                                  "type": "string"
                                 }
                               },
                               "required": [
@@ -61284,6 +61788,10 @@
                             "service"
                           ]
                         },
+                        "has_rubric": {
+                          "description": "A judge rule with its own rubric; the rubric itself is shown where patterns are.",
+                          "type": "boolean"
+                        },
                         "kind": {
                           "enum": [
                             "pattern",
@@ -61328,6 +61836,12 @@
                           },
                           "maxItems": 50,
                           "type": "array"
+                        },
+                        "rubric": {
+                          "description": "An LLM-judge rule's own rubric (category custom alone, #844): one line of 1 to 2,000 characters, not only whitespace, with no control, line or paragraph separator or invisible format character. Present for readers of the layer's configuration; has_rubric otherwise.",
+                          "maxLength": 2000,
+                          "minLength": 1,
+                          "type": "string"
                         }
                       },
                       "required": [
@@ -61533,6 +62047,10 @@
                                 "service"
                               ]
                             },
+                            "has_rubric": {
+                              "description": "A judge rule with its own rubric; the rubric itself is shown where patterns are.",
+                              "type": "boolean"
+                            },
                             "kind": {
                               "enum": [
                                 "pattern",
@@ -61577,6 +62095,12 @@
                               },
                               "maxItems": 50,
                               "type": "array"
+                            },
+                            "rubric": {
+                              "description": "An LLM-judge rule's own rubric (category custom alone, #844): one line of 1 to 2,000 characters, not only whitespace, with no control, line or paragraph separator or invisible format character. Present for readers of the layer's configuration; has_rubric otherwise.",
+                              "maxLength": 2000,
+                              "minLength": 1,
+                              "type": "string"
                             }
                           },
                           "required": [
@@ -61794,6 +62318,10 @@
                                 "service"
                               ]
                             },
+                            "has_rubric": {
+                              "description": "A judge rule with its own rubric; the rubric itself is shown where patterns are.",
+                              "type": "boolean"
+                            },
                             "kind": {
                               "enum": [
                                 "pattern",
@@ -61838,6 +62366,12 @@
                               },
                               "maxItems": 50,
                               "type": "array"
+                            },
+                            "rubric": {
+                              "description": "An LLM-judge rule's own rubric (category custom alone, #844): one line of 1 to 2,000 characters, not only whitespace, with no control, line or paragraph separator or invisible format character. Present for readers of the layer's configuration; has_rubric otherwise.",
+                              "maxLength": 2000,
+                              "minLength": 1,
+                              "type": "string"
                             }
                           },
                           "required": [
@@ -62421,6 +62955,10 @@
                         "service"
                       ]
                     },
+                    "has_rubric": {
+                      "description": "A judge rule with its own rubric; the rubric itself is shown where patterns are.",
+                      "type": "boolean"
+                    },
                     "kind": {
                       "enum": [
                         "pattern",
@@ -62503,6 +63041,12 @@
                       },
                       "maxItems": 50,
                       "type": "array"
+                    },
+                    "rubric": {
+                      "description": "An LLM-judge rule's own rubric (category custom alone, #844): one line of 1 to 2,000 characters, not only whitespace, with no control, line or paragraph separator or invisible format character. Present for readers of the layer's configuration; has_rubric otherwise.",
+                      "maxLength": 2000,
+                      "minLength": 1,
+                      "type": "string"
                     }
                   },
                   "required": [
@@ -62781,6 +63325,10 @@
                                 "service"
                               ]
                             },
+                            "has_rubric": {
+                              "description": "A judge rule with its own rubric; the rubric itself is shown where patterns are.",
+                              "type": "boolean"
+                            },
                             "kind": {
                               "enum": [
                                 "pattern",
@@ -62825,6 +63373,12 @@
                               },
                               "maxItems": 50,
                               "type": "array"
+                            },
+                            "rubric": {
+                              "description": "An LLM-judge rule's own rubric (category custom alone, #844): one line of 1 to 2,000 characters, not only whitespace, with no control, line or paragraph separator or invisible format character. Present for readers of the layer's configuration; has_rubric otherwise.",
+                              "maxLength": 2000,
+                              "minLength": 1,
+                              "type": "string"
                             }
                           },
                           "required": [
@@ -63115,6 +63669,10 @@
                                     "service"
                                   ]
                                 },
+                                "has_rubric": {
+                                  "description": "A judge rule with its own rubric; the rubric itself is shown where patterns are.",
+                                  "type": "boolean"
+                                },
                                 "kind": {
                                   "enum": [
                                     "pattern",
@@ -63159,6 +63717,12 @@
                                   },
                                   "maxItems": 50,
                                   "type": "array"
+                                },
+                                "rubric": {
+                                  "description": "An LLM-judge rule's own rubric (category custom alone, #844): one line of 1 to 2,000 characters, not only whitespace, with no control, line or paragraph separator or invisible format character. Present for readers of the layer's configuration; has_rubric otherwise.",
+                                  "maxLength": 2000,
+                                  "minLength": 1,
+                                  "type": "string"
                                 }
                               },
                               "required": [
