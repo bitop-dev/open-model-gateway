@@ -84,6 +84,7 @@ impl Mock {
     fn target(&self, profile: Profile, protocol: &str) -> Deployment {
         Deployment {
             image_input: false,
+            document_input: false,
             id: uuid::Uuid::new_v4(),
             provider: profile.id().into(),
             upstream_model: "private".into(),
@@ -598,6 +599,7 @@ async fn dropping_rerank_or_systemone_cancels_the_upstream_body() {
         ));
         let target = Deployment {
             image_input: false,
+            document_input: false,
             id: uuid::Uuid::new_v4(),
             provider: "openai_compatible".into(),
             upstream_model: "private".into(),
@@ -652,6 +654,7 @@ fn local_workload_wires_match_the_capability_table() {
         );
         let video = Deployment {
             image_input: false,
+            document_input: false,
             id: uuid::Uuid::new_v4(),
             provider: id.into(),
             upstream_model: "clips".into(),
@@ -685,6 +688,7 @@ fn the_video_wire_is_openai_compatible_with_none_or_an_env_credential() {
     let base = "http://127.0.0.1:9/v1";
     let target = |profile: Profile, credential: &str| Deployment {
         image_input: false,
+        document_input: false,
         id: uuid::Uuid::new_v4(),
         provider: profile.id().into(),
         upstream_model: "clips".into(),

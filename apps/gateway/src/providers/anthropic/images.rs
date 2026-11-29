@@ -1,5 +1,16 @@
-//! Anthropic's limits for inline images (#24).
-use crate::providers::image_body::ImageLimits;
+//! Anthropic's limits for inline images (#24) and PDF documents (#51).
+use crate::providers::image_body::{DocumentLimits, ImageLimits};
+
+/// The Claude API's PDF support documentation: a request of at most
+/// 32 MB, counted over the documents' and images' base64 and everything
+/// else the request sends (the page limit is not checked: the gateway does
+/// not read a PDF's pages).
+pub(super) const DOCUMENTS: DocumentLimits = DocumentLimits {
+    per_document: usize::MAX,
+    count: usize::MAX,
+    total: usize::MAX,
+    request_bytes: 32_000_000,
+};
 
 /// The Claude API's documented limits (vision documentation): 10 MB of
 /// base64 per image, 100 images and 128 MB per request, 8000 px per side.

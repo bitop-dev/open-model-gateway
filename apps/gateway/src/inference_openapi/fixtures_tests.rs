@@ -42,6 +42,7 @@ impl ProviderAdapter for Adapter {
     fn capabilities(&self) -> Capabilities {
         Capabilities {
             image_input: false,
+            document_input: false,
             text_chat: true,
             streaming: false,
             tools: false,
@@ -742,6 +743,7 @@ impl ProviderAdapter for GenerationAdapter {
     fn capabilities(&self) -> Capabilities {
         Capabilities {
             image_input: true,
+            document_input: false,
             text_chat: true,
             streaming: true,
             tools: true,

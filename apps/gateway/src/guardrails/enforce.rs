@@ -580,7 +580,8 @@ pub fn chat_inspection(request: &ChatRequest) -> Inspection<'_> {
                         }
                         // The text on both sides of an image is still read
                         // joined: a provider reads the parts in order.
-                        crate::inference::types::Part::Image(_) => input.uninspectable = true,
+                        crate::inference::types::Part::Image(_)
+                        | crate::inference::types::Part::Document(_) => input.uninspectable = true,
                     }
                 }
                 join(&mut input, &mut texts, part);

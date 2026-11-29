@@ -184,6 +184,9 @@ pub(super) fn encode_native_line(
         (BatchRequest::Chat(r), true) if r.has_images() => {
             return Err(InferenceError::InvalidField("image"));
         }
+        (BatchRequest::Chat(r), true) if r.has_documents() => {
+            return Err(InferenceError::InvalidField("document"));
+        }
         (BatchRequest::Chat(r), true) if !r.stream => super::encode_chat(&target.upstream_model, r),
         (BatchRequest::Embeddings(r), false) => {
             crate::providers::embeddings::validate(r)?;
