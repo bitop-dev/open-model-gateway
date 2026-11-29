@@ -1,7 +1,7 @@
 //! The `stop` windows (no database). Values are assembled at test time
 //! (the secret corpus's positives); helpers report offsets, never values.
 use super::*;
-use crate::guardrails::enforce::{Action, Policy, RefusalKind};
+use crate::guardrails::enforce::{Action, Policy, RefusalKind, StopCheck};
 use crate::guardrails::policy::{
     Category, Detector, DetectorKind, Entry, InputAction, Kind, Layer, OnError, OutputMode,
     Protection, RedactScope, Rule, RuleSet, StoredRule, Uninspectable, Workload, compose,
@@ -18,6 +18,7 @@ fn policy(categories: &[Category], kinds: &[Kind], patterns: &[&str], on_error: 
             patterns: patterns.iter().map(|p| (*p).to_owned()).collect(),
             kinds: kinds.iter().copied().collect(),
             reference: None,
+            rubric: None,
         },
         input_action: InputAction::Off,
         redact_scope: RedactScope::UserText,
@@ -52,7 +53,10 @@ struct Fed {
     released: usize,
 }
 fn feed(policy: &Policy, text: &str, piece: usize) -> Fed {
-    let mut scan = StopScan::new(DEFAULT_HOLDBACK);
+    feed_with(policy, text, piece, DEFAULT_HOLDBACK)
+}
+fn feed_with(policy: &Policy, text: &str, piece: usize, holdback: usize) -> Fed {
+    let mut scan = StopScan::new(holdback);
     let mut released = 0;
     let mut at = 0;
     while at < text.len() {
@@ -237,4 +241,66 @@ fn an_address_with_an_open_path_is_held_as_an_address() {
     scan.push(Stream::Text, &format!("{}{address}", "w".repeat(200)));
     assert!(scan.read(&p).is_some(), "the address is held as one");
     assert!(released <= 800);
+}
+
+/// An AWS secret key's value comes after its label and any whitespace: a
+/// label still open at a window's end (only whitespace, a separator, part
+/// of a value after it) is held back from its start, and stops the stream
+/// once it grows to the holdback. So a label padded with hundreds of spaces
+/// or newlines never lets the value go after it, at the smallest holdback
+/// and the default, in any pieces.
+#[test]
+fn a_padded_aws_secret_key_never_leaves() {
+    let p = secrets();
+    let key: String = "aB3dE5gH7jK9mN1pQ2rS4tU6vW8xY0zaB3dE5gH7j"
+        .chars()
+        .take(40)
+        .collect();
+    for padding in ["  ".repeat(260), "\n".repeat(470), " \t\n ".repeat(150)] {
+        let lead = filler(700);
+        let text = format!(
+            "{lead}aws_secret_{}_key ={padding}{key} {}",
+            "access",
+            filler(MAX_HOLDBACK)
+        );
+        let label = lead.len();
+        for holdback in [MIN_HOLDBACK, DEFAULT_HOLDBACK] {
+            for piece in [1, 7, 300] {
+                let fed = feed_with(&p, &text, piece, holdback);
+                assert!(fed.stopped.is_some(), "H={holdback} pieces of {piece}");
+                assert!(
+                    fed.released <= label,
+                    "H={holdback} pieces of {piece}: {} > {label}",
+                    fed.released
+                );
+            }
+        }
+    }
+}
+
+/// A stop rule's pattern must also fit the custom-pattern scan's overlap,
+/// so a match across the scan's horizon in a long window is never missed.
+#[test]
+fn a_pattern_must_fit_the_scan_overlap() {
+    assert!(!fits("(?s)A.{0,2500}B", MAX_HOLDBACK));
+    assert!(
+        !fits("A[a-z]{0,2500}B", MAX_HOLDBACK),
+        "within the holdback, past the overlap"
+    );
+    assert!(fits("A[a-z]{0,1000}B", MAX_HOLDBACK));
+}
+
+/// A fail-open stop rule that cannot read a window lets it go unread, and
+/// says so: its `skipped` event.
+#[test]
+fn a_fail_open_rule_that_cannot_read_a_window_is_skipped() {
+    let open = policy(&[Category::Custom], &[], &["a.+b"], OnError::FailOpen);
+    let mut scan = StopScan::new(DEFAULT_HOLDBACK);
+    scan.push(Stream::Text, &filler(400));
+    let due = scan.due().unwrap();
+    let StopCheck::Clear { skipped, .. } = open.stop_window(&due, DEFAULT_HOLDBACK) else {
+        panic!("fail-open never stops");
+    };
+    assert_eq!(skipped.len(), 1);
+    assert_eq!(skipped[0].action, Action::Skipped);
 }

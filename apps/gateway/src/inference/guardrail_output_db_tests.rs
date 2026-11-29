@@ -1212,3 +1212,64 @@ async fn a_stream_cut_in_its_window_drops_the_upstream(pool: PgPool) {
     let (state, ..) = w.accounting(id).await;
     assert_eq!(state, "failed");
 }
+
+/// A cut keeps what the other rules found in the text that arrived before
+/// it: the rules that do not enforce check that text after the cut, as
+/// after a monitored response (here, a monitor rule's address beside the
+/// stop rule's finding).
+#[dbtest::test]
+async fn a_cut_keeps_the_monitor_rules_findings(pool: PgPool) {
+    let w = world(pool, Wire::Chat).await;
+    let db = &w.f.store.pool;
+    let kind: String = sqlx::query_scalar("SELECT kind FROM workspaces WHERE id=$1")
+        .bind(w.f.principal.workspace_id)
+        .fetch_one(db)
+        .await
+        .unwrap();
+    let set = Uuid::now_v7();
+    let mut tx = db.begin().await.unwrap();
+    sqlx::query("INSERT INTO guardrail_rule_sets(id,layer,kind,local_only,updated_by) VALUES($1,'type_default',$2,false,$3)")
+        .bind(set).bind(&kind).bind(w.f.owner).execute(&mut *tx).await.unwrap();
+    sqlx::query("INSERT INTO guardrail_rules(id,rule_set_id,position,name,protection,detector_kind,categories,input_action,redact_scope,output_mode,on_error,workloads,uninspectable,patterns,kinds) VALUES($1,$2,0,'Cut','custom','pattern','{custom}','off','user_text','stop','fail_closed','{generation}','deny',$3,'{}')")
+        .bind(Uuid::now_v7()).bind(set).bind(vec!["keep it\\.".to_owned()]).execute(&mut *tx).await.unwrap();
+    sqlx::query("INSERT INTO guardrail_rules(id,rule_set_id,position,name,protection,detector_kind,categories,input_action,redact_scope,output_mode,on_error,workloads,uninspectable,patterns,kinds) VALUES($1,$2,1,'Watch','personal_data','pattern','{personal_data}','off','user_text','monitor','fail_open','{generation}','deny','{}','{email}')")
+        .bind(Uuid::now_v7()).bind(set).execute(&mut *tx).await.unwrap();
+    tx.commit().await.unwrap();
+    w.hang.lead.store(40, Ordering::SeqCst);
+    let (status, id, body) = w.raw(Wire::Chat, true).await;
+    assert_eq!(status, 200);
+    assert!(!body.contains("keep it") && body.contains("guardrail_output_blocked"));
+    let mut rows = w.output_rows(id, 2).await;
+    rows.sort();
+    assert_eq!(
+        rows,
+        vec![
+            (
+                "monitored".into(),
+                "personal_data".into(),
+                Some("email".into()),
+                1,
+                false,
+                false
+            ),
+            ("stopped".into(), "custom".into(), None, 1, true, true),
+        ]
+    );
+}
+
+/// A fail-open stop rule whose pattern this replica's window cannot hold
+/// (written before a smaller holdback, or around the write check) lets the
+/// stream go unread by it and records `skipped` once.
+#[dbtest::test]
+async fn a_fail_open_stop_rule_that_cannot_read_records_skipped_once(pool: PgPool) {
+    let w = world(pool, Wire::Chat).await;
+    w.stop_rule("NEVER-[0-9]+", "fail_open").await;
+    w.hang.lead.store(40, Ordering::SeqCst);
+    let (status, id, body) = w.raw(Wire::Chat, true).await;
+    assert_eq!(status, 200);
+    assert!(body.contains("[DONE]"), "released unread by it");
+    assert_eq!(
+        w.output_rows(id, 1).await,
+        vec![("skipped".into(), "custom".into(), None, 1, false, false)]
+    );
+}

@@ -16,7 +16,6 @@ use super::{
     Action, Budget, CUSTOM_BUDGET, Decision, DetectContext, Event, Findings, Policy, RefusalKind,
     mark_refused, refuse,
 };
-use crate::guardrails::detector::{Inspection, Spans};
 use crate::guardrails::output::OutputText;
 use crate::guardrails::policy::{OnError, OutputMode};
 
@@ -56,70 +55,6 @@ impl Policy {
                 .output
                 .iter()
                 .any(|r| r.output_mode == OutputMode::Block)
-    }
-    /// The `stop` rules' decision on one window of streamed text (a
-    /// `guardrails::stop` window): a finding that ends by `settled`, or has
-    /// grown to `holdback`, stops the stream (`stopped`); one past it is held
-    /// back (`pending`, the earliest
-    /// start). A fail-closed rule that cannot read the window (its pattern no
-    /// longer compiles, or matches longer than the window holds with
-    /// `holdback`, or its scan could not finish) stops it before anything
-    /// unread leaves; a fail-open one is left to the decision at the end.
-    pub fn stop_window(
-        &self,
-        window: &Inspection<'_>,
-        settled: usize,
-        holdback: usize,
-    ) -> StopCheck {
-        let budget = Budget::time(CUSTOM_BUDGET);
-        let mut pending: Option<usize> = None;
-        for r in self
-            .output
-            .iter()
-            .filter(|r| r.output_mode == OutputMode::Stop)
-        {
-            let fail_closed = r.on_error == OnError::FailClosed;
-            let fits = r
-                .detector
-                .as_ref()
-                .filter(|d| crate::guardrails::stop::fits_reach(d.reach(), holdback));
-            let Some(detector) = fits else {
-                if fail_closed {
-                    return StopCheck::Stop(stop_failed(r, RefusalKind::DetectorFailed));
-                }
-                continue;
-            };
-            let Ok(Spans::Found(found)) = detector.spans(window, &budget) else {
-                if fail_closed {
-                    return StopCheck::Stop(stop_failed(r, RefusalKind::Unavailable));
-                }
-                continue;
-            };
-            for f in found.0 {
-                // Held back only while it may still turn out data: one that
-                // grew to the holdback is a finding already.
-                let long = f
-                    .span
-                    .len()
-                    .saturating_add(crate::guardrails::stop::CONTEXT)
-                    >= holdback;
-                if f.span.end <= settled || long {
-                    let mut decision = Decision {
-                        output: true,
-                        ..Decision::default()
-                    };
-                    decision.events.push(Event {
-                        kind: f.kind,
-                        ..r.event(f.category, Action::Stopped, 1)
-                    });
-                    refuse(&mut decision, r, RefusalKind::OutputBlocked, f.category);
-                    mark_refused(&mut decision);
-                    return StopCheck::Stop(decision);
-                }
-                pending = Some(pending.map_or(f.span.start, |p| p.min(f.span.start)));
-            }
-        }
-        StopCheck::Clear { pending }
     }
     /// Whether a rule that holds output fails closed (then output it could
     /// not check is withheld, else it is released and recorded).
@@ -291,6 +226,22 @@ impl Policy {
 }
 
 impl Decision {
+    /// This decision with only the rules that do not enforce on output
+    /// (monitor rules): what they found in output another rule cut.
+    pub fn unenforced(mut self, policy: &Policy) -> Self {
+        self.refusal = None;
+        self.events.retain(|e| {
+            policy
+                .output
+                .iter()
+                .any(|r| r.id == e.rule_id && !enforces(r))
+        });
+        for e in &mut self.events {
+            e.refused = false;
+            e.refuses = false;
+        }
+        self
+    }
     /// This decision on output that never reached the client (it dropped the
     /// stream while the output was held, or the upstream failed): nothing
     /// was enforced on it, so a block rule's findings are `monitored` and
@@ -310,32 +261,8 @@ impl Decision {
 
 /// Whether an output rule enforces (stops or withholds output) rather than
 /// monitors.
-fn enforces(r: &super::CompiledRule) -> bool {
+pub(super) fn enforces(r: &super::CompiledRule) -> bool {
     r.output_mode >= OutputMode::Stop
-}
-
-/// A `stop` rule's verdict on one window.
-pub enum StopCheck {
-    /// Nothing stops the stream; `pending` is where the earliest match still
-    /// held back starts.
-    Clear {
-        pending: Option<usize>,
-    },
-    Stop(Decision),
-}
-
-/// A fail-closed `stop` rule that could not read a window: the stream stops.
-fn stop_failed(r: &super::CompiledRule, kind: RefusalKind) -> Decision {
-    let mut decision = Decision {
-        output: true,
-        ..Decision::default()
-    };
-    decision
-        .events
-        .push(r.event(r.first(), Action::DetectorFailed, 1));
-    refuse(&mut decision, r, kind, r.first());
-    mark_refused(&mut decision);
-    decision
 }
 
 #[cfg(test)]

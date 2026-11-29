@@ -98,6 +98,21 @@ static SECRETS: LazyLock<Builtin> = LazyLock::new(|| Builtin {
         .collect(),
 });
 
+/// The one built-in shape whose sensitive part comes at its end (an AWS
+/// secret key's label, then any whitespace, then its value), as the text
+/// ends while it may still become one: the label and what follows it up to
+/// the text's end, with no more than whitespace, a separator and part of a
+/// value after the label. A `stop` window holds such a candidate back from
+/// its start (`enforce::stopping`).
+static OPEN_LABEL: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r#"(?i:[a-z0-9_-]*secret[_-]?access[_-]?key)["']?\s*(?:(?:=>|[:=])\s*["']?[A-Za-z0-9/+]{0,39})?\z"#)
+        .expect("open label pattern")
+});
+/// The start of an open AWS secret key label at the end of `text`.
+pub fn open_label(text: &str) -> Option<usize> {
+    OPEN_LABEL.find(text).map(|m| m.start())
+}
+
 /// At most this many matches are kept per scan (the count saturates there),
 /// so a pattern that matches everywhere costs bounded memory.
 pub const MAX_FINDINGS: usize = 10_000;
@@ -221,7 +236,7 @@ pub struct Custom {
 /// within `OVERLAP` of the window's end is searched again up to `EXTEND`
 /// bytes from its start.
 const WINDOW: usize = 4096;
-const OVERLAP: usize = 1024;
+pub(crate) const OVERLAP: usize = 1024;
 const EXTEND: usize = 8192;
 
 /// The char boundary at or before `i`.

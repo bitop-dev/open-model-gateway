@@ -285,7 +285,7 @@
                 }
               }
             },
-            "description": "Invalid input; guardrail_detector_unavailable (a detector, action, output mode, workload or uninspectable setting this release does not provide); guardrail_pattern_invalid (a custom pattern does not compile within the limits); guardrail_pattern_unbounded (a stop rule's custom pattern, or a tightening to stop of a rule with one, can match more than the output holdback less 33 bytes); guardrail_redact_generation_only (a redact rule, or a tightening to redact, that covers a workload other than generation); guardrail_expected_required (the body names no expected)"
+            "description": "Invalid input; guardrail_detector_unavailable (a detector, action, output mode, workload or uninspectable setting this release does not provide); guardrail_pattern_invalid (a custom pattern does not compile within the limits); guardrail_pattern_unbounded (a stop rule's custom pattern, or a tightening to stop of a rule with one, can match more than the output holdback less 33 bytes, or more than 1,024 bytes); guardrail_redact_generation_only (a redact rule, or a tightening to redact, that covers a workload other than generation); guardrail_expected_required (the body names no expected)"
           },
           "403": {
             "content": {
@@ -380,7 +380,7 @@
                 }
               }
             },
-            "description": "Invalid input; guardrail_detector_unavailable (a detector, action, output mode, workload or uninspectable setting this release does not provide); guardrail_pattern_invalid (a custom pattern does not compile within the limits); guardrail_pattern_unbounded (a stop rule's custom pattern, or a tightening to stop of a rule with one, can match more than the output holdback less 33 bytes); guardrail_redact_generation_only (a redact rule, or a tightening to redact, that covers a workload other than generation); guardrail_expected_required (the body names no expected)"
+            "description": "Invalid input; guardrail_detector_unavailable (a detector, action, output mode, workload or uninspectable setting this release does not provide); guardrail_pattern_invalid (a custom pattern does not compile within the limits); guardrail_pattern_unbounded (a stop rule's custom pattern, or a tightening to stop of a rule with one, can match more than the output holdback less 33 bytes, or more than 1,024 bytes); guardrail_redact_generation_only (a redact rule, or a tightening to redact, that covers a workload other than generation); guardrail_expected_required (the body names no expected)"
           },
           "403": {
             "content": {
@@ -485,7 +485,7 @@
                 }
               }
             },
-            "description": "Invalid input; guardrail_detector_unavailable (a detector, action, output mode, workload or uninspectable setting this release does not provide); guardrail_pattern_invalid (a custom pattern does not compile within the limits); guardrail_pattern_unbounded (a stop rule's custom pattern, or a tightening to stop of a rule with one, can match more than the output holdback less 33 bytes); guardrail_redact_generation_only (a redact rule, or a tightening to redact, that covers a workload other than generation); guardrail_expected_required (the body names no expected)"
+            "description": "Invalid input; guardrail_detector_unavailable (a detector, action, output mode, workload or uninspectable setting this release does not provide); guardrail_pattern_invalid (a custom pattern does not compile within the limits); guardrail_pattern_unbounded (a stop rule's custom pattern, or a tightening to stop of a rule with one, can match more than the output holdback less 33 bytes, or more than 1,024 bytes); guardrail_redact_generation_only (a redact rule, or a tightening to redact, that covers a workload other than generation); guardrail_expected_required (the body names no expected)"
           },
           "403": {
             "content": {

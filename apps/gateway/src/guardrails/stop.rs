@@ -22,7 +22,6 @@
 //!   nothing here is stored or logged.
 use std::sync::OnceLock;
 
-use super::detector::{Inspection, Part};
 use super::enforce::{Decision, Policy, StopCheck};
 
 /// `GATEWAY_GUARDRAIL_OUTPUT_HOLDBACK_BYTES` when unset, and its range: at
@@ -69,9 +68,12 @@ pub fn holdback_from_lookup(get: impl Fn(&str) -> Option<String>) -> anyhow::Res
 }
 
 /// Whether a match of `reach` bytes (with its context) fits a window of
-/// `holdback`.
+/// `holdback`, and the custom-pattern scan's overlap
+/// (`secrets::OVERLAP`): a window longer than the scan's horizon is read in
+/// pieces that overlap by that much, so a longer match across a piece's end
+/// could be missed.
 pub fn fits_reach(reach: Option<usize>, holdback: usize) -> bool {
-    reach.is_some_and(|n| n.saturating_add(CONTEXT) <= holdback)
+    reach.is_some_and(|n| n.saturating_add(CONTEXT) <= holdback && n <= super::secrets::OVERLAP)
 }
 /// Whether a custom pattern can serve a `stop` rule under `holdback`.
 pub fn fits(pattern: &str, holdback: usize) -> bool {
@@ -110,6 +112,19 @@ pub struct StopScan {
     holdback: usize,
     step: usize,
     windows: [Window; 2],
+    /// The longest window read (tests).
+    #[cfg(test)]
+    pub widest: usize,
+}
+
+#[derive(Clone)]
+/// One window to read: its text (with `OPEN` after it while the stream goes
+/// on), and the end a finding must reach to stop the stream now.
+pub struct Due {
+    pub stream: Stream,
+    pub text: String,
+    pub settled: usize,
+    pub open: bool,
 }
 
 impl StopScan {
@@ -118,6 +133,8 @@ impl StopScan {
             holdback,
             step: (holdback / 4).max(1),
             windows: Default::default(),
+            #[cfg(test)]
+            widest: 0,
         }
     }
     /// Add text to a stream; returns the stream's offset after it.
@@ -144,62 +161,87 @@ impl StopScan {
         self.len() == 0
     }
 
-    /// Read every window with at least a step of new text under `policy`'s
-    /// `stop` rules. `Some` is the decision that stops the stream.
-    pub fn read(&mut self, policy: &Policy) -> Option<Decision> {
-        for stream in [Stream::Text, Stream::Reasoning] {
-            let w = &self.windows[stream as usize];
-            if w.end() - w.read >= self.step
-                && let Some(decision) = self.read_window(stream, policy, false)
-            {
-                return Some(decision);
-            }
-        }
-        None
+    /// The next window due for reading (a step of new text), if any.
+    pub fn due(&self) -> Option<Due> {
+        [Stream::Text, Stream::Reasoning]
+            .into_iter()
+            .find_map(|stream| {
+                let w = &self.windows[stream as usize];
+                (w.end() - w.read >= self.step).then(|| self.window(stream, true))
+            })
     }
-    /// The stream ended for good (no more of its text can follow in this
-    /// response): read the rest of its window to its end, and what it holds
-    /// may leave.
-    pub fn close(&mut self, stream: Stream, policy: &Policy) -> Option<Decision> {
+    /// The rest of a stream that ended for good (no more of its text can
+    /// follow in this response), if it holds any.
+    pub fn due_to_end(&self, stream: Stream) -> Option<Due> {
         let w = &self.windows[stream as usize];
-        if w.end() > w.closed {
-            if let Some(decision) = self.read_window(stream, policy, true) {
-                return Some(decision);
-            }
-            let w = &mut self.windows[stream as usize];
-            w.closed = w.end();
-        }
-        None
+        (w.end() > w.closed).then(|| self.window(stream, false))
     }
-    /// Read a stream's window; `Some` stops the stream.
-    fn read_window(&mut self, stream: Stream, policy: &Policy, to_end: bool) -> Option<Decision> {
+    fn window(&self, stream: Stream, open: bool) -> Due {
         let w = &self.windows[stream as usize];
-        let mut input = Inspection::default();
-        // Unless the stream ended, its text goes on: `OPEN` stands for what
-        // follows, so a check that reads ahead (an address's repository
-        // path) never takes the window's end for the text's. A match ending
-        // within `CONTEXT` of the end is held back while its context may
-        // still come.
-        let settled = if to_end {
-            input.push(&w.text, Part::Content);
-            w.text.len()
+        // While the stream goes on, `OPEN` stands for what follows, so a
+        // check that reads ahead (an address's repository path) never takes
+        // the window's end for the text's; a match ending within `CONTEXT`
+        // of the end is held back while its context may still come.
+        let (text, settled) = if open {
+            (
+                format!("{}{OPEN}", w.text),
+                w.text.len().saturating_sub(CONTEXT),
+            )
         } else {
-            input.push_owned(format!("{}{OPEN}", w.text), Part::Content);
-            w.text.len().saturating_sub(CONTEXT)
+            (w.text.clone(), w.text.len())
         };
-        match policy.stop_window(&input, settled, self.holdback) {
+        Due {
+            stream,
+            text,
+            settled,
+            open,
+        }
+    }
+    /// Apply the `stop` rules' verdict on a window `due` gave (nothing was
+    /// added to it since); `Some` is the decision that stops the stream.
+    pub fn apply(&mut self, due: &Due, check: StopCheck) -> Option<Decision> {
+        let pending = match check {
             StopCheck::Stop(decision) => return Some(decision),
-            StopCheck::Clear { pending } => {
-                let start = w.start;
-                let end = w.end();
-                let w = &mut self.windows[stream as usize];
-                // A match at `OPEN` itself is no match of the text.
-                w.pending = pending.filter(|&p| p < end - start).map(|p| start + p);
-                w.read = end;
+            StopCheck::Clear { pending, .. } => pending,
+        };
+        let w = &mut self.windows[due.stream as usize];
+        let (start, end) = (w.start, w.end());
+        // A match at `OPEN` itself is no match of the text.
+        w.pending = pending.filter(|&p| p < end - start).map(|p| start + p);
+        w.read = end;
+        if !due.open {
+            w.closed = end;
+        }
+        #[cfg(test)]
+        {
+            self.widest = self.widest.max(due.text.len());
+        }
+        self.trim(due.stream);
+        None
+    }
+
+    /// Read every due window under `policy`'s `stop` rules, here (the
+    /// engine reads them in a scan slot when they may cost more:
+    /// `inference::output_stop`). `Some` is the decision that stops the
+    /// stream.
+    pub fn read(&mut self, policy: &Policy) -> Option<Decision> {
+        while let Some(due) = self.due() {
+            let check = policy.stop_window(&due, self.holdback);
+            if let Some(decision) = self.apply(&due, check) {
+                return Some(decision);
             }
         }
-        self.trim(stream);
         None
+    }
+    /// Read the rest of a stream that ended for good; what it holds may
+    /// leave then.
+    pub fn close(&mut self, stream: Stream, policy: &Policy) -> Option<Decision> {
+        let due = self.due_to_end(stream)?;
+        let check = policy.stop_window(&due, self.holdback);
+        self.apply(&due, check)
+    }
+    pub fn holdback(&self) -> usize {
+        self.holdback
     }
 
     /// Drop what is released and more than `CONTEXT` bytes before the rest.
