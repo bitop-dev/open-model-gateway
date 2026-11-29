@@ -98,7 +98,8 @@ fn http_status(error: InferenceError) -> StatusCode {
                 StatusCode::SERVICE_UNAVAILABLE
             }
             crate::guardrails::enforce::RefusalKind::InputBlocked
-            | crate::guardrails::enforce::RefusalKind::NotSupported => StatusCode::BAD_REQUEST,
+            | crate::guardrails::enforce::RefusalKind::NotSupported
+            | crate::guardrails::enforce::RefusalKind::InputTooLarge => StatusCode::BAD_REQUEST,
         },
     }
 }

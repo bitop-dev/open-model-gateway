@@ -142,6 +142,13 @@ groups:
         annotations:
           summary: Requests rejected by GATEWAY_MAX_CONCURRENT_REQUESTS
           description: "Scale out replicas or raise the per-replica concurrency limit after load testing."
+      - alert: GatewayGuardrailCapacitySaturated
+        expr: sum by (instance) (rate(gateway_admission_denials_total{scope="guardrail_capacity"}[5m])) > 0
+        for: 10m
+        labels: {severity: warning}
+        annotations:
+          summary: Guardrail detector calls rejected by GATEWAY_GUARDRAIL_MAX_CONCURRENT or a workspace's share of it
+          description: "Model guardrail rules are refusing or failing requests: the pool is full, or one workspace holds its share (a quarter of the pool; the same scope counts both). Raise GATEWAY_GUARDRAIL_MAX_CONCURRENT or scale out replicas, and look in Logs for the workspace with the most detector calls."
 
   - name: open-model-gateway.upstream
     rules:
