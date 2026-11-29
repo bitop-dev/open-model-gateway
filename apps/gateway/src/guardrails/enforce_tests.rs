@@ -775,3 +775,139 @@ fn of_two_block_rules_on_one_request_only_the_deny_one_refuses() {
         ]
     );
 }
+
+fn model_rule() -> Rule {
+    let mut r = rule(&[Category::Moderation], &[], InputAction::Block);
+    r.protection = Protection::Moderation;
+    r.detector.kind = DetectorKind::Systemone;
+    r.detector.reference = Some("company/guard".into());
+    r
+}
+
+fn rules_of(p: &Policy) -> Vec<&CompiledRule> {
+    p.model_rules(Workload::Generation)
+        .map(|(r, _)| r)
+        .collect()
+}
+
+#[test]
+fn exactly_one_model_rule_decision_is_the_refused_one() {
+    let p = policy(vec![model_rule(), model_rule()]);
+    let rules = rules_of(&p);
+    assert_eq!(rules.len(), 2, "both run");
+    let mut d = Decision::default();
+    d.model_verdict(rules[0], Err(RefusalKind::Unavailable));
+    d.model_verdict(rules[1], Ok(&[Category::Moderation]));
+    d.model_refused();
+    assert_eq!(d.refusal.unwrap().kind, RefusalKind::InputBlocked);
+    let refused: Vec<_> = d.events.iter().filter(|e| e.refused).collect();
+    assert_eq!(refused.len(), 1, "a later, stronger refusal replaces it");
+    assert_eq!(refused[0].action, Action::Blocked);
+    assert!(d.events.iter().all(|e| e.refuses), "both rules refuse");
+}
+
+#[test]
+fn an_admission_denial_answers_unless_a_rule_blocked() {
+    let p = policy(vec![model_rule(), model_rule()]);
+    let rules = rules_of(&p);
+    let mut d = Decision::default();
+    d.model_verdict(rules[0], Err(RefusalKind::Unavailable));
+    d.wait_at_least(30);
+    assert_eq!(
+        crate::inference::error::InferenceError::Guardrail(d.refusal.unwrap())
+            .retry_after_seconds(),
+        Some(30),
+        "a detector route's cooldown is the Retry-After"
+    );
+    let denied = d.model_denied(rules[1]).unwrap();
+    d.model_refused();
+    assert!(
+        d.denied(denied),
+        "a spent budget says more than a busy detector"
+    );
+    assert!(d.refusal.is_none());
+    assert_eq!(
+        d.events
+            .iter()
+            .map(|e| (e.refuses, e.refused))
+            .collect::<Vec<_>>(),
+        [(true, false), (true, true)]
+    );
+    let mut d = Decision::default();
+    d.model_verdict(rules[0], Ok(&[Category::Moderation]));
+    let denied = d.model_denied(rules[1]).unwrap();
+    d.model_refused();
+    assert!(!d.denied(denied), "a finding is the request's own answer");
+    assert_eq!(d.refusal.unwrap().kind, RefusalKind::InputBlocked);
+    let mut open = model_rule();
+    open.on_error = OnError::FailOpen;
+    let p = policy(vec![open]);
+    let mut d = Decision::default();
+    assert_eq!(
+        d.model_denied(rules_of(&p)[0]),
+        None,
+        "a fail-open rule lets it through"
+    );
+    assert!(!d.events[0].refuses);
+}
+
+#[test]
+fn new_content_follows_the_last_assistant_turn_and_a_prefill_is_not_one() {
+    let tool = said(Role::Tool, "tool says");
+    let new =
+        |messages| match new_content(&request(messages, vec![], MessagesOptions::default()), 64) {
+            Some(ModelText::Text(text)) => text,
+            other => panic!("{other:?}"),
+        };
+    assert_eq!(
+        new(vec![
+            said(Role::System, "system"),
+            said(Role::User, "old"),
+            said(Role::Assistant, "answer"),
+            said(Role::User, "new"),
+            tool.clone(),
+            said(Role::Tool, " "),
+        ]),
+        "new\n\ntool says",
+        "the system prompt and earlier turns are not sent; an empty result adds nothing"
+    );
+    assert_eq!(
+        new(vec![
+            said(Role::User, "asked"),
+            said(Role::Assistant, "Sure,")
+        ]),
+        "asked",
+        "a trailing prefill is the answer's start, not history"
+    );
+    assert_eq!(
+        new(vec![
+            said(Role::User, "old"),
+            said(Role::Assistant, "answer"),
+            said(Role::User, "new"),
+            said(Role::Assistant, "Sure,"),
+        ]),
+        "new"
+    );
+}
+
+#[test]
+fn model_text_above_the_cap_is_measured_never_joined() {
+    let long = "a".repeat(40);
+    let messages = vec![said(Role::User, &long), said(Role::Tool, &long)];
+    let req = request(messages, vec![], MessagesOptions::default());
+    assert_eq!(
+        new_content(&req, 82),
+        Some(ModelText::Text(format!("{long}\n\n{long}")))
+    );
+    assert_eq!(
+        new_content(&req, 81),
+        Some(ModelText::TooLarge(82)),
+        "pieces and separators"
+    );
+    let empty = request(
+        vec![said(Role::User, "  ")],
+        vec![],
+        MessagesOptions::default(),
+    );
+    assert_eq!(new_content(&empty, 64), None, "nothing to judge");
+}

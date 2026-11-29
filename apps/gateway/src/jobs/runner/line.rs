@@ -739,9 +739,14 @@ const GUARDRAIL_RETRY_CAP: u32 = if cfg!(test) { 1 } else { 8 };
 
 /// Failures a line retries with its ordinary retries (`omg_retries`). A line
 /// nothing could be scanned for, after its free tries, spends them like a
-/// busy scope.
+/// busy scope; so does one a model detector could not answer now (a call
+/// that timed out, an unavailable provider, a cooling route: each retry asks
+/// and pays for its detector calls again). A detector failure or input too
+/// large for it is a decision, never retried.
 fn retryable(e: InferenceError) -> bool {
+    use crate::guardrails::enforce::RefusalKind;
     rescan_cause(e) == Some(Rescan::Busy)
+        || matches!(e, InferenceError::Guardrail(r) if r.kind == RefusalKind::Unavailable && !r.spent())
         || matches!(
             e,
             InferenceError::Busy
@@ -764,14 +769,13 @@ enum Rescan {
     Spent,
 }
 fn rescan_cause(e: InferenceError) -> Option<Rescan> {
-    use crate::guardrails::enforce::{Refusal, RefusalKind};
+    use crate::guardrails::enforce::RefusalKind;
     match e {
         InferenceError::GuardrailUnavailable => Some(Rescan::Busy),
-        InferenceError::Guardrail(Refusal {
-            kind: RefusalKind::Unavailable,
-            scanned,
-            ..
-        }) => Some(if scanned { Rescan::Spent } else { Rescan::Busy }),
+        InferenceError::Guardrail(r) if r.kind == RefusalKind::Unavailable && !r.scanned => {
+            Some(Rescan::Busy)
+        }
+        InferenceError::Guardrail(r) if r.spent() => Some(Rescan::Spent),
         _ => None,
     }
 }
@@ -783,13 +787,17 @@ mod guardrail_busy_tests {
     use crate::guardrails::policy::{Category, DetectorKind};
 
     fn refusal(kind: RefusalKind, scanned: bool) -> InferenceError {
+        refusal_of(kind, scanned, DetectorKind::Pattern)
+    }
+    fn refusal_of(kind: RefusalKind, scanned: bool, detector: DetectorKind) -> InferenceError {
         InferenceError::Guardrail(Refusal {
             kind,
             rule_set_id: Uuid::nil(),
             rule_id: Uuid::nil(),
             category: Category::Custom,
-            detector: DetectorKind::Pattern,
+            detector,
             scanned,
+            retry_after: 0,
         })
     }
 
@@ -845,6 +853,13 @@ mod guardrail_busy_tests {
             Some(Rescan::Spent)
         );
         assert_eq!(rescan_cause(refusal(RefusalKind::InputBlocked, true)), None);
+        // A model detector's call that could not answer now is no spent
+        // scan budget: the line retries it as any transient error.
+        let model = |kind| refusal_of(kind, true, DetectorKind::Systemone);
+        assert_eq!(rescan_cause(model(RefusalKind::Unavailable)), None);
+        assert!(retryable(model(RefusalKind::Unavailable)));
+        assert!(!retryable(model(RefusalKind::DetectorFailed)));
+        assert!(!retryable(model(RefusalKind::InputTooLarge)));
         assert_eq!(
             rescan_cause(refusal(RefusalKind::DetectorFailed, false)),
             None

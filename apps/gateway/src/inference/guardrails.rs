@@ -23,6 +23,9 @@ use crate::cache::Lookup;
 use crate::guardrails::detector::Inspection;
 use crate::guardrails::enforce::{Decision, Event, Policy, RefusalKind};
 use crate::guardrails::limits::{self, LOCAL_SCANS, MAX_EVENT_ROWS, RECORDED, SHARED_SCANS};
+use model_stage::ModelStage;
+
+mod model_stage;
 use crate::guardrails::policy::{Workload, compose};
 use crate::guardrails::stored::{self, Heads};
 use crate::store::Store;
@@ -329,6 +332,9 @@ pub(crate) struct Guarded<'a> {
     pub(crate) workload: Workload,
 }
 
+/// `guardrail_events.operation` of a token count.
+pub(super) const COUNT_OPERATION: &str = "count_tokens";
+
 /// Count a decision's events in the metrics.
 fn count(decision: &Decision, stage: &'static str) {
     for event in &decision.events {
@@ -372,26 +378,28 @@ fn verdict(decision: &Decision) -> Result<(), InferenceError> {
 }
 
 impl super::Engine {
-    /// The guardrail step of a generation request (a token count too),
-    /// within its deadline. The request comes back as it is to be sent:
-    /// rewritten by the workspace's redact rules when one found something
-    /// and nothing refused it.
-    pub(super) async fn guard_chat(
+    /// The guardrail step of a token count, within its deadline. The request
+    /// comes back as it is to be counted: rewritten by the workspace's redact
+    /// rules when one found something and nothing refused it.
+    /// The `bool` is whether the count must stay in the gateway (an
+    /// enforcing model rule applies: a count is never judged, and a provider
+    /// count would send the prompt past it).
+    pub(super) async fn guard_count(
         &self,
         principal: &Principal,
         request: super::types::ChatRequest,
         request_id: Uuid,
-        operation: &'static str,
         deadline: tokio::time::Instant,
-    ) -> Result<(super::types::ChatRequest, Unadmitted), InferenceError> {
-        let (request, unadmitted, _) = self
-            .guard_generation(principal, request, request_id, operation, deadline)
+    ) -> Result<(super::types::ChatRequest, Unadmitted, bool), InferenceError> {
+        let (request, unadmitted, _, local) = self
+            .guard_generation(principal, request, request_id, COUNT_OPERATION, deadline)
             .await?;
-        Ok((request, unadmitted))
+        Ok((request, unadmitted, local))
     }
 
-    /// As [`Engine::guard_chat`], with the workspace's output rules from the
-    /// same policy (one read for both stages), when it has any.
+    /// The guardrail step of a generation request, as [`Engine::guard_count`],
+    /// with the workspace's output rules from the same policy (one read for
+    /// both stages), when it has any.
     pub(super) async fn guard_generation(
         &self,
         principal: &Principal,
@@ -404,6 +412,7 @@ impl super::Engine {
             super::types::ChatRequest,
             Unadmitted,
             Option<super::output_check::OutputWatch>,
+            bool,
         ),
         InferenceError,
     > {
@@ -412,14 +421,14 @@ impl super::Engine {
             request_id,
             operation,
             model: &model,
-            streamed: request.stream && operation != "count_tokens",
+            streamed: request.stream && operation != COUNT_OPERATION,
             workload: Workload::Generation,
         };
         tokio::time::timeout_at(deadline, async {
             let policy = self.repository.guardrails(principal.workspace_id).await?;
             let output = self.output_watch(&policy);
             if !policy.applies_to(Workload::Generation) {
-                return Ok((request, Unadmitted::new(None), output));
+                return Ok((request, Unadmitted::new(None), output, false));
             }
             if self.per_key_bound {
                 throttled(principal)?;
@@ -435,8 +444,28 @@ impl super::Engine {
             } else {
                 request
             };
+            // The model rules decide on the request as it would be sent: a
+            // value a redact rule replaced never reaches a detector model
+            // either. A token count is never judged (`count_unjudged`).
+            let counting = operation == COUNT_OPERATION;
+            let local = counting && decision.count_unjudged(&policy, !request.has_images());
+            let text = policy
+                .model_input_cap(Workload::Generation)
+                .filter(|_| !counting)
+                .and_then(|cap| crate::guardrails::enforce::new_content(&request, cap));
+            let stage = ModelStage {
+                parent: request_id,
+                workload: Workload::Generation,
+                deadline,
+            };
+            let denial = self
+                .model_stage(principal, &policy, stage, text.as_ref(), &mut decision)
+                .await;
             let unadmitted = self.recorded(principal, facts, decision).await?;
-            Ok((request, unadmitted, output))
+            if let Some(denial) = denial {
+                return Err(denial);
+            }
+            Ok((request, unadmitted, output, local))
         })
         .await
         .map_err(|_| InferenceError::Timeout)?
@@ -451,15 +480,33 @@ impl super::Engine {
         &self,
         principal: &Principal,
         request: Guarded<'_>,
+        deadline: tokio::time::Instant,
         input: impl FnOnce() -> Option<Inspection<'a>>,
     ) -> Result<Unadmitted, InferenceError> {
         let Some(policy) = self.guard_policy(principal, request.workload).await? else {
             return Ok(Unadmitted::new(None));
         };
-        let decision = self
-            .decided(principal, &policy, request.workload, input())
+        let input = input();
+        let text = policy
+            .model_input_cap(request.workload)
+            .zip(input.as_ref())
+            .and_then(|(cap, input)| crate::guardrails::enforce::inspected_text(input, cap));
+        let mut decision = self
+            .decided(principal, &policy, request.workload, input)
             .await?;
-        self.recorded(principal, request, decision).await
+        let stage = ModelStage {
+            parent: request.request_id,
+            workload: request.workload,
+            deadline,
+        };
+        let denial = self
+            .model_stage(principal, &policy, stage, text.as_ref(), &mut decision)
+            .await;
+        let unadmitted = self.recorded(principal, request, decision).await?;
+        match denial {
+            Some(denial) => Err(denial),
+            None => Ok(unadmitted),
+        }
     }
 
     /// The workspace's policy when a rule applies to `workload` (after the
@@ -568,10 +615,7 @@ impl super::Engine {
         // the one that ran), never a refusal of a request that then ran. A
         // line its batch stops meanwhile is reported as not run. The metrics
         // count every try's decisions.
-        if let Some(refusal) = decision
-            .refusal
-            .filter(|r| r.kind == RefusalKind::Unavailable && r.scanned && spent_retried())
-        {
+        if let Some(refusal) = decision.refusal.filter(|r| r.spent() && spent_retried()) {
             count(&decision, "input");
             return Err(InferenceError::Guardrail(refusal));
         }

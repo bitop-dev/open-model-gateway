@@ -63,6 +63,7 @@ pub(super) fn all() -> Vec<InferenceError> {
         RefusalKind::Unavailable,
         RefusalKind::DetectorFailed,
         RefusalKind::NotSupported,
+        RefusalKind::InputTooLarge,
     ] {
         all.push(InferenceError::Guardrail(Refusal {
             kind,
@@ -71,6 +72,7 @@ pub(super) fn all() -> Vec<InferenceError> {
             category: Category::Secret,
             detector: DetectorKind::Pattern,
             scanned: true,
+            retry_after: 0,
         }));
     }
     for scope in [LimitScope::Workspace, LimitScope::ApiKey] {
