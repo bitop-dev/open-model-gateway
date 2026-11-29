@@ -74,53 +74,8 @@ const READ_IDLE: Duration = Duration::from_secs(10);
 /// Every read of one request, in all.
 const READ_TOTAL: Duration = Duration::from_secs(30);
 
-/// The part type a resolved document's part is given before normalization
-/// takes it: drawn once per process from the OS generator and never sent or
-/// shown, so no client can write one. Normalization gives each such part
-/// the request's next document ([`Documents::take`]).
-static DOCUMENT_PART: std::sync::LazyLock<String> =
-    std::sync::LazyLock::new(|| format!("omg-document-{}", uuid::Uuid::new_v4().simple()));
-
-/// The part type for a resolved document's part (see [`DOCUMENT_PART`]).
-pub fn document_part() -> &'static str {
-    &DOCUMENT_PART
-}
-
-/// The documents a request's references resolved to, in order, until
-/// normalization takes them. Set by the handler only (never deserialized).
-#[derive(Default)]
-pub struct Documents(std::collections::VecDeque<crate::inference::types::DocumentInput>);
-impl Documents {
-    pub fn push(&mut self, document: crate::inference::types::DocumentInput) {
-        self.0.push_back(document);
-    }
-    /// `None` for a part of any other `kind`; else the next document, as the
-    /// part of a user message (a marked part elsewhere, or one more than
-    /// was resolved, cannot be made by a client and is refused).
-    pub fn take(
-        &mut self,
-        kind: &str,
-        role: crate::inference::types::Role,
-    ) -> Option<Result<crate::inference::types::Part, InferenceError>> {
-        if kind != DOCUMENT_PART.as_str() {
-            return None;
-        }
-        Some(match (role, self.0.pop_front()) {
-            (crate::inference::types::Role::User, Some(document)) => {
-                Ok(crate::inference::types::Part::Document(document))
-            }
-            _ => Err(InferenceError::InvalidRequest),
-        })
-    }
-    /// Every resolved document was taken.
-    pub fn finished(&self) -> Result<(), InferenceError> {
-        if self.0.is_empty() {
-            Ok(())
-        } else {
-            Err(InferenceError::InvalidRequest)
-        }
-    }
-}
+mod documents;
+pub use documents::{Documents, document_part};
 
 /// One `file_id` of a request and the field that names it in a refusal.
 pub struct Reference {
@@ -501,9 +456,9 @@ enum Kind {
     Text(String),
 }
 
-/// An image by its signature, else (unless `images_only`) a PDF by its
-/// header at the first byte, else UTF-8 text without NUL (never converted
-/// lossily), else refused naming `field`.
+/// An image by its signature, else (unless `images_only`) a PDF
+/// ([`is_pdf`]), else UTF-8 text without NUL (never converted lossily),
+/// else refused naming `field`.
 fn kind_of(bytes: Vec<u8>, field: &'static str, images_only: bool) -> Result<Kind, Refusal> {
     if let Some(kind) = ImageType::ALL.into_iter().find(|t| t.matches(&bytes)) {
         return Ok(Kind::Image(kind, bytes));
@@ -511,7 +466,7 @@ fn kind_of(bytes: Vec<u8>, field: &'static str, images_only: bool) -> Result<Kin
     if images_only {
         return Err(Refusal::UnsupportedType(field));
     }
-    if bytes.starts_with(b"%PDF-") {
+    if is_pdf(&bytes) {
         return Ok(Kind::Pdf(bytes));
     }
     if bytes.contains(&0) {
@@ -522,6 +477,20 @@ fn kind_of(bytes: Vec<u8>, field: &'static str, images_only: bool) -> Result<Kin
         return Err(Refusal::TextTooLarge(field));
     }
     Ok(Kind::Text(text))
+}
+
+/// A PDF's header, `%PDF-` and its version (`digit.digit`), at the first
+/// byte, and its end-of-file marker, `%%EOF`, within its last 1,024 bytes.
+/// Anything else is not taken for a PDF: a text file that merely starts
+/// with `%PDF-` stays text, read by guardrails like any other.
+fn is_pdf(bytes: &[u8]) -> bool {
+    let header = matches!(
+        bytes,
+        [b'%', b'P', b'D', b'F', b'-', major, b'.', minor, ..]
+            if major.is_ascii_digit() && minor.is_ascii_digit()
+    );
+    let tail = &bytes[bytes.len().saturating_sub(1024)..];
+    header && tail.windows(5).any(|w| w == b"%%EOF")
 }
 
 /// The length of `text` as a JSON string's contents: what it costs in the
@@ -787,4 +756,34 @@ pub fn responses_part(part: &mut serde_json::Value, resolved: Resolved, document
         image.insert("detail".to_owned(), detail);
     }
     *part = Value::Object(image);
+}
+
+#[cfg(test)]
+mod pdf_tests {
+    use super::is_pdf;
+
+    #[test]
+    fn a_pdf_needs_its_versioned_header_and_its_end_of_file_marker() {
+        let tail = |n: usize| format!("%PDF-1.7\n{}\n%%EOF\n", "x".repeat(n));
+        assert!(is_pdf(tail(10).as_bytes()));
+        // `%%EOF` within the last 1,024 bytes, and not before them.
+        assert!(is_pdf(
+            format!("{}{}", tail(10), "y".repeat(1018)).as_bytes()
+        ));
+        assert!(!is_pdf(
+            format!("{}{}", tail(10), "y".repeat(1024)).as_bytes()
+        ));
+        for bytes in [
+            &b"%PDF- notes, not a document %%EOF"[..],
+            b"%PDF-1.7 a header and no end of file",
+            b"%PDF-x.7\n%%EOF",
+            b"%PDF-17\n%%EOF",
+            b"%PDF-1.\n%%EOF",
+            b" %PDF-1.7\n%%EOF",
+            b"%PDF-1",
+            b"",
+        ] {
+            assert!(!is_pdf(bytes), "{:?}", String::from_utf8_lossy(bytes));
+        }
+    }
 }

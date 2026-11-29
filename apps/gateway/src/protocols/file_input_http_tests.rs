@@ -683,13 +683,21 @@ async fn blocking_secrets_rule(w: &World) {
 /// A blocking secrets rule as this workspace kind's default, with
 /// `uninspectable` as given.
 async fn secrets_rule(w: &World, uninspectable: &str) {
+    secrets_rule_acting(w, "block", uninspectable).await;
+}
+
+/// A secrets rule as this workspace kind's default, with its input
+/// `action` and `uninspectable` as given.
+async fn secrets_rule_acting(w: &World, action: &str, uninspectable: &str) {
     // The set and its rule in one transaction, as the guard requires.
     let mut tx = w.f.store.pool.begin().await.unwrap();
     let set = Uuid::now_v7();
     sqlx::query("INSERT INTO guardrail_rule_sets(id,layer,kind,local_only,updated_by) VALUES($1,'type_default','personal',false,$2)")
         .bind(set).bind(w.f.owner).execute(&mut *tx).await.unwrap();
-    sqlx::query("INSERT INTO guardrail_rules(id,rule_set_id,position,name,protection,detector_kind,categories,input_action,redact_scope,output_mode,on_error,workloads,uninspectable,patterns,kinds) VALUES($1,$2,0,'Rule','secrets','pattern','{secret}','block','user_text','off','fail_closed','{generation,embeddings}',$3,'{}','{}')")
-        .bind(Uuid::now_v7()).bind(set).bind(uninspectable).execute(&mut *tx).await.unwrap();
+    sqlx::query("INSERT INTO guardrail_rules(id,rule_set_id,position,name,protection,detector_kind,categories,input_action,redact_scope,output_mode,on_error,workloads,uninspectable,patterns,kinds) VALUES($1,$2,0,'Rule','secrets','pattern','{secret}',$4,'user_text','off',$5,'{generation,embeddings}',$3,'{}','{}')")
+        .bind(Uuid::now_v7()).bind(set).bind(uninspectable).bind(action)
+        .bind(if action == "block" { "fail_closed" } else { "fail_open" })
+        .execute(&mut *tx).await.unwrap();
     tx.commit().await.unwrap();
 }
 
@@ -1120,13 +1128,18 @@ async fn a_redact_rule_replaces_a_value_in_a_referenced_text_file_as_in_inline_t
 
 /// A PDF of `bytes` bytes (its header, then filler that spells `marker`).
 fn pdf(bytes: usize, marker: &str) -> Vec<u8> {
+    const EOF: &[u8] = b"\n%%EOF\n";
     let mut out = b"%PDF-1.7\n".to_vec();
-    while out.len() < bytes {
+    while out.len() + EOF.len() < bytes {
         out.extend_from_slice(marker.as_bytes());
     }
-    out.truncate(bytes.max(9));
+    out.truncate(bytes.saturating_sub(EOF.len()).max(9));
+    out.extend_from_slice(EOF);
     out
 }
+
+/// A complete one-page PDF, as a writer would produce it.
+const MINIMAL_PDF: &[u8] = b"%PDF-1.4\n1 0 obj<</Type/Catalog/Pages 2 0 R>>endobj\n2 0 obj<</Type/Pages/Kids[3 0 R]/Count 1>>endobj\n3 0 obj<</Type/Page/Parent 2 0 R/MediaBox[0 0 612 792]>>endobj\nxref\n0 4\n0000000000 65535 f \n0000000009 00000 n \n0000000052 00000 n \n0000000101 00000 n \ntrailer<</Size 4/Root 1 0 R>>\nstartxref\n167\n%%EOF\n";
 
 fn b64(bytes: &[u8]) -> String {
     base64::engine::general_purpose::STANDARD.encode(bytes)
@@ -1466,4 +1479,60 @@ async fn a_large_image_body_takes_a_referenced_pdf_beside_its_images(pool: PgPoo
         assert_eq!(status, StatusCode::OK, "{path}: {value}");
     }
     assert_eq!(w.upstream.bodies.lock().unwrap().len(), 2);
+}
+
+#[dbtest::test]
+async fn a_minimal_pdf_is_a_document(pool: PgPool) {
+    let w = documents_world(pool, "openai").await;
+    let me = bearer(&w);
+    let id = upload(&w, &me, "user_data", MINIMAL_PDF).await;
+    let (status, _, value) = chat(&w, &me, &chat_files(&[&id])).await;
+    assert_eq!(status, StatusCode::OK, "{value}");
+    let bodies = w.upstream.bodies.lock().unwrap().clone();
+    assert_eq!(
+        bodies[0]["messages"][0]["content"][1]["file"]["file_data"],
+        json!(format!("data:application/pdf;base64,{}", b64(MINIMAL_PDF)))
+    );
+}
+
+/// Text that only starts like a PDF stays text: read by guardrails, sent
+/// as text.
+#[dbtest::test]
+async fn text_that_only_starts_like_a_pdf_is_text_and_is_inspected(pool: PgPool) {
+    let w = documents_world(pool, "openai").await;
+    let me = bearer(&w);
+    let notes = format!("%PDF- notes: deploy with {}", secret());
+    let notes = upload(&w, &me, "user_data", notes.as_bytes()).await;
+    // A versioned header without an end-of-file marker is not a PDF either.
+    let header = upload(&w, &me, "user_data", b"%PDF-1.7 and then plain text").await;
+    let (status, _, value) = chat(&w, &me, &chat_files(&[&header])).await;
+    assert_eq!(status, StatusCode::OK, "{value}");
+    assert_eq!(
+        w.upstream.bodies.lock().unwrap()[0]["messages"][0]["content"],
+        json!("what is this?%PDF-1.7 and then plain text")
+    );
+    // A Monitor rule finds the secret in it and records the finding.
+    secrets_rule_acting(&w, "monitor", "deny").await;
+    let (status, _, value) = chat(&w, &me, &chat_files(&[&notes])).await;
+    assert_eq!(status, StatusCode::OK, "{value}");
+    assert_eq!(
+        decisions(&w).await,
+        [("chat_completions".into(), "monitored".into(), false)]
+    );
+}
+
+#[dbtest::test]
+async fn a_block_rule_refuses_a_secret_in_text_that_starts_like_a_pdf(pool: PgPool) {
+    let w = documents_world(pool, "openai").await;
+    let me = bearer(&w);
+    secrets_rule_acting(&w, "block", "deny").await;
+    let notes = format!("%PDF- notes: deploy with {}", secret());
+    let notes = upload(&w, &me, "user_data", notes.as_bytes()).await;
+    let (status, _, value) = chat(&w, &me, &chat_files(&[&notes])).await;
+    assert_eq!(
+        (status, value["error"]["code"].as_str()),
+        (StatusCode::BAD_REQUEST, Some("guardrail_input_blocked")),
+        "{value}"
+    );
+    assert!(w.upstream.bodies.lock().unwrap().is_empty());
 }

@@ -139,6 +139,15 @@ fn content(
     let mut out: Vec<Part> = Vec::new();
     for part in parts {
         if let Some(document) = documents.take(&part.kind, role) {
+            // The handler's marked part holds nothing else; a field beside
+            // it is refused, never dropped.
+            if part.text.is_some()
+                || part.image_url.is_some()
+                || part.file.is_some()
+                || part.input_audio.is_some()
+            {
+                return Err(InferenceError::InvalidRequest);
+            }
             out.push(document?);
             continue;
         }
@@ -651,6 +660,38 @@ mod tests {
         serde_json::from_value::<Request>(value)
             .map_err(|_| InferenceError::InvalidRequest)?
             .normalize()
+    }
+    #[test]
+    fn a_marked_document_part_takes_no_field_beside_it() {
+        let marked = |extra: Option<(&str, Value)>| {
+            let mut part = json!({"type": super::super::file_input::document_part()});
+            if let Some((key, value)) = extra {
+                part[key] = value;
+            }
+            let mut wire: Request = serde_json::from_value(json!({"model":"m","messages":[
+                {"role":"user","content":[{"type":"text","text":"read it"}, part]}]}))
+            .unwrap();
+            let url = format!("{}JVBERi0x", crate::inference::types::DocumentInput::PREFIX);
+            wire.documents
+                .push(crate::inference::types::DocumentInput::new(url, 6, 1));
+            wire.normalize()
+        };
+        assert!(marked(None).is_ok());
+        for extra in [
+            ("text", json!("dropped?")),
+            ("image_url", json!({"url":"data:image/png;base64,AAAA"})),
+            (
+                "file",
+                json!({"file_id":"file-00000000000000000000000000000000"}),
+            ),
+            ("input_audio", json!({"data":"","format":"wav"})),
+        ] {
+            assert_eq!(
+                marked(Some(extra.clone())).err(),
+                Some(InferenceError::InvalidRequest),
+                "{extra:?}"
+            );
+        }
     }
     #[test]
     fn nullable_stream_defaults_only_on_the_supported_field() {

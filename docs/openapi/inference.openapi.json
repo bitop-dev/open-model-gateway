@@ -9516,7 +9516,7 @@
             "code": "unsupported_file_type",
             "envelope": "OpenAiErrorEnvelope",
             "status": 400,
-            "trigger": "a referenced file whose bytes are neither a PNG, JPEG, WebP or GIF image, a PDF (beginning %PDF-) nor UTF-8 text without NUL (decided from the bytes, whatever its declared type; invalid UTF-8 is refused, never converted); the message begins with messages.content.file.file_id"
+            "trigger": "a referenced file whose bytes are neither a PNG, JPEG, WebP or GIF image, a PDF (%PDF- and a version first, %%EOF within its last 1,024 bytes) nor UTF-8 text without NUL (decided from the bytes, whatever its declared type; invalid UTF-8 is refused, never converted); the message begins with messages.content.file.file_id"
           },
           {
             "code": "file_too_large",
@@ -12648,7 +12648,7 @@
             "code": "unsupported_file_type",
             "envelope": "OpenAiErrorEnvelope",
             "status": 400,
-            "trigger": "a referenced file whose bytes are neither a PNG, JPEG, WebP or GIF image, a PDF (beginning %PDF-) nor UTF-8 text without NUL (decided from the bytes, whatever its declared type; invalid UTF-8 is refused, never converted); or anything but an image in an input_image; the message begins with input.content.file_id"
+            "trigger": "a referenced file whose bytes are neither a PNG, JPEG, WebP or GIF image, a PDF (%PDF- and a version first, %%EOF within its last 1,024 bytes) nor UTF-8 text without NUL (decided from the bytes, whatever its declared type; invalid UTF-8 is refused, never converted); or anything but an image in an input_image; the message begins with input.content.file_id"
           },
           {
             "code": "file_too_large",
