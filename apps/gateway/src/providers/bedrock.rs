@@ -170,6 +170,7 @@ impl ProviderAdapter for BedrockAdapter {
     fn capabilities(&self) -> Capabilities {
         Capabilities {
             image_input: true,
+            document_input: true,
             text_chat: true,
             streaming: true,
             tools: true,
@@ -262,6 +263,7 @@ fn encode_with(request: &ChatRequest, decode: bool) -> Result<Input> {
     super::messages::validate(request, super::messages::ProviderClass::Bedrock)?;
     check_request(request)?;
     super::image_body::check_limits(request, &images::LIMITS)?;
+    super::image_body::check_documents(request, &images::DOCUMENTS)?;
     let mut size = 0usize;
     let (names, tools) = tool_specs(request, &mut size)?;
     let choice = tool_choice(request, &names, tools.is_empty())?;

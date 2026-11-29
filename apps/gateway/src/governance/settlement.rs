@@ -307,10 +307,13 @@ pub(super) async fn pinned_value(
                     video: r.workload_kind == WorkloadKind::Videos.as_str(),
                     // Only an image edit has image input tokens: this
                     // observation's, else those recorded with the attempt.
+                    // Every edit has an image, so a count of zero contradicts
+                    // the request: unknown, never all text.
                     image_input: r.image_edit.then(|| {
                         usage
                             .input_image_tokens
                             .or(r.input_image_tokens.and_then(|n| u64::try_from(n).ok()))
+                            .filter(|n| *n > 0)
                     }),
                 },
             )?;
@@ -761,7 +764,8 @@ async fn finish_unobserved(
         .bind(telemetry.finish_reason.map(|f|f.as_str())).bind(ms(telemetry.time_to_first_token_ms)).bind(ms(telemetry.generation_ms)).bind(reasoning).bind(&reported_model).bind(r.admitted_at)
         .bind(if actual.is_some(){"settled"}else{"unknown"}).bind(actual).bind(components.map(|c|c.to_value())).bind(floor.filter(|_|actual.is_none())).bind(violated)
         .bind(Uuid::now_v7()).bind(if actual.is_some(){"settlement"}else{"unknown"}).bind(actual.or(floor)).bind(evidence.filter(|_| actual.is_some()))
-        .bind(usage.input_image_tokens.map(|n| i64::try_from(n).map_err(|_| InferenceError::Storage)).transpose()?)
+        // A zero count contradicts an edit (it has an image): not recorded.
+        .bind(usage.input_image_tokens.filter(|n| *n > 0).map(|n| i64::try_from(n).map_err(|_| InferenceError::Storage)).transpose()?)
         .fetch_one(&mut *tx).await.map_err(storage)?;
     if (executions, reservations, entries) != (1, 1, 1) {
         return Err(InferenceError::Storage);

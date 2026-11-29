@@ -1,8 +1,8 @@
-//! Upstream JSON bodies that carry inline images (#24), serialized without
-//! copying an image into an intermediate JSON value.
+//! Upstream JSON bodies that carry inline images (#24) and PDF documents
+//! (#51), serialized without copying one into an intermediate JSON value.
 //!
-//! An encoder writes [`placeholder`]`(k)` where the `k`-th image of the
-//! request (in message order) belongs; [`json_body`] serializes the value
+//! An encoder writes [`placeholder`]`(k)` where the `k`-th image or
+//! document of the request (in message order, one count for both) belongs; [`json_body`] serializes the value
 //! and splices each image's data URL into its placeholder, so every image is
 //! copied once, into the body that is sent. A placeholder holds a nonce
 //! drawn once per process from the OS generator, so client text cannot
@@ -16,7 +16,7 @@ use serde_json::json;
 
 use crate::inference::{
     error::InferenceError,
-    types::{ChatRequest, Content, ImageInput, Part},
+    types::{ChatRequest, Content, DocumentInput, ImageInput, Part},
 };
 
 static NONCE: LazyLock<String> =
@@ -27,13 +27,89 @@ pub(crate) fn placeholder(index: usize) -> String {
     format!("{}-{index}", *NONCE)
 }
 
-/// The request's images, in the order encoders number them.
+/// The request's images, in message order.
 pub(crate) fn images(request: &ChatRequest) -> impl Iterator<Item = &ImageInput> {
     request
         .messages
         .iter()
         .filter_map(|m| m.content.as_ref())
         .flat_map(Content::images)
+}
+
+/// An image or a document, as a body splices it.
+#[derive(Clone, Copy)]
+enum Inline<'a> {
+    Image(&'a ImageInput),
+    Document(&'a DocumentInput),
+}
+impl<'a> Inline<'a> {
+    fn data_url(self) -> &'a str {
+        match self {
+            Self::Image(image) => image.data_url(),
+            Self::Document(document) => document.data_url(),
+        }
+    }
+    fn base64(self) -> &'a str {
+        match self {
+            Self::Image(image) => image.base64(),
+            Self::Document(document) => document.base64(),
+        }
+    }
+}
+
+/// The request's images and documents, in the order encoders number them.
+fn inline(request: &ChatRequest) -> impl Iterator<Item = Inline<'_>> {
+    request
+        .messages
+        .iter()
+        .filter_map(|m| match m.content.as_ref()? {
+            Content::Parts(parts) => Some(parts),
+            Content::Text(_) => None,
+        })
+        .flatten()
+        .filter_map(|part| match part {
+            Part::Image(image) => Some(Inline::Image(image)),
+            Part::Document(document) => Some(Inline::Document(document)),
+            Part::Text(_) => None,
+        })
+}
+
+/// What one provider's wire takes of PDF documents (#51). A document over
+/// any of these is refused before admission naming `document`.
+pub(crate) struct DocumentLimits {
+    /// Decoded bytes per document.
+    pub per_document: usize,
+    /// Documents per request.
+    pub count: usize,
+    /// Decoded bytes of every document of the request together.
+    pub total: usize,
+    /// The provider's request size with documents: their base64 and
+    /// everything else the wire sends ([`check_document_request_size`]).
+    pub request_bytes: usize,
+}
+
+/// Refuses a request whose documents the provider's wire cannot carry.
+pub(crate) fn check_documents(
+    request: &ChatRequest,
+    limits: &DocumentLimits,
+) -> Result<(), InferenceError> {
+    let (mut count, mut total) = (0usize, 0usize);
+    for document in request
+        .messages
+        .iter()
+        .filter_map(|m| m.content.as_ref())
+        .flat_map(Content::documents)
+    {
+        count += 1;
+        total = total.saturating_add(document.decoded_bytes());
+        if count > limits.count
+            || document.decoded_bytes() > limits.per_document
+            || total > limits.total
+        {
+            return Err(InferenceError::InvalidField("document"));
+        }
+    }
+    Ok(())
 }
 
 /// Chat Completions content: a string, or parts whose images are
@@ -55,6 +131,11 @@ pub(crate) fn chat_content(content: Option<&Content>, images: &mut usize) -> Val
                         }
                         json!({"type":"image_url","image_url":url})
                     }
+                    Part::Document(document) => {
+                        let data = placeholder(*images);
+                        *images += 1;
+                        json!({"type":"file","file":{"filename":format!("{}.pdf", document.name()),"file_data":data}})
+                    }
                 })
                 .collect(),
         ),
@@ -62,7 +143,7 @@ pub(crate) fn chat_content(content: Option<&Content>, images: &mut usize) -> Val
 }
 
 /// Messages content blocks for content with parts (Anthropic): text blocks,
-/// and base64 image blocks whose `data` is a placeholder that
+/// and base64 image and document blocks whose `data` is a placeholder that
 /// [`json_body_base64`] splices, numbered in message order. A blank text
 /// part beside an image carries nothing and is not sent: Messages refuses
 /// a text block without visible text.
@@ -76,6 +157,11 @@ pub(crate) fn messages_blocks(parts: &[Part], images: &mut usize) -> Vec<Value> 
                 let data = placeholder(*images);
                 *images += 1;
                 json!({"type":"image","source":{"type":"base64","media_type":image.media_type().mime(),"data":data}})
+            }
+            Part::Document(_) => {
+                let data = placeholder(*images);
+                *images += 1;
+                json!({"type":"document","source":{"type":"base64","media_type":DocumentInput::MEDIA_TYPE,"data":data}})
             }
         })
         .collect()
@@ -134,44 +220,70 @@ pub(crate) fn check_limits(
     Ok(())
 }
 
-/// Refuses a request with images whose images' base64 and `other`, the
-/// bytes of everything else the encoder will send (text, tools, schemas,
-/// tool arguments), exceed the provider's request size.
+/// Refuses a request with images or documents whose base64 and `other`,
+/// the bytes of everything else the encoder will send (text, tools,
+/// schemas, tool arguments), exceed the provider's request size.
 pub(crate) fn check_request_size(
     request: &ChatRequest,
     other: usize,
     limits: &ImageLimits,
 ) -> Result<(), InferenceError> {
-    let total = images(request)
+    let total = inline(request)
         .map(|i| i.base64().len())
         .fold(0usize, usize::saturating_add);
     if total > 0 && total.saturating_add(other) > limits.request_bytes {
-        return Err(InferenceError::InvalidField("image"));
+        return Err(InferenceError::InvalidField(if request.has_documents() {
+            "document"
+        } else {
+            "image"
+        }));
     }
     Ok(())
 }
 
-/// `value` as JSON bytes, with the request's images spliced in (data URLs).
-pub(crate) fn json_body(value: &Value, request: &ChatRequest) -> Result<Vec<u8>, InferenceError> {
-    splice(value, request, ImageInput::data_url)
+/// Refuses a request with documents whose images' and documents' base64
+/// and `other` (as for [`check_request_size`]) exceed the provider's
+/// request size with documents.
+pub(crate) fn check_document_request_size(
+    request: &ChatRequest,
+    other: usize,
+    limits: &DocumentLimits,
+) -> Result<(), InferenceError> {
+    if !request.has_documents() {
+        return Ok(());
+    }
+    let total = inline(request)
+        .map(|i| i.base64().len())
+        .fold(0usize, usize::saturating_add);
+    if total.saturating_add(other) > limits.request_bytes {
+        return Err(InferenceError::InvalidField("document"));
+    }
+    Ok(())
 }
 
-/// `value` as JSON bytes, with each image's base64 alone spliced in (a wire
-/// that states the media type separately, such as Messages).
+/// `value` as JSON bytes, with the request's images and documents spliced
+/// in (data URLs).
+pub(crate) fn json_body(value: &Value, request: &ChatRequest) -> Result<Vec<u8>, InferenceError> {
+    splice(value, request, |inline| inline.data_url())
+}
+
+/// `value` as JSON bytes, with each image's and document's base64 alone
+/// spliced in (a wire that states the media type separately, such as
+/// Messages).
 pub(crate) fn json_body_base64(
     value: &Value,
     request: &ChatRequest,
 ) -> Result<Vec<u8>, InferenceError> {
-    splice(value, request, ImageInput::base64)
+    splice(value, request, |inline| inline.base64())
 }
 
 fn splice(
     value: &Value,
     request: &ChatRequest,
-    part: fn(&ImageInput) -> &str,
+    part: for<'a> fn(Inline<'a>) -> &'a str,
 ) -> Result<Vec<u8>, InferenceError> {
     let json = serde_json::to_vec(value).map_err(|_| InferenceError::InvalidRequest)?;
-    let images: Vec<&ImageInput> = images(request).collect();
+    let images: Vec<Inline<'_>> = inline(request).collect();
     let nonce = NONCE.as_bytes();
     if occurrences(&json, nonce) != images.len() {
         return Err(InferenceError::InvalidField("image"));
@@ -179,7 +291,7 @@ fn splice(
     if images.is_empty() {
         return Ok(json);
     }
-    let extra: usize = images.iter().map(|i| part(i).len()).sum();
+    let extra: usize = images.iter().map(|i| part(*i).len()).sum();
     let mut out = Vec::with_capacity(json.len() + extra);
     // Encoders number placeholders in message order and serialization keeps
     // that order, so each marker is found after the previous one; a body in
@@ -191,7 +303,7 @@ fn splice(
         // Keep both quotes; neither form needs JSON escaping (base64 and
         // the fixed `data:<type>;base64,` prefix only).
         out.extend_from_slice(&rest[..=at]);
-        out.extend_from_slice(part(image).as_bytes());
+        out.extend_from_slice(part(*image).as_bytes());
         rest = &rest[at + marker.len() - 1..];
     }
     out.extend_from_slice(rest);
@@ -354,5 +466,85 @@ mod tests {
             json_body(&value, &text).unwrap(),
             serde_json::to_vec(&value).unwrap()
         );
+    }
+
+    fn document(bytes: &[u8], ordinal: usize) -> DocumentInput {
+        let url = format!(
+            "{}{}",
+            DocumentInput::PREFIX,
+            base64::engine::general_purpose::STANDARD.encode(bytes)
+        );
+        DocumentInput::new(url, bytes.len(), ordinal)
+    }
+
+    #[test]
+    fn images_and_documents_share_one_numbering_in_each_wire() {
+        let png = image(b"\x89PNG\r\n\x1a\n");
+        let (first, second) = (document(b"%PDF-1 one", 1), document(b"%PDF-1 two", 2));
+        let parts = vec![
+            Part::Document(first.clone()),
+            Part::Text("between".into()),
+            Part::Image(png.clone()),
+            Part::Document(second.clone()),
+        ];
+        let r = request(parts.clone());
+        // Chat: `file` parts with the gateway's names, spliced as data URLs.
+        let mut n = 0;
+        let chat = chat_content(r.messages[0].content.as_ref(), &mut n);
+        assert_eq!(n, 3);
+        let body: Value = serde_json::from_slice(&json_body(&chat, &r).unwrap()).unwrap();
+        assert_eq!(
+            body,
+            json!([
+                {"type":"file","file":{"filename":"document-1.pdf","file_data":first.data_url()}},
+                {"type":"text","text":"between"},
+                {"type":"image_url","image_url":{"url":png.data_url()}},
+                {"type":"file","file":{"filename":"document-2.pdf","file_data":second.data_url()}},
+            ])
+        );
+        // Messages: base64 document blocks, spliced as base64 alone.
+        let mut n = 0;
+        let blocks = Value::Array(messages_blocks(&parts, &mut n));
+        let body: Value = serde_json::from_slice(&json_body_base64(&blocks, &r).unwrap()).unwrap();
+        assert_eq!(
+            body[0],
+            json!({"type":"document","source":{"type":"base64","media_type":"application/pdf","data":first.base64()}})
+        );
+        assert_eq!(body[2]["source"]["data"], png.base64());
+        assert_eq!(body[3]["source"]["data"], second.base64());
+        // The request size counts documents' base64 too, and names them.
+        let limits = ImageLimits {
+            per_image: usize::MAX,
+            per_image_base64: usize::MAX,
+            count: usize::MAX,
+            side: u32::MAX,
+            request_bytes: first.base64().len() + second.base64().len() + png.base64().len(),
+            detail: false,
+        };
+        assert_eq!(check_request_size(&r, 0, &limits), Ok(()));
+        assert_eq!(
+            check_request_size(&r, 1, &limits),
+            Err(InferenceError::InvalidField("document"))
+        );
+    }
+
+    #[test]
+    fn documents_are_held_to_each_provider_s_count_size_and_total() {
+        let r = request(vec![
+            Part::Document(document(&[b'%'; 10], 1)),
+            Part::Document(document(&[b'%'; 20], 2)),
+        ]);
+        let limits = |per_document, count, total| DocumentLimits {
+            per_document,
+            count,
+            total,
+            request_bytes: usize::MAX,
+        };
+        let refused = Err(InferenceError::InvalidField("document"));
+        assert_eq!(check_documents(&r, &limits(20, 2, 30)), Ok(()));
+        assert_eq!(check_documents(&r, &limits(19, 2, 30)), refused);
+        assert_eq!(check_documents(&r, &limits(20, 1, 30)), refused);
+        assert_eq!(check_documents(&r, &limits(20, 2, 29)), refused);
+        assert_eq!(check_documents(&request(vec![]), &limits(0, 0, 0)), Ok(()));
     }
 }

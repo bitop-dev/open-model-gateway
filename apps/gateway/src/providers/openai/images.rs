@@ -102,10 +102,18 @@ pub(super) fn usage(value: &Value) -> Result<Usage> {
     billing
         .validate()
         .map_err(|_| InferenceError::InvalidUpstream)?;
-    // Image tokens beyond the uncached input cannot all be uncached: no
-    // count is taken from such a split (an edit then stays unknown), and
-    // generation, which never values them, is unaffected.
-    let image = count(&details["image_tokens"])?.filter(|i| uncached.is_some_and(|u| *i <= u));
+    // Image tokens are taken as uncached input (cached ones are not
+    // attributed by modality). No count is taken from a split that
+    // contradicts that: image tokens beyond the uncached input, or text and
+    // image tokens that do not add up to it (as when part of the input was
+    // cached). An edit then stays unknown; generation never values them.
+    let text = count(&details["text_tokens"])?;
+    let image = count(&details["image_tokens"])?
+        .filter(|i| uncached.is_some_and(|u| *i <= u))
+        .filter(|i| match (text, uncached) {
+            (Some(t), Some(u)) => t.checked_add(*i) == Some(u),
+            _ => true,
+        });
     Ok(Usage {
         input_tokens: input,
         output_tokens: output,

@@ -892,6 +892,18 @@
             }
           ]
         },
+        "image_edit": {
+          "type": "boolean",
+          "description": "An image edit (0104): its image input tokens are valued at the price's input_image_tokens line. false for every other request and for an attempt without a reservation."
+        },
+        "input_image_tokens": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "pattern": "^(0|[1-9][0-9]*)$",
+          "description": "An image edit's image input tokens (inside input_tokens), canonical decimal digits; null when not reported or not an edit."
+        },
         "cost_components": {
           "anyOf": [
             {
@@ -1044,6 +1056,8 @@
         "meter_usage",
         "output_image_variant",
         "provider_cost_microusd",
+        "image_edit",
+        "input_image_tokens",
         "cost_components",
         "price_id",
         "pricing_version",
@@ -10022,6 +10036,14 @@
         "billing_usage": {
           "$ref": "#/components/schemas/MoneyBillingUsage"
         },
+        "input_image_tokens": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "pattern": "^(0|[1-9][0-9]*)$",
+          "description": "Sum of the image input tokens recorded for image edits in the period (inside billing_usage's input counts); null when none was recorded."
+        },
         "meter_usage": {
           "type": "object",
           "properties": {
@@ -10229,6 +10251,7 @@
         "coverage",
         "cost_components",
         "billing_usage",
+        "input_image_tokens",
         "meter_usage",
         "meter_relevant_attempts",
         "meter_unknown_attempts",
@@ -10534,6 +10557,14 @@
         "billing_usage": {
           "$ref": "#/components/schemas/MoneyBillingUsage"
         },
+        "input_image_tokens": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "pattern": "^(0|[1-9][0-9]*)$",
+          "description": "Sum of the image input tokens recorded for image edits in the period (inside billing_usage's input counts); null when none was recorded."
+        },
         "meter_usage": {
           "type": "object",
           "properties": {
@@ -10741,6 +10772,7 @@
         "coverage",
         "cost_components",
         "billing_usage",
+        "input_image_tokens",
         "meter_usage",
         "meter_relevant_attempts",
         "meter_unknown_attempts",

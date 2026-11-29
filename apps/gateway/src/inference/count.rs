@@ -124,11 +124,14 @@ pub fn estimate(request: &ChatRequest) -> u64 {
 
 /// The gateway estimate as a count. The estimate counts text only, so a
 /// request with an image (a Messages image block is a canonical image too)
-/// is refused with the field named rather than given a number that leaves
-/// it out; only a provider's own counter counts images.
+/// or a document is refused with the field named rather than given a number
+/// that leaves it out; only a provider's own counter counts them.
 pub(crate) fn estimated(request: &ChatRequest) -> Result<TokenCount, InferenceError> {
     if request.has_images() {
         return Err(InferenceError::InvalidField("image"));
+    }
+    if request.has_documents() {
+        return Err(InferenceError::InvalidField("document"));
     }
     Ok(TokenCount {
         input_tokens: estimate(request),
@@ -358,11 +361,13 @@ impl Engine {
         // A count may send the request's text to the provider (a provider
         // count; a local estimate sends nothing): the guardrails of a Messages
         // request apply before any route is used, and a redact rule's
-        // rewrite is what is counted. A count is never admitted, so one whose
-        // decisions wrote rows counts toward the key's bound of unadmitted
-        // recorded requests (its own per-key bound can be set higher).
-        let (request, _recorded) = self
-            .guard_chat(&principal, request, request_id, "count_tokens", deadline)
+        // rewrite is what is counted. A count is never judged by a model
+        // rule: under an enforcing one it stays in the gateway (`local`). A
+        // count is never admitted, so one whose decisions wrote rows counts
+        // toward the key's bound of unadmitted recorded requests (its own
+        // per-key bound can be set higher).
+        let (request, _recorded, local) = self
+            .guard_count(&principal, request, request_id, deadline)
             .await?;
         let plan = timeout_at(
             deadline,
@@ -380,7 +385,7 @@ impl Engine {
             .registry
             .get(&deployment.provider)
             .ok_or(InferenceError::Configuration)?;
-        if !adapter.counts_input_tokens() {
+        if local || !adapter.counts_input_tokens() {
             return Ok(estimated(&request)?);
         }
         // Checked only now, so a refused or estimated count never spends the

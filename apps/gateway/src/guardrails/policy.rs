@@ -181,6 +181,33 @@ pub mod available {
         Workload::Realtime,
     ];
     pub const UNINSPECTABLE: &[Uninspectable] = &[Uninspectable::Allow, Uninspectable::Deny];
+    /// What a System One rule may look for and do (#843): its fixed
+    /// questions' categories (`guardrails::systemone::question`), on input
+    /// only, monitor or block. It needs its detector model (`reference`).
+    pub mod systemone {
+        use super::super::*;
+        pub const PROTECTIONS: &[Protection] = &[
+            Protection::Moderation,
+            Protection::PromptInjection,
+            Protection::PersonalData,
+        ];
+        pub const CATEGORIES: &[Category] = &[
+            Category::Moderation,
+            Category::PromptInjection,
+            Category::PersonalData,
+        ];
+        pub const INPUT_ACTIONS: &[InputAction] =
+            &[InputAction::Off, InputAction::Monitor, InputAction::Block];
+        /// The category a System One protection is about.
+        pub fn category(protection: Protection) -> Option<Category> {
+            Some(match protection {
+                Protection::Moderation => Category::Moderation,
+                Protection::PromptInjection => Category::PromptInjection,
+                Protection::PersonalData => Category::PersonalData,
+                _ => return None,
+            })
+        }
+    }
 }
 
 /// A threshold in thousandths (0..=1000), for detectors that score.

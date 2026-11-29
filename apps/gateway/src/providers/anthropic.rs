@@ -92,6 +92,7 @@ impl ProviderAdapter for AnthropicAdapter {
     fn capabilities(&self) -> Capabilities {
         Capabilities {
             image_input: true,
+            document_input: true,
             text_chat: true,
             streaming: true,
             tools: true,
@@ -353,6 +354,7 @@ fn encode_within(
     super::messages::validate(request, super::messages::ProviderClass::Anthropic)?;
     check_supported(request)?;
     super::image_body::check_limits(request, limits)?;
+    super::image_body::check_documents(request, &images::DOCUMENTS)?;
     // A native Messages request is sent as its own validated envelope
     // (`set_native_overrides`), whose image blocks hold the placeholders the
     // body splices; its canonical turns are not encoded.
@@ -388,10 +390,12 @@ fn encode_within(
     }
     set_native_overrides(&mut value, request);
     set_tool_choice(&mut value, request);
-    if request.has_images() {
-        // The body without its images' data (each still a placeholder).
+    if request.has_images() || request.has_documents() {
+        // The body without its images' and documents' data (each still a
+        // placeholder).
         let other = serde_json::to_vec(&value).map_or(usize::MAX, |b| b.len());
         super::image_body::check_request_size(request, other, limits)?;
+        super::image_body::check_document_request_size(request, other, &images::DOCUMENTS)?;
     }
     Ok(value)
 }

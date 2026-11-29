@@ -617,6 +617,7 @@ impl Engine {
                     streamed: true,
                     workload: crate::guardrails::policy::Workload::Realtime,
                 },
+                deadline,
                 || None,
             ),
         )
