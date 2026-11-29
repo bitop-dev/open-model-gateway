@@ -331,6 +331,7 @@ impl Workload for TranscriptionRequest {
                 input_audio_seconds_ms: self.audio_ceiling_ms(),
                 ..transcription_meters(None)
             },
+            image_input: false,
         }
     }
     fn supported_by(&self, adapter: &dyn ProviderAdapter, target: &Deployment) -> bool {
@@ -484,6 +485,7 @@ impl Workload for SpeechRequest {
             // Token-priced TTS may report output (audio) tokens.
             output: OutputReservation::PriceCeiling,
             unit_ceilings: ceilings,
+            image_input: false,
         }
     }
     fn supported_by(&self, adapter: &dyn ProviderAdapter, target: &Deployment) -> bool {

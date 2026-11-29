@@ -640,34 +640,6 @@ async fn inference_openapi_completed_area_fixtures(pool: PgPool) {
         )
         .await;
 
-    // Image edits: the multipart form the SDKs send (parsing and refusals
-    // are bound in `protocols::image_edits` tests and the router tests).
-    let png = crate::inference::images::decode_base64(PNG_1X1).unwrap();
-    for (n, image_name) in [("1", "image"), ("2", "image[]")] {
-        let mut form = format!(
-            "--B\r\nContent-Disposition: form-data; name=\"model\"\r\n\r\ncompany/smart\r\n--B\r\nContent-Disposition: form-data; name=\"prompt\"\r\n\r\nadd a hat\r\n--B\r\nContent-Disposition: form-data; name=\"n\"\r\n\r\n{n}\r\n--B\r\nContent-Disposition: form-data; name=\"{image_name}\"; filename=\"a.png\"\r\nContent-Type: image/png\r\n\r\n"
-        )
-        .into_bytes();
-        form.extend_from_slice(&png);
-        form.extend_from_slice(b"\r\n--B--\r\n");
-        let response = app
-            .clone()
-            .oneshot(
-                axum::http::Request::builder()
-                    .method("POST")
-                    .uri("/v1/images/edits")
-                    .header("authorization", format!("Bearer {key}"))
-                    .header("content-type", "multipart/form-data; boundary=B")
-                    .body(axum::body::Body::from(form))
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
-        let captured = capture("POST", "/v1/images/edits", response).await;
-        assert_eq!(captured.status, StatusCode::OK, "image edit status");
-        fixtures.observe(&captured);
-    }
-
     // systemone: a string state and a JSON state, each in both wire forms. A
     // non-blank string has no length bounds to derive, so the fixture supplies
     // the straddling candidates (accepted `x`, refused ` `) at every string
@@ -725,6 +697,47 @@ async fn inference_openapi_completed_area_fixtures(pool: PgPool) {
                 send("/v1/systemone"),
             )
             .await;
+    }
+
+    serve(&pool, "images").await;
+    // Image edits: the multipart form the SDKs send (parsing and refusals
+    // are bound in `protocols::image_edits` tests and the router tests).
+    // Last, since it publishes a newer price for the shared routes: an edit
+    // needs a latest price that rates image input tokens.
+    sqlx::query("INSERT INTO deployment_prices(id,deployment_id,input_token_limit,output_token_limit,pricing_version,price_lines,max_units,created_at) SELECT gen_random_uuid(),d.id,1000,1000,3,$1,'{}',clock_timestamp()+interval '1 hour' FROM deployments d")
+        .bind(json!([
+            {"meter":"input_tokens","microusd_per_batch":"1","batch":1000000,"unit_label":"/M tokens","sku_label":"Input"},
+            {"meter":"output_tokens","microusd_per_batch":"1","batch":1000000,"unit_label":"/M tokens","sku_label":"Output"},
+            {"meter":"input_image_tokens","microusd_per_batch":"2","batch":1000000,"unit_label":"/M tokens","sku_label":"Image input"},
+            {"meter":"requests","microusd_per_batch":"0","batch":1,"unit_label":"/request","sku_label":"Request"}
+        ]))
+        .execute(&pool)
+        .await
+        .unwrap();
+    let png = crate::inference::images::decode_base64(PNG_1X1).unwrap();
+    for (n, image_name) in [("1", "image"), ("2", "image[]")] {
+        let mut form = format!(
+            "--B\r\nContent-Disposition: form-data; name=\"model\"\r\n\r\ncompany/smart\r\n--B\r\nContent-Disposition: form-data; name=\"prompt\"\r\n\r\nadd a hat\r\n--B\r\nContent-Disposition: form-data; name=\"n\"\r\n\r\n{n}\r\n--B\r\nContent-Disposition: form-data; name=\"{image_name}\"; filename=\"a.png\"\r\nContent-Type: image/png\r\n\r\n"
+        )
+        .into_bytes();
+        form.extend_from_slice(&png);
+        form.extend_from_slice(b"\r\n--B--\r\n");
+        let response = app
+            .clone()
+            .oneshot(
+                axum::http::Request::builder()
+                    .method("POST")
+                    .uri("/v1/images/edits")
+                    .header("authorization", format!("Bearer {key}"))
+                    .header("content-type", "multipart/form-data; boundary=B")
+                    .body(axum::body::Body::from(form))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let captured = capture("POST", "/v1/images/edits", response).await;
+        assert_eq!(captured.status, StatusCode::OK, "image edit status");
+        fixtures.observe(&captured);
     }
 
     // Every operation of every completed area earned positive credit, and

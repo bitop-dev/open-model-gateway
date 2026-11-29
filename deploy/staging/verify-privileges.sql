@@ -1201,6 +1201,24 @@ BEGIN
   IF NOT FOUND THEN RAISE EXCEPTION 'free resolution did not append ledger evidence'; END IF;
   INSERT INTO audit_events(id,workspace_id,actor_user_id,action,resource_type,resource_id,metadata) VALUES(gen_random_uuid(),ws,u,'usage.free_price_resolved','workspace',ws,'{"reason":"rollback probe","resolved_count":"1"}');
  END;
+ -- 0104: settlement records an image edit's image input tokens; the edit
+ -- marker is written only at admission; a count belongs to an edit; a
+ -- settled edit's count never changes.
+ DECLARE edit_execution uuid:=gen_random_uuid(); BEGIN
+  INSERT INTO inference_executions(id,workspace_id,api_key_id,deployment_id,public_model,provider,streamed,state,root_request_id,started_at,workload_kind) VALUES(edit_execution,ws,k,d,'rollback','openai',false,'started',edit_execution,now(),'images');
+  INSERT INTO governance_reservations(execution_id,workspace_id,api_key_id,deployment_id,admitted_at,minute_start,month_start,lease_expires_at,state,held_microusd,image_edit) VALUES(edit_execution,ws,k,d,now(),date_trunc('minute',now()),date_trunc('month',now()),now()+interval '1 hour','pending',100,true);
+  UPDATE governance_reservations SET input_image_tokens=291 WHERE execution_id=edit_execution;
+  IF NOT FOUND THEN RAISE EXCEPTION 'runtime could not record an edit''s image tokens'; END IF;
+  BEGIN UPDATE governance_reservations SET image_edit=false WHERE execution_id=edit_execution;
+   RAISE EXCEPTION 'image edit marker updatable'; EXCEPTION WHEN insufficient_privilege THEN NULL; END;
+  BEGIN UPDATE governance_reservations SET input_image_tokens=5 WHERE execution_id=e;
+   RAISE EXCEPTION 'image tokens recorded on a non-edit'; EXCEPTION WHEN check_violation THEN NULL; END;
+  BEGIN UPDATE governance_reservations SET input_image_tokens=-1 WHERE execution_id=edit_execution;
+   RAISE EXCEPTION 'negative image tokens recorded'; EXCEPTION WHEN check_violation THEN NULL; END;
+  UPDATE governance_reservations SET state='settled',actual_microusd=1,input_tokens=300,output_tokens=600 WHERE execution_id=edit_execution;
+  BEGIN UPDATE governance_reservations SET input_image_tokens=1 WHERE execution_id=edit_execution;
+   RAISE EXCEPTION 'settled image tokens changed'; EXCEPTION WHEN check_violation THEN NULL; END;
+ END;
  -- 0083: only terminal gateway envelopes can retain NULL usage at zero.
  BEGIN UPDATE governance_reservations SET state='settled',actual_microusd=0,batch_envelope_resolved=true WHERE execution_id=e;
   RAISE EXCEPTION 'ordinary execution marked envelope'; EXCEPTION WHEN check_violation THEN NULL; END;

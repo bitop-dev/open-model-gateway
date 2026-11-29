@@ -9068,6 +9068,10 @@
                 "pattern": "^(0|[1-9][0-9]*)$",
                 "type": "string"
               },
+              "input_image_tokens_microusd": {
+                "pattern": "^(0|[1-9][0-9]*)$",
+                "type": "string"
+              },
               "output_audio_microusd": {
                 "pattern": "^(0|[1-9][0-9]*)$",
                 "type": "string"
@@ -9314,6 +9318,18 @@
             "format": "uuid",
             "type": "string"
           },
+          "image_edit": {
+            "description": "An image edit (0104): its image input tokens are valued at the price's input_image_tokens line. false for every other request and for an attempt without a reservation.",
+            "type": "boolean"
+          },
+          "input_image_tokens": {
+            "description": "An image edit's image input tokens (inside input_tokens), canonical decimal digits; null when not reported or not an edit.",
+            "pattern": "^(0|[1-9][0-9]*)$",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "input_tokens": {
             "anyOf": [
               {
@@ -9466,6 +9482,8 @@
           "meter_usage",
           "output_image_variant",
           "provider_cost_microusd",
+          "image_edit",
+          "input_image_tokens",
           "cost_components",
           "price_id",
           "pricing_version",
@@ -9992,6 +10010,10 @@
                 "pattern": "^(0|[1-9][0-9]*)$",
                 "type": "string"
               },
+              "input_image_tokens_microusd": {
+                "pattern": "^(0|[1-9][0-9]*)$",
+                "type": "string"
+              },
               "legacy_microusd": {
                 "pattern": "^(0|[1-9][0-9]*)$",
                 "type": "string"
@@ -10039,6 +10061,7 @@
               "search_units_microusd",
               "requests_microusd",
               "output_video_microusd",
+              "input_image_tokens_microusd",
               "legacy_microusd"
             ],
             "type": "object"
@@ -10141,6 +10164,14 @@
               "unbounded_attempts"
             ],
             "type": "object"
+          },
+          "input_image_tokens": {
+            "description": "Sum of the image input tokens recorded for image edits in the period (inside billing_usage's input counts); null when none was recorded.",
+            "pattern": "^(0|[1-9][0-9]*)$",
+            "type": [
+              "string",
+              "null"
+            ]
           },
           "meter_relevant_attempts": {
             "additionalProperties": false,
@@ -10359,6 +10390,7 @@
           "coverage",
           "cost_components",
           "billing_usage",
+          "input_image_tokens",
           "meter_usage",
           "meter_relevant_attempts",
           "meter_unknown_attempts",
@@ -17367,6 +17399,10 @@
                 "pattern": "^(0|[1-9][0-9]*)$",
                 "type": "string"
               },
+              "input_image_tokens_microusd": {
+                "pattern": "^(0|[1-9][0-9]*)$",
+                "type": "string"
+              },
               "legacy_microusd": {
                 "pattern": "^(0|[1-9][0-9]*)$",
                 "type": "string"
@@ -17414,6 +17450,7 @@
               "search_units_microusd",
               "requests_microusd",
               "output_video_microusd",
+              "input_image_tokens_microusd",
               "legacy_microusd"
             ],
             "type": "object"
@@ -17516,6 +17553,14 @@
               "unbounded_attempts"
             ],
             "type": "object"
+          },
+          "input_image_tokens": {
+            "description": "Sum of the image input tokens recorded for image edits in the period (inside billing_usage's input counts); null when none was recorded.",
+            "pattern": "^(0|[1-9][0-9]*)$",
+            "type": [
+              "string",
+              "null"
+            ]
           },
           "meter_relevant_attempts": {
             "additionalProperties": false,
@@ -17734,6 +17779,7 @@
           "coverage",
           "cost_components",
           "billing_usage",
+          "input_image_tokens",
           "meter_usage",
           "meter_relevant_attempts",
           "meter_unknown_attempts",
@@ -39963,7 +40009,7 @@
               "batch_price_lines": {
                 "anyOf": [
                   {
-                    "description": "At most 64 VALUED lines (priced or not_applicable: PriceLines::validate counts only those against MAX_LINES) plus at most one explicit unknown line per meter (16 meters), so at most 79 entries (an all-unknown list is refused, so at least one meter carries a valued line). The 64-valued-line limit is refused by the handler and not expressed: it needs `contains`/`maxContains`, which request schemas cannot use because the vector harness cannot probe them (no total item bound is stated: the handler has none, and these cross-line rules decide the maximum; setup_openapi_fixture_tests pins 64 valued lines accepted and 65 refused). Refused by the handler and not expressible here: two lines with the same (meter, variant, min_prompt_tokens) that differ in other members (uniqueItems only compares whole lines). Refused by the handler and not expressed (compactness: each rule needs a per-meter copy, or a roughly 50 KB copy of the line schema, to state): a not_applicable line next to any other line of the same meter; an unknown line next to a valued line of the same meter; a list whose valued lines are all audio-token meters. The overflow rules (v3::bound) are on the price. The batch list must state exactly the meters of price_lines (same_meters): the same (meter, variant, min_prompt_tokens, not_applicable) keys and the same explicitly unknown meters, so it cannot add, drop or change the kind of a line; rates and amounts may differ. A mismatch is refused with 400; the schema compares no two properties, so it cannot express this. The batch list is bounded like price_lines.",
+                    "description": "At most 64 VALUED lines (priced or not_applicable: PriceLines::validate counts only those against MAX_LINES) plus at most one explicit unknown line per meter (17 meters), so at most 80 entries (an all-unknown list is refused, so at least one meter carries a valued line). The 64-valued-line limit is refused by the handler and not expressed: it needs `contains`/`maxContains`, which request schemas cannot use because the vector harness cannot probe them (no total item bound is stated: the handler has none, and these cross-line rules decide the maximum; setup_openapi_fixture_tests pins 64 valued lines accepted and 65 refused). Refused by the handler and not expressible here: two lines with the same (meter, variant, min_prompt_tokens) that differ in other members (uniqueItems only compares whole lines). Refused by the handler and not expressed (compactness: each rule needs a per-meter copy, or a roughly 50 KB copy of the line schema, to state): a not_applicable line next to any other line of the same meter; an unknown line next to a valued line of the same meter; a list whose valued lines are all audio- or image-token meters. The overflow rules (v3::bound) are on the price. The batch list must state exactly the meters of price_lines (same_meters): the same (meter, variant, min_prompt_tokens, not_applicable) keys and the same explicitly unknown meters, so it cannot add, drop or change the kind of a line; rates and amounts may differ. A mismatch is refused with 400; the schema compares no two properties, so it cannot express this. The batch list is bounded like price_lines.",
                     "items": {
                       "$ref": "#/components/schemas/SetupPriceLineInput"
                     },
@@ -40035,7 +40081,7 @@
               "price_lines": {
                 "anyOf": [
                   {
-                    "description": "At most 64 VALUED lines (priced or not_applicable: PriceLines::validate counts only those against MAX_LINES) plus at most one explicit unknown line per meter (16 meters), so at most 79 entries (an all-unknown list is refused, so at least one meter carries a valued line). The 64-valued-line limit is refused by the handler and not expressed: it needs `contains`/`maxContains`, which request schemas cannot use because the vector harness cannot probe them (no total item bound is stated: the handler has none, and these cross-line rules decide the maximum; setup_openapi_fixture_tests pins 64 valued lines accepted and 65 refused). Refused by the handler and not expressible here: two lines with the same (meter, variant, min_prompt_tokens) that differ in other members (uniqueItems only compares whole lines). Refused by the handler and not expressed (compactness: each rule needs a per-meter copy, or a roughly 50 KB copy of the line schema, to state): a not_applicable line next to any other line of the same meter; an unknown line next to a valued line of the same meter; a list whose valued lines are all audio-token meters. The overflow rules (v3::bound) are on the price. A list with no valued line (only unknown lines) is refused (PriceLines::validate).",
+                    "description": "At most 64 VALUED lines (priced or not_applicable: PriceLines::validate counts only those against MAX_LINES) plus at most one explicit unknown line per meter (17 meters), so at most 80 entries (an all-unknown list is refused, so at least one meter carries a valued line). The 64-valued-line limit is refused by the handler and not expressed: it needs `contains`/`maxContains`, which request schemas cannot use because the vector harness cannot probe them (no total item bound is stated: the handler has none, and these cross-line rules decide the maximum; setup_openapi_fixture_tests pins 64 valued lines accepted and 65 refused). Refused by the handler and not expressible here: two lines with the same (meter, variant, min_prompt_tokens) that differ in other members (uniqueItems only compares whole lines). Refused by the handler and not expressed (compactness: each rule needs a per-meter copy, or a roughly 50 KB copy of the line schema, to state): a not_applicable line next to any other line of the same meter; an unknown line next to a valued line of the same meter; a list whose valued lines are all audio- or image-token meters. The overflow rules (v3::bound) are on the price. A list with no valued line (only unknown lines) is refused (PriceLines::validate).",
                     "items": {
                       "$ref": "#/components/schemas/SetupPriceLineInput"
                     },
@@ -40413,7 +40459,7 @@
               {
                 "anyOf": [
                   {
-                    "description": "At most 64 VALUED lines (priced or not_applicable: PriceLines::validate counts only those against MAX_LINES) plus at most one explicit unknown line per meter (16 meters), so at most 79 entries (an all-unknown list is refused, so at least one meter carries a valued line). The 64-valued-line limit is refused by the handler and not expressed: it needs `contains`/`maxContains`, which request schemas cannot use because the vector harness cannot probe them (no total item bound is stated: the handler has none, and these cross-line rules decide the maximum; setup_openapi_fixture_tests pins 64 valued lines accepted and 65 refused). Refused by the handler and not expressible here: two lines with the same (meter, variant, min_prompt_tokens) that differ in other members (uniqueItems only compares whole lines). Refused by the handler and not expressed (compactness: each rule needs a per-meter copy, or a roughly 50 KB copy of the line schema, to state): a not_applicable line next to any other line of the same meter; an unknown line next to a valued line of the same meter; a list whose valued lines are all audio-token meters. The overflow rules (v3::bound) are on the price.",
+                    "description": "At most 64 VALUED lines (priced or not_applicable: PriceLines::validate counts only those against MAX_LINES) plus at most one explicit unknown line per meter (17 meters), so at most 80 entries (an all-unknown list is refused, so at least one meter carries a valued line). The 64-valued-line limit is refused by the handler and not expressed: it needs `contains`/`maxContains`, which request schemas cannot use because the vector harness cannot probe them (no total item bound is stated: the handler has none, and these cross-line rules decide the maximum; setup_openapi_fixture_tests pins 64 valued lines accepted and 65 refused). Refused by the handler and not expressible here: two lines with the same (meter, variant, min_prompt_tokens) that differ in other members (uniqueItems only compares whole lines). Refused by the handler and not expressed (compactness: each rule needs a per-meter copy, or a roughly 50 KB copy of the line schema, to state): a not_applicable line next to any other line of the same meter; an unknown line next to a valued line of the same meter; a list whose valued lines are all audio- or image-token meters. The overflow rules (v3::bound) are on the price.",
                     "items": {
                       "$ref": "#/components/schemas/SetupPriceLineInput"
                     },
@@ -40439,7 +40485,7 @@
               {
                 "anyOf": [
                   {
-                    "description": "At most 64 VALUED lines (priced or not_applicable: PriceLines::validate counts only those against MAX_LINES) plus at most one explicit unknown line per meter (16 meters), so at most 79 entries (an all-unknown list is refused, so at least one meter carries a valued line). The 64-valued-line limit is refused by the handler and not expressed: it needs `contains`/`maxContains`, which request schemas cannot use because the vector harness cannot probe them (no total item bound is stated: the handler has none, and these cross-line rules decide the maximum; setup_openapi_fixture_tests pins 64 valued lines accepted and 65 refused). Refused by the handler and not expressible here: two lines with the same (meter, variant, min_prompt_tokens) that differ in other members (uniqueItems only compares whole lines). Refused by the handler and not expressed (compactness: each rule needs a per-meter copy, or a roughly 50 KB copy of the line schema, to state): a not_applicable line next to any other line of the same meter; an unknown line next to a valued line of the same meter; a list whose valued lines are all audio-token meters. The overflow rules (v3::bound) are on the price. The batch list must state exactly the meters of price_lines (same_meters): the same (meter, variant, min_prompt_tokens, not_applicable) keys and the same explicitly unknown meters, so it cannot add, drop or change the kind of a line; rates and amounts may differ. A mismatch is refused with 400; the schema compares no two properties, so it cannot express this. The batch list is bounded like price_lines.",
+                    "description": "At most 64 VALUED lines (priced or not_applicable: PriceLines::validate counts only those against MAX_LINES) plus at most one explicit unknown line per meter (17 meters), so at most 80 entries (an all-unknown list is refused, so at least one meter carries a valued line). The 64-valued-line limit is refused by the handler and not expressed: it needs `contains`/`maxContains`, which request schemas cannot use because the vector harness cannot probe them (no total item bound is stated: the handler has none, and these cross-line rules decide the maximum; setup_openapi_fixture_tests pins 64 valued lines accepted and 65 refused). Refused by the handler and not expressible here: two lines with the same (meter, variant, min_prompt_tokens) that differ in other members (uniqueItems only compares whole lines). Refused by the handler and not expressed (compactness: each rule needs a per-meter copy, or a roughly 50 KB copy of the line schema, to state): a not_applicable line next to any other line of the same meter; an unknown line next to a valued line of the same meter; a list whose valued lines are all audio- or image-token meters. The overflow rules (v3::bound) are on the price. The batch list must state exactly the meters of price_lines (same_meters): the same (meter, variant, min_prompt_tokens, not_applicable) keys and the same explicitly unknown meters, so it cannot add, drop or change the kind of a line; rates and amounts may differ. A mismatch is refused with 400; the schema compares no two properties, so it cannot express this. The batch list is bounded like price_lines.",
                     "items": {
                       "$ref": "#/components/schemas/SetupPriceLineInput"
                     },
@@ -40635,7 +40681,8 @@
                   "input_audio_tokens",
                   "cache_read_audio_tokens",
                   "output_audio_tokens",
-                  "output_video_seconds_ms"
+                  "output_video_seconds_ms",
+                  "input_image_tokens"
                 ]
               },
               "not_applicable": {
@@ -41363,6 +41410,39 @@
             "additionalProperties": false,
             "properties": {
               "batch": {
+                "const": 1000000
+              },
+              "meter": {
+                "const": "input_image_tokens"
+              },
+              "microusd_per_batch": {
+                "maxLength": 19,
+                "pattern": "^(?:[0-9]{1,18}|[0-8][0-9]{18}|9[0-1][0-9]{17}|92[0-1][0-9]{16}|922[0-2][0-9]{15}|9223[0-2][0-9]{14}|92233[0-6][0-9]{13}|922337[0-1][0-9]{12}|92233720[0-2][0-9]{10}|922337203[0-5][0-9]{9}|9223372036[0-7][0-9]{8}|92233720368[0-4][0-9]{7}|922337203685[0-3][0-9]{6}|9223372036854[0-6][0-9]{5}|92233720368547[0-6][0-9]{4}|922337203685477[0-4][0-9]{3}|9223372036854775[0-7][0-9]{2}|922337203685477580[0-6][0-9]{0}|9223372036854775807)$",
+                "type": "string"
+              },
+              "sku_label": {
+                "maxLength": 80,
+                "minLength": 1,
+                "pattern": "^[^\\u0000-\\u001F\\u007F-\\u009F]*[^\\u0009-\\u000D\\u0020\\u0085\\u00A0\\u1680\\u2000-\\u200A\\u2028\\u2029\\u202F\\u205F\\u3000\\u0000-\\u001F\\u007F-\\u009F][^\\u0000-\\u001F\\u007F-\\u009F]*$",
+                "type": "string"
+              },
+              "unit_label": {
+                "const": "/M tokens"
+              }
+            },
+            "required": [
+              "meter",
+              "microusd_per_batch",
+              "batch",
+              "unit_label",
+              "sku_label"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "properties": {
+              "batch": {
                 "const": 1000
               },
               "meter": {
@@ -41513,7 +41593,8 @@
                   "input_audio_tokens",
                   "cache_read_audio_tokens",
                   "output_audio_tokens",
-                  "output_video_seconds_ms"
+                  "output_video_seconds_ms",
+                  "input_image_tokens"
                 ]
               },
               "microusd_per_batch": {
@@ -41567,7 +41648,8 @@
                   "input_audio_tokens",
                   "cache_read_audio_tokens",
                   "output_audio_tokens",
-                  "output_video_seconds_ms"
+                  "output_video_seconds_ms",
+                  "input_image_tokens"
                 ]
               },
               "microusd_per_batch": {
@@ -42609,6 +42691,51 @@
             "additionalProperties": false,
             "properties": {
               "batch": {
+                "const": 1000000
+              },
+              "meter": {
+                "const": "input_image_tokens"
+              },
+              "microusd_per_batch": {
+                "maxLength": 19,
+                "pattern": "^(?:[0-9]{1,18}|[0-8][0-9]{18}|9[0-1][0-9]{17}|92[0-1][0-9]{16}|922[0-2][0-9]{15}|9223[0-2][0-9]{14}|92233[0-6][0-9]{13}|922337[0-1][0-9]{12}|92233720[0-2][0-9]{10}|922337203[0-5][0-9]{9}|9223372036[0-7][0-9]{8}|92233720368[0-4][0-9]{7}|922337203685[0-3][0-9]{6}|9223372036854[0-6][0-9]{5}|92233720368547[0-6][0-9]{4}|922337203685477[0-4][0-9]{3}|9223372036854775[0-7][0-9]{2}|922337203685477580[0-6][0-9]{0}|9223372036854775807)$",
+                "type": "string"
+              },
+              "min_prompt_tokens": {
+                "type": "null"
+              },
+              "not_applicable": {
+                "const": false
+              },
+              "sku_label": {
+                "maxLength": 80,
+                "minLength": 1,
+                "pattern": "^[^\\u0000-\\u001F\\u007F-\\u009F]*[^\\u0009-\\u000D\\u0020\\u0085\\u00A0\\u1680\\u2000-\\u200A\\u2028\\u2029\\u202F\\u205F\\u3000\\u0000-\\u001F\\u007F-\\u009F][^\\u0000-\\u001F\\u007F-\\u009F]*$",
+                "type": "string"
+              },
+              "unit_label": {
+                "const": "/M tokens"
+              },
+              "unknown": {
+                "const": false
+              },
+              "variant": {
+                "type": "null"
+              }
+            },
+            "required": [
+              "meter",
+              "microusd_per_batch",
+              "batch",
+              "unit_label",
+              "sku_label"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "properties": {
+              "batch": {
                 "const": 1000
               },
               "meter": {
@@ -42813,7 +42940,8 @@
                   "input_audio_tokens",
                   "cache_read_audio_tokens",
                   "output_audio_tokens",
-                  "output_video_seconds_ms"
+                  "output_video_seconds_ms",
+                  "input_image_tokens"
                 ]
               },
               {
@@ -42865,7 +42993,8 @@
                   "input_audio_tokens",
                   "cache_read_audio_tokens",
                   "output_audio_tokens",
-                  "output_video_seconds_ms"
+                  "output_video_seconds_ms",
+                  "input_image_tokens"
                 ]
               },
               {
@@ -43813,6 +43942,46 @@
             "minItems": 5,
             "prefixItems": [
               {
+                "const": "input_image_tokens"
+              },
+              {
+                "maxLength": 19,
+                "pattern": "^(?:[0-9]{1,18}|[0-8][0-9]{18}|9[0-1][0-9]{17}|92[0-1][0-9]{16}|922[0-2][0-9]{15}|9223[0-2][0-9]{14}|92233[0-6][0-9]{13}|922337[0-1][0-9]{12}|92233720[0-2][0-9]{10}|922337203[0-5][0-9]{9}|9223372036[0-7][0-9]{8}|92233720368[0-4][0-9]{7}|922337203685[0-3][0-9]{6}|9223372036854[0-6][0-9]{5}|92233720368547[0-6][0-9]{4}|922337203685477[0-4][0-9]{3}|9223372036854775[0-7][0-9]{2}|922337203685477580[0-6][0-9]{0}|9223372036854775807)$",
+                "type": "string"
+              },
+              {
+                "const": 1000000
+              },
+              {
+                "const": "/M tokens"
+              },
+              {
+                "maxLength": 80,
+                "minLength": 1,
+                "pattern": "^[^\\u0000-\\u001F\\u007F-\\u009F]*[^\\u0009-\\u000D\\u0020\\u0085\\u00A0\\u1680\\u2000-\\u200A\\u2028\\u2029\\u202F\\u205F\\u3000\\u0000-\\u001F\\u007F-\\u009F][^\\u0000-\\u001F\\u007F-\\u009F]*$",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              },
+              {
+                "type": "null"
+              },
+              {
+                "const": false
+              },
+              {
+                "const": false
+              }
+            ],
+            "type": "array"
+          },
+          {
+            "items": false,
+            "maxItems": 9,
+            "minItems": 5,
+            "prefixItems": [
+              {
                 "const": "output_video_seconds_ms"
               },
               {
@@ -44245,6 +44414,11 @@
             "minimum": 0,
             "type": "integer"
           },
+          "image_edit_routes_not_priced": {
+            "description": "Images models: enabled OpenAI gpt-image routes whose latest price has no image input token rate, so they refuse image edits (image_edit_not_priced) while still generating. Informational: such a route still counts as serving.",
+            "minimum": 0,
+            "type": "integer"
+          },
           "openrouter_free_routes": {
             "minimum": 0,
             "type": "integer"
@@ -44305,6 +44479,7 @@
           "direct_workspaces",
           "unsupported_profiles",
           "video_routes_not_set_up",
+          "image_edit_routes_not_priced",
           "type_tokens_per_minute",
           "connections"
         ],
@@ -45148,7 +45323,8 @@
               "input_audio_tokens",
               "cache_read_audio_tokens",
               "output_audio_tokens",
-              "output_video_seconds_ms"
+              "output_video_seconds_ms",
+              "input_image_tokens"
             ]
           },
           "microusd_per_batch": {
@@ -57888,6 +58064,15 @@
                 "pattern": "^[^\\u0000-\\u001f\\u007f-\\u009f]*[^\\u0009-\\u000d\\u0020\\u0085\\u00a0\\u1680\\u2000-\\u200a\\u2028\\u2029\\u202f\\u205f\\u3000\\u0000-\\u001f\\u007f-\\u009f][^\\u0000-\\u001f\\u007f-\\u009f]*$",
                 "type": "string"
               },
+              "input_image_tokens": {
+                "description": "An image edit's image input tokens (inside input_tokens), canonical decimal digits (no zero padding). On an edit's hold: at most its uncached input, equal to any count already recorded, and required to value an edit whose provider reported none. On any other hold it is ignored: neither checked, stored nor valued.",
+                "maxLength": 19,
+                "pattern": "^(?:0|[1-9][0-9]{0,17}|[1-8][0-9]{18}|9[0-1][0-9]{17}|92[0-1][0-9]{16}|922[0-2][0-9]{15}|9223[0-2][0-9]{14}|92233[0-6][0-9]{13}|922337[0-1][0-9]{12}|92233720[0-2][0-9]{10}|922337203[0-5][0-9]{9}|9223372036[0-7][0-9]{8}|92233720368[0-4][0-9]{7}|922337203685[0-3][0-9]{6}|9223372036854[0-6][0-9]{5}|92233720368547[0-6][0-9]{4}|922337203685477[0-4][0-9]{3}|9223372036854775[0-7][0-9]{2}|922337203685477580[0-6]|9223372036854775807)$",
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
               "input_tokens": {
                 "description": "Canonical decimal digits only (no leading zeros, at most 9223372036854775807). The handler's money()/counter parsing is more lenient and also accepts zero-padded forms such as \"007\" up to 19 characters (governance.rs:98, billing.rs counter); that leniency is not part of the contract.",
                 "maxLength": 19,
@@ -57937,7 +58122,7 @@
           },
           {
             "items": false,
-            "maxItems": 7,
+            "maxItems": 8,
             "minItems": 4,
             "prefixItems": [
               {
@@ -57985,6 +58170,15 @@
                 ]
               },
               {
+                "maxLength": 19,
+                "pattern": "^(?:0|[1-9][0-9]{0,17}|[1-8][0-9]{18}|9[0-1][0-9]{17}|92[0-1][0-9]{16}|922[0-2][0-9]{15}|9223[0-2][0-9]{14}|92233[0-6][0-9]{13}|922337[0-1][0-9]{12}|92233720[0-2][0-9]{10}|922337203[0-5][0-9]{9}|9223372036[0-7][0-9]{8}|92233720368[0-4][0-9]{7}|922337203685[0-3][0-9]{6}|9223372036854[0-6][0-9]{5}|92233720368547[0-6][0-9]{4}|922337203685477[0-4][0-9]{3}|9223372036854775[0-7][0-9]{2}|922337203685477580[0-6]|9223372036854775807)$",
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              {
+                "description": "An image edit's image input tokens (inside input_tokens), canonical decimal digits (no zero padding). On an edit's hold: at most its uncached input, equal to any count already recorded, and required to value an edit whose provider reported none. On any other hold it is ignored: neither checked, stored nor valued.",
                 "maxLength": 19,
                 "pattern": "^(?:0|[1-9][0-9]{0,17}|[1-8][0-9]{18}|9[0-1][0-9]{17}|92[0-1][0-9]{16}|922[0-2][0-9]{15}|9223[0-2][0-9]{14}|92233[0-6][0-9]{13}|922337[0-1][0-9]{12}|92233720[0-2][0-9]{10}|922337203[0-5][0-9]{9}|9223372036[0-7][0-9]{8}|92233720368[0-4][0-9]{7}|922337203685[0-3][0-9]{6}|9223372036854[0-6][0-9]{5}|92233720368547[0-6][0-9]{4}|922337203685477[0-4][0-9]{3}|9223372036854775[0-7][0-9]{2}|922337203685477580[0-6]|9223372036854775807)$",
                 "type": [
@@ -88145,7 +88339,7 @@
     },
     "/api/v1/workspaces/{ws}/costs/{execution}/reconcile": {
       "post": {
-        "description": "Requires live Platform Admin write authority AND workspace access; foreign personal executions are hidden. billing_usage is required but nullable; every nested billing counter is required and nullable. Adds evidence to the pinned valuation, never replaces historical prices or silently converts unknown usage to zero. Rules the schemas cannot express: billing_usage must be coherent (BillingUsage::validate, billing.rs): every counter is at most 9223372036854775807; with writes = the sum of the three cache-write parts, writes may not exceed cache_write_input_tokens, and must equal it when all three parts are given; uncached + cache_read + max(writes, cache_write_input_tokens) may not exceed total_input_tokens, and must equal it when uncached, cache_read and cache_write are all given; the sums must fit in i64; input_tokens may not exceed total_input_tokens; input_tokens + output_tokens must fit in i64 (counters up to 9223372036854775807 are accepted with 200 on a priced hold). Incoherent operator usage, including a token sum past i64, is refused with 400 Invalid request before settlement; the unknown hold remains unchanged (#408). meter_usage, output_image_variant and provider_cost_microusd are optional evidence that may be added to an unknown hold, never changed or erased once stored. The hold must be unknown and its execution terminal, the actor a live Platform Admin with workspace access, and the workload not realtime; otherwise 400. Without a complete pinned valuation the request is 409 (for example billing_usage without total_input_tokens on a hold pinned to a version-1 price). Token counters and provider cost are canonical decimal strings in the contract (the handler also tolerates zero-padded forms such as \"007\").",
+        "description": "Requires live Platform Admin write authority AND workspace access; foreign personal executions are hidden. billing_usage is required but nullable; every nested billing counter is required and nullable. Adds evidence to the pinned valuation, never replaces historical prices or silently converts unknown usage to zero. Rules the schemas cannot express: billing_usage must be coherent (BillingUsage::validate, billing.rs): every counter is at most 9223372036854775807; with writes = the sum of the three cache-write parts, writes may not exceed cache_write_input_tokens, and must equal it when all three parts are given; uncached + cache_read + max(writes, cache_write_input_tokens) may not exceed total_input_tokens, and must equal it when uncached, cache_read and cache_write are all given; the sums must fit in i64; input_tokens may not exceed total_input_tokens; input_tokens + output_tokens must fit in i64 (counters up to 9223372036854775807 are accepted with 200 on a priced hold). Incoherent operator usage, including a token sum past i64, is refused with 400 Invalid request before settlement; the unknown hold remains unchanged (#408). meter_usage, output_image_variant and provider_cost_microusd are optional evidence that may be added to an unknown hold, never changed or erased once stored. input_image_tokens (an image edit's image input tokens, at most its uncached input) must equal a count already recorded, and is ignored on any hold that is not an image edit; an edit whose provider reported none needs it to be valued. The hold must be unknown and its execution terminal, the actor a live Platform Admin with workspace access, and the workload not realtime; otherwise 400. Without a complete pinned valuation the request is 409 (for example billing_usage without total_input_tokens on a hold pinned to a version-1 price). Token counters and provider cost are canonical decimal strings in the contract (the handler also tolerates zero-padded forms such as \"007\").",
         "operationId": "post_api_v1_workspaces_by_ws_costs_by_execution_reconcile",
         "parameters": [
           {

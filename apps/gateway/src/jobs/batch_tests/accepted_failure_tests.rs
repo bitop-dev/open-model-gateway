@@ -259,6 +259,7 @@ async fn accepted_failed_legacy_batch_preserves_unknown_usage(pool: PgPool) {
                             requests: Some(1),
                             ..MeterUsage::default()
                         },
+                        image_input: false,
                     },
                     None,
                 )

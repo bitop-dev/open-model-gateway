@@ -45,6 +45,7 @@ pub(super) fn all() -> Vec<InferenceError> {
         InferenceError::Busy,
         InferenceError::ScopeBusy,
         InferenceError::PriceUnbounded,
+        InferenceError::ImageEditNotPriced,
         InferenceError::RouteCoolingDown(1),
         InferenceError::RouteDrained(None),
         InferenceError::RouteDrained(Some(60)),
@@ -113,6 +114,7 @@ pub(super) const fn guard(error: InferenceError) -> usize {
         InferenceError::GuardrailUnavailable => 23,
         InferenceError::GuardrailThrottled(_) => 24,
         InferenceError::RouteDrained(_) => 25,
+        InferenceError::ImageEditNotPriced => 26,
     }
 }
 const _: fn(InferenceError) -> usize = guard;

@@ -100,6 +100,7 @@ fn usage(input: u64, output: u64, images: u64, variant: &str) -> Usage {
         provider_cost_is_charge: false,
         reasoning_tokens: None,
         reported_model: None,
+        input_image_tokens: None,
     }
 }
 fn finished(id: Uuid, usage: Usage) -> ExecutionFinish {
@@ -257,4 +258,225 @@ async fn unpriced_images_are_unbounded_and_unpriced_variants_stay_unknown(pool: 
         .unwrap();
     let (state, _, actual, unbounded) = amounts(&f, start.id).await;
     assert_eq!((state.as_str(), actual, unbounded), ("unknown", None, true));
+}
+
+/// An image edit's admission (`image_input`) as `ImageEditRequest` asks it.
+fn edit_admission() -> WorkloadAdmission {
+    WorkloadAdmission {
+        image_input: true,
+        ..request(1).admission()
+    }
+}
+/// Text $1/M, image input $2/M (with `image_line`), output $1/M, free
+/// images and requests.
+fn edit_lines(image_line: bool) -> Vec<Value> {
+    let mut lines = vec![
+        line(Meter::InputTokens, "1000000", 1_000_000),
+        line(Meter::OutputTokens, "1000000", 1_000_000),
+        na(Meter::CacheReadTokens),
+        na(Meter::CacheWriteTokens),
+        na(Meter::CacheWrite5mTokens),
+        na(Meter::CacheWrite1hTokens),
+        line(Meter::OutputImages, "0", 1),
+        line(Meter::Requests, "0", 1),
+    ];
+    if image_line {
+        lines.push(line(Meter::InputImageTokens, "2000000", 1_000_000));
+    }
+    lines
+}
+
+/// The price an edit is admitted on is checked under the admission lock:
+/// one without an image input rate, whatever the pre-admission read saw,
+/// refuses it before anything is written.
+#[dbtest::test]
+async fn an_edit_is_admitted_only_on_a_pinned_price_that_rates_image_tokens(pool: PgPool) {
+    let f = fixture(pool).await;
+    let deployment = images_model(&f).await;
+    let written = |f: &Fixture| {
+        let pool = f.store.pool.clone();
+        async move {
+            sqlx::query_scalar::<_, i64>("SELECT count(*) FROM governance_reservations")
+                .fetch_one(&pool)
+                .await
+                .unwrap()
+        }
+    };
+    // The fixture's v1 price, then a v3 price without the line, then one
+    // whose input limit is zero.
+    assert_eq!(
+        admit_workload_for_deployment(&f.store, &f.start(), &edit_admission(), 30, &deployment)
+            .await,
+        Err(InferenceError::ImageEditNotPriced)
+    );
+    price(&f, edit_lines(false), 1000, 1000).await;
+    assert_eq!(
+        admit_workload_for_deployment(&f.store, &f.start(), &edit_admission(), 30, &deployment)
+            .await,
+        Err(InferenceError::ImageEditNotPriced)
+    );
+    assert_eq!(written(&f).await, 0, "nothing written");
+    // Generation on the same price is admitted as before.
+    admit_workload_for_deployment(
+        &f.store,
+        &f.start(),
+        &request(1).admission(),
+        30,
+        &deployment,
+    )
+    .await
+    .unwrap();
+    // With the line, the edit is held at both input rates on the limit.
+    price(&f, edit_lines(true), 1000, 1000).await;
+    let start = f.start();
+    admit_workload_for_deployment(&f.store, &start, &edit_admission(), 30, &deployment)
+        .await
+        .unwrap();
+    assert_eq!(amounts(&f, start.id).await.1, Some(1000 + 2000 + 1000));
+    // Its provider reports no image count: unknown, hold kept, never text.
+    let mut u = usage(300, 600, 1, "1024x1024");
+    u.provider_cost_microusd = None;
+    finish(&f.store, &finished(start.id, u)).await.unwrap();
+    assert_eq!(
+        amounts(&f, start.id).await,
+        ("unknown".into(), Some(4000), None, false)
+    );
+    // An operator supplies the count: 9 text, 291 image tokens, 600 output.
+    let wrong = Usage {
+        input_image_tokens: Some(301),
+        ..u
+    };
+    assert!(
+        resolve_usage(
+            &f.store,
+            f.principal.workspace_id,
+            start.id,
+            wrong,
+            "receipt:1",
+            f.owner
+        )
+        .await
+        .is_err(),
+        "more image tokens than uncached input"
+    );
+    let resolved = Usage {
+        input_image_tokens: Some(291),
+        ..u
+    };
+    resolve_usage(
+        &f.store,
+        f.principal.workspace_id,
+        start.id,
+        resolved,
+        "receipt:1",
+        f.owner,
+    )
+    .await
+    .unwrap();
+    let (state, actual, image, components): (String, Option<i64>, Option<i64>, Value) =
+        sqlx::query_as("SELECT state,actual_microusd,input_image_tokens,cost_components FROM governance_reservations WHERE execution_id=$1")
+            .bind(start.id)
+            .fetch_one(&f.store.pool)
+            .await
+            .unwrap();
+    assert_eq!(
+        (state.as_str(), actual, image),
+        ("settled", Some(9 + 582 + 600), Some(291))
+    );
+    assert_eq!(components["input_image_tokens_microusd"], "582");
+    // The audit event records the count supplied, and a replay naming
+    // another count is the conflict any differing replay is.
+    let metadata: Value = sqlx::query_scalar(
+        "SELECT metadata FROM audit_events WHERE action='usage.reconciled' AND resource_id=$1",
+    )
+    .bind(start.id)
+    .fetch_one(&f.store.pool)
+    .await
+    .unwrap();
+    assert_eq!(metadata, json!({"input_image_tokens":"291"}));
+    resolve_usage(
+        &f.store,
+        f.principal.workspace_id,
+        start.id,
+        resolved,
+        "receipt:1",
+        f.owner,
+    )
+    .await
+    .unwrap();
+    let other = Usage {
+        input_image_tokens: Some(290),
+        ..u
+    };
+    assert!(
+        resolve_usage(
+            &f.store,
+            f.principal.workspace_id,
+            start.id,
+            other,
+            "receipt:1",
+            f.owner
+        )
+        .await
+        .is_err(),
+        "a replay with another count"
+    );
+    // A settled edit's count never changes (the 0088 guard, as 0104 has it).
+    let changed = sqlx::query(
+        "UPDATE governance_reservations SET input_image_tokens=1 WHERE execution_id=$1",
+    )
+    .bind(start.id)
+    .execute(&f.store.pool)
+    .await;
+    assert!(
+        changed
+            .unwrap_err()
+            .to_string()
+            .contains("a settled reservation cannot change")
+    );
+}
+
+/// Every edit has an image: a reported count of zero contradicts it, so the
+/// cost stays unknown (never all text), and an operator cannot supply zero.
+#[dbtest::test]
+async fn a_zero_image_count_on_an_edit_is_unknown(pool: PgPool) {
+    let f = fixture(pool).await;
+    let deployment = images_model(&f).await;
+    price(&f, edit_lines(true), 1000, 1000).await;
+    let start = f.start();
+    admit_workload_for_deployment(&f.store, &start, &edit_admission(), 30, &deployment)
+        .await
+        .unwrap();
+    let mut u = usage(300, 600, 1, "1024x1024");
+    u.provider_cost_microusd = None;
+    u.input_image_tokens = Some(0);
+    finish(&f.store, &finished(start.id, u)).await.unwrap();
+    assert_eq!(amounts(&f, start.id).await.0, "unknown");
+    assert!(
+        resolve_usage(
+            &f.store,
+            f.principal.workspace_id,
+            start.id,
+            u,
+            "receipt:1",
+            f.owner
+        )
+        .await
+        .is_err(),
+        "zero refused on reconciliation"
+    );
+    let resolved = Usage {
+        input_image_tokens: Some(291),
+        ..u
+    };
+    resolve_usage(
+        &f.store,
+        f.principal.workspace_id,
+        start.id,
+        resolved,
+        "receipt:1",
+        f.owner,
+    )
+    .await
+    .unwrap();
 }

@@ -257,6 +257,8 @@ REVIEWED = (
     ("0052_admin_token_audit.sql", "audit_events", "admin_token_id", "uuid"),
     # Expiry of the previous webhook signing reference during rotation.
     ("0057_alert_webhooks.sql", "alert_webhook_destinations", "previous_secret_until", "timestamptz"),
+    # An image edit's image input token count (#50), a usage figure.
+    ("0104_image_input_tokens.sql", "governance_reservations", "input_image_tokens", "bigint"),
 )
 
 

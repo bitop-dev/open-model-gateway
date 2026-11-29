@@ -247,6 +247,7 @@ const OBSERVED: Usage = Usage {
     provider_cost_is_charge: false,
     reasoning_tokens: None,
     reported_model: None,
+    input_image_tokens: None,
 };
 struct Adapter {
     mode: Mode,

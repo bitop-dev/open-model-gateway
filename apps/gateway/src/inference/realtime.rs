@@ -681,6 +681,7 @@ impl Engine {
                             requests: Some(1),
                             ..MeterUsage::default()
                         },
+                        image_input: false,
                     },
                     limits.lease_seconds(),
                     target,
