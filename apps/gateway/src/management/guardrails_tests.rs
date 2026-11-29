@@ -1504,3 +1504,50 @@ async fn a_put_that_would_drop_a_judge_rule_is_refused(pool: PgPool) {
             .unwrap();
     assert!(rubric.is_some(), "kept");
 }
+
+/// #845: a tightening to `stop` of a platform rule whose custom pattern
+/// later becomes unbounded (a monitor rule may have one) is shown in the
+/// effective view: the stop window can't hold the pattern, so the rule fails
+/// under its `on_error` instead of stopping.
+#[dbtest::test]
+async fn a_stop_rule_the_window_cannot_hold_is_marked_in_the_effective_view(pool: PgPool) {
+    let f = fixture(&pool).await;
+    let mut rule = custom("NEVER-[0-9]{9}");
+    rule["output"] = json!({"mode": "monitor"});
+    let (status, body) = put(
+        &f.s,
+        &f.admin,
+        TYPE_TEAM,
+        json!({"local_only": false, "rules": [rule.clone()]}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let id = body["rule_set"]["rules"][0]["id"].clone();
+    let (status, body) = put(
+        &f.s,
+        &f.owner,
+        &local(f.team),
+        json!({"rules":[{"tightens": id, "output": {"mode": "stop"}}]}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let mark = |read: &Value| read["effective"][0]["output_inactive_reason"].clone();
+    let (_, read) = call(&f.s, &f.owner, "GET", &local(f.team), Value::Null).await;
+    assert_eq!(
+        (read["effective"][0]["output"]["mode"].clone(), mark(&read)),
+        (json!("stop"), Value::Null)
+    );
+    // The platform rule, still monitor, gets a pattern a stop window can't hold.
+    rule["id"] = id;
+    rule["detector"]["patterns"] = json!(["NEVER-[0-9]+"]);
+    let (status, body) = put(
+        &f.s,
+        &f.admin,
+        TYPE_TEAM,
+        json!({"local_only": false, "rules": [rule]}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let (_, read) = call(&f.s, &f.owner, "GET", &local(f.team), Value::Null).await;
+    assert_eq!(mark(&read), json!("pattern_unbounded"));
+}

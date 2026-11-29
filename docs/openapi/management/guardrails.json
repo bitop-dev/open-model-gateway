@@ -1008,6 +1008,19 @@
                       }
                     ]
                   },
+                  "output_inactive_reason": {
+                    "anyOf": [
+                      {
+                        "type": "null"
+                      },
+                      {
+                        "enum": [
+                          "pattern_unbounded"
+                        ]
+                      }
+                    ],
+                    "description": "#845: pattern_unbounded when the entry stops responses (output.mode stop, its own or a tightening's) but a custom pattern can match more than this replica's stop window holds (GATEWAY_GUARDRAIL_OUTPUT_HOLDBACK_BYTES less 33 bytes, at most 1,024 bytes): it then fails under its on_error instead of stopping the stream; null otherwise."
+                  },
                   "input": {
                     "additionalProperties": false,
                     "properties": {
@@ -2713,6 +2726,19 @@
                       }
                     ]
                   },
+                  "output_inactive_reason": {
+                    "anyOf": [
+                      {
+                        "type": "null"
+                      },
+                      {
+                        "enum": [
+                          "pattern_unbounded"
+                        ]
+                      }
+                    ],
+                    "description": "#845: pattern_unbounded when the entry stops responses (output.mode stop, its own or a tightening's) but a custom pattern can match more than this replica's stop window holds (GATEWAY_GUARDRAIL_OUTPUT_HOLDBACK_BYTES less 33 bytes, at most 1,024 bytes): it then fails under its on_error instead of stopping the stream; null otherwise."
+                  },
                   "input": {
                     "additionalProperties": false,
                     "properties": {
@@ -4181,6 +4207,19 @@
                     ]
                   }
                 ]
+              },
+              "output_inactive_reason": {
+                "anyOf": [
+                  {
+                    "type": "null"
+                  },
+                  {
+                    "enum": [
+                      "pattern_unbounded"
+                    ]
+                  }
+                ],
+                "description": "#845: pattern_unbounded when the entry stops responses (output.mode stop, its own or a tightening's) but a custom pattern can match more than this replica's stop window holds (GATEWAY_GUARDRAIL_OUTPUT_HOLDBACK_BYTES less 33 bytes, at most 1,024 bytes): it then fails under its on_error instead of stopping the stream; null otherwise."
               },
               "input": {
                 "additionalProperties": false,
@@ -5915,6 +5954,19 @@
                       }
                     ]
                   },
+                  "output_inactive_reason": {
+                    "anyOf": [
+                      {
+                        "type": "null"
+                      },
+                      {
+                        "enum": [
+                          "pattern_unbounded"
+                        ]
+                      }
+                    ],
+                    "description": "#845: pattern_unbounded when the entry stops responses (output.mode stop, its own or a tightening's) but a custom pattern can match more than this replica's stop window holds (GATEWAY_GUARDRAIL_OUTPUT_HOLDBACK_BYTES less 33 bytes, at most 1,024 bytes): it then fails under its on_error instead of stopping the stream; null otherwise."
+                  },
                   "input": {
                     "additionalProperties": false,
                     "properties": {
@@ -7409,6 +7461,19 @@
                     "x-omg-unobserved-branch": "A local PUT validates every tightening entry against the current platform layer and phase 1 refuses every detector that sends text out, so no entry it returns is inactive."
                   }
                 ]
+              },
+              "output_inactive_reason": {
+                "anyOf": [
+                  {
+                    "type": "null"
+                  },
+                  {
+                    "enum": [
+                      "pattern_unbounded"
+                    ]
+                  }
+                ],
+                "description": "#845: pattern_unbounded when the entry stops responses (output.mode stop, its own or a tightening's) but a custom pattern can match more than this replica's stop window holds (GATEWAY_GUARDRAIL_OUTPUT_HOLDBACK_BYTES less 33 bytes, at most 1,024 bytes): it then fails under its on_error instead of stopping the stream; null otherwise."
               },
               "input": {
                 "additionalProperties": false,

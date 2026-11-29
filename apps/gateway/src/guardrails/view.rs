@@ -111,6 +111,18 @@ pub fn effective_json(effective: &[EffectiveRule], show_patterns: impl Fn(Layer)
                 v["tightened_by"] = json!(e.tightened_by);
                 v["active"] = json!(e.active());
                 v["inactive_reason"] = json!(e.inactive_reason.map(InactiveReason::as_str));
+                // A stop rule (or one a tightening made stop) whose custom
+                // patterns this replica's window cannot hold: it fails under
+                // its `on_error` instead of stopping (`guardrails::stop`).
+                let unbounded = e.rule.as_ref().is_some_and(|r| {
+                    r.output_mode == OutputMode::Stop
+                        && !r
+                            .detector
+                            .patterns
+                            .iter()
+                            .all(|p| super::stop::fits(p, super::stop::holdback()))
+                });
+                v["output_inactive_reason"] = json!(unbounded.then_some("pattern_unbounded"));
                 v
             })
             .collect(),

@@ -690,6 +690,12 @@ async fn canary(pool: PgPool, wire: Wire) {
             "the canary is found ({wire:?}, stream={stream})"
         );
     }
+    nowhere(&w, &capture).await;
+}
+
+/// No table (bytea columns read as hex too, the archive schema included),
+/// log line or metric holds the canary.
+async fn nowhere(w: &World, capture: &crate::log_capture_test::Capture) {
     let hex: String = CANARY.bytes().map(|b| format!("{b:02x}")).collect();
     let tables: Vec<(String, String)> = sqlx::query_as(
         "SELECT schemaname::text,tablename::text FROM pg_tables WHERE schemaname IN ('public','omg_archive') ORDER BY 1,2",
@@ -1272,4 +1278,51 @@ async fn a_fail_open_stop_rule_that_cannot_read_records_skipped_once(pool: PgPoo
         w.output_rows(id, 1).await,
         vec![("skipped".into(), "custom".into(), None, 1, false, false)]
     );
+}
+
+per_wire! {
+    a_canary_a_stop_rule_cuts_in_chat_output_reaches_no_client_and_nowhere: Wire::Chat => canary_stopped;
+    a_canary_a_stop_rule_cuts_in_responses_output_reaches_no_client_and_nowhere: Wire::Responses => canary_stopped;
+    a_canary_a_stop_rule_cuts_in_messages_output_reaches_no_client_and_nowhere: Wire::Messages => canary_stopped;
+    a_canary_a_block_rule_withholds_in_chat_output_reaches_no_client_and_nowhere: Wire::Chat => canary_blocked;
+    a_canary_a_block_rule_withholds_in_responses_output_reaches_no_client_and_nowhere: Wire::Responses => canary_blocked;
+    a_canary_a_block_rule_withholds_in_messages_output_reaches_no_client_and_nowhere: Wire::Messages => canary_blocked;
+}
+async fn canary_stopped(pool: PgPool, wire: Wire) {
+    canary_enforced(pool, wire, "stop").await;
+}
+async fn canary_blocked(pool: PgPool, wire: Wire) {
+    canary_enforced(pool, wire, "block").await;
+}
+/// The canary of design §11 under a rule that enforces on output (`stop` or
+/// `block`), streamed and complete: the client never receives it, the
+/// terminal error carries none of the output, and no table, log line or
+/// metric holds it.
+async fn canary_enforced(pool: PgPool, wire: Wire, mode: &str) {
+    let capture = crate::log_capture_test::Capture::start();
+    let w = world(pool, wire).await;
+    w.held_rule(&["CANARY-[0-9a-f]{12}"], "fail_closed", mode)
+        .await;
+    let action = if mode == "stop" { "stopped" } else { "blocked" };
+    for stream in [true, false] {
+        let (status, id, body) = w.raw(wire, stream).await;
+        assert_eq!(
+            status,
+            if stream { 200 } else { 400 },
+            "{wire:?} {mode} stream={stream}"
+        );
+        assert!(
+            !body.contains(&*CANARY),
+            "the client never receives it ({wire:?} {mode} stream={stream})"
+        );
+        assert!(!body.contains("Your key is"), "nor the output around it");
+        assert!(body.contains(r#""stage":"output""#));
+        let rows = w.output_rows(id, 1).await;
+        assert_eq!(
+            rows,
+            vec![(action.into(), "custom".into(), None, 1, true, true)],
+            "{wire:?} {mode} stream={stream}"
+        );
+    }
+    nowhere(&w, &capture).await;
 }

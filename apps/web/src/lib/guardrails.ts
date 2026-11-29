@@ -41,6 +41,8 @@ export type RuleSet = { id: string; layer: Layer; revision: number; local_only: 
 /** An effective entry: a rule as it runs (tightened), with its provenance. */
 export type EffectiveEntry = Partial<StoredRule> & {
   id: string; rule_set_id: string; revision: number; source: Layer; active: boolean; inactive_reason: InactiveReason | null;
+  /** #845: a stop rule whose custom pattern this replica's stop window can't hold: it fails under its on_error instead of stopping. */
+  output_inactive_reason?: "pattern_unbounded" | null;
   tightened_by?: string[]; tightens?: string;
 };
 export type WorkspaceGuardrails = {
@@ -169,17 +171,35 @@ function modelSentence(e: Partial<StoredRule>): string {
 }
 
 /**
- * What an output mode does (#842, design §14 "Output monitor"): Monitor
- * reads what the client receives from generation requests after each
- * response and records what it finds. It never withholds output, so
- * `on_error` has no effect on it.
+ * What each output mode does (#842, #845; design §14 "Output monitor",
+ * "Output blocking", "Output stopping"): what the client receives from
+ * generation requests (the answer, the reasoning a Messages client is shown
+ * and tool calls). Monitor records what it finds after the response; Stop
+ * forwards text a holdback behind what it read and cuts the stream at a
+ * finding; Block holds the whole response until it is checked. Stop and
+ * Block act after the provider did the work: a cut or withheld response is
+ * charged.
  */
-export const outputHelp = "Monitor reads what the client receives from generation requests (the answer, the reasoning a Messages client is shown and tool calls) after each response, and records what it finds. A response is never changed, delayed or refused, whatever “If the rule can't run” says. Generation requests only; up to the first 4 MiB of each response by default.";
+export type OutputMode = "off" | "monitor" | "stop" | "block";
+export const outputModeLabels: Record<OutputMode, string> = {
+  off: "Off: responses are not checked",
+  monitor: "Monitor: record what responses contain, never change them",
+  stop: "Stop: cut a streamed response before what it finds (text arrives a holdback late, 512 bytes by default; tool calls only once the response ended)",
+  block: "Block: hold each response until it is checked (clients see nothing until it ended); withhold it when the rule finds something",
+};
+export const outputHelp = "On generation requests (the answer, the reasoning a Messages client is shown and tool calls; up to the first 4 MiB of each response by default). Monitor records what it finds after each response and never changes, delays or refuses one. Stop forwards a stream's text about a holdback (512 bytes) behind what it has read and cuts the stream before any byte of what it finds leaves; tool calls are held whole until the response ended and was checked. Block holds each response until it ended and was checked, then sends it unchanged or withholds it. Stop and Block act after the provider generated the response: a cut or withheld response is still charged, and so is one withheld because the rule couldn't check it (“If the rule can't run”: Refuse). A non-streamed response is checked whole under both.";
 export function outputNote(e: Partial<StoredRule>): string {
-  if ((e.output?.mode ?? "off") === "off") return "";
+  const mode = (e.output?.mode ?? "off") as OutputMode;
+  if (mode === "off") return "";
   const generation = (e.workloads ?? ["generation", "embeddings"]).includes("generation");
   if (!generation) return " Its check of responses doesn't apply: it covers no generation requests.";
-  return e.output?.mode === "monitor" ? " On responses: reads what the client receives from generation requests after each response and records what it finds; a response is never changed or refused." : " On responses: a mode this release doesn't run.";
+  const notes: Record<OutputMode, string> = {
+    off: "",
+    monitor: " On responses: reads what the client receives from generation requests after each response and records what it finds; a response is never changed or refused.",
+    stop: " On responses: forwards a stream's text a holdback behind what it read and cuts the stream before what it finds (tool calls only after the response ended and was checked); a cut response is still charged.",
+    block: " On responses: holds each response until it ended and was checked, then sends it unchanged or withholds it; a withheld response is still charged.",
+  };
+  return notes[mode] ?? " On responses: a mode this release doesn't run.";
 }
 export type RedactScope = "user_text" | "latest_user_turn" | "all";
 /** What each redact scope covers, as a noun phrase. */
@@ -192,7 +212,7 @@ export const redactScopeLabels: Record<RedactScope, string> = {
 };
 /** What a redact rule leaves as it is, in plain words (design §8). */
 const redactNote = (scope: RedactScope) => ` It does not change assistant turns, tool calls (their ids, names and arguments)${scope === "all" ? "" : ", tool results"}, system text, thinking, tool definitions (descriptions and parameter schemas), stop sequences, the output format or a forced tool's name: what it finds there is sent as written and recorded as monitored.${scope === "latest_user_turn" ? " Earlier turns are sent as written, so a value seen before reaches the provider again." : ""} Only Block keeps a value it finds there from leaving. Nothing maps a placeholder back: replies may contain [REDACTED:…].`;
-export const inspectedSentence = (workloads: Workload[]) => `Guardrails check the input of ${list(workloads.map(w => workloadLabels[w]?.toLowerCase() ?? w))} requests (also token counts and gateway-run batch lines). A rule may also name image generation, transcription and realtime, whose content is never read; other workloads (speech, rerank, video) are not checked. Response text is checked only by a rule whose output mode is Monitor: on generation requests, after each response, recording what it finds and never changing or refusing a response. A Block rule refuses a request it can't read (one with an image, audio or a document that isn't plain text, or any request of a workload that is never read) unless it lets such content through unread, recorded as not readable, and refuses a native batch when it is created whatever it says: a batch run in the gateway has each line checked. When the gateway is too busy to check a request, or a custom pattern takes too long on it, the request is refused with a 503 under any rule, Monitor included: nothing goes on unchecked.`;
+export const inspectedSentence = (workloads: Workload[]) => `Guardrails check the input of ${list(workloads.map(w => workloadLabels[w]?.toLowerCase() ?? w))} requests (also token counts and gateway-run batch lines). A rule may also name image generation, transcription and realtime, whose content is never read; other workloads (speech, rerank, video) are not checked. Response text is checked only by a rule with an output mode, on generation requests: Monitor records what it finds after each response and never changes one; Stop cuts a stream before what it finds; Block holds each response until it is checked (a cut or withheld response is still charged). A Block rule refuses a request it can't read (one with an image, audio or a document that isn't plain text, or any request of a workload that is never read) unless it lets such content through unread, recorded as not readable, and refuses a native batch when it is created whatever it says: a batch run in the gateway has each line checked. When the gateway is too busy to check a request, or a custom pattern takes too long on it, the request is refused with a 503 under any rule, Monitor included: nothing goes on unchecked.`;
 /**
  * What a rule's `on_error` covers (enforce.rs `failed`, design §4): only a
  * rule that can't run at all. A busy gateway or a spent check budget refuses
