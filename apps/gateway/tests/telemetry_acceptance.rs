@@ -574,8 +574,8 @@ async fn a_collector_outage_never_fails_or_slows_inference_and_drops_are_counted
 
     // Phase 1: closed port. A socket that is bound but never listens
     // refuses every connection and keeps its port, so no listener this test
-    // starts afterwards (the gateway's, the mock provider's) can be given
-    // the same port and answer the exporter instead.
+    // starts afterwards (the gateway's API and metrics listeners) can be
+    // given the same port and answer the exporter instead.
     let closed = tokio::net::TcpSocket::new_v4().unwrap();
     closed.bind("127.0.0.1:0".parse().unwrap()).unwrap();
     let closed_addr = closed.local_addr().unwrap();
@@ -585,6 +585,10 @@ async fn a_collector_outage_never_fails_or_slows_inference_and_drops_are_counted
 
     let dropped_before = gateway
         .metric_value("gateway_trace_dropped_spans_total", "reason=\"delivery\"")
+        .await;
+    // The counters are process-wide: this phase's own failure is the change.
+    let transport_before = gateway
+        .metric_value("gateway_trace_deliveries_total", "outcome=\"transport\"")
         .await;
     let timings = timed_chats(&gateway, &keys.team_key.token).await;
     assert_no_request_slowed("a closed collector", &timings, baseline);
@@ -607,8 +611,8 @@ async fn a_collector_outage_never_fails_or_slows_inference_and_drops_are_counted
         .metric_value("gateway_trace_deliveries_total", "outcome=\"transport\"")
         .await;
     assert!(
-        transport_deliveries >= 1.0,
-        "a closed port must be counted as a transport delivery failure: {}",
+        transport_deliveries > transport_before,
+        "a closed port must be counted as a transport delivery failure (before={transport_before}): {}",
         gateway.metric_lines("gateway_trace_deliveries_total").await
     );
     gateway.shutdown().await;
