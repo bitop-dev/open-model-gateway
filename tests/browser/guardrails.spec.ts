@@ -211,3 +211,75 @@ test("a workspace rule blocks a request and the admin pages show the layers", as
     for (const session of [alex, blair, operator, auditor]) await session.context.close();
   }
 });
+
+/*
+ * System One rules (#843): a Platform Admin adds one to a Team's override
+ * through the rule dialog (the model picker offers only models that serve
+ * System One), the Team's admin sees where its text goes and that its model
+ * can't be used yet, and tightens it by reading all turns (never by
+ * redacting). No detector call is made: the model has no route, and the rule
+ * is a fail-open monitor rule.
+ */
+test("a platform admin adds a System One rule and the workspace sees where its text goes", async ({ browser }) => {
+  const ws = readFixture().product!, unique = Date.now().toString(36), model = `guard/${unique}`, chat = `guard-chat/${unique}`;
+  const local = `/workspaces/${ws}/guardrails`, platform = `/platform/workspaces/${ws}/guardrails`;
+  const operator = await signIn(browser, "operator"), alex = await signIn(browser, "alex");
+  const create = async (body: unknown) => { const r = await api(operator.page, "POST", "/platform/models", body); expect(r.status(), await r.text()).toBe(200); return (await r.json()).id as string; };
+  const guard = await create({ public_name: model, display_name: `Guard ${unique}`, enabled: true, supported_protocols: ["systemone"] });
+  const other = await create({ public_name: chat, display_name: `Chat ${unique}`, enabled: true, supported_protocols: ["chat_completions"] });
+  try {
+    await operator.page.goto(`/admin/teams/${ws}?tab=guardrails`);
+    await operator.page.getByRole("button", { name: "Override the default" }).click();
+    await operator.page.getByRole("dialog", { name: "Override the default for this workspace?" }).getByRole("button", { name: "Create override" }).click();
+    await expect(operator.page.getByRole("heading", { name: "Platform override" })).toBeVisible();
+    await operator.page.getByRole("button", { name: "Add rule" }).click();
+    const add = operator.page.getByRole("dialog", { name: "Add a rule to platform override" });
+    await add.getByRole("textbox", { name: "Name" }).fill(`Moderation ${unique}`);
+    await add.getByRole("combobox", { name: "Detector", exact: true }).selectOption("systemone");
+    await expect(add.getByRole("combobox", { name: "Looks for" })).toHaveCount(0);
+    await add.getByRole("combobox", { name: /^Detector model/ }).fill(unique);
+    await expect(add.getByRole("option", { name: `Guard ${unique} · ${model}` })).toBeVisible();
+    await expect(add.getByRole("option", { name: new RegExp(chat) })).toHaveCount(0);
+    await add.getByRole("option", { name: `Guard ${unique} · ${model}` }).click();
+    await expect(add.getByText(/through its route's provider\. Each check is a detector call billed to the requesting key, also when the request is then refused\./)).toBeVisible();
+    await add.getByRole("checkbox", { name: /^Moderation:/ }).check();
+    await expect(add.getByText(/No scope reads system or developer text, assistant text/).first()).toBeVisible();
+    await add.getByRole("combobox", { name: "If the rule can't run" }).selectOption("fail_open");
+    await expect(add.getByText(/under load the rule only advises/)).toBeVisible();
+    await expectAccessible(operator.page, "system one rule dialog");
+    await add.getByRole("button", { name: "Add rule" }).click();
+    await expect(add).toBeHidden();
+    const stored = (await (await api(operator.page, "GET", platform)).json()).override.rules;
+    expect(stored.at(-1)).toEqual(expect.objectContaining({ name: `Moderation ${unique}`, scope: "new_content", threshold: 0.5, timeout_ms: 5000, on_error: "fail_open", input: expect.objectContaining({ action: "monitor" }), detector: expect.objectContaining({ kind: "systemone", model, categories: ["moderation"] }) }));
+    // The model a rule names cannot be renamed under it.
+    const rename = await api(operator.page, "PATCH", `/platform/models/${guard}`, { public_name: `${model}-2` });
+    expect(rename.status()).toBe(409);
+    expect((await rename.json()).error.reason).toBe("model_named_by_guardrail");
+
+    // The Team's admin: where the text goes, and that the model can't be used yet.
+    await alex.page.goto(`/workspaces/${ws}/settings?tab=guardrails`);
+    const effective = alex.page.getByRole("table", { name: /^Guardrails in effect for / });
+    await expect(effective.getByText(`Moderation ${unique}`)).toBeVisible();
+    await expect(effective.getByText(`The text it reads is sent out of the gateway to ${model}.`, { exact: false })).toBeVisible();
+    await expect(effective.getByText("Model unavailable")).toBeVisible();
+    await expect(effective.getByText(/^Can't check: .*Requests go on unjudged, recorded\.$/)).toBeVisible();
+    // Tightened by reading all turns: no redaction, no check of responses.
+    await alex.page.getByRole("button", { name: `Tighten Moderation ${unique}` }).click();
+    const tighten = alex.page.getByRole("dialog", { name: `Tighten Moderation ${unique}` });
+    await expect(tighten.getByRole("combobox", { name: /^On input/ }).locator("option", { hasText: /^Redact/ })).toHaveCount(0);
+    await expect(tighten.getByRole("combobox", { name: /^On responses/ })).toHaveCount(0);
+    await tighten.getByRole("combobox", { name: /^Reads/ }).selectOption("all");
+    await tighten.getByRole("button", { name: "Tighten" }).click();
+    await expect(tighten).toBeHidden();
+    expect((await (await api(alex.page, "GET", local)).json()).local.rules).toEqual(expect.arrayContaining([expect.objectContaining({ tightens: stored.at(-1).id, scope: "all" })]));
+    await expect(effective.getByText(/whether the user and tool text of every turn of generation requests/)).toBeVisible();
+    await expectAccessible(alex.page, "workspace guardrails with a system one rule");
+    await alex.page.setViewportSize({ width: 390, height: 844 });
+    await expectNoHorizontalScroll(alex.page);
+  } finally {
+    expect((await api(alex.page, "PUT", local, { expected: await built(alex.page, local, "local"), rules: [] })).status()).toBe(200);
+    await api(operator.page, "DELETE", `${platform}${await resetQuery(operator.page, platform)}`);
+    for (const id of [guard, other]) await api(operator.page, "PATCH", `/platform/models/${id}`, { enabled: false });
+    for (const session of [alex, operator]) await session.context.close();
+  }
+});
