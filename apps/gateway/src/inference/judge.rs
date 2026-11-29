@@ -35,14 +35,16 @@ impl Engine {
             crate::metrics::guardrail_capacity_denied();
             DetectError::NotMade
         };
-        let Some(_share) = self.guardrail_shares.take(principal.workspace_id) else {
+        let Some(share) = self.guardrail_shares.take(principal.workspace_id) else {
             return Err(not_made());
         };
         let Ok(permit) = self.guardrail_capacity.clone().try_acquire_owned() else {
             return Err(not_made());
         };
+        // The share travels with the permit (`guardrail_share::Held`): a
+        // settlement that outlives the call keeps both.
         let call = generation::Generation {
-            permit: Arc::new(Mutex::new(Some(permit))),
+            permit: Arc::new(Mutex::new(Some((permit, Some(share))))),
             deadline,
             guardrail_parent: Some(parent),
         };
