@@ -356,6 +356,7 @@ export const refusalMessages: Record<string, string> = {
   guardrail_egress_not_allowed: "This workspace's platform rules keep text inside the gateway, so this rule isn't allowed.",
   guardrail_detector_unavailable: "That option isn't available in this release, or not for these requests (responses are checked on generation requests only).",
   guardrail_pattern_invalid: "A pattern doesn't compile within the limits. Check it and try again.",
+  guardrail_pattern_unbounded: "A custom pattern of this rule can match more than the stop window reads at once (its repetitions are unbounded, or longer than about the holdback): bound it, or choose Block on responses.",
   guardrail_redact_generation_only: "A redact rule can only cover generation requests: untick the other request types.",
   guardrail_layer_changed: "This changed since you opened it. The page now shows the current rules: check them and try again.",
 };

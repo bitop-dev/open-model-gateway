@@ -1169,7 +1169,8 @@
                   "revision",
                   "tightened_by",
                   "active",
-                  "inactive_reason"
+                  "inactive_reason",
+                  "output_inactive_reason"
                 ],
                 "type": "object"
               },
@@ -2887,7 +2888,8 @@
                   "revision",
                   "tightened_by",
                   "active",
-                  "inactive_reason"
+                  "inactive_reason",
+                  "output_inactive_reason"
                 ],
                 "type": "object"
               },
@@ -4369,7 +4371,8 @@
               "revision",
               "tightened_by",
               "active",
-              "inactive_reason"
+              "inactive_reason",
+              "output_inactive_reason"
             ],
             "type": "object"
           },
@@ -6115,7 +6118,8 @@
                   "revision",
                   "tightened_by",
                   "active",
-                  "inactive_reason"
+                  "inactive_reason",
+                  "output_inactive_reason"
                 ],
                 "type": "object"
               },
@@ -7623,7 +7627,8 @@
               "revision",
               "tightened_by",
               "active",
-              "inactive_reason"
+              "inactive_reason",
+              "output_inactive_reason"
             ],
             "type": "object"
           },

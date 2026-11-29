@@ -299,7 +299,8 @@ export function tightenRule(ask: ReturnType<typeof useAction>, rule: EffectiveEn
       const action = v.action ? { input: { action: v.action } } : existing?.input?.action ? { input: { action: existing.input.action } } : {};
       const blocks = current === "block" || v.action === "block";
       const deny = (blocks && v.uninspectable === "deny") || existing?.uninspectable === "deny" ? { uninspectable: "deny" } : {};
-      const onError = v.on_error ? { on_error: v.on_error } : {};
+      // A failure mode chosen for stopped or held responses is sent only while one is chosen.
+      const onError = v.on_error && (model || enforcesOutput(v.output)) ? { on_error: v.on_error } : {};
       return guardrailWrite(() => save([...others.map(toInput), { ...kept, tightens: rule.id, ...action, ...deny, ...output, ...scope, ...threshold, ...onError }], signal), names);
     } });
 }

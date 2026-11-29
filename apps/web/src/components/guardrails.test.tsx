@@ -776,6 +776,20 @@ describe("Output blocking and stopping (#845)", () => {
     await waitFor(() => expect(writes(fetch)).toHaveLength(1));
     expect(writes(fetch)[0]![2].rules).toEqual([{ tightens: "r-watch", output: { mode: "block" }, on_error: "fail_closed" }]);
   });
+  it("sends a failure mode chosen for held responses only while responses are held", async () => {
+    const watch: StoredRule = { ...secrets, id: "r-watch", name: "Watch", input: { action: "monitor", redact_scope: "user_text" }, output: { mode: "monitor" }, on_error: "fail_open" };
+    const fetch = serve({ [guardrailsPath(team.id)]: () => view({ platform: { source: "type_default", rule_set: { ...platformSet, rules: [watch] } }, local: { ...localSet, rules: [] }, effective: [effective(watch, "type_default", "set-p")] }) });
+    const user = mount(<WorkspaceGuardrailsTab workspace={team} />);
+    await user.click(await screen.findByRole("button", { name: "Tighten Watch" }));
+    await user.selectOptions(screen.getByLabelText("On input"), "block");
+    await user.selectOptions(screen.getByLabelText("On responses"), "block");
+    await user.selectOptions(screen.getByLabelText("If the rule can't check a response"), "fail_closed");
+    // Back to keeping the responses as they are: the choice made for held responses goes with them.
+    await user.selectOptions(screen.getByLabelText("On responses"), "");
+    await user.click(screen.getByRole("button", { name: "Tighten" }));
+    await waitFor(() => expect(writes(fetch)).toHaveLength(1));
+    expect(writes(fetch)[0]![2].rules).toEqual([{ tightens: "r-watch", input: { action: "block" } }]);
+  });
   it("shows a stop rule whose pattern the stop window can't hold, and marks a tightening to stop of it", async () => {
     const cut: StoredRule = { ...codes, id: "r-cut", name: "Cut", output: { mode: "stop" }, on_error: "fail_open" };
     const tightening = { id: "t-cut", tightens: "r-cut", output: { mode: "stop" } };

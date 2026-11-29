@@ -347,11 +347,11 @@ The modes:
   - Frontends send only content-free opening events beforehand: Chat's role chunk, `response.created`/`response.in_progress`, or `message_start`.
   - Their existing 15 s SSE keep-alives keep idle proxies from closing the connection.
   - Clients see no tokens until the end, which is why the dashboard shows the mode.
-- **Stop-mid-stream.** Text is forwarded with a holdback (default 256 bytes, configurable up to 4 KiB).
-  - Every stop-mode pattern must have a maximum match length no larger than the holdback. It is computed at save time with `regex-syntax` (`Hir::properties().maximum_len()`).
-  - A pattern with an unbounded or longer maximum is rejected (`guardrail_pattern_unbounded`), or rewritten to trigger on a short prefix. For example, the built-in PEM rule triggers on its `-----BEGIN … PRIVATE KEY-----` line, because the full key is 1.7 KB or more.
+- **Stop-mid-stream.** Text is forwarded with a holdback (default 512 bytes, 320 to 4,096; as built, §14 "Output stopping (#845)").
+  - Every stop-mode pattern must have a maximum match length that, with 33 bytes of context, fits the holdback (and is at most 1,024 bytes). It is computed at save time with `regex-syntax` (`Hir::properties().maximum_len()`).
+  - A pattern with an unbounded or longer maximum is rejected (`guardrail_pattern_unbounded`). The built-in shapes are read as they are and held back while they grow (the PEM rule matches its `-----BEGIN … PRIVATE KEY-----` line, because the full key is 1.7 KB or more).
   - On a match the loop calls `guard.finish(Failed, Some(GuardrailOutputBlocked))`, yields the error, then drops upstream, which cancels it. The finished guard's `drop` is a no-op. Usage is usually unreported, so the hold stays unknown. Sent tokens can't be taken back.
-  - Responses and Messages already emit tool calls whole ([protocol matrix](protocol-matrix.md#streaming-and-evidence-boundaries)); Chat streams tool-call deltas, so the holdback covers them.
+  - Tool calls are held whole: from a stream's first tool-call event the rest is held and checked at the end, as under block (§14).
   - **Recommendation:** pattern rules only in this mode.
 
 ## 8. Coding agents

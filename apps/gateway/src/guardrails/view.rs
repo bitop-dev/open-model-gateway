@@ -114,13 +114,9 @@ pub fn effective_json(effective: &[EffectiveRule], show_patterns: impl Fn(Layer)
                 // A stop rule (or one a tightening made stop) whose custom
                 // patterns this replica's window cannot hold: it fails under
                 // its `on_error` instead of stopping (`guardrails::stop`).
+                // The write path's own check (`write::stops_within`).
                 let unbounded = e.rule.as_ref().is_some_and(|r| {
-                    r.output_mode == OutputMode::Stop
-                        && !r
-                            .detector
-                            .patterns
-                            .iter()
-                            .all(|p| super::stop::fits(p, super::stop::holdback()))
+                    r.output_mode == OutputMode::Stop && !super::write::stops_within(r)
                 });
                 v["output_inactive_reason"] = json!(unbounded.then_some("pattern_unbounded"));
                 v
