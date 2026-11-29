@@ -31,8 +31,9 @@ struct RuleRow {
     uninspectable: Option<String>,
     patterns: Vec<String>,
     kinds: Vec<String>,
+    rubric: Option<String>,
 }
-const RULE_COLUMNS: &str = "id,tightens_rule_id,name,protection,detector_kind,detector_ref,categories,input_action,redact_scope,output_mode,(threshold*1000)::int AS threshold,on_error,timeout_ms,workloads,uninspectable,patterns,kinds";
+const RULE_COLUMNS: &str = "id,tightens_rule_id,name,protection,detector_kind,detector_ref,categories,input_action,redact_scope,output_mode,(threshold*1000)::int AS threshold,on_error,timeout_ms,workloads,uninspectable,patterns,kinds,rubric";
 
 fn names<T: Copy + Ord>(
     parse: fn(&str) -> Option<T>,
@@ -63,6 +64,7 @@ fn decode(row: RuleRow) -> Result<StoredRule, Unreadable> {
         uninspectable,
         patterns: pats,
         kinds,
+        rubric,
     } = row;
     let threshold = threshold
         .map(|t| u16::try_from(t).map_err(|_| bad()))
@@ -108,6 +110,7 @@ fn decode(row: RuleRow) -> Result<StoredRule, Unreadable> {
                 patterns: pats,
                 kinds: names(Kind::parse, &kinds).ok_or_else(bad)?,
                 reference,
+                rubric,
             },
             input_action: input
                 .as_deref()
