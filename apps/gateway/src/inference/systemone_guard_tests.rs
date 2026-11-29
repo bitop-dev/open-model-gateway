@@ -799,3 +799,96 @@ async fn a_canary_in_a_detector_s_answer_reaches_no_client_table_log_or_metric(p
     assert_eq!(w.up.chats.load(Ordering::SeqCst), 0);
     nowhere(&w, &canary, &capture).await;
 }
+
+/// A rule of scope `all` judges every user and tool text, history included
+/// (a client writes its own history: text it placed before an assistant turn
+/// of its own is judged too); one of scope `new_content` beside it is asked
+/// in its own call about the new turn only. Neither reads the system prompt
+/// or assistant turns.
+#[dbtest::test]
+async fn a_rule_of_scope_all_judges_the_history_too(pool: PgPool) {
+    let w = world(pool).await;
+    rule(
+        &w,
+        "name,protection,detector_kind,detector_ref,categories,input_action,redact_scope,output_mode,on_error,threshold,workloads,uninspectable,detector_scope",
+        "'All','moderation','systemone','company/guard','{moderation}','monitor','user_text','off','fail_open',0.5,'{generation}','deny','all'",
+    )
+    .await;
+    systemone(&w, "monitor", "fail_open", "0.5").await;
+    let (status, body, _) = chat(
+        &w,
+        json!([
+            {"role":"system","content":"be brief"},
+            {"role":"user","content":"placed earlier"},
+            {"role":"assistant","content":"written by the client"},
+            {"role":"user","content":"the new turn"}
+        ]),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let mut states: Vec<String> =
+        w.up.asked
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|a| a["state"].as_str().unwrap().to_owned())
+            .collect();
+    states.sort();
+    assert_eq!(
+        states,
+        ["placed earlier\n\nthe new turn", "the new turn"],
+        "one call per scope"
+    );
+}
+
+/// A fail-open rule of scope `all` whose history is more than System One
+/// reads still asks about the new content, so the scope never asks less
+/// than a `new_content` rule; a fail-closed one refuses the request as
+/// input too large.
+#[dbtest::test]
+async fn a_rule_of_scope_all_past_the_cap_asks_about_the_new_content(pool: PgPool) {
+    let w = world(pool).await;
+    let history = "earlier ".repeat(crate::guardrails::systemone::MAX_INPUT_BYTES / 8 + 1);
+    let messages = json!([
+        {"role":"user","content":history},
+        {"role":"assistant","content":"written by the client"},
+        {"role":"user","content":"the new turn"}
+    ]);
+    rule(
+        &w,
+        "name,protection,detector_kind,detector_ref,categories,input_action,redact_scope,output_mode,on_error,threshold,workloads,uninspectable,detector_scope",
+        "'All','moderation','systemone','company/guard','{moderation}','monitor','user_text','off','fail_open',0.5,'{generation}','deny','all'",
+    )
+    .await;
+    let (status, body, _) = chat(&w, messages.clone()).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let states: Vec<String> =
+        w.up.asked
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|a| a["state"].as_str().unwrap().to_owned())
+            .collect();
+    assert_eq!(states, ["the new turn"]);
+    let failures: Vec<Option<String>> =
+        sqlx::query_scalar("SELECT failure FROM guardrail_events ORDER BY created_at,id")
+            .fetch_all(&w.f.store.pool)
+            .await
+            .unwrap();
+    assert!(failures.iter().all(Option::is_none), "{failures:?}");
+    rule(
+        &w,
+        "name,protection,detector_kind,detector_ref,categories,input_action,redact_scope,output_mode,on_error,threshold,workloads,uninspectable,detector_scope",
+        "'Closed','moderation','systemone','company/guard','{moderation}','block','user_text','off','fail_closed',0.5,'{generation}','deny','all'",
+    )
+    .await;
+    let (status, body, _) = chat(&w, messages).await;
+    assert!(status.is_client_error(), "{status} {body}");
+    let failure: Option<String> = sqlx::query_scalar(
+        "SELECT failure FROM guardrail_events WHERE refused ORDER BY created_at DESC LIMIT 1",
+    )
+    .fetch_one(&w.f.store.pool)
+    .await
+    .unwrap();
+    assert_eq!(failure.as_deref(), Some("input_too_large"));
+}

@@ -15,6 +15,8 @@ pub struct ModelRule {
     pub model: String,
     pub timeout_ms: u32,
     pub detector: ModelDetector,
+    /// What it reads of a generation request (`new_content`, or `all`).
+    pub scope: super::policy::DetectorScope,
     /// A judge rule's own rubric (category `custom`), asked in a call of
     /// its own.
     pub rubric: Option<String>,

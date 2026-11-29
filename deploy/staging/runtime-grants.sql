@@ -247,14 +247,16 @@ GRANT EXECUTE ON FUNCTION public.omg_access_review_start_scheduled(uuid,uuid,uui
 GRANT SELECT ON public.guardrail_rule_sets,public.guardrail_rules TO gateway_runtime;
 GRANT INSERT(id,layer,kind,workspace_id,local_only,updated_by),UPDATE(revision,local_only,updated_by),DELETE ON public.guardrail_rule_sets TO gateway_runtime;
 -- #841 (0099): a personal-data rule's kinds are written with the rule.
-GRANT INSERT(id,rule_set_id,position,tightens_rule_id,name,protection,detector_kind,detector_ref,categories,input_action,redact_scope,output_mode,threshold,on_error,timeout_ms,workloads,uninspectable,patterns,kinds,rubric),DELETE ON public.guardrail_rules TO gateway_runtime;
+-- #843 (0106): a model rule's scope (detector_scope) is written with it.
+GRANT INSERT(id,rule_set_id,position,tightens_rule_id,name,protection,detector_kind,detector_ref,categories,input_action,redact_scope,output_mode,threshold,on_error,timeout_ms,workloads,uninspectable,patterns,kinds,rubric,detector_scope),DELETE ON public.guardrail_rules TO gateway_runtime;
 GRANT EXECUTE ON FUNCTION public.guardrail_patterns_valid(text[]) TO gateway_runtime;
 -- #841 (0099): the kinds CHECK of guardrail_rules runs as the writer.
 GRANT EXECUTE ON FUNCTION public.guardrail_kinds_valid(text[]) TO gateway_runtime;
 -- Guardrail decisions (0095): appended by the engine, read by Logs; never
 -- changed or removed (append-only history, archived by the owner).
 -- #841 (0099): a personal-data decision's kind (a fixed label) is appended with it.
-GRANT SELECT,INSERT(id,root_request_id,workspace_id,api_key_id,operation,model,streamed,stage,rule_set_id,rule_id,revision,layer,detector_kind,category,action,count,refused,tightened,omitted,kind,refuses) ON public.guardrail_events TO gateway_runtime;
+-- #843 (0106): why a refusing detector failed is appended with its decision.
+GRANT SELECT,INSERT(id,root_request_id,workspace_id,api_key_id,operation,model,streamed,stage,rule_set_id,rule_id,revision,layer,detector_kind,category,action,count,refused,tightened,omitted,kind,refuses,failure) ON public.guardrail_events TO gateway_runtime;
 -- Installation spend rules (0026) edit their period and reference amount.
 GRANT UPDATE(name,enabled,budget_layers,thresholds,spike_factor_percent,min_spend_microusd,
  window_minutes,error_rate_percent,min_requests,consecutive_failures,provider_connection_id,

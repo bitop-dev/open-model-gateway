@@ -1884,6 +1884,7 @@ async fn a_fail_open_release_hands_off_its_copy_at_the_deadline() {
             patterns: vec!["NEVER-[0-9]{9}".into()],
             kinds: Default::default(),
             reference: None,
+            scope: None,
             rubric: None,
         },
         input_action: InputAction::Off,

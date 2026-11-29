@@ -735,3 +735,166 @@ describe("Output monitor (#842)", () => {
     expect(screen.getByText("Response · Monitored")).toBeTruthy();
   });
 });
+
+describe("System One rules (#843)", () => {
+  const guard: StoredRule = { ...secrets, id: "r-guard", name: "Moderation", protection: "moderation", detector: { kind: "systemone", categories: ["moderation"], model: "company/guard", pattern_count: 0, egress: "model" }, input: { action: "block" }, output: { mode: "off" }, on_error: "fail_open", threshold: 0.5, timeout_ms: 5000, scope: "new_content" };
+  const status = (patch: Partial<NonNullable<StoredRule["detector"]["model_status"]>> = {}) => ({ usable: true, reason: null, providers: ["openrouter"], ...patch });
+  const inEffect = (rule: StoredRule, s = status()): EffectiveEntry => ({ ...effective(rule, "type_default", "set-p"), detector: { ...rule.detector, model_status: s } });
+  const models = { data: [
+    { id: "m-guard", public_name: "company/guard", display_name: "Guard", enabled: true, supported_protocols: ["systemone"] },
+    { id: "m-chat", public_name: "company/chat", display_name: "Chat", enabled: true, supported_protocols: ["chat_completions"] },
+  ] };
+
+  it("says what it asks, about which text, what no scope reads, that checks are billed, the fail-open limit and where the text goes", () => {
+    const text = inspectionSentence(inEffect(guard));
+    expect(text).toContain("Asks company/guard whether the user and tool text after the last assistant turn of generation requests and the input of embeddings requests contain harmful content");
+    expect(text).toContain("(found at a probability of 0.5 or more), and refuses a request where it finds one.");
+    expect(text).toContain("No scope reads system or developer text, assistant text, an assistant turn's tool-call arguments, tool definitions or a trailing prefill");
+    expect(text).toContain("Each check is a detector call billed to the requesting key (rules asking one model about the same text share one), also when the request is then refused.");
+    expect(text).toContain("under load the rule only advises");
+    expect(text).toContain("The text it reads is sent out of the gateway to company/guard, served by openrouter.");
+    expect(inspectionSentence({ ...guard, scope: "all", on_error: "fail_closed" })).toContain("its cost grows with the conversation");
+    expect(inspectionSentence({ ...guard, on_error: "fail_closed" })).toContain("If the detector can't answer, the request is refused.");
+  });
+  it("sends a model rule back with its model and scope, and a tightening with its scope", () => {
+    expect(toInput({ ...guard, scope: "all" })).toMatchObject({ detector: { kind: "systemone", categories: ["moderation"], model: "company/guard" }, scope: "all", threshold: 0.5, timeout_ms: 5000 });
+    expect(toInput({ id: "t", tightens: "r-guard", scope: "all", threshold: 0.3 })).toEqual({ id: "t", tightens: "r-guard", scope: "all", threshold: 0.3 });
+    // A tightening to redact or an output mode never applies to a model rule; a scope never to a pattern rule.
+    expect(stricterPart({ tightens: "r-guard", input: { action: "redact" }, output: { mode: "monitor" }, scope: "all" }, guard)).toEqual({ tightens: "r-guard", scope: "all" });
+    expect(stricterPart({ tightens: "r-secrets", scope: "all" }, secrets)).toBeNull();
+  });
+  it("adds a System One rule to a type default, choosing only among models that serve System One", async () => {
+    const data: TypeDefault = { kind: "team", rule_set: platformSet, inspected_workloads: ["generation", "embeddings"] };
+    const fetch = serve({ [typeDefaultPath("team")]: () => data, [`/api/v1/platform/models`]: () => models });
+    const user = mount(<AdminGuardrails session={admin} tab="team" onTabChange={() => {}} />);
+    await user.click(await screen.findByRole("button", { name: "Add rule" }));
+    await user.type(screen.getByLabelText("Name"), "Moderation");
+    await user.selectOptions(screen.getByLabelText("Detector"), "systemone");
+    expect(screen.queryByLabelText("Looks for")).toBeNull();
+    await user.type(screen.getByRole("combobox", { name: /^Detector model/ }), "company");
+    // While the choices are open: the System One model, never the chat model.
+    expect(await screen.findByRole("option", { name: "Guard · company/guard" })).toBeTruthy();
+    expect(screen.queryByRole("option", { name: /company\/chat/ })).toBeNull();
+    await user.click(screen.getByRole("option", { name: "Guard · company/guard" }));
+    expect(fetch.mock.calls.some(([path]) => String(path).startsWith("/api/v1/platform/models?type=systemone&enabled=true&q=company"))).toBe(true);
+    expect(screen.getByText(/The text the rule reads is sent to this model, through its route's provider/)).toBeTruthy();
+    await user.click(screen.getByRole("checkbox", { name: /^Moderation: harmful content/ }));
+    await user.selectOptions(screen.getByLabelText("On input"), "block");
+    await user.clear(screen.getByLabelText("Threshold"));
+    await user.type(screen.getByLabelText("Threshold"), "0.3");
+    await user.selectOptions(screen.getByLabelText("Reads"), "all");
+    await user.selectOptions(screen.getByLabelText("If the rule can't run"), "fail_open");
+    expect(screen.getByText(/under load the rule only advises/)).toBeTruthy();
+    await user.click(screen.getByRole("button", { name: "Add rule" }));
+    await waitFor(() => expect(writes(fetch)).toHaveLength(1));
+    expect(writes(fetch)[0]![2].rules).toEqual([toInput(secrets), {
+      name: "Moderation", protection: "moderation", detector: { kind: "systemone", categories: ["moderation"], model: "company/guard" }, input: { action: "block" },
+      scope: "all", threshold: 0.3, timeout_ms: 5000, on_error: "fail_open", workloads: ["generation", "embeddings"],
+    }]);
+  });
+  it("offers no model detector where text stays inside the gateway, nor in a workspace's own layer", async () => {
+    const data: TypeDefault = { kind: "team", rule_set: { ...platformSet, local_only: true }, inspected_workloads: ["generation", "embeddings"] };
+    serve({ [typeDefaultPath("team")]: () => data });
+    const user = mount(<AdminGuardrails session={admin} tab="team" onTabChange={() => {}} />);
+    await user.click(await screen.findByRole("button", { name: "Add rule" }));
+    expect(screen.queryByLabelText("Detector")).toBeNull();
+    cleanup();
+    serve({ [guardrailsPath(team.id)]: () => view() });
+    const local = mount(<WorkspaceGuardrailsTab workspace={team} />);
+    await local.click(await screen.findByRole("button", { name: "Add rule" }));
+    expect(screen.queryByLabelText("Detector")).toBeNull();
+  });
+  it("renames a System One rule and sends its model, scope and settings back as stored", async () => {
+    const stored = { ...guard, scope: "all" as const, threshold: 0.25 };
+    const data: TypeDefault = { kind: "team", rule_set: { ...platformSet, rules: [stored] }, inspected_workloads: ["generation", "embeddings"] };
+    const fetch = serve({ [typeDefaultPath("team")]: () => data, [`/api/v1/platform/models`]: () => models });
+    const user = mount(<AdminGuardrails session={admin} tab="team" onTabChange={() => {}} />);
+    await user.click(await screen.findByRole("button", { name: "Edit Moderation" }));
+    expect(screen.queryByLabelText("Detector")).toBeNull();
+    await user.clear(screen.getByLabelText("Name"));
+    await user.type(screen.getByLabelText("Name"), "Harmful content");
+    await user.click(screen.getByRole("button", { name: "Save rule" }));
+    await waitFor(() => expect(writes(fetch)).toHaveLength(1));
+    expect(writes(fetch)[0]![2].rules).toEqual([{ ...toInput(stored), name: "Harmful content" }]);
+  });
+  it("marks a rule whose detector model the workspace can't use, and what happens to its requests", async () => {
+    serve({ [guardrailsPath(team.id)]: () => view({ effective: [inEffect(guard, status({ usable: false, reason: "no_route", providers: [] }))] }) });
+    mount(<WorkspaceGuardrailsTab workspace={team} />);
+    expect(await screen.findByText("Model unavailable")).toBeTruthy();
+    expect(screen.getByText("Can't check: its detector model has no enabled route. Requests go on unjudged, recorded.")).toBeTruthy();
+  });
+  it("tightens a model rule by reading all turns and a lower threshold, never by redacting", async () => {
+    const monitor = { ...guard, input: { action: "monitor" as const }, workloads: ["generation" as Workload] };
+    const fetch = serve({ [guardrailsPath(team.id)]: () => view({ platform: { source: "type_default", rule_set: { ...platformSet, rules: [monitor] } }, effective: [inEffect(monitor)] }) });
+    const user = mount(<WorkspaceGuardrailsTab workspace={team} />);
+    await user.click(await screen.findByRole("button", { name: "Tighten Moderation" }));
+    const actions = [...(screen.getByLabelText("On input") as HTMLSelectElement).options].map(o => o.value);
+    expect(actions).toContain("block");
+    expect(actions).not.toContain("redact");
+    expect(screen.queryByLabelText("On responses")).toBeNull();
+    // Nothing chosen changes nothing: a choice is required until one is made, and nothing is sent.
+    expect((screen.getByLabelText(/^On input/) as HTMLSelectElement).required).toBe(true);
+    await user.click(screen.getByRole("button", { name: "Tighten" }));
+    expect(writes(fetch)).toHaveLength(0);
+    await user.selectOptions(screen.getByLabelText(/^Reads/), "all");
+    expect((screen.getByLabelText(/^On input/) as HTMLSelectElement).required).toBe(false);
+    await user.type(screen.getByLabelText(/^Threshold/), "0.6");
+    await user.click(screen.getByRole("button", { name: "Tighten" }));
+    expect(await screen.findByText(/a workspace can only lower it/)).toBeTruthy();
+    await user.clear(screen.getByLabelText(/^Threshold/));
+    await user.type(screen.getByLabelText(/^Threshold/), "0.3");
+    await user.click(screen.getByRole("button", { name: "Tighten" }));
+    await waitFor(() => expect(writes(fetch)).toHaveLength(1));
+    expect(writes(fetch)[0]![2].rules).toEqual([toInput(codes), { tightens: "r-guard", scope: "all", threshold: 0.3 }]);
+  });
+  it("marks a stored redaction of a model rule as not applying and leaves it out of the save", async () => {
+    const stale = { id: "t-r", tightens: "r-guard", input: { action: "redact" as const } };
+    const fetch = serve({ [guardrailsPath(team.id)]: () => view({ platform: { source: "type_default", rule_set: { ...platformSet, rules: [guard] } }, local: { ...localSet, rules: [codes, stale] }, effective: [inEffect(guard), effective(codes, "workspace_local", "set-l")] }) });
+    const user = mount(<WorkspaceGuardrailsTab workspace={team} />);
+    expect(await screen.findByText(/“Moderation” is a System One rule, which monitors or blocks input only: redaction doesn't apply to it/)).toBeTruthy();
+    await user.click(screen.getByRole("button", { name: "Edit Code names" }));
+    await user.click(screen.getByRole("button", { name: "Save rule" }));
+    await waitFor(() => expect(writes(fetch)).toHaveLength(1));
+    expect(writes(fetch)[0]![2].rules).toHaveLength(1);
+  });
+  it("shows a layer read-only while it holds a rule this release can't write back", async () => {
+    const judge: StoredRule = { ...guard, id: "r-judge", name: "Judge", protection: "custom", detector: { kind: "llm_judge", categories: ["custom"], model: "company/judge", egress: "model" } };
+    const legacy: StoredRule = { ...guard, id: "r-legacy", name: "Old personal data", protection: "personal_data", detector: { ...guard.detector, categories: ["personal_data"], kinds: ["email"] } };
+    for (const held of [judge, legacy]) {
+      const data: TypeDefault = { kind: "team", rule_set: { ...platformSet, rules: [secrets, held] }, inspected_workloads: ["generation", "embeddings"] };
+      const fetch = serve({ [typeDefaultPath("team")]: () => data });
+      mount(<AdminGuardrails session={admin} tab="team" onTabChange={() => {}} />);
+      expect(await screen.findByText(new RegExp(`This layer holds “${held.name}”, which this release can't write back`))).toBeTruthy();
+      expect(screen.queryByRole("button", { name: /^Add rule$|^Edit |^Remove |^Text stays inside/ })).toBeNull();
+      expect(writes(fetch)).toHaveLength(0);
+      cleanup();
+    }
+  });
+  it("warns before a System One Block rule refuses a whole workload, and before keeping text inside a layer that holds one", async () => {
+    const data: TypeDefault = { kind: "team", rule_set: { ...platformSet, rules: [secrets, guard] }, inspected_workloads: ["generation", "embeddings"] };
+    serve({ [typeDefaultPath("team")]: () => data, [`/api/v1/platform/models`]: () => models });
+    const user = mount(<AdminGuardrails session={admin} tab="team" onTabChange={() => {}} />);
+    await user.click(await screen.findByRole("button", { name: "Add rule" }));
+    await user.selectOptions(screen.getByLabelText("Detector"), "systemone");
+    await user.selectOptions(screen.getByLabelText("On input"), "block");
+    await user.click(screen.getByRole("checkbox", { name: /^Image generation/ }));
+    expect(screen.getByText(/This refuses all image generation requests for every team workspace/)).toBeTruthy();
+    cleanup();
+    serve({ [typeDefaultPath("team")]: () => data });
+    const again = mount(<AdminGuardrails session={admin} tab="team" onTabChange={() => {}} />);
+    await again.click(await screen.findByRole("button", { name: /^Text stays inside/ }));
+    expect(screen.getByText(/This layer holds a System One rule, which sends the text it reads to its detector model: remove it before turning this on\./)).toBeTruthy();
+  });
+  it("tightens a fail-open model rule to refuse when its detector can't answer", async () => {
+    const full = { ...guard, scope: "all" as const, threshold: 0, uninspectable: "deny" as const };
+    const fetch = serve({ [guardrailsPath(team.id)]: () => view({ platform: { source: "type_default", rule_set: { ...platformSet, rules: [full] } }, effective: [inEffect(full)] }) });
+    const user = mount(<WorkspaceGuardrailsTab workspace={team} />);
+    await user.click(await screen.findByRole("button", { name: "Tighten Moderation" }));
+    expect(screen.queryByLabelText(/^Reads/)).toBeNull();
+    expect(screen.queryByLabelText(/^Threshold/)).toBeNull();
+    await user.selectOptions(screen.getByLabelText(/^If the detector can't answer/), "fail_closed");
+    await user.click(screen.getByRole("button", { name: "Tighten" }));
+    await waitFor(() => expect(writes(fetch)).toHaveLength(1));
+    expect(writes(fetch)[0]![2].rules).toEqual([toInput(codes), { tightens: "r-guard", on_error: "fail_closed" }]);
+  });
+});

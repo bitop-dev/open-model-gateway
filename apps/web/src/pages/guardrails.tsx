@@ -13,7 +13,7 @@
  */
 import { api, type Session, type Workspace } from "../lib/api";
 import {
-  detectorsPath, guardrailsPath, inspectedSentence, isTightening, kindLabel, platformGuardrailsPath, stricterPart, toInput, typeDefaultPath, workloadLabels,
+  detectorsPath, guardrailsPath, inspectedSentence, isModelRule, isTightening, kindLabel, platformGuardrailsPath, stricterPart, toInput, typeDefaultPath, workloadLabels,
   type DecisionTotal, type Detectors, type PlatformWorkspaceGuardrails, type RuleSet, type StoredRule, type TypeDefault, type WorkspaceGuardrails, type WorkspaceKind,
 } from "../lib/guardrails";
 import { kindLabels } from "../lib/people";
@@ -55,7 +55,7 @@ function TypeDefaultTab({ kind, writable }: { kind: WorkspaceKind; writable: boo
     <LayerEditor title={`${kindLabels[kind]} default`} description={`Applies to ${every}.`} set={set} writable={writable} audience={every}
       reach={{ change: `This applies to ${every}.`, remove: `It stops applying to ${every}, and their tightenings of it stop applying.` }}
       save={(rules, signal) => fresh(putPlatformLayer(path, set, localOnly, rules, signal))} localOnly={localOnly}
-      onLocalOnly={(value, signal) => fresh(putPlatformLayer(path, set, value, (set?.rules ?? []).map(toInput), signal))} empty="No default rules." />
+      onLocalOnly={(value, signal) => fresh(putPlatformLayer(path, set, value, (set?.rules ?? []).map(toInput), signal))} empty="No default rules." models />
   </Stack>;
 }
 
@@ -97,7 +97,10 @@ function tighteningMarks(g: WorkspaceGuardrails): Map<string, string> {
     const rule = base.get(e.tightens), stored = toInput(e), part = rule ? stricterPart(stored, rule) : null;
     // A tightening to redact stops applying once its platform rule covers a workload other than generation.
     const redactGone = e.input?.action === "redact" && rule && (rule.workloads ?? ["generation", "embeddings"]).some(w => w !== "generation");
+    // A model rule never redacts nor checks responses (#843): a stored tightening to either doesn't apply.
+    const unfit = rule && isModelRule(rule) && (e.input?.action === "redact" || (e.output?.mode ?? "off") !== "off");
     if (!rule) marks.set(e.id, "Its platform rule was removed: it no longer applies, and the next save of this layer removes it.");
+    else if (unfit) marks.set(e.id, `“${rule.name}” is a System One rule, which monitors or blocks input only: ${e.input?.action === "redact" ? "redaction" : "a check of responses"} doesn't apply to it, and ${part ? "the next save of this layer keeps only the rest" : "the next save of this layer removes this tightening"}.`);
     else if (redactGone) marks.set(e.id, `“${rule.name}” now covers requests other than generation, which can't be redacted: ${part ? "its redaction no longer applies, and the next save of this layer keeps only the rest" : "it no longer applies, and the next save of this layer removes it"}.`);
     else if (!part) marks.set(e.id, `“${rule.name}” is now stricter than this: it no longer applies, and the next save of this layer removes it.`);
     else if (Object.keys(part).length < Object.keys(stored).length) marks.set(e.id, `“${rule.name}” is now stricter than part of this: the next save of this layer keeps only the rest.`);
@@ -161,7 +164,7 @@ export function WorkspaceGuardrailsAdmin({ id, writable }: { id: string; writabl
       ? <LayerEditor title="Platform override" description={`Replaces the ${kindLabels[g.kind].toLowerCase()} default for this workspace.`} set={override} writable={writable} audience="this workspace"
           reach={{ change: "This applies to this workspace only.", remove: "This workspace's tightenings of it stop applying." }}
           save={(rules, signal) => fresh(putPlatformLayer(path, override, localOnly, rules, signal))} localOnly={localOnly}
-          onLocalOnly={(value, signal) => fresh(putPlatformLayer(path, override, value, override.rules.map(toInput), signal))} />
+          onLocalOnly={(value, signal) => fresh(putPlatformLayer(path, override, value, override.rules.map(toInput), signal))} models />
       : <LayerEditor title={`${kindLabels[g.kind]} default`} description="Applies here: this workspace has no override. Edit it under Settings › Guardrails." set={g.type_default} writable={false} save={() => Promise.resolve()} empty="No default rules." />}
     {writable && <div><Button size="sm" variant={override ? "ghost" : "secondary"} onClick={override ? reset : create}>{override ? "Reset to default" : "Override the default"}</Button></div>}
     {g.local_visible && g.local && <LayerEditor title="This workspace's rules" description="Set by its owners and admins." set={g.local} writable={false} save={() => Promise.resolve()} empty="None." />}
