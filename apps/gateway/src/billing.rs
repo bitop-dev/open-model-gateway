@@ -383,12 +383,16 @@ pub struct MeterCostComponents {
     /// settlements keep their twelve-key components.
     #[serde(with = "money", default, skip_serializing_if = "is_zero")]
     pub output_video_microusd: i64,
+    /// Image input tokens of an image edit (0104). Serialized only when
+    /// nonzero, like video seconds.
+    #[serde(with = "money", default, skip_serializing_if = "is_zero")]
+    pub input_image_tokens_microusd: i64,
 }
 fn is_zero(n: &i64) -> bool {
     *n == 0
 }
 impl MeterCostComponents {
-    pub fn values(&self) -> [i64; 7] {
+    pub fn values(&self) -> [i64; 8] {
         [
             self.output_images_microusd,
             self.input_characters_microusd,
@@ -397,6 +401,7 @@ impl MeterCostComponents {
             self.search_units_microusd,
             self.requests_microusd,
             self.output_video_microusd,
+            self.input_image_tokens_microusd,
         ]
     }
 }

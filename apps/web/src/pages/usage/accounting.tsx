@@ -35,7 +35,7 @@ const exact = (v: string | null | undefined) => v != null && /^\d+$/.test(v) ? B
 const tokenText = (value: string | null | undefined, attempts?: string) => attempts === "0" ? "—" : formatCount(value);
 
 /** The six charge categories (the overlapping "cache writes" aggregate is the sum of the three write rows and is never charged). */
-type CacheRow = { key: string; label: string; tokens?: keyof BillingUsage; cost: keyof CostComponents };
+type CacheRow = { key: string; label: string; tokens?: keyof BillingUsage; cost: keyof CostComponents; /** Shown only when the charge is present (image edits). */ optional?: boolean };
 const cacheRows: CacheRow[] = [
   { key: "uncached", label: "Uncached input", tokens: "uncached_input_tokens", cost: "uncached_input_microusd" },
   { key: "read", label: "Cache read", tokens: "cache_read_input_tokens", cost: "cache_read_microusd" },
@@ -43,6 +43,8 @@ const cacheRows: CacheRow[] = [
   { key: "write_5m", label: "Cache write · 5-minute", tokens: "cache_write_5m_input_tokens", cost: "cache_write_5m_microusd" },
   { key: "write_1h", label: "Cache write · 1-hour", tokens: "cache_write_1h_input_tokens", cost: "cache_write_1h_microusd" },
   { key: "output", label: "Output", cost: "output_microusd" },
+  // An image edit's image input tokens, charged apart from its text input (which "Uncached input" then counts).
+  { key: "image_input", label: "Image input tokens", cost: "input_image_tokens_microusd", optional: true },
 ];
 const cacheTokenKeys: (keyof BillingUsage)[] = ["cache_read_input_tokens", "cache_write_input_tokens", "cache_write_default_input_tokens", "cache_write_5m_input_tokens", "cache_write_1h_input_tokens"];
 const cacheCostKeys: (keyof CostComponents)[] = ["cache_read_microusd", "cache_write_default_microusd", "cache_write_5m_microusd", "cache_write_1h_microusd"];
@@ -56,17 +58,27 @@ export function noPromptCaching(billing: BillingUsage | null, components: CostCo
  * Tokens and spend per charge category in one table, only the categories that aren't a known zero. No caching at
  * all: one line instead. Legacy (pricing-v1) charges stay a separate row, never folded into uncached input.
  */
-export function CacheAccounting({ billing, components, attempts, legacy }: { billing: CostReport["billing_usage"] | null; components: CostComponents | null; attempts?: string; legacy?: string | null }) {
+export function CacheAccounting({ billing, components, attempts, legacy, imageTokens }: { billing: CostReport["billing_usage"] | null; components: CostComponents | null; attempts?: string; legacy?: string | null; /** Image edits' image input tokens, inside the uncached input. */ imageTokens?: string | null }) {
   const showLegacy = legacy != null && !isZero(legacy);
   const legacyLine = showLegacy && <p className={u.note}>Legacy pinned pricing: <span className={u.num}>{formatMicroUsd(legacy)}</span></p>;
-  if (noPromptCaching(billing, components)) return <><p className={u.note}>No prompt caching this period</p>{legacyLine}</>;
+  const image = components?.input_image_tokens_microusd;
+  // An image edit's separate image input charge keeps the table, so the categories add up to the total.
+  if (noPromptCaching(billing, components) && (!image || isZero(image))) return <><p className={u.note}>No prompt caching this period</p>{legacyLine}</>;
   // A row is hidden only when both its tokens and its spend are a known zero (unknown is shown as "Unknown").
-  const rows = cacheRows.filter(r => { const noTokens = !r.tokens || attempts === "0" || isZero(billing?.[r.tokens]); return !noTokens || !isZero(components?.[r.cost]); });
+  const rows = cacheRows.filter(r => r.optional ? !!components?.[r.cost] && !isZero(components[r.cost]) : true).filter(r => { const noTokens = !r.tokens || attempts === "0" || isZero(billing?.[r.tokens]); return !noTokens || !isZero(components?.[r.cost]); });
   if (!rows.length && !showLegacy) return <p className={u.note}>No charges this period</p>;
   // Unknown tokens make a zero charge unknown too (a sum of what was known is not a proven $0).
+  // An image edit's image tokens are inside the uncached input, but charged on their own row: the input row shows
+  // the text part, the image row the image tokens (unknown when either count is).
+  const imageCount = exact(imageTokens), uncached = exact(billing?.uncached_input_tokens);
+  const tokens = (r: CacheRow): string => {
+    if (r.key === "image_input") return imageCount === null ? "Unknown" : formatCount(String(imageCount));
+    if (r.key === "uncached" && imageCount !== null && imageCount > 0n) return uncached === null || uncached < imageCount ? "Unknown" : formatCount(String(uncached - imageCount));
+    return r.tokens ? tokenText(billing?.[r.tokens], attempts) : "—";
+  };
   const spent = (r: CacheRow) => r.tokens && attempts !== "0" && exact(billing?.[r.tokens]) === null && isZero(components?.[r.cost]) ? "Unknown" : formatMicroUsd(components?.[r.cost]);
   return <Table caption="Charges by category" stack className={u.acctTable} columns={["Category", { label: "Tokens", numeric: true, width: "9rem" }, { label: "Spent", numeric: true, width: "10rem" }]}>
-    {rows.map(r => <Tr key={r.key}><Th scope="row">{r.label}</Th><Td numeric>{r.tokens ? tokenText(billing?.[r.tokens], attempts) : "—"}</Td><Td numeric>{spent(r)}</Td></Tr>)}
+    {rows.map(r => <Tr key={r.key}><Th scope="row">{r.label}</Th><Td numeric>{tokens(r)}</Td><Td numeric>{spent(r)}</Td></Tr>)}
     {showLegacy && <Tr><Th scope="row"><TooltipText content="Pricing-v1 charges, kept apart from the six categories.">Legacy pinned pricing</TooltipText></Th><Td numeric>—</Td><Td numeric>{formatMicroUsd(legacy)}</Td></Tr>}
   </Table>;
 }
@@ -180,7 +192,7 @@ export function AccountingReport({ report, rates, unresolved, statusFilter = fal
     <StatusLine total={pending.total} unresolved={target} />
     <Stack gap={3}>
       <h3 className={u.subhead}>Cache</h3>
-      <CacheAccounting billing={report.billing_usage} components={report.cost_components} attempts={report.coverage.total_attempts} legacy={report.cost_components.legacy_microusd} />
+      <CacheAccounting billing={report.billing_usage} components={report.cost_components} attempts={report.coverage.total_attempts} legacy={report.cost_components.legacy_microusd} imageTokens={report.input_image_tokens} />
     </Stack>
     {(report.meter_usage !== undefined || report.provider_reported_cost_microusd !== undefined) && <MeterAccounting usage={report.meter_usage ?? null} components={report.cost_components} providerCost={report.provider_reported_cost_microusd ?? null} relevant={report.meter_relevant_attempts} unknown={report.meter_unknown_attempts} />}
     <Coverage report={report} />

@@ -712,6 +712,14 @@ async fn slice4_money_fixtures(pool: PgPool, shard: usize) -> PositiveFixtures {
         .unwrap();
     seed_attempt(&pool, f.team, id(&team_key), deployment, price, true, 1).await;
     let unresolved = seed_attempt(&pool, f.team, id(&team_key), deployment, price, false, 3).await;
+    // An image edit whose image input tokens were recorded (0104), so the
+    // reports' and cost rows' counts are observed non-null.
+    let edit = seed_attempt(&pool, f.team, id(&team_key), deployment, price, false, 2).await;
+    sqlx::query("UPDATE governance_reservations SET image_edit=true,input_image_tokens=7 WHERE execution_id=$1")
+        .bind(edit)
+        .execute(&pool)
+        .await
+        .unwrap();
     let private = seed_attempt(
         &pool,
         f.personal,

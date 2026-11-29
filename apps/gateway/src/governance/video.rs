@@ -389,6 +389,7 @@ mod db {
             kind: WorkloadKind::Videos,
             output: OutputReservation::None,
             unit_ceilings: crate::jobs::unit_ceilings(1, 8000),
+            image_input: false,
         };
         let admit = async |check: VideoCheck| {
             let start = f.start();

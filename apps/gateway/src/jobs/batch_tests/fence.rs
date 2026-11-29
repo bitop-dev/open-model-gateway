@@ -775,6 +775,7 @@ async fn a_stale_claim_admits_no_line(pool: PgPool) {
                     kind: crate::inference::types::WorkloadKind::Generation,
                     output: OutputReservation::Requested(Some(10)),
                     unit_ceilings: Default::default(),
+                    image_input: false,
                 },
                 60,
                 &deployment,

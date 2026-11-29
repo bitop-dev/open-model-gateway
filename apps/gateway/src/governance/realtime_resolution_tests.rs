@@ -87,6 +87,7 @@ async fn open_session(f: &Fixture, principal: crate::auth::Principal, d: &Deploy
             requests: Some(1),
             ..MeterUsage::default()
         },
+        image_input: false,
     };
     admit_workload_for_deployment(&f.store, &start, &admission, 960, d)
         .await

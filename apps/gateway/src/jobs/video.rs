@@ -220,6 +220,7 @@ impl Jobs {
             kind: WorkloadKind::Videos,
             output: OutputReservation::None,
             unit_ceilings: unit_ceilings(1, u64::from(seconds) * 1000),
+            image_input: false,
         };
         let check = crate::governance::VideoCheck {
             seconds,

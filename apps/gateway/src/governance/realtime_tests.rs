@@ -56,6 +56,7 @@ fn admission(window: u32) -> WorkloadAdmission {
             requests: Some(1),
             ..MeterUsage::default()
         },
+        image_input: false,
     }
 }
 fn finished(id: Uuid, unopened: bool) -> RealtimeFinish {

@@ -733,7 +733,7 @@ impl Vx<'_> {
         .await;
     }
     async fn reconcile_probes(&self) {
-        let full = || json!({"input_tokens":"3","output_tokens":"2","billing_usage":coherent_billing(),"evidence":"probe:receipt","meter_usage":meters(),"output_image_variant":"1024x1024","provider_cost_microusd":"5"});
+        let full = || json!({"input_tokens":"3","output_tokens":"2","billing_usage":coherent_billing(),"evidence":"probe:receipt","meter_usage":meters(),"output_image_variant":"1024x1024","provider_cost_microusd":"5","input_image_tokens":"1"});
         let bare = |input: &str, output: &str| json!({"input_tokens":input,"output_tokens":output,"billing_usage":null,"evidence":"probe:receipt"});
         let billing = |set: &[(&str, &str)]| {
             let mut value = json!({"total_input_tokens":null,"uncached_input_tokens":null,"cache_read_input_tokens":null,"cache_write_input_tokens":null,"cache_write_default_input_tokens":null,"cache_write_5m_input_tokens":null,"cache_write_1h_input_tokens":null});
@@ -1174,7 +1174,7 @@ impl Vx<'_> {
                 .await;
                 (
                     format!("{wsbase}/costs/{hold}/reconcile"),
-                    json!({"input_tokens":"3","output_tokens":"2","billing_usage":coherent_billing(),"evidence":"positional:receipt","meter_usage":meters(),"output_image_variant":"1024x1024","provider_cost_microusd":"5"}),
+                    json!({"input_tokens":"3","output_tokens":"2","billing_usage":coherent_billing(),"evidence":"positional:receipt","meter_usage":meters(),"output_image_variant":"1024x1024","provider_cost_microusd":"5","input_image_tokens":"1"}),
                 )
             },
         )

@@ -132,6 +132,7 @@ pub fn failure(error: InferenceError) -> Failure {
         | E::Unsupported
         | E::Configuration
         | E::PriceUnbounded
+        | E::ImageEditNotPriced
         | E::UpstreamRejected
         | E::InvalidUpstream
         | E::Guardrail(_) => Failure::DetectorFailed,

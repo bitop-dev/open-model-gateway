@@ -114,6 +114,11 @@ pub enum InferenceError {
     /// so no budget can be enforced. A configuration problem, never a budget
     /// denial; refused before dispatch whenever a budget applies.
     PriceUnbounded,
+    /// An image edit, and no route that can serve it has a latest price
+    /// that rates image input tokens (a v3 `input_image_tokens` line): its
+    /// image tokens could not be valued, so it is refused before admission.
+    /// A configuration problem the message names the remedy for.
+    ImageEditNotPriced,
     /// The "jobs at once" limit (concurrent active video/batch jobs) at this
     /// scope is reached. Retryable once a job finishes or is cancelled.
     JobLimitExceeded(LimitScope),
@@ -158,6 +163,7 @@ impl InferenceError {
             Self::Unsupported => "unsupported_capability",
             Self::Configuration => "provider_configuration_error",
             Self::PriceUnbounded => "price_unbounded",
+            Self::ImageEditNotPriced => "image_edit_not_priced",
             Self::Busy => "rate_limit_error",
             Self::ScopeBusy => "scope_busy",
             Self::BudgetExceeded(_) => "budget_exceeded",
@@ -200,6 +206,7 @@ impl InferenceError {
                     | Self::ContextLength
                     | Self::TokenReservationExceedsLimit(_)
                     | Self::PriceUnbounded
+                    | Self::ImageEditNotPriced
             )
             // A guardrail decision does not change on retry, and a retry
             // would run the detectors again; an unavailable scan may succeed.
@@ -235,6 +242,9 @@ impl InferenceError {
             Self::Configuration => "Provider configuration is unavailable",
             Self::PriceUnbounded => {
                 "The model's price cannot bound this request's cost (a meter it may use is unknown or has no per-request maximum), so budgeted keys cannot use it until a Platform Admin publishes a complete price"
+            }
+            Self::ImageEditNotPriced => {
+                "No route of this model prices image input tokens, so image edits are refused: a Platform Admin must publish a price with an input_image_tokens line, with an input token limit sized for the images"
             }
             Self::Busy => "Gateway or provider concurrency/rate limit reached",
             Self::ScopeBusy => {

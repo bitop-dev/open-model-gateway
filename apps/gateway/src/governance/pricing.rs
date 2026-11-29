@@ -99,6 +99,42 @@ impl Price {
         ceilings: &MeterUsage,
         video: bool,
     ) -> Result<Option<i64>, InferenceError> {
+        let side = if video { Side::Video } else { Side::None };
+        self.bound_with(requests, output, ceilings, side)
+    }
+    /// Whether this price values an image edit: a v3 price with a rated
+    /// `input_image_tokens` line and an input token ceiling (the hold
+    /// charges the line on it). The one rule for an edit's price: admission
+    /// enforces it on the pinned price, and [`image_input_priced`] and the
+    /// model readiness read it before.
+    pub(super) fn rates_image_input(&self) -> bool {
+        self.pricing_version == 3
+            && self.input_token_limit >= 1
+            && self.lines().is_ok_and(|(lines, _)| {
+                lines
+                    .0
+                    .iter()
+                    .any(|l| l.meter == billing::v3::Meter::InputImageTokens && l.rate.is_some())
+            })
+    }
+    /// [`Price::bound`] for an image edit: the v3 `input_image_tokens` meter
+    /// on the input ceiling too (`billing::v3::bound_image_edit`). A v1/v2
+    /// price has one input rate, which is all it can hold (edits are refused
+    /// before admission on a price without an image input rate).
+    pub(super) fn bound_image_edit(
+        &self,
+        output: u64,
+        ceilings: &MeterUsage,
+    ) -> Result<Option<i64>, InferenceError> {
+        self.bound_with(1, output, ceilings, Side::ImageInput)
+    }
+    fn bound_with(
+        &self,
+        requests: u64,
+        output: u64,
+        ceilings: &MeterUsage,
+        side: Side,
+    ) -> Result<Option<i64>, InferenceError> {
         let input = u64::try_from(self.input_token_limit)
             .ok()
             .and_then(|n| n.checked_mul(requests))
@@ -136,16 +172,23 @@ impl Price {
                         (None, _) => {}
                     }
                 }
-                if video {
-                    billing::v3::bound_video(&lines, &max, input, output)
-                } else {
-                    billing::v3::bound(&lines, &max, input, output)
+                match side {
+                    Side::Video => billing::v3::bound_video(&lines, &max, input, output),
+                    Side::ImageInput => billing::v3::bound_image_edit(&lines, &max, input, output),
+                    Side::None => billing::v3::bound(&lines, &max, input, output),
                 }
                 .map_err(|_| InferenceError::Configuration)
             }
             _ => Err(InferenceError::Configuration),
         }
     }
+}
+/// The meters beside [`billing::v3::Meter::ALL`] an attempt's bound charges.
+#[derive(Clone, Copy)]
+enum Side {
+    None,
+    Video,
+    ImageInput,
 }
 pub(super) fn cost(input: u64, output: u64, i: i64, o: i64) -> Result<i64, InferenceError> {
     checked_cost(input, output, i, o).map_err(|_| InferenceError::Storage)
@@ -235,6 +278,20 @@ pub fn price_meters(kind: WorkloadKind) -> Vec<billing::v3::Meter> {
         | WorkloadKind::Systemone
         | WorkloadKind::Batches => Meter::ALL.to_vec(),
     }
+}
+/// The deployments among `deployments` whose latest price values an image
+/// edit ([`Price::rates_image_input`]), read now: an edit is planned only on
+/// these. Without a lock, so admission checks the price it pins again,
+/// under the catalog lock, and refuses an edit on any other price.
+pub async fn image_input_priced(
+    store: &crate::store::Store,
+    deployments: &[Uuid],
+) -> Result<Vec<Uuid>, InferenceError> {
+    sqlx::query_scalar("SELECT d.id FROM unnest($1::uuid[]) d(id) WHERE EXISTS(SELECT 1 FROM (SELECT p.pricing_version,p.input_token_limit,p.price_lines FROM deployment_prices p WHERE p.deployment_id=d.id ORDER BY p.created_at DESC,p.id DESC LIMIT 1) latest WHERE latest.pricing_version=3 AND latest.input_token_limit>=1 AND EXISTS(SELECT 1 FROM jsonb_array_elements(latest.price_lines) l WHERE l->>'meter'='input_image_tokens' AND l ? 'microusd_per_batch'))")
+        .bind(deployments)
+        .fetch_all(&store.pool)
+        .await
+        .map_err(storage)
 }
 /// The latest (immutable, append-only) price of a deployment.
 pub(super) async fn latest_price(

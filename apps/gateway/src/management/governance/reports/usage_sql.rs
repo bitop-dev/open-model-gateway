@@ -20,8 +20,10 @@ pub(super) fn cost_components_sql() -> Result<String, ApiError> {
             .keys()
             .cloned()
             .collect::<Vec<_>>();
-    // Serialized only when nonzero (async video jobs, 0016); always reported.
+    // Serialized only when nonzero (async video jobs, 0016; image edits,
+    // 0104); always reported.
     meter_component_fields.push("output_video_microusd".to_owned());
+    meter_component_fields.push("input_image_tokens_microusd".to_owned());
     // Token components come from v2 and v3 settlements; meter components only from v3.
     let mut component_sql=component_fields.iter().map(|key|format!("'{key}',coalesce(sum((cost_components->>'{key}')::numeric) FILTER(WHERE accounting_state='settled' AND pricing_version IN(2,3)),0)::text")).chain(meter_component_fields.iter().map(|key|format!("'{key}',coalesce(sum((cost_components->>'{key}')::numeric) FILTER(WHERE accounting_state='settled' AND pricing_version=3),0)::text"))).collect::<Vec<_>>().join(",");
     component_sql.push_str(

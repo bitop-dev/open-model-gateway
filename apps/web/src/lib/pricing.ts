@@ -22,9 +22,13 @@ export const INPUT_TOKEN_METERS: Meter[] = METERS.slice(0, 6).filter(m => m !== 
 export const AUDIO_TOKEN_METERS: Meter[] = ["input_audio_tokens", "cache_read_audio_tokens", "output_audio_tokens"];
 /** Video-job-only meter (per second of generated video, resolution variants). Other workloads never publish it. */
 export const VIDEO_METERS: Meter[] = ["output_video_seconds_ms"];
-const ALL_METERS: Meter[] = [...METERS, ...AUDIO_TOKEN_METERS, ...VIDEO_METERS];
-/** The meters a workload's price publishes lines for (realtime adds the audio-token meters, video jobs the video meter). */
-export const metersFor = (workload: WorkloadKind): Meter[] => workload === "realtime" ? [...METERS, ...AUDIO_TOKEN_METERS] : workload === "videos" ? [...METERS, ...VIDEO_METERS] : METERS;
+/** Image-edit-only meter (per M image input tokens, no tiers, no max units). It values an edit's image input
+ * tokens; generation on the same price ignores it, so other workloads never publish it. */
+export const IMAGE_TOKEN_METERS: Meter[] = ["input_image_tokens"];
+const ALL_METERS: Meter[] = [...METERS, ...AUDIO_TOKEN_METERS, ...VIDEO_METERS, ...IMAGE_TOKEN_METERS];
+/** The meters a workload's price publishes lines for (realtime adds the audio-token meters, video jobs the video meter,
+ * images the image input token meter for edits). */
+export const metersFor = (workload: WorkloadKind): Meter[] => workload === "realtime" ? [...METERS, ...AUDIO_TOKEN_METERS] : workload === "videos" ? [...METERS, ...VIDEO_METERS] : workload === "images" ? [...METERS, ...IMAGE_TOKEN_METERS] : METERS;
 export const MAX_PRICE_LINES = 64;
 export const MAX_TOKEN_LIMIT = 2147483647;
 /** Generating text or decisions needs a positive output ceiling; other workloads may use zero. */
@@ -97,6 +101,7 @@ export const METER_SPECS: Record<Meter, MeterSpec> = {
   input_audio_tokens: { ...token("input_audio_tokens", "Audio input tokens", "Audio input", "input audio tokens", "Realtime: uncached input audio tokens. Text tokens use the input/cache/output token lines."), tiers: false },
   cache_read_audio_tokens: { ...token("cache_read_audio_tokens", "Cached audio input", "Cached audio input", "cached input audio tokens", "Realtime: input audio tokens read from the provider's cache."), tiers: false },
   output_audio_tokens: { ...token("output_audio_tokens", "Audio output tokens", "Audio output", "output audio tokens", "Realtime: generated audio tokens."), tiers: false },
+  input_image_tokens: { ...token("input_image_tokens", "Image input tokens", "Image input", "input image tokens", "Image edits: the input images' tokens, inside the input tokens. The rest of an edit's input is charged at the input token rate; generation ignores this line. The input token limit must cover the images: the hold does not grow with them."), tiers: false },
   output_video_seconds_ms: { meter: "output_video_seconds_ms", title: "Video output", sku: "Video output", noun: "output video", units: audioUnits("generated video"), tiers: false, variants: true, maxUnits: { label: "Max video per request (seconds)", scale: 1000n, help: "Optional trusted ceiling; each request's own seconds already bound its hold." }, help: "Per second of generated video (async video jobs). Add resolution tiers (720x1280, 1792x1024…); a line without a variant is the default." },
   requests: { meter: "requests", title: "Requests", sku: "Request", noun: "requests", units: [{ batch: 1, unitLabel: "/request", display: "/request", input: "$ per request", name: "per request" }], tiers: false, variants: false, maxUnits: { label: "Max requests per attempt", scale: 1n, help: "Normally 1: each upstream attempt is one request." }, help: "A fixed fee per upstream request. Free unless the provider lists one." },
 };
@@ -110,7 +115,7 @@ export const workloadLabels: Record<WorkloadKind, string> = { generation: "Text 
 export const WORKLOAD_METERS: Record<WorkloadKind, Meter[]> = {
   generation: ["input_tokens", "output_tokens", "cache_read_tokens", "cache_write_tokens", "cache_write_5m_tokens", "cache_write_1h_tokens", "requests"],
   embeddings: ["input_tokens", "requests"],
-  images: ["output_images", "input_tokens", "output_tokens", "requests"],
+  images: ["output_images", "input_tokens", "input_image_tokens", "output_tokens", "requests"],
   audio_transcriptions: ["input_audio_seconds_ms", "input_tokens", "output_tokens", "requests"],
   audio_speech: ["input_characters", "output_audio_seconds_ms", "requests"],
   rerank: ["search_units", "input_tokens", "output_tokens", "requests"],
@@ -531,4 +536,4 @@ export function countNoun(meter: Meter, count: string | number | bigint): string
   return `${/^\d+$/.test(text) ? grouped(text) : text} ${noun}`;
 }
 export const meterUsageLabels: { key: UnitMeter; label: string; audio?: boolean }[] = [{ key: "output_images", label: "Images generated" }, { key: "input_characters", label: "Input characters" }, { key: "input_audio_seconds_ms", label: "Audio input", audio: true }, { key: "output_audio_seconds_ms", label: "Audio output", audio: true }, { key: "search_units", label: "Search units" }, { key: "requests", label: "Metered requests" }, { key: "output_video_seconds_ms", label: "Video output", audio: true }];
-export const meterComponentLabels: { key: "output_images_microusd" | "input_characters_microusd" | "input_audio_microusd" | "output_audio_microusd" | "search_units_microusd" | "requests_microusd" | "output_video_microusd"; label: string }[] = [{ key: "output_images_microusd", label: "Images" }, { key: "input_characters_microusd", label: "Characters" }, { key: "input_audio_microusd", label: "Audio input" }, { key: "output_audio_microusd", label: "Audio output" }, { key: "search_units_microusd", label: "Search units" }, { key: "requests_microusd", label: "Requests" }, { key: "output_video_microusd", label: "Video" }];
+export const meterComponentLabels: { key: "output_images_microusd" | "input_characters_microusd" | "input_audio_microusd" | "output_audio_microusd" | "search_units_microusd" | "requests_microusd" | "output_video_microusd" | "input_image_tokens_microusd"; label: string }[] = [{ key: "output_images_microusd", label: "Images" }, { key: "input_characters_microusd", label: "Characters" }, { key: "input_audio_microusd", label: "Audio input" }, { key: "output_audio_microusd", label: "Audio output" }, { key: "search_units_microusd", label: "Search units" }, { key: "requests_microusd", label: "Requests" }, { key: "output_video_microusd", label: "Video" }, { key: "input_image_tokens_microusd", label: "Image input tokens" }];

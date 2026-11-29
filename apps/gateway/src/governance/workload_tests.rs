@@ -69,6 +69,7 @@ fn rerank_admission() -> WorkloadAdmission {
             requests: Some(1),
             ..MeterUsage::default()
         },
+        image_input: false,
     }
 }
 fn systemone_admission() -> WorkloadAdmission {
@@ -76,6 +77,7 @@ fn systemone_admission() -> WorkloadAdmission {
         kind: WorkloadKind::Systemone,
         output: OutputReservation::PriceCeiling,
         unit_ceilings: rerank_admission().unit_ceilings,
+        image_input: false,
     }
 }
 fn finished(id: Uuid, usage: Usage) -> ExecutionFinish {
@@ -280,6 +282,7 @@ async fn workload_admission_requires_a_matching_model_protocol(pool: PgPool) {
         kind: WorkloadKind::Generation,
         output: OutputReservation::Requested(Some(1)),
         unit_ceilings: MeterUsage::default(),
+        image_input: false,
     };
     assert_eq!(
         admit_workload_for_deployment(&f.store, &f.start(), &generation, 30, &deployment).await,

@@ -336,6 +336,7 @@ impl Workload for ImageRequest {
             // request, so the pinned price's output ceiling is reserved.
             output: OutputReservation::PriceCeiling,
             unit_ceilings: self.unit_ceilings(),
+            image_input: false,
         }
     }
     fn supported_by(&self, adapter: &dyn ProviderAdapter, target: &Deployment) -> bool {

@@ -200,6 +200,7 @@ impl Workload for ImageEditRequest {
             // the price's input ceiling.
             output: OutputReservation::PriceCeiling,
             unit_ceilings: self.unit_ceilings(),
+            image_input: true,
         }
     }
     fn supported_by(&self, adapter: &dyn ProviderAdapter, target: &Deployment) -> bool {
