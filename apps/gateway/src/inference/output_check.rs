@@ -292,7 +292,9 @@ async fn check(facts: Facts, text: OutputText, released: bool, place: PendingChe
             decision.events.extend(released);
         }
     }
-    // A check that gave its place back for its calls takes one to record.
+    // Recorded under the place it holds: its own, or the output model check
+    // its calls ran under (never given back after the response; a place is
+    // taken again only if there is none).
     let workspace = facts.principal.workspace_id;
     let place = match place {
         Some(place) => Some(place),
@@ -327,14 +329,15 @@ impl super::Engine {
     /// (a fail-closed block rule refuses). Then the output model rules
     /// (#844) judge `judged` through detector calls of the client request
     /// billed to its principal (`Engine::output_model_stage`), the calls
-    /// `check.calls` selects. The pending check's `place` is given back
-    /// before those calls (it bounds scanning and recording; the calls are
-    /// bounded by the pool and the workspace's share), so `place` is `None`
-    /// after a decision that made them. Calls after the response hold one
-    /// of `OUTPUT_MODEL_CHECKS` instead; without one they are not made
-    /// (`skipped`). `check.audience` says whether the client is still there:
-    /// once it left, no work that costs money (a detector model's call)
-    /// starts.
+    /// `check.calls` selects. The pending check's `place` bounds its pattern
+    /// pass; before those calls it is given back (held output's, whose
+    /// calls its request bounds: `place` is then `None`) or swapped for one
+    /// of `OUTPUT_MODEL_CHECKS` (after the response, kept through the
+    /// record; without one no call is made, `skipped`), so a slow detector
+    /// never holds a place other checks of the workspace need for scanning.
+    /// `check.audience` says whether the client is still there: once it
+    /// left, no work that costs money (a detector model's call) starts, and
+    /// the place is kept.
     pub(super) async fn decide_output(
         &self,
         facts: &Facts,
@@ -351,17 +354,23 @@ impl super::Engine {
             let Some(judged) = judged.filter(|_| check.calls.any(policy)) else {
                 return decision;
             };
-            drop(place.take());
             let gone = super::output_hold::Audience::gone();
-            let after_response = check.calls != OutputCalls::Held;
-            let waiting = after_response
-                .then(|| OUTPUT_MODEL_CHECKS.try_enter(workspace))
-                .flatten();
-            let audience = if after_response && waiting.is_none() {
+            let audience = if check.audience.left() {
+                // No call starts: the check keeps its place to record.
+                check.audience
+            } else if check.calls == OutputCalls::Held {
+                // Held output's calls run within its request (its engine
+                // permit and deadline bound them): the place goes back.
+                drop(place.take());
+                check.audience
+            } else if let Some(model_check) = OUTPUT_MODEL_CHECKS.try_enter(workspace) {
+                // After the response, the check holds an output model check
+                // instead of its place, through its calls and its record.
+                *place = Some(model_check);
+                check.audience
+            } else {
                 crate::metrics::guardrail_capacity_denied();
                 &gone
-            } else {
-                check.audience
             };
             let stage = OutputStage {
                 principal: &facts.principal,
@@ -372,7 +381,6 @@ impl super::Engine {
             };
             self.output_model_stage(policy, stage, judged, &mut decision)
                 .await;
-            drop(waiting);
             decision
         };
         tokio::time::timeout_at(check.deadline, decided)
@@ -384,18 +392,29 @@ impl super::Engine {
     /// `MONITOR_BOUND`, holding one of `OUTPUT_MODEL_CHECKS` (without one,
     /// or past the bound, those rules record `skipped`), recorded with the
     /// release.
-    pub(super) async fn decide_after_release(&self, facts: &Facts, judged: &Judged) -> Decision {
+    pub(super) async fn decide_after_release(
+        &self,
+        facts: &Facts,
+        judged: &Judged,
+        place: &mut Option<PendingCheck>,
+    ) -> Decision {
         let mut decision = Decision {
             output: true,
             ..Decision::default()
         };
+        if !OutputCalls::Deferred.any(&facts.policy) {
+            return decision;
+        }
         let bound = tokio::time::Instant::now() + MONITOR_BOUND;
         let waiting = OUTPUT_MODEL_CHECKS.try_enter(facts.principal.workspace_id);
+        let held = waiting.is_some();
+        // Held through the record, as a monitor check's.
+        *place = waiting;
         let (here, gone) = (
             super::output_hold::Audience::default(),
             super::output_hold::Audience::gone(),
         );
-        let audience = if waiting.is_some() {
+        let audience = if held {
             &here
         } else {
             crate::metrics::guardrail_capacity_denied();

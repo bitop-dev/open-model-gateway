@@ -185,11 +185,13 @@ pub static OUTPUT_CHECKS: LazyLock<PendingChecks> = LazyLock::new(|| {
 /// its release), each waiting for or making its detector calls with at most
 /// the largest detector input (64 KiB) of judged text, never the output:
 /// at most `OUTPUT_MODEL_PENDING_PER_WORKSPACE` of one workspace, four times
-/// a workspace's default share of the detector pool. Beyond them no call is
-/// made (the rules record `skipped`, counted under
-/// `scope="guardrail_capacity"`). Held output's calls run within its
-/// request, which keeps its engine permit, and take none of these.
-pub const OUTPUT_MODEL_PENDING: usize = 256;
+/// a workspace's default share of the detector pool, so it takes 32
+/// workspaces' traffic to fill them (64 MiB of judged text at most). A check
+/// holds one through its record. Beyond them no call is made (the rules
+/// record `skipped`, counted under `scope="guardrail_capacity"`). Held
+/// output's calls run within its request, which keeps its engine permit,
+/// and take none of these.
+pub const OUTPUT_MODEL_PENDING: usize = 1024;
 pub const OUTPUT_MODEL_PENDING_PER_WORKSPACE: usize = 32;
 pub static OUTPUT_MODEL_CHECKS: LazyLock<PendingChecks> = LazyLock::new(|| {
     PendingChecks::new(OUTPUT_MODEL_PENDING, OUTPUT_MODEL_PENDING_PER_WORKSPACE, 0)

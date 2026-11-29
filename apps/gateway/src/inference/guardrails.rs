@@ -24,7 +24,18 @@ use crate::guardrails::detector::Inspection;
 use crate::guardrails::enforce::{Decision, Event, Policy, RefusalKind};
 use crate::guardrails::limits::{self, LOCAL_SCANS, MAX_EVENT_ROWS, RECORDED, SHARED_SCANS};
 use model_stage::ModelStage;
-pub(super) use model_stage::{Judged, OutputCalls, OutputStage};
+pub(super) use model_stage::{Judged, OutputCalls, OutputStage, note_admission};
+/// Output calls asked again after a `Busy` from their request's own limits
+/// in `workspace` (tests).
+#[cfg(all(test, feature = "integration-tests"))]
+pub(super) fn model_stage_busy_retries(workspace: uuid::Uuid) -> usize {
+    model_stage::OUTPUT_BUSY_RETRIES
+        .lock()
+        .unwrap()
+        .get(&workspace)
+        .copied()
+        .unwrap_or(0)
+}
 
 mod model_stage;
 use crate::guardrails::policy::{Workload, compose};

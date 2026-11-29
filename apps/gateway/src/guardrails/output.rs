@@ -288,8 +288,8 @@ impl OutputText {
     }
     /// The kept text a model detector judges: as [`Self::inspection`], but
     /// each tool call's arguments once, so a call never pays for two copies
-    /// of one value: parsed and written back as JSON (which undoes escapes
-    /// such as `\u0041` and `\/`), or raw when they do not parse.
+    /// of one value: decoded ([`decoded_arguments`]) when they are one JSON
+    /// document, else raw.
     pub fn judged(&self) -> Inspection<'_> {
         let mut input = Inspection::default();
         input.push(&self.text, Part::Content);
@@ -297,13 +297,55 @@ impl OutputText {
         for call in self.calls.values() {
             input.push(&call.id, Part::ToolArguments);
             input.push(&call.name, Part::ToolArguments);
-            match crate::inference::json_weight::parse_document(&call.arguments) {
-                Some(parsed) => input.push_owned(parsed.to_string(), Part::ToolArguments),
+            match decoded_arguments(&call.arguments) {
+                Some(decoded) => input.push_owned(decoded, Part::ToolArguments),
                 None => input.push(&call.arguments, Part::ToolArguments),
             }
         }
         input
     }
+}
+
+/// Tool-call arguments with every string's escapes undone (`\u0041` is
+/// `A`, `\/` is `/`), and nothing else changed: keys stay in document order
+/// with duplicates kept, numbers as written, so a model detector reads what
+/// the client decodes and nothing a tree would drop (a duplicate key's first
+/// value, a number past what a float holds). One pass over the text once it
+/// is known to be one JSON document within the parse budget; `None` when it
+/// is not (or holds a string a client cannot decode either).
+fn decoded_arguments(raw: &str) -> Option<String> {
+    use serde::de::IgnoredAny;
+    if !crate::inference::json_weight::within_budget(raw.as_bytes())
+        || serde_json::from_str::<IgnoredAny>(raw).is_err()
+    {
+        return None;
+    }
+    let mut out = String::with_capacity(raw.len());
+    let mut rest = raw;
+    // In a valid document every quote outside a string opens one.
+    while let Some(open) = rest.find('"') {
+        out.push_str(&rest[..open]);
+        let close = open + 1 + string_end(&rest[open + 1..])?;
+        let text: String = serde_json::from_str(&rest[open..=close]).ok()?;
+        out.push_str(&serde_json::to_string(&text).ok()?);
+        rest = &rest[close + 1..];
+    }
+    out.push_str(rest);
+    Some(out)
+}
+/// The byte offset of the quote that ends a JSON string whose body is
+/// `body` (after its opening quote).
+fn string_end(body: &str) -> Option<usize> {
+    let bytes = body.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'\\' => i += 2,
+            b'"' => return Some(i),
+            _ => i += 1,
+        }
+    }
+    None
 }
 
 #[derive(Clone, Copy)]

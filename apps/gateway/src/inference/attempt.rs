@@ -65,9 +65,11 @@ impl Engine {
             telemetry::SpanName::Admission,
             attempt + 1,
         );
-        admission_result
+        let admitted = admission_result
             .map_err(|_| InferenceError::Timeout)
-            .and_then(|admitted| admitted)
+            .and_then(|admitted| admitted);
+        super::guardrails::note_admission(&admitted);
+        admitted
     }
 
     /// One attempt on `deployment`: admission, the upstream call and the

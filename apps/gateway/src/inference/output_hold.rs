@@ -481,26 +481,41 @@ fn decide_apart(
         )
         .await;
         // A check that gave its place back for its model rules' calls takes
-        // one again to record; it records either way (a refusal is recorded
-        // before it is sent, and nothing else bounds held output's record).
+        // one again to record, waiting at most `limits::WAIT` and never past
+        // the deadline; it records either way (a refusal is recorded before
+        // it is sent, and nothing else bounds held output's record).
         let record = |place: Option<PendingCheck>| async move {
             match place {
                 Some(place) => Some(place),
                 None => {
                     let by = tokio::time::Instant::now() + crate::guardrails::limits::WAIT;
-                    OUTPUT_CHECKS.reenter(workspace, true, by).await
+                    OUTPUT_CHECKS
+                        .reenter(workspace, true, by.min(deadline))
+                        .await
                 }
             }
         };
+        // Output that is not released: the monitor-only rules make no call
+        // and record `skipped`.
+        let unreleased = |decision: Decision| {
+            let mut decision = decision;
+            let deferred = OutputCalls::Held.left_out(&facts.policy);
+            decision
+                .events
+                .extend(facts.policy.output_skipped_only(&deferred).events);
+            decision
+        };
         if audience.left() || tell.is_closed() {
             let _place = record(place).await;
-            super::output_check::record_now(&facts, &decision.undelivered()).await;
+            let decision = unreleased(decision.undelivered());
+            super::output_check::record_now(&facts, &decision).await;
             return;
         }
         if decision.refusal.is_some() {
             let _place = record(place).await;
-            super::output_check::record_now(&facts, &decision).await;
-            let _ = tell.send(decision.refusal);
+            let refusal = decision.refusal;
+            super::output_check::record_now(&facts, &unreleased(decision)).await;
+            let _ = tell.send(refusal);
             return;
         }
         let late = tokio::time::Instant::now() >= deadline;
@@ -510,18 +525,27 @@ fn decide_apart(
             // ends the release before anything is sent: undelivered.
             _ => {
                 let _place = record(place).await;
-                super::output_check::record_now(&facts, &decision.undelivered()).await;
+                let decision = unreleased(decision.undelivered());
+                super::output_check::record_now(&facts, &decision).await;
                 return;
             }
         };
         // Released: the calls only monitor rules need run now, as a monitor
         // check's after the response, and are recorded with the release.
-        drop(place);
-        if let Some(judged) = &judged {
-            let after = facts.engine.decide_after_release(&facts, judged).await;
+        // Its monitor-only calls hold an output model check, through the
+        // record, in place of the pending check's place.
+        let mut place = place;
+        if let Some(judged) = &judged
+            && OutputCalls::Deferred.any(&facts.policy)
+        {
+            drop(place.take());
+            let after = facts
+                .engine
+                .decide_after_release(&facts, judged, &mut place)
+                .await;
             decision.events.extend(after.events);
         }
-        let _place = record(None).await;
+        let _place = record(place).await;
         super::output_check::record_now(&facts, &decision).await;
     });
     Some(told)

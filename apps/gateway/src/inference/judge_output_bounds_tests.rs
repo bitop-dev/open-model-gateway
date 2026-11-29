@@ -190,9 +190,9 @@ async fn an_output_call_waits_for_the_key_s_own_slot(pool: PgPool) {
     assert_eq!(w.up.judged.lock().unwrap().len(), 1);
 }
 
-/// A monitored check starts once its attempt is settled: under a
-/// requests-at-once limit of one, its call never meets the attempt's own
-/// slot.
+/// A monitored check starts once its attempt is settled, and its call is
+/// asked again while admission still counts the attempt: under a
+/// requests-at-once limit of one, each response is judged.
 #[dbtest::test]
 async fn a_monitored_call_is_made_after_its_attempt_is_settled(pool: PgPool) {
     let w = world(pool).await;
@@ -211,6 +211,33 @@ async fn a_monitored_call_is_made_after_its_attempt_is_settled(pool: PgPool) {
             ("monitored".into(), "llm_judge".into(), false)
         ]
     );
+    // Admission may still count the attempt for a moment after its
+    // settlement: such a call is asked again (an admission's `Busy`), never
+    // refused.
+    let retried = super::guardrails::model_stage_busy_retries(w.f.principal.workspace_id);
+    assert!(retried <= 2, "{retried}");
+}
+
+/// Held output a block rule withholds is never released: a monitor-only
+/// model rule beside it makes no call and records `skipped`.
+#[dbtest::test]
+async fn withheld_output_is_not_judged_by_monitor_only_rules(pool: PgPool) {
+    let w = world(pool).await;
+    judge_output_rule(&w, "monitor", "fail_open").await;
+    email_rule(&w, "block", "fail_closed").await;
+    *w.up.answer.lock().unwrap() = "write to ana.lima@acme-corp.io".into();
+    let (status, body, _) = chat(&w, false).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    let mut events = recorded(&w, 2).await;
+    events.sort();
+    assert_eq!(
+        events,
+        [
+            ("blocked".into(), "pattern".into(), true),
+            ("skipped".into(), "llm_judge".into(), false)
+        ]
+    );
+    assert!(w.up.judged.lock().unwrap().is_empty(), "never asked");
 }
 
 /// A model detector reads each tool call's arguments once, decoded when
@@ -232,6 +259,17 @@ async fn tool_call_arguments_are_judged_once_and_decoded(pool: PgPool) {
     let text = judged(&w, 1)["judged_text"].as_str().unwrap().to_owned();
     assert!(text.contains(r#"{"q":"ABC/x"}"#), "{text}");
     assert!(!text.contains("u0041"), "{text}");
+    // Nothing a JSON tree would drop: a duplicate key's first value, a
+    // number past what a float holds.
+    *w.up.tool_arguments.lock().unwrap() =
+        Some(r#"{"cmd":"rm -rf \/srv","cmd":"ls","n":1234567890123456789012}"#.into());
+    let (status, body, _) = chat(&w, false).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let text = judged(&w, 2)["judged_text"].as_str().unwrap().to_owned();
+    assert!(
+        text.contains(r#"{"cmd":"rm -rf /srv","cmd":"ls","n":1234567890123456789012}"#),
+        "{text}"
+    );
 }
 
 /// Held output is released once the calls an enforcing rule needs have
@@ -258,4 +296,19 @@ async fn a_slow_monitor_judge_never_delays_a_held_release(pool: PgPool) {
         ["llm_judge"],
         "recorded with the release"
     );
+}
+
+/// Only admission's refusal is waited out: a provider's 429 for an output
+/// call (after admission) is never asked again, and a fail-closed block
+/// rule withholds the output as unavailable.
+#[dbtest::test]
+async fn a_provider_s_429_for_an_output_call_is_never_retried(pool: PgPool) {
+    let w = world(pool).await;
+    judge_output_rule(&w, "block", "fail_closed").await;
+    *w.up.judge_status.lock().unwrap() = Some(StatusCode::TOO_MANY_REQUESTS);
+    let (status, body, headers) = chat(&w, false).await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{body}");
+    assert!(body.contains("guardrail_unavailable"), "{body}");
+    assert_eq!(headers["x-should-retry"], "false");
+    assert_eq!(w.up.judged.lock().unwrap().len(), 1, "asked once");
 }

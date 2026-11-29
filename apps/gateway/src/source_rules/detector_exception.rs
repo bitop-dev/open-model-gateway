@@ -18,7 +18,8 @@
 //!   guardrails' model stage (`inference/guardrails/model_stage.rs`) and
 //!   `detect`'s own call in `inference/workload.rs`: these calls take the
 //!   exception for whatever request and parent they are given;
-//! * a model stage entered only by the step it belongs to: the input stage
+//! * a model stage entered (by method or by path) only by the step it
+//!   belongs to: the input stage
 //!   (`model_stage`) by the guardrail step (`inference/guardrails.rs`), the
 //!   output stage (`output_model_stage`) by the output check
 //!   (`inference/output_check.rs`). A stage makes detector calls for the
@@ -42,8 +43,12 @@
 //! method or a reference (`replace`, `mem::replace`, `&mut`), which needs a
 //! `DetectorParent` no other module can make; a detector call made by
 //! another path to the method (`Engine::try_judge(&e, ..)`, a function
-//! pointer, a macro's arguments), which needs one too. Cannot see at all: a
-//! `Purpose` reached through a re-export under another name.
+//! pointer, a macro's arguments), which needs one too. A stage's entry
+//! point is seen by method, by path (called or taken as a function) and in
+//! macro bodies (`.stage` or `::stage`); nothing else confines it (its
+//! arguments are types any `inference` module can make), so this rule is
+//! its only check. Cannot see at all: a `Purpose`, or a stage, reached
+//! through a re-export or an alias under another name.
 use proc_macro2::TokenTree;
 use syn::{ext::IdentExt as _, visit::Visit};
 
@@ -116,6 +121,16 @@ impl<'a> Visit<'a> for Finder {
         }
         syn::visit::visit_expr_method_call(self, call);
     }
+    // A stage named by its path: called (`Engine::output_model_stage(&e,
+    // ..)`) or taken as a function (`let f = Engine::model_stage;`).
+    fn visit_expr_path(&mut self, path: &'a syn::ExprPath) {
+        if let Some(last) = path.path.segments.last()
+            && let Some((name, _)) = STAGES.iter().find(|(n, _)| last.ident.unraw() == n)
+        {
+            self.stages.push(name);
+        }
+        syn::visit::visit_expr_path(self, path);
+    }
     // A binding of that name is a value of its own (`let guardrail_parent =
     // Some(..)`, a parameter), except when it is taken out of a struct by
     // its field (`let Generation { guardrail_parent, .. } = call`).
@@ -153,6 +168,12 @@ impl<'a> Visit<'a> for Finder {
                 && ident(at(3), "Guardrail")
             {
                 self.purpose += 1;
+            }
+            // A stage named inside a macro: `.stage(` or `::stage`.
+            if (punct(at(0), '.') || punct(at(0), ':'))
+                && let Some((name, _)) = STAGES.iter().find(|(n, _)| ident(at(1), n))
+            {
+                self.stages.push(name);
             }
             if ident(at(0), "guardrail_parent") {
                 // `guardrail_parent: value` or `.guardrail_parent = value`,
@@ -320,6 +341,31 @@ mod tests {
             (
                 "jobs/runner/line.rs",
                 "async fn f(e: Engine) { e.model_stage(p, policy, stage, text, &mut d).await; }",
+                "enters a model stage",
+            ),
+            (
+                "inference/output_hold.rs",
+                "async fn f(e: Engine) { Engine::output_model_stage(&e, policy, stage, judged, &mut d).await; }",
+                "enters a model stage",
+            ),
+            (
+                "jobs/mod.rs",
+                "async fn f(e: Engine) { crate::inference::Engine::r#model_stage(&e, p, policy, stage, text, &mut d).await; }",
+                "enters a model stage",
+            ),
+            (
+                "inference/attempt.rs",
+                "fn f() { let enter = Engine::output_model_stage; }",
+                "enters a model stage",
+            ),
+            (
+                "inference/attempt.rs",
+                "fn f() { stream! { e.output_model_stage(policy, stage, judged, &mut d).await; } }",
+                "enters a model stage",
+            ),
+            (
+                "jobs/mod.rs",
+                "fn f() { tokio::select! { _ = Engine::model_stage(&e, p, policy, s, t, &mut d) => {} } }",
                 "enters a model stage",
             ),
             // Raw identifiers are the same names.

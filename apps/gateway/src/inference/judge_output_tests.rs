@@ -45,6 +45,8 @@ pub(super) struct Upstream {
     /// A complete answer's one tool call's arguments, beside its text.
     pub(super) tool_arguments: Mutex<Option<String>>,
     pub(super) judge: Mutex<Option<Value>>,
+    /// The judge answers with this HTTP status (an error) instead.
+    pub(super) judge_status: Mutex<Option<StatusCode>>,
     systemone: Mutex<Option<Value>>,
     pub(super) judged: Mutex<Vec<Value>>,
     asked_systemone: Mutex<Vec<Value>>,
@@ -68,6 +70,10 @@ fn mock(up: Arc<Upstream>) -> Router {
             }
             if request["tool_choice"]["function"]["name"] == "report" {
                 up.judged.lock().unwrap().push(request);
+                if let Some(status) = *up.judge_status.lock().unwrap() {
+                    let error = json!({"error":{"message":"slow down","type":"rate_limit_error"}});
+                    return (status, axum::Json(error)).into_response();
+                }
                 let delay = up.delay_ms.load(Ordering::SeqCst) as u64;
                 tokio::time::sleep(std::time::Duration::from_millis(delay)).await;
                 let answer = up

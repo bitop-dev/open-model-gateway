@@ -652,6 +652,7 @@ impl Engine {
             .await
             .map_err(|_| InferenceError::Timeout)
             .and_then(|admitted| admitted);
+            super::guardrails::note_admission(&admitted);
             // A probe slot it held is freed as `probe` drops. Refused as
             // drained since the plan was read: nothing was admitted or sent,
             // and the next route is tried without spending an attempt.

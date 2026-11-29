@@ -44,11 +44,33 @@ const RECORDING_TIME: std::time::Duration = std::time::Duration::from_millis(250
 mod output;
 pub(in crate::inference) use output::{Judged, OutputCalls, OutputStage};
 
+tokio::task_local! {
+    /// Within an output detector call: whether its last admission refused it
+    /// as `Busy` (its request's own rate or requests-at-once limits), when
+    /// nothing was sent upstream. A `Busy` after an admitted attempt (a
+    /// provider's 429, a route plan used up) is never retried.
+    static ADMISSION_BUSY: std::cell::Cell<bool>;
+}
+
+/// Note a detector call attempt's admission (outside an output call,
+/// nothing): refused as `Busy`, or admitted.
+pub(in crate::inference) fn note_admission<T>(result: &Result<T, InferenceError>) {
+    let busy = matches!(result, Err(InferenceError::Busy));
+    let _ = ADMISSION_BUSY.try_with(|noted| noted.set(busy));
+}
+
+/// Output calls asked again after a `Busy` from their request's own
+/// limits, by workspace (tests).
+#[cfg(all(test, feature = "integration-tests"))]
+pub(in crate::inference) static OUTPUT_BUSY_RETRIES: std::sync::LazyLock<
+    std::sync::Mutex<std::collections::HashMap<Uuid, usize>>,
+> = std::sync::LazyLock::new(Default::default);
+
 /// The first wait of an output call for room in the pool, the workspace's
 /// share or the request's own limits; each wait doubles, up to
 /// `OUTPUT_WAIT_MAX`.
 const OUTPUT_WAIT: std::time::Duration = std::time::Duration::from_millis(25);
-const OUTPUT_WAIT_MAX: std::time::Duration = std::time::Duration::from_millis(500);
+const OUTPUT_WAIT_MAX: std::time::Duration = std::time::Duration::from_secs(1);
 
 /// The request a model stage decides on (`Engine::model_stage`): the client
 /// request its detector calls are linked to, its workload and its deadline.
@@ -189,7 +211,9 @@ impl crate::inference::Engine {
             .buffered(self.guardrail_shares.share())
             .collect()
             .await;
-        if calls.len() > 1 {
+        // An output call already waited for its own limits within its
+        // `timeout_ms` ([`Self::ask`]): it is not asked again.
+        if calls.len() > 1 && audience.is_none() {
             for (c, answer) in calls.iter().zip(answers.iter_mut()) {
                 if matches!(answer, Err(DetectError::Failed(InferenceError::Busy))) {
                     // Boxed: a detector call's future contains a workload's
@@ -208,9 +232,11 @@ impl crate::inference::Engine {
     ///
     /// An output call (with an `audience`) answers a response already
     /// generated and charged, so it waits for room rather than give up at
-    /// once: for the pool and the workspace's share, and again after a
-    /// `Busy` from the request's own limits (requests at once), within the
-    /// same `timeout_ms` and deadline. Once its client has left it is not
+    /// once: for the pool and the workspace's share, and again after its
+    /// admission refused it as `Busy` (the request's own rate or
+    /// requests-at-once limits: nothing was sent), within the same
+    /// `timeout_ms` and deadline. A `Busy` once admitted (a provider's 429)
+    /// is never asked again. Once its client has left it is not
     /// made ([`DetectError::NotMade`]): no work that costs money starts for
     /// a client that is gone.
     async fn ask(
@@ -238,17 +264,30 @@ impl crate::inference::Engine {
                 && self.guardrail_capacity.available_permits() > 0;
             let last = tokio::time::Instant::now() + wait >= until;
             if room {
-                let answer = self.call(principal, parent, call, text, until).await;
-                let busy = matches!(
-                    answer,
-                    Err(DetectError::NotMade | DetectError::Failed(InferenceError::Busy))
-                );
+                let asked = async {
+                    let answer = self.call(principal, parent, call, text, until).await;
+                    (answer, ADMISSION_BUSY.with(std::cell::Cell::get))
+                };
+                let (answer, refused) = ADMISSION_BUSY
+                    .scope(std::cell::Cell::new(false), asked)
+                    .await;
+                let busy = matches!(answer, Err(DetectError::NotMade))
+                    || (refused
+                        && matches!(answer, Err(DetectError::Failed(InferenceError::Busy))));
                 if !busy || tokio::time::Instant::now() + wait >= until {
                     return answer;
                 }
+                #[cfg(all(test, feature = "integration-tests"))]
+                if matches!(answer, Err(DetectError::Failed(InferenceError::Busy))) {
+                    *OUTPUT_BUSY_RETRIES
+                        .lock()
+                        .unwrap()
+                        .entry(principal.workspace_id)
+                        .or_default() += 1;
+                }
             } else if last {
-                // No room until its time ran out: counted once, as a call
-                // the pool or share refused.
+                // No room until its time ran out: counted as a call the pool
+                // or share refused.
                 crate::metrics::guardrail_capacity_denied();
                 return Err(DetectError::NotMade);
             }

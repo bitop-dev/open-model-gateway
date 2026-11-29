@@ -355,3 +355,29 @@ fn tool_call_ids_are_read_and_count_toward_the_cap() {
     assert_eq!(counts(&out).0, 1);
     assert_eq!(out.len(), value.len() + 1);
 }
+
+/// Tool-call arguments decoded for a model detector: only the escapes inside
+/// strings are undone; keys, duplicates, numbers and structure stay as
+/// written; text that is not one JSON document is not decoded.
+#[test]
+fn decoded_arguments_undo_escapes_and_nothing_else() {
+    for (raw, decoded) in [
+        (r#"{"q":"ABC\/x"}"#, Some(r#"{"q":"ABC/x"}"#)),
+        (r#"{"a":1,"a":2}"#, Some(r#"{"a":1,"a":2}"#)),
+        (
+            r#"{"n":1234567890123456789012,"f":1.50}"#,
+            Some(r#"{"n":1234567890123456789012,"f":1.50}"#),
+        ),
+        (
+            r#"{"s":"say \"hi\" \\ \n done","kéy":[true,null,{"x":"/"}]}"#,
+            Some(r#"{"s":"say \"hi\" \\ \n done","kéy":[true,null,{"x":"/"}]}"#),
+        ),
+        (r#"  [ "a" , "b" ]  "#, Some(r#"  [ "a" , "b" ]  "#)),
+        (r#""\ud800""#, None),
+        (r#"{"q":"cut"#, None),
+        ("not json", None),
+        ("", None),
+    ] {
+        assert_eq!(super::decoded_arguments(raw).as_deref(), decoded, "{raw}");
+    }
+}
