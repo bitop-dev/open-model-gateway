@@ -446,7 +446,14 @@ impl super::Engine {
             .flatten();
         let mut check = OutputCheck::new(collected, scope.streamed.then_some(scope.deadline));
         let fallback = watch.policy.output_skipped().refusal;
-        check.hold = held.map(|held| super::output_hold::Hold::new(held, watch.cap, fallback));
+        // Under `stop` rules alone the hold is released as their windows
+        // read it; a `block` rule holds the whole response.
+        let holdback = self.limits.guardrail_output.holdback;
+        let stop = || super::output_hold::stop::Stopping::new(holdback, reasoning);
+        check.hold = held.map(|held| {
+            let stop = watch.policy.stops_output().then(stop);
+            super::output_hold::Hold::new(held, watch.cap, fallback, stop)
+        });
         Some(check)
     }
 }

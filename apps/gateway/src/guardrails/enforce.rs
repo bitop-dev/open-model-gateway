@@ -206,27 +206,6 @@ pub const CUSTOM_BUDGET: std::time::Duration = if cfg!(test) {
 /// on them unread (`uninspectable`). Other workloads cannot be named.
 pub const INSPECTED_WORKLOADS: [&str; 2] = ["generation", "embeddings"];
 
-/// What a decision records (`guardrail_events.action`).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Action {
-    Monitored,
-    Redacted,
-    Blocked,
-    DetectorFailed,
-    Skipped,
-}
-impl Action {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::Monitored => "monitored",
-            Self::Redacted => "redacted",
-            Self::Blocked => "blocked",
-            Self::DetectorFailed => "detector_failed",
-            Self::Skipped => "skipped",
-        }
-    }
-}
-
 /// One recorded decision: a rule, a category, what happened and how many
 /// distinct values were found (1 for a failure or a skip).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -358,7 +337,7 @@ fn refuse(d: &mut Decision, r: &CompiledRule, kind: RefusalKind, category: Categ
         d.refusal = Some(refusal);
     }
     // The refusing decision was just recorded.
-    let action = refusing_action(kind);
+    let action = refusing_action(kind, r.output_mode);
     if let Some(e) = d
         .events
         .iter_mut()
@@ -536,9 +515,15 @@ fn mark_refused(decision: &mut Decision) {
     // Exactly one event is the refused one: a later, stronger refusal wins.
     decision.events.iter_mut().for_each(|e| e.refused = false);
     if let Some(r) = decision.refusal {
-        let action = refusing_action(r.kind);
+        // A stop rule's output refusal records `stopped`, a block rule's
+        // `blocked`.
+        let action = |a| {
+            [OutputMode::Off, OutputMode::Stop]
+                .map(|m| refusing_action(r.kind, m))
+                .contains(&a)
+        };
         if let Some(e) = decision.events.iter_mut().rev().find(|e| {
-            e.rule_id == r.rule_id && e.category == r.category && e.action == action && e.refuses
+            e.rule_id == r.rule_id && e.category == r.category && action(e.action) && e.refuses
         }) {
             // The decision `refuse` recorded as refusing (its rule's own
             // verdict): the refused decision always refuses.
@@ -790,7 +775,9 @@ pub(super) fn owned(v: &Value, part: Part, input: &mut Inspection<'_>) {
 
 mod model_rules;
 mod output;
+pub use output::StopCheck;
 mod refusal;
+pub use refusal::Action;
 use refusal::refusing_action;
 mod redact;
 pub use model_rules::{ModelText, inspected_text, new_content};

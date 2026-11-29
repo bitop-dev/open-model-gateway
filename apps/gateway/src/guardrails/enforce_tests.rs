@@ -153,8 +153,10 @@ fn a_rule_this_release_cannot_run_fails_under_its_on_error() {
     let d = p.decide(Workload::Generation, Some(&text("hello")));
     assert_eq!(d.refusal.map(|r| r.kind), Some(RefusalKind::DetectorFailed));
     assert_eq!(d.events[0].action, Action::DetectorFailed);
-    // Also when it enforces only on output (input off).
-    let mut output_only = rule(&[Category::Secret], &[], InputAction::Off);
+    // Also when it enforces only on output (input off): a model rule that
+    // stops output is not one this release runs.
+    let mut output_only = later.clone();
+    output_only.input_action = InputAction::Off;
     output_only.output_mode = OutputMode::Stop;
     output_only.on_error = OnError::FailClosed;
     let d = policy(vec![output_only]).decide(Workload::Generation, Some(&text("hello")));

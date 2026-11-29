@@ -5,7 +5,10 @@
 //! `monitored`, output past the cap `skipped` (once per rule), a scan that
 //! could not finish `detector_failed`. A block rule's output is held until
 //! this decision: what it finds is `blocked` and refuses the output, and
-//! under `fail_closed` output it could not check is refused too.
+//! under `fail_closed` output it could not check is refused too. A stop
+//! rule's output is read in windows as it streams (`stop_window`) and cut at
+//! its first finding (`stopped`); at the end it decides on the whole output
+//! like a block rule.
 use std::cell::{OnceCell, RefCell};
 use std::collections::HashMap;
 
@@ -13,6 +16,7 @@ use super::{
     Action, Budget, CUSTOM_BUDGET, Decision, DetectContext, Event, Findings, Policy, RefusalKind,
     mark_refused, refuse,
 };
+use crate::guardrails::detector::{Inspection, Spans};
 use crate::guardrails::output::OutputText;
 use crate::guardrails::policy::{OnError, OutputMode};
 
@@ -38,10 +42,76 @@ impl Policy {
             .any(|r| r.local_custom || r.local_personal)
     }
 
-    /// Whether a rule withholds output until it is checked (`block`): the
-    /// engine then holds the delivered attempt's output (`output_hold`).
+    /// Whether a rule holds output back until it is checked (`stop` or
+    /// `block`): the engine then holds the delivered attempt's output
+    /// (`output_hold`).
     pub fn holds_output(&self) -> bool {
         self.output.iter().any(enforces)
+    }
+    /// Whether the held output is released as `stop` rules read it (no
+    /// `block` rule holds the whole response).
+    pub fn stops_output(&self) -> bool {
+        self.holds_output()
+            && !self
+                .output
+                .iter()
+                .any(|r| r.output_mode == OutputMode::Block)
+    }
+    /// The `stop` rules' decision on one window of streamed text (a
+    /// `guardrails::stop` window): a finding that ends by `settled` stops the
+    /// stream (`stopped`); one past it is held back (`pending`, the earliest
+    /// start). A fail-closed rule that cannot read the window (its pattern no
+    /// longer compiles, or matches longer than the window holds with
+    /// `holdback`, or its scan could not finish) stops it before anything
+    /// unread leaves; a fail-open one is left to the decision at the end.
+    pub fn stop_window(
+        &self,
+        window: &Inspection<'_>,
+        settled: usize,
+        holdback: usize,
+    ) -> StopCheck {
+        let budget = Budget::time(CUSTOM_BUDGET);
+        let mut pending: Option<usize> = None;
+        for r in self
+            .output
+            .iter()
+            .filter(|r| r.output_mode == OutputMode::Stop)
+        {
+            let closed = r.on_error == OnError::FailClosed;
+            let fits = r
+                .detector
+                .as_ref()
+                .filter(|d| crate::guardrails::stop::fits_reach(d.reach(), holdback));
+            let Some(detector) = fits else {
+                if closed {
+                    return StopCheck::Stop(stop_failed(r, RefusalKind::DetectorFailed));
+                }
+                continue;
+            };
+            let Ok(Spans::Found(found)) = detector.spans(window, &budget) else {
+                if closed {
+                    return StopCheck::Stop(stop_failed(r, RefusalKind::Unavailable));
+                }
+                continue;
+            };
+            for f in found.0 {
+                if f.span.end <= settled {
+                    let mut decision = Decision {
+                        output: true,
+                        ..Decision::default()
+                    };
+                    decision.events.push(Event {
+                        kind: f.kind,
+                        ..r.event(f.category, Action::Stopped, 1)
+                    });
+                    refuse(&mut decision, r, RefusalKind::OutputBlocked, f.category);
+                    mark_refused(&mut decision);
+                    return StopCheck::Stop(decision);
+                }
+                pending = Some(pending.map_or(f.span.start, |p| p.min(f.span.start)));
+            }
+        }
+        StopCheck::Clear { pending }
     }
     /// Whether a rule that holds output fails closed (then output it could
     /// not check is withheld, else it is released and recorded).
@@ -122,10 +192,10 @@ impl Policy {
             for (category, kind, count) in inspected.counts {
                 if count > 0 {
                     let count = u32::try_from(count).unwrap_or(u32::MAX).min(1_000_000);
-                    let action = if enforces(r) {
-                        Action::Blocked
-                    } else {
-                        Action::Monitored
+                    let action = match r.output_mode {
+                        OutputMode::Block => Action::Blocked,
+                        OutputMode::Stop => Action::Stopped,
+                        _ => Action::Monitored,
                     };
                     decision.events.push(Event {
                         kind,
@@ -220,7 +290,7 @@ impl Decision {
     pub fn undelivered(mut self) -> Self {
         self.refusal = None;
         for e in &mut self.events {
-            if e.action == Action::Blocked {
+            if matches!(e.action, Action::Blocked | Action::Stopped) {
                 e.action = Action::Monitored;
             }
             e.refused = false;
@@ -230,9 +300,34 @@ impl Decision {
     }
 }
 
-/// Whether an output rule enforces (withholds output) rather than monitors.
+/// Whether an output rule enforces (stops or withholds output) rather than
+/// monitors.
 fn enforces(r: &super::CompiledRule) -> bool {
-    r.output_mode >= OutputMode::Block
+    r.output_mode >= OutputMode::Stop
+}
+
+/// A `stop` rule's verdict on one window.
+pub enum StopCheck {
+    /// Nothing stops the stream; `pending` is where the earliest match still
+    /// held back starts.
+    Clear {
+        pending: Option<usize>,
+    },
+    Stop(Decision),
+}
+
+/// A fail-closed `stop` rule that could not read a window: the stream stops.
+fn stop_failed(r: &super::CompiledRule, kind: RefusalKind) -> Decision {
+    let mut decision = Decision {
+        output: true,
+        ..Decision::default()
+    };
+    decision
+        .events
+        .push(r.event(r.first(), Action::DetectorFailed, 1));
+    refuse(&mut decision, r, kind, r.first());
+    mark_refused(&mut decision);
+    decision
 }
 
 #[cfg(test)]

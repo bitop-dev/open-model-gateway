@@ -31,6 +31,7 @@ pub(super) const EGRESS_NOT_ALLOWED: &str =
     "The platform keeps guardrail inspection local; this detector sends text out of the gateway";
 pub(super) const PATTERN_INVALID: &str =
     "A custom pattern does not compile within the guardrail pattern limits";
+pub(super) const PATTERN_UNBOUNDED: &str = "A stop rule's custom pattern can match more than the output holdback (GATEWAY_GUARDRAIL_OUTPUT_HOLDBACK_BYTES, less 33 bytes of context): bound its repetitions, or use block";
 pub(super) const LOOSEN_NOT_ALLOWED: &str =
     "A workspace may tighten a platform guardrail rule, never weaken, replace or remove it";
 pub(super) const REDACT_GENERATION_ONLY: &str =
@@ -122,6 +123,9 @@ fn refused(r: Refusal) -> GuardrailError {
         }
         Refusal::PatternInvalid => {
             GuardrailError::Api(ApiError(StatusCode::BAD_REQUEST, PATTERN_INVALID))
+        }
+        Refusal::PatternUnbounded => {
+            GuardrailError::Api(ApiError(StatusCode::BAD_REQUEST, PATTERN_UNBOUNDED))
         }
         Refusal::RedactGenerationOnly => {
             GuardrailError::Api(ApiError(StatusCode::BAD_REQUEST, REDACT_GENERATION_ONLY))

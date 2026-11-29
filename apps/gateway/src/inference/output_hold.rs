@@ -36,7 +36,7 @@ use std::sync::{Arc, Mutex};
 use super::error::InferenceError;
 use super::output_check::{Collected, OutputCheck, lock};
 use super::types::{ChatEvent, ToolCallDelta};
-use crate::guardrails::enforce::Refusal;
+use crate::guardrails::enforce::{Decision, Refusal};
 use crate::guardrails::limits::{HeldBytes, OUTPUT_CHECKS};
 use crate::guardrails::output::OutputText;
 
@@ -99,6 +99,15 @@ impl HeldEvent {
         })
     }
 }
+/// The policy of a check's copy (while it holds one).
+fn policy_of(
+    collected: &Mutex<Option<Collected>>,
+) -> Option<Arc<crate::guardrails::enforce::Policy>> {
+    lock(collected)
+        .as_ref()
+        .map(|c| Arc::clone(&c.facts.policy))
+}
+
 /// Whether a JSON tree holds a number that is not an integer.
 fn has_fraction(v: &serde_json::Value) -> bool {
     match v {
@@ -123,16 +132,37 @@ pub(super) struct Hold {
     /// What a fail-closed block rule refuses with when the check cannot run
     /// (`Policy::output_skipped`); `None` when every block rule fails open.
     fallback: Option<Refusal>,
+    /// Under `stop` rules only: what releases the queue as it is read
+    /// (`output_stop`); `None` holds the whole response.
+    stop: Option<stop::Stopping>,
 }
 impl Hold {
-    pub(super) fn new(held: HeldBytes, cap: usize, fallback: Option<Refusal>) -> Self {
+    pub(super) fn new(
+        held: HeldBytes,
+        cap: usize,
+        fallback: Option<Refusal>,
+        stop: Option<stop::Stopping>,
+    ) -> Self {
         Self {
             queue: Vec::new(),
             bytes: 0,
             held,
             bound: cap.saturating_mul(QUEUE_FACTOR),
             fallback,
+            stop,
         }
+    }
+    /// The first events a `stop` rule's window let go, with their weight.
+    fn releasable(&mut self) -> Option<Vec<HeldEvent>> {
+        let stop = self.stop.as_mut()?;
+        let n = stop.releasable();
+        if n == 0 {
+            return None;
+        }
+        stop.released(n);
+        let out: Vec<HeldEvent> = self.queue.drain(..n).collect();
+        self.bytes -= out.iter().map(weight).sum::<usize>();
+        Some(out)
     }
 }
 
@@ -198,9 +228,14 @@ impl Released {
         held: Option<HeldBytes>,
         deadline: tokio::time::Instant,
     ) -> Self {
+        // Held bytes go back at the deadline by a timer; a queue without
+        // them (released as a `stop` window lets it) ends at the deadline
+        // when next read (`next`).
+        let timed = held.is_some();
         let left = Arc::new(Mutex::new(Some((VecDeque::from(queue), held))));
         let weak = Arc::downgrade(&left);
-        let timer = tokio::runtime::Handle::try_current().ok().map(|runtime| {
+        let runtime = tokio::runtime::Handle::try_current().ok().filter(|_| timed);
+        let timer = runtime.map(|runtime| {
             runtime.spawn(async move {
                 tokio::time::sleep_until(deadline).await;
                 if let Some(left) = weak.upgrade() {
@@ -320,17 +355,33 @@ impl OutputCheck {
         let Some(hold) = self.hold.as_mut() else {
             return Step::Release(Released::one(event, deadline));
         };
+        // Under `stop` rules the event is read in its window first.
+        let stopped = match hold.stop.as_mut().zip(policy_of(&self.collected)) {
+            Some((stop, policy)) => match stop.read(&event, &policy) {
+                stop::Read::Marked(stopped) => stopped,
+                stop::Read::Whole => {
+                    hold.stop = None;
+                    None
+                }
+            },
+            None => None,
+        };
         let Some(event) = HeldEvent::of(event) else {
             return Step::Kept;
         };
+        if let Some(decision) = stopped {
+            return self.stopped(decision, deadline, event);
+        }
         let overflowed = lock(&self.collected)
             .as_ref()
             .is_none_or(|c| c.text.overflowed());
         let need = hold.bytes.saturating_add(weight(&event));
-        let too_large = overflowed || need > hold.bound;
+        // A `stop` rule's windows are held beside the queue.
+        let with_windows = need.saturating_add(hold.stop.as_ref().map_or(0, |s| s.len()));
+        let too_large = overflowed || with_windows > hold.bound;
         let room = too_large || {
             let mut grown = true;
-            while grown && hold.held.bytes() < need {
+            while grown && hold.held.bytes() < with_windows {
                 grown = hold.held.grow();
             }
             grown
@@ -338,7 +389,10 @@ impl OutputCheck {
         if !too_large && room {
             hold.bytes = need;
             hold.queue.push(event);
-            return Step::Kept;
+            return match hold.releasable() {
+                Some(events) => Step::Release(Released::new(events, None, deadline)),
+                None => Step::Kept,
+            };
         }
         let fallback = hold.fallback;
         let Some(collected) = lock(&self.collected).take() else {
@@ -387,6 +441,29 @@ impl OutputCheck {
             ..collected
         });
         Step::Release(Released::new(queue, Some(held), deadline))
+    }
+
+    /// A `stop` rule's finding (or a window it could not read, failing
+    /// closed): the stream stops with `decision`, recorded first.
+    fn stopped(
+        &mut self,
+        decision: Decision,
+        deadline: tokio::time::Instant,
+        event: HeldEvent,
+    ) -> Step {
+        let fallback = self.hold.take().and_then(|h| h.fallback);
+        let error = decision.refusal.or(fallback).map(InferenceError::Guardrail);
+        match lock(&self.collected).take() {
+            Some(collected) => Step::Stop(Box::new(Stopped {
+                error: error.unwrap_or(InferenceError::Unsupported),
+                record: Some((collected.facts, decision)),
+            })),
+            // The copy is gone (it never is while holding): fail closed.
+            None => match error {
+                Some(error) => Step::Stop(Box::new(Stopped::unrecorded(error))),
+                None => Step::Release(Released::new(vec![event], None, deadline)),
+            },
+        }
     }
 
     /// The hold's end, when the upstream ended and the attempt was settled:
@@ -557,6 +634,9 @@ pub(super) fn finished(
         }
     }
 }
+
+#[path = "output_stop.rs"]
+pub(super) mod stop;
 
 #[cfg(test)]
 #[path = "output_hold_tests.rs"]

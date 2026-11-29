@@ -205,6 +205,8 @@ pub struct PatternDetector {
     secrets: bool,
     kinds: Vec<Kind>,
     custom: Vec<Regex>,
+    /// The longest match of the custom patterns (`None`: unbounded).
+    reach: Option<usize>,
 }
 
 /// A rule's custom-pattern matches, and whether its scan ran out of budget
@@ -254,6 +256,9 @@ impl PatternDetector {
             .iter()
             .map(|p| super::patterns::compile_within(p, limit))
             .collect::<Option<Vec<_>>>()?;
+        let reach = patterns.iter().try_fold(0, |longest, p| {
+            Some(super::patterns::reach(p)?.max(longest))
+        });
         Some(Self {
             categories: categories.to_vec(),
             secrets: categories.contains(&Category::Secret),
@@ -263,6 +268,7 @@ impl PatternDetector {
                 Vec::new()
             },
             custom,
+            reach,
         })
     }
     /// Whether the rule has custom patterns.
@@ -362,6 +368,9 @@ impl Detector for PatternDetector {
     }
     fn categories(&self) -> &[Category] {
         &self.categories
+    }
+    fn reach(&self) -> Option<usize> {
+        self.reach
     }
     /// Every occurrence of the rule's categories and kinds, with its span,
     /// or why a scan stopped first (the budget, or its cap of `MAX_FINDINGS`

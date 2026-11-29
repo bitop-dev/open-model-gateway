@@ -356,7 +356,7 @@ impl Policy {
 fn stopped(mut decision: Decision, Stopped(r, category, kind, refusal): Stopped<'_>) -> Decision {
     decision.events.push(Event {
         kind,
-        ..r.event(category, refusing_action(refusal), 1)
+        ..r.event(category, refusing_action(refusal, r.output_mode), 1)
     });
     refuse(&mut decision, r, refusal, category);
     mark_refused(&mut decision);

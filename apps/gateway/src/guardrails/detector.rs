@@ -217,6 +217,14 @@ pub trait Detector: Send + Sync {
     fn spans(&self, _input: &Inspection<'_>, _budget: &Budget) -> Result<Spans, DetectorError> {
         Err(DetectorError::Unavailable)
     }
+    /// The longest match its own patterns can make, in bytes, when that is
+    /// bounded (`None`: unbounded, or a detector that is no pattern scan),
+    /// for a `stop` rule's window (`guardrails::stop`). The built-in shapes
+    /// and personal-data kinds do not count: the window holds their matches
+    /// back while they can still grow.
+    fn reach(&self) -> Option<usize> {
+        None
+    }
 }
 
 /// Every occurrence a scan found, or why it stopped before the end (what
