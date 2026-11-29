@@ -324,13 +324,7 @@ impl Engine {
         request_id: Uuid,
         protocol: ApiProtocol,
     ) -> Result<ProviderOutput, InferenceError> {
-        let permit = Arc::new(Mutex::new(Some((
-            self.capacity
-                .clone()
-                .try_acquire_owned()
-                .map_err(|_| crate::metrics::capacity_denied())?,
-            None,
-        ))));
+        let permit = guardrail_share::pooled(&self.capacity)?;
         let started = Instant::now();
         let deadline = started + self.limits.request_timeout;
         let labels = client::current();

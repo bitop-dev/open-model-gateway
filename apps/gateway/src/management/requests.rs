@@ -91,13 +91,7 @@ pub(super) async fn detail(
         return Err(missing());
     }
     let parent = match parent {
-        Some(p) => sqlx::query_scalar::<_, bool>("SELECT EXISTS(SELECT 1 FROM inference_executions x WHERE x.root_request_id=$1 AND x.workspace_id=$2 AND x.started_at>=$3-interval '70 minutes' AND x.started_at<$3+interval '10 minutes') OR EXISTS(SELECT 1 FROM guardrail_events g WHERE g.root_request_id=$1 AND g.workspace_id=$2 AND g.created_at>=$3-interval '70 minutes' AND g.created_at<$3+interval '10 minutes')")
-            .bind(p)
-            .bind(ws)
-            .bind(started)
-            .fetch_one(&mut *tx)
-            .await?
-            .then_some(p),
+        Some(p) => named_parent(&mut tx, p, ws, started).await?,
         None => None,
     };
     let attempts: Vec<(Value, String)> = sqlx::query_as(&format!("SELECT jsonb_build_object('attempt_number',e.attempt_number,'execution_id',e.id,'state',e.state,'error_code',e.error_code,'finish_reason',e.finish_reason,'started_at',e.started_at,'completed_at',e.completed_at,'latency_ms',e.elapsed_ms,'time_to_first_token_ms',e.time_to_first_token_ms,'generation_ms',e.generation_ms,'streamed',e.streamed,'workload_kind',e.workload_kind,'deployment',jsonb_build_object('id',d.id,'upstream_model',coalesce(e.upstream_model,d.upstream_model)),'reported_upstream_model',e.reported_upstream_model,'connection',jsonb_build_object('id',p.id,'name',p.name,'provider',p.provider),'input_tokens',e.input_tokens::text,'output_tokens',e.output_tokens::text,'cached_input_tokens',e.billing_usage->>'cache_read_input_tokens','reasoning_tokens',e.reasoning_tokens::text,'billing_usage',e.billing_usage,'meter_usage',e.meter_usage,'cost_microusd',r.actual_microusd::text,'held_microusd',CASE WHEN r.actual_microusd IS NOT NULL THEN '0' WHEN r.state IN('pending','unknown') THEN r.held_microusd::text END,'accounting_state',coalesce(r.state,'missing'),'unresolved_reason',CASE WHEN r.actual_microusd IS NOT NULL THEN NULL WHEN r.execution_id IS NULL THEN 'missing_reservation' WHEN r.price_id IS NULL THEN 'unpriced' WHEN r.unbounded_cost THEN 'unbounded_cost_or_unknown_rate' WHEN r.state='pending' THEN 'in_progress' ELSE 'incomplete_usage' END,'price_id',r.price_id,'pricing_version',dp.pricing_version,'failover_reason',CASE WHEN e.attempt_number>1 THEN coalesce(lag(e.error_code) OVER w,lag(e.state) OVER w) END,'details_redacted_at',e.details_redacted_at,'realtime_responses',CASE WHEN e.workload_kind='realtime' THEN {REALTIME_RESPONSES} END),p.provider FROM inference_executions e JOIN api_keys k ON k.id=e.api_key_id AND k.workspace_id=e.workspace_id JOIN workspaces w ON w.id=e.workspace_id JOIN deployments d ON d.id=e.deployment_id JOIN provider_connections p ON p.id=d.provider_connection_id LEFT JOIN governance_reservations r ON r.execution_id=e.id LEFT JOIN deployment_prices dp ON dp.id=r.price_id WHERE {} AND e.root_request_id=$4 WINDOW w AS (ORDER BY e.attempt_number) ORDER BY e.attempt_number", scope.visible()))
@@ -134,27 +128,7 @@ pub(super) async fn detail(
         .bind(started)
         .fetch_one(&mut *tx)
         .await?;
-    // The guardrail detector calls this request made (#843): their own
-    // roots, linked by `guardrail_parent_request_id`, in the request's
-    // workspace and each under this scope's visibility on its own (the link
-    // is never proof that the caller may see a row). A detector call runs
-    // within its parent's deadline: from 10 minutes before the parent's
-    // start to 70 after.
-    let (detectors,): (Value,) = sqlx::query_as(&format!(
-        "{} SELECT coalesce(jsonb_agg(jsonb_build_object('root_request_id',root_request_id,'started_at',started_at,'model',model,'status',status,'attempts',attempts,'cost_microusd',cost_microusd::text,'held_microusd',held_microusd::text) ORDER BY started_at,root_request_id),'[]'::jsonb) FROM roots",
-        logs::roots(
-            &scope,
-            "e.guardrail_parent_request_id=$4 AND e.workspace_id=$6 AND e.started_at>=$5-interval '10 minutes' AND e.started_at<$5+interval '70 minutes'"
-        )
-    ))
-    .bind(scope.workspace)
-    .bind(scope.all)
-    .bind(scope.user)
-    .bind(root)
-    .bind(started)
-    .bind(ws)
-    .fetch_one(&mut *tx)
-    .await?;
+    let detectors = guardrail_requests(&mut tx, &scope, root, started, ws).await?;
     let prev: Option<(Uuid,)> = bind_filters(
         sqlx::query_as(&format!("{all} AND (started_at,root_request_id)>($13,$14) ORDER BY started_at,root_request_id LIMIT 1")),
         &scope,
@@ -189,4 +163,52 @@ pub(super) async fn detail(
         o.insert("next_id".into(), json!(next.map(|n| n.0)));
     }
     Ok(Json(summary))
+}
+
+/// The guardrail detector calls request `root` made (#843): their own roots,
+/// linked by `guardrail_parent_request_id`, in the request's workspace `ws`
+/// and each under `scope`'s visibility on its own (the link is never proof
+/// that the caller may see a row). A detector call runs within its parent's
+/// deadline: from 10 minutes before the parent's start to 70 after.
+async fn guardrail_requests(
+    tx: &mut Transaction<'_, Postgres>,
+    scope: &LogScope,
+    root: Uuid,
+    started: UtcInstant,
+    ws: Uuid,
+) -> Result<Value, ApiError> {
+    let (detectors,): (Value,) = sqlx::query_as(&format!(
+        "{} SELECT coalesce(jsonb_agg(jsonb_build_object('root_request_id',root_request_id,'started_at',started_at,'model',model,'status',status,'attempts',attempts,'cost_microusd',cost_microusd::text,'held_microusd',held_microusd::text) ORDER BY started_at,root_request_id),'[]'::jsonb) FROM roots",
+        logs::roots(
+            scope,
+            "e.guardrail_parent_request_id=$4 AND e.workspace_id=$6 AND e.started_at>=$5-interval '10 minutes' AND e.started_at<$5+interval '70 minutes'"
+        )
+    ))
+    .bind(scope.workspace)
+    .bind(scope.all)
+    .bind(scope.user)
+    .bind(root)
+    .bind(started)
+    .bind(ws)
+    .fetch_one(&mut **tx)
+    .await?;
+    Ok(detectors)
+}
+
+/// The parent a detector call started at `started` names, when that
+/// request is of the call's own workspace `ws` (an execution or a refusing
+/// decision of it, within the parent's deadline).
+async fn named_parent(
+    tx: &mut Transaction<'_, Postgres>,
+    parent: Uuid,
+    ws: Uuid,
+    started: UtcInstant,
+) -> Result<Option<Uuid>, ApiError> {
+    let same: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM inference_executions x WHERE x.root_request_id=$1 AND x.workspace_id=$2 AND x.started_at>=$3-interval '70 minutes' AND x.started_at<$3+interval '10 minutes') OR EXISTS(SELECT 1 FROM guardrail_events g WHERE g.root_request_id=$1 AND g.workspace_id=$2 AND g.created_at>=$3-interval '70 minutes' AND g.created_at<$3+interval '10 minutes')")
+        .bind(parent)
+        .bind(ws)
+        .bind(started)
+        .fetch_one(&mut **tx)
+        .await?;
+    Ok(same.then_some(parent))
 }

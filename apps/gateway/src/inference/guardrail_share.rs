@@ -51,6 +51,17 @@ impl Shares {
 /// never holds more of the pool than its share.
 pub(crate) type Held = (tokio::sync::OwnedSemaphorePermit, Option<Share>);
 
+/// A request's permit of `pool` (no share), or `capacity_denied`.
+pub(super) fn pooled(
+    pool: &Arc<tokio::sync::Semaphore>,
+) -> Result<super::SharedPermit, super::error::InferenceError> {
+    let permit = pool
+        .clone()
+        .try_acquire_owned()
+        .map_err(|_| crate::metrics::capacity_denied())?;
+    Ok(Arc::new(Mutex::new(Some((permit, None)))))
+}
+
 /// A detector call's place in its workspace's share, given back on drop.
 pub(crate) struct Share {
     shares: Arc<Shares>,
