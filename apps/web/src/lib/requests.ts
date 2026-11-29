@@ -165,7 +165,9 @@ export function modalityText(text: string | null, audio: string | null, cached?:
   const total = /^\d+$/.test(cached ?? "") ? BigInt(cached!) : 0n;
   return `${countText(text)} text · ${countText(audio)} audio${total > 0n ? ` (${countText(cached!)} cached)` : ""}`;
 }
-export type RequestDetail = Omit<RequestRow, "attempts" | "job"> & { workspace_id: string; attempt_count: number; attempts: RequestAttempt[]; prev_id: string | null; next_id: string | null; job?: JobDetail | null; guardrail_decisions?: GuardrailDecision[] };
+export type RequestDetail = Omit<RequestRow, "attempts" | "job"> & { workspace_id: string; attempt_count: number; attempts: RequestAttempt[]; prev_id: string | null; next_id: string | null; job?: JobDetail | null; guardrail_decisions?: GuardrailDecision[]; guardrail_requests?: GuardrailRequest[]; guardrail_parent_request_id?: string | null };
+/** A guardrail detector call a request made (#843): its own request, billed to the same key, never listed in Logs on its own. */
+export type GuardrailRequest = { root_request_id: string; started_at: string; model: string; status: string; attempts: number; cost_microusd: string | null; held_microusd: string | null };
 /** One guardrail decision of a request: ids, codes and a count of distinct matched values, never text. */
 export type GuardrailDecision = { rule_set_id: string; rule_id: string; revision: number; layer: string; stage: string; detector: string; category: string; kind?: string | null; action: string; count: number; refused: boolean; created_at: string };
 /** Filters the Generations and Sessions tabs take: they have no refused request (it has no attempt), so not the guardrail filters. */

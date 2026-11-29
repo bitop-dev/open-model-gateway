@@ -125,7 +125,7 @@ struct Scope {
 /// narrowed by $5 model, $6 key (never a personal key at platform scope, $12),
 /// $7 member (human keys), $8 statuses, $9/$10 cost center/unallocated and
 /// $11 service account. Every predicate precedes aggregation.
-const BASE: &str = "WITH rows AS (SELECT e.id,e.root_request_id,e.started_at,e.public_model,d.model_id,e.provider,e.workspace_id,CASE WHEN $12 AND w.kind='personal' THEN 'Personal · '||coalesce(nullif(btrim(ow.display_name),''),ow.email,'former user') ELSE w.name END workspace_name,w.kind workspace_kind,e.api_key_id,k.name key_name,k.issued_to_user_id,CASE WHEN u.display_name IS NULL THEN u.email ELSE u.display_name||' · '||u.email END member_email,k.service_account_id,e.cost_center_id,e.cost_center_name,e.input_tokens,e.output_tokens,e.billing_usage,r.state accounting_state,r.actual_microusd,r.held_microusd FROM inference_executions e JOIN api_keys k ON k.id=e.api_key_id AND k.workspace_id=e.workspace_id JOIN workspaces w ON w.id=e.workspace_id LEFT JOIN users ow ON ow.id=w.owner_user_id JOIN deployments d ON d.id=e.deployment_id LEFT JOIN users u ON u.id=k.issued_to_user_id LEFT JOIN governance_reservations r ON r.execution_id=e.id WHERE ($1::uuid IS NULL OR e.workspace_id=$1) AND ($2::uuid IS NULL OR k.issued_to_user_id=$2) AND e.started_at>=($3::date::timestamp AT TIME ZONE 'UTC') AND e.started_at<($4::date::timestamp AT TIME ZONE 'UTC') AND ($5::uuid IS NULL OR d.model_id=$5) AND ($6::uuid IS NULL OR (e.api_key_id=$6 AND NOT ($12 AND w.kind='personal'))) AND ($7::uuid IS NULL OR (k.issued_to_user_id=$7 AND k.service_account_id IS NULL)) AND ($8::text[] IS NULL OR (CASE e.state WHEN 'started' THEN 'in_progress' ELSE e.state END)=ANY($8)) AND ($9::uuid IS NULL OR e.cost_center_id=$9) AND (NOT $10 OR e.cost_center_id IS NULL) AND ($11::uuid IS NULL OR k.service_account_id=$11))";
+const BASE: &str = "WITH rows AS (SELECT e.id,e.root_request_id,CASE WHEN e.guardrail_parent_request_id IS NULL THEN 'client' ELSE 'guardrail' END purpose,e.started_at,e.public_model,d.model_id,e.provider,e.workspace_id,CASE WHEN $12 AND w.kind='personal' THEN 'Personal · '||coalesce(nullif(btrim(ow.display_name),''),ow.email,'former user') ELSE w.name END workspace_name,w.kind workspace_kind,e.api_key_id,k.name key_name,k.issued_to_user_id,CASE WHEN u.display_name IS NULL THEN u.email ELSE u.display_name||' · '||u.email END member_email,k.service_account_id,e.cost_center_id,e.cost_center_name,e.input_tokens,e.output_tokens,e.billing_usage,r.state accounting_state,r.actual_microusd,r.held_microusd FROM inference_executions e JOIN api_keys k ON k.id=e.api_key_id AND k.workspace_id=e.workspace_id JOIN workspaces w ON w.id=e.workspace_id LEFT JOIN users ow ON ow.id=w.owner_user_id JOIN deployments d ON d.id=e.deployment_id LEFT JOIN users u ON u.id=k.issued_to_user_id LEFT JOIN governance_reservations r ON r.execution_id=e.id WHERE ($1::uuid IS NULL OR e.workspace_id=$1) AND ($2::uuid IS NULL OR k.issued_to_user_id=$2) AND e.started_at>=($3::date::timestamp AT TIME ZONE 'UTC') AND e.started_at<($4::date::timestamp AT TIME ZONE 'UTC') AND ($5::uuid IS NULL OR d.model_id=$5) AND ($6::uuid IS NULL OR (e.api_key_id=$6 AND NOT ($12 AND w.kind='personal'))) AND ($7::uuid IS NULL OR (k.issued_to_user_id=$7 AND k.service_account_id IS NULL)) AND ($8::text[] IS NULL OR (CASE e.state WHEN 'started' THEN 'in_progress' ELSE e.state END)=ANY($8)) AND ($9::uuid IS NULL OR e.cost_center_id=$9) AND (NOT $10 OR e.cost_center_id IS NULL) AND ($11::uuid IS NULL OR k.service_account_id=$11))";
 /// `BASE` over hourly rollups (0032): the same visibility predicates and
 /// dimension columns, one row per (hour, rollup group) with measure columns
 /// (`m_*`) instead of one row per attempt. `omg_usage_rows` serves an hour
@@ -180,8 +180,16 @@ fn bind_base<'q>(
 fn metric(name: &str) -> Option<&'static str> {
     Some(match name {
         "spend" => "coalesce(sum(actual_microusd),0)::numeric",
-        "requests" => "count(DISTINCT root_request_id)::numeric",
-        "attempts" => "count(id)::numeric",
+        // Client requests: a guardrail detector call (#843) is the spend and
+        // tokens of the request it inspected, not a request of its own.
+        "requests" => "count(DISTINCT root_request_id) FILTER(WHERE purpose='client')::numeric",
+        "guardrail_requests" => {
+            "count(DISTINCT root_request_id) FILTER(WHERE purpose='guardrail')::numeric"
+        }
+        "guardrail_spend" => {
+            "coalesce(sum(actual_microusd) FILTER(WHERE purpose='guardrail'),0)::numeric"
+        }
+        "attempts" => "count(id) FILTER(WHERE purpose='client')::numeric",
         "tokens" => "coalesce(sum(coalesce(input_tokens,0)+coalesce(output_tokens,0)),0)::numeric",
         "input_tokens" => "coalesce(sum(input_tokens),0)::numeric",
         "output_tokens" => "coalesce(sum(output_tokens),0)::numeric",
@@ -202,8 +210,11 @@ fn metric(name: &str) -> Option<&'static str> {
     })
 }
 const TILES: [(&str, &[&str]); 5] = [
-    ("spend", &["held_microusd", "unresolved_attempts"]),
-    ("requests", &["attempts"]),
+    (
+        "spend",
+        &["held_microusd", "unresolved_attempts", "guardrail_spend"],
+    ),
+    ("requests", &["attempts", "guardrail_requests"]),
     (
         "tokens",
         &["input_tokens", "output_tokens", "unknown_token_attempts"],
@@ -217,6 +228,8 @@ fn dimension(name: &str, platform: bool) -> Option<(&'static str, &'static str)>
     Some(match name {
         "model" => ("public_model", "public_model"),
         "provider" => ("provider", "provider"),
+        // `client`, or `guardrail` for detector calls (#843); raw rows only.
+        "purpose" => ("purpose", "purpose"),
         "workspace" => ("workspace_id::text", "workspace_name"),
         "cost_center" => (
             "cost_center_id::text",
@@ -393,8 +406,11 @@ async fn explore_with(
 ) -> ApiResult {
     deadline(async {
         let (_, start, end) = period(&p.start_date, &p.end_date)?;
-        let rolled =
-            p.metric != "requests" && crate::rollups::use_rollups(rollups, (end - start).whole_days());
+        // Hourly rollups keep no purpose: a purpose breakdown reads the rows.
+        let by_purpose = p.group_by == "purpose" || p.then_by.as_deref() == Some("purpose");
+        let rolled = p.metric != "requests"
+            && !by_purpose
+            && crate::rollups::use_rollups(rollups, (end - start).whole_days());
         let (base, metric): (&str, fn(&str) -> Option<&'static str>) = if rolled {
             (ROLLUP_BASE, rolled_metric)
         } else {

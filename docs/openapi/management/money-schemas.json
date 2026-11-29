@@ -1735,6 +1735,10 @@
                 "unresolved_attempts": {
                   "type": "string",
                   "pattern": "^(0|[1-9][0-9]*)$"
+                },
+                "guardrail_spend": {
+                  "type": "string",
+                  "pattern": "^(0|[1-9][0-9]*)$"
                 }
               },
               "required": [
@@ -1744,7 +1748,8 @@
                 "change_ratio",
                 "daily",
                 "held_microusd",
-                "unresolved_attempts"
+                "unresolved_attempts",
+                "guardrail_spend"
               ],
               "additionalProperties": false
             },
@@ -1798,6 +1803,10 @@
                 "attempts": {
                   "type": "string",
                   "pattern": "^(0|[1-9][0-9]*)$"
+                },
+                "guardrail_requests": {
+                  "type": "string",
+                  "pattern": "^(0|[1-9][0-9]*)$"
                 }
               },
               "required": [
@@ -1806,7 +1815,8 @@
                 "delta",
                 "change_ratio",
                 "daily",
-                "attempts"
+                "attempts",
+                "guardrail_requests"
               ],
               "additionalProperties": false
             },
@@ -2500,6 +2510,10 @@
                 "unresolved_attempts": {
                   "type": "string",
                   "pattern": "^(0|[1-9][0-9]*)$"
+                },
+                "guardrail_spend": {
+                  "type": "string",
+                  "pattern": "^(0|[1-9][0-9]*)$"
                 }
               },
               "required": [
@@ -2509,7 +2523,8 @@
                 "change_ratio",
                 "daily",
                 "held_microusd",
-                "unresolved_attempts"
+                "unresolved_attempts",
+                "guardrail_spend"
               ],
               "additionalProperties": false
             },
@@ -2563,6 +2578,10 @@
                 "attempts": {
                   "type": "string",
                   "pattern": "^(0|[1-9][0-9]*)$"
+                },
+                "guardrail_requests": {
+                  "type": "string",
+                  "pattern": "^(0|[1-9][0-9]*)$"
                 }
               },
               "required": [
@@ -2571,7 +2590,8 @@
                 "delta",
                 "change_ratio",
                 "daily",
-                "attempts"
+                "attempts",
+                "guardrail_requests"
               ],
               "additionalProperties": false
             },
@@ -7586,6 +7606,7 @@
           "enum": [
             "model",
             "provider",
+            "purpose",
             "workspace",
             "cost_center",
             "key",
@@ -7600,6 +7621,7 @@
               "enum": [
                 "model",
                 "provider",
+                "purpose",
                 "workspace",
                 "cost_center",
                 "key",
@@ -7831,6 +7853,7 @@
                   "enum": [
                     "model",
                     "provider",
+                    "purpose",
                     "workspace",
                     "cost_center",
                     "key",
@@ -8013,6 +8036,7 @@
                   "enum": [
                     "model",
                     "provider",
+                    "purpose",
                     "workspace",
                     "cost_center",
                     "key",
@@ -8025,6 +8049,7 @@
                   "enum": [
                     "model",
                     "provider",
+                    "purpose",
                     "workspace",
                     "cost_center",
                     "key",
@@ -8209,6 +8234,7 @@
                   "enum": [
                     "model",
                     "provider",
+                    "purpose",
                     "workspace",
                     "cost_center",
                     "key",
@@ -8412,6 +8438,7 @@
                   "enum": [
                     "model",
                     "provider",
+                    "purpose",
                     "workspace",
                     "cost_center",
                     "key",
@@ -8424,6 +8451,7 @@
                   "enum": [
                     "model",
                     "provider",
+                    "purpose",
                     "workspace",
                     "cost_center",
                     "key",
@@ -8629,6 +8657,7 @@
           "enum": [
             "model",
             "provider",
+            "purpose",
             "workspace",
             "cost_center",
             "key",
@@ -8643,6 +8672,7 @@
               "enum": [
                 "model",
                 "provider",
+                "purpose",
                 "workspace",
                 "cost_center",
                 "key",
@@ -8874,6 +8904,7 @@
                   "enum": [
                     "model",
                     "provider",
+                    "purpose",
                     "workspace",
                     "cost_center",
                     "key",
@@ -9056,6 +9087,7 @@
                   "enum": [
                     "model",
                     "provider",
+                    "purpose",
                     "workspace",
                     "cost_center",
                     "key",
@@ -9068,6 +9100,7 @@
                   "enum": [
                     "model",
                     "provider",
+                    "purpose",
                     "workspace",
                     "cost_center",
                     "key",
@@ -9252,6 +9285,7 @@
                   "enum": [
                     "model",
                     "provider",
+                    "purpose",
                     "workspace",
                     "cost_center",
                     "key",
@@ -9455,6 +9489,7 @@
                   "enum": [
                     "model",
                     "provider",
+                    "purpose",
                     "workspace",
                     "cost_center",
                     "key",
@@ -9467,6 +9502,7 @@
                   "enum": [
                     "model",
                     "provider",
+                    "purpose",
                     "workspace",
                     "cost_center",
                     "key",

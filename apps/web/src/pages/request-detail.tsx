@@ -15,12 +15,12 @@
  * only their owner; Admin never opens a personal workspace's request.
  */
 import { DetailTime } from "../components/templates/when";
-import { useEffect } from "react";
+import { useEffect, type ReactNode } from "react";
 import { FileQuestion } from "lucide-react";
 import { ApiError, platformPath, wsPath, type Session } from "../lib/api";
 import { formatUsd } from "../lib/governance";
 import { Money } from "../components/templates/money";
-import { costText, countText, videoOutputText, guardrailActionLabels, outputActionLabels, type GuardrailDecision, dataPolicyOf, finishReasonLabel, jobStateTone, jobText, type JobDetail, latencyText, logPaths, logsSearch, requestFilters, requestQuery, requestStatusLabel, requestStatusTone, requestTarget, servedModel, sessionTarget, timelineStatus, tokensText, tpsText, unresolvedText, workloadText, modalityText, realtimeResponseState, realtimeStatusLabel, type LogsScope, type RealtimeResponse, type RequestAttempt, type RequestDetail, type RequestPage } from "../lib/requests";
+import { costText, countText, videoOutputText, guardrailActionLabels, outputActionLabels, type GuardrailDecision, type GuardrailRequest, dataPolicyOf, finishReasonLabel, jobStateTone, jobText, type JobDetail, latencyText, logPaths, logsSearch, requestFilters, requestQuery, requestStatusLabel, requestStatusTone, requestTarget, servedModel, sessionTarget, timelineStatus, tokensText, tpsText, unresolvedText, workloadText, modalityText, realtimeResponseState, realtimeStatusLabel, type LogsScope, type RealtimeResponse, type RequestAttempt, type RequestDetail, type RequestPage } from "../lib/requests";
 import { kindLabel } from "../lib/guardrails";
 import type { DashboardSearch } from "../lib/permissions";
 import { Button, ErrorNotice, Stack, useAction, useApi } from "../components/ui";
@@ -144,6 +144,17 @@ export function GuardrailDecisions({ decisions }: { decisions: GuardrailDecision
     </Tr>)}</Table>
   </Card>;
 }
+/** The guardrail detector calls a request made (#843): each its own request, billed to the same key, listed here and never in Logs on its own. */
+export function GuardrailRequests({ requests, link }: { requests: GuardrailRequest[]; link: (id: string) => ReactNode }) {
+  return <Card title="Guardrail detector calls" titleAs="h2" description="The requests a guardrail rule made to its detector model about this request's input. They are billed to the same key and count toward its spend and limits, never as requests of their own." flush>
+    <Table caption="Guardrail detector calls" stack columns={["Request", "Detector model", "Status", { label: "Cost", numeric: true }]}>{requests.map(d => <Tr key={d.root_request_id}>
+      <Td>{link(d.root_request_id)}</Td>
+      <Td>{d.model}</Td>
+      <Td><StatusBadge size="sm" tone={requestStatusTone(d.status)}>{requestStatusLabel(d.status)}</StatusBadge></Td>
+      <Td>{d.cost_microusd !== null ? <Money value={d.cost_microusd} /> : d.held_microusd && d.held_microusd !== "0" ? `${formatUsd(d.held_microusd)} on hold` : "Not known yet"}</Td>
+    </Tr>)}</Table>
+  </Card>;
+}
 /** An async video or batch job: one attempt whose hold stays until the provider reports a terminal state. */
 export function JobCard({ job }: { job: JobDetail }) {
   const when = (v: string | null | undefined, missing: string) => v ? <DetailTime value={v} fallback={v} /> : <span className={s.secondary}>{missing}</span>;
@@ -191,6 +202,7 @@ function RequestDetail({ session, scope, id }: { session: Session; scope: LogsSc
       </StatTileGrid>
       <Card title="Details" titleAs="h2"><DescriptionList dividers items={[
         { label: "Request ID", value: <CopyId value={r!.root_request_id} label="request ID" head={13} tail={12} /> },
+        ...(r!.guardrail_parent_request_id ? [{ label: "Detector call for", value: <ResourceLink search={requestTarget(scope, r!.guardrail_parent_request_id, filters, view)}>{shortId(r!.guardrail_parent_request_id)}</ResourceLink> }] : []),
         // Shared (team/project) requests only; a personal request's trace_id is null.
         ...(r!.trace_id ? [{ label: "Trace ID", value: <CopyId value={r!.trace_id} label="trace ID" head={16} tail={16} /> }] : []),
         { label: "Model", value: r!.model },
@@ -212,6 +224,7 @@ function RequestDetail({ session, scope, id }: { session: Session; scope: LogsSc
         <Timeline label="Upstream attempts" items={r!.attempts.map(a => attemptItem(a, r!.attempts, r!.workload_kind))} showDurationBars showTotal empty={r!.status === "blocked" ? "Refused by guardrails before any attempt: nothing was sent or charged." : "No attempts are visible for this request."} />
       </Card>
       {!!r!.guardrail_decisions?.length && <GuardrailDecisions decisions={r!.guardrail_decisions} />}
+      {!!r!.guardrail_requests?.length && <GuardrailRequests requests={r!.guardrail_requests} link={other => <ResourceLink search={requestTarget(scope, other, filters, view)}>{shortId(other)}</ResourceLink>} />}
       {r!.job && <JobCard job={r!.job} />}
       {served?.realtime_responses && <Card title="Realtime responses" titleAs="h2" description="One realtime session is one attempt. Each response reserved a bounded budget window and was valued from its own usage; responses without usage keep their window on hold." actions={canSettleRealtimeSession(session, served) && <Button size="sm" variant="secondary" onClick={e => ask({ ...realtimeSessionAction(r!.workspace_id, served.execution_id), returnFocus: e.currentTarget })}>Settle session</Button>}>
         <Timeline label="Realtime responses" items={served.realtime_responses.map(x => realtimeResponseItem(x, cachedSum, canResolveRealtime(session, served, x) ? (resp, opener) => ask({ ...realtimeResolveAction(r!.workspace_id, served.execution_id, resp), returnFocus: opener }) : undefined))} showDurationBars empty="No responses were created in this session." />

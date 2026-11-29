@@ -717,3 +717,29 @@ async fn a_workspace_at_its_share_is_busy_while_another_s_call_runs(pool: PgPool
     held.await.unwrap().unwrap();
     assert_eq!(w.hits.load(Ordering::SeqCst), 2);
 }
+
+/// A detector call's hold is leased until its own deadline (plus the
+/// settlement margin), never a whole request timeout: one cancelled while its
+/// admission commits is released by lease reconciliation that soon.
+#[dbtest::test]
+async fn a_detector_call_s_lease_ends_with_its_deadline(pool: PgPool) {
+    let w = world(pool, 4, answered()).await;
+    let f = &w.f;
+    let parent = Uuid::now_v7();
+    w.engine
+        .detect(
+            f.principal,
+            parent,
+            request(),
+            Instant::now() + Duration::from_secs(2),
+        )
+        .await
+        .unwrap();
+    let leased: f64 = sqlx::query_scalar("SELECT extract(epoch FROM r.lease_expires_at-r.admitted_at)::float8 FROM governance_reservations r JOIN inference_executions e ON e.id=r.execution_id WHERE e.guardrail_parent_request_id=$1")
+        .bind(parent)
+        .fetch_one(&f.store.pool)
+        .await
+        .unwrap();
+    assert!(leased <= 8.0, "leased {leased} s for a 2 s detector call");
+    assert!(leased >= 5.0, "the settlement margin: {leased} s");
+}

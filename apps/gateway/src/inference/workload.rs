@@ -560,12 +560,19 @@ impl Engine {
         if !(1..=3).contains(&plan.max_attempts) {
             return Err(InferenceError::Configuration);
         }
-        let lease_seconds = self
-            .limits
-            .request_timeout
-            .as_secs()
-            .min(i64::MAX as u64 - 5) as i64
-            + 5;
+        // A detector call ends by its own deadline (`Engine::try_detect`), so its
+        // hold's lease does too: one cancelled while its admission commits is
+        // released by lease reconciliation soon after that deadline, not a
+        // whole request timeout later.
+        let bound = match call.guardrail_parent {
+            // Rounded up to a whole second.
+            Some(_) => {
+                deadline.saturating_duration_since(Instant::now())
+                    + std::time::Duration::from_secs(1)
+            }
+            None => self.limits.request_timeout,
+        };
+        let lease_seconds = bound.as_secs().min(i64::MAX as u64 - 5) as i64 + 5;
         let (mut attempt, mut passed, mut failed_over) = (0usize, super::Passed::default(), None);
         for id in &plan.deployment_ids {
             if attempt == plan.max_attempts {

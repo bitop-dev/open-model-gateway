@@ -12008,6 +12008,7 @@
                     "enum": [
                       "model",
                       "provider",
+                      "purpose",
                       "workspace",
                       "cost_center",
                       "key",
@@ -12190,6 +12191,7 @@
                     "enum": [
                       "model",
                       "provider",
+                      "purpose",
                       "workspace",
                       "cost_center",
                       "key",
@@ -12310,6 +12312,7 @@
                     "enum": [
                       "model",
                       "provider",
+                      "purpose",
                       "workspace",
                       "cost_center",
                       "key",
@@ -12381,6 +12384,7 @@
                     "enum": [
                       "model",
                       "provider",
+                      "purpose",
                       "workspace",
                       "cost_center",
                       "key",
@@ -12584,6 +12588,7 @@
                     "enum": [
                       "model",
                       "provider",
+                      "purpose",
                       "workspace",
                       "cost_center",
                       "key",
@@ -12732,6 +12737,7 @@
                     "enum": [
                       "model",
                       "provider",
+                      "purpose",
                       "workspace",
                       "cost_center",
                       "key",
@@ -12798,6 +12804,7 @@
             "enum": [
               "model",
               "provider",
+              "purpose",
               "workspace",
               "cost_center",
               "key",
@@ -12970,6 +12977,7 @@
                 "enum": [
                   "model",
                   "provider",
+                  "purpose",
                   "workspace",
                   "cost_center",
                   "key",
@@ -13288,6 +13296,10 @@
                     "pattern": "^(0|-?[1-9][0-9]*)$",
                     "type": "string"
                   },
+                  "guardrail_requests": {
+                    "pattern": "^(0|[1-9][0-9]*)$",
+                    "type": "string"
+                  },
                   "previous": {
                     "pattern": "^(0|[1-9][0-9]*)$",
                     "type": "string"
@@ -13303,7 +13315,8 @@
                   "delta",
                   "change_ratio",
                   "daily",
-                  "attempts"
+                  "attempts",
+                  "guardrail_requests"
                 ],
                 "type": "object"
               },
@@ -13346,6 +13359,10 @@
                     "pattern": "^(0|-?[1-9][0-9]*)$",
                     "type": "string"
                   },
+                  "guardrail_spend": {
+                    "pattern": "^(0|[1-9][0-9]*)$",
+                    "type": "string"
+                  },
                   "held_microusd": {
                     "pattern": "^(0|[1-9][0-9]*)$",
                     "type": "string"
@@ -13370,7 +13387,8 @@
                   "change_ratio",
                   "daily",
                   "held_microusd",
-                  "unresolved_attempts"
+                  "unresolved_attempts",
+                  "guardrail_spend"
                 ],
                 "type": "object"
               },
@@ -16781,6 +16799,10 @@
                     "pattern": "^(0|-?[1-9][0-9]*)$",
                     "type": "string"
                   },
+                  "guardrail_requests": {
+                    "pattern": "^(0|[1-9][0-9]*)$",
+                    "type": "string"
+                  },
                   "previous": {
                     "pattern": "^(0|[1-9][0-9]*)$",
                     "type": "string"
@@ -16796,7 +16818,8 @@
                   "delta",
                   "change_ratio",
                   "daily",
-                  "attempts"
+                  "attempts",
+                  "guardrail_requests"
                 ],
                 "type": "object"
               },
@@ -16839,6 +16862,10 @@
                     "pattern": "^(0|-?[1-9][0-9]*)$",
                     "type": "string"
                   },
+                  "guardrail_spend": {
+                    "pattern": "^(0|[1-9][0-9]*)$",
+                    "type": "string"
+                  },
                   "held_microusd": {
                     "pattern": "^(0|[1-9][0-9]*)$",
                     "type": "string"
@@ -16863,7 +16890,8 @@
                   "change_ratio",
                   "daily",
                   "held_microusd",
-                  "unresolved_attempts"
+                  "unresolved_attempts",
+                  "guardrail_spend"
                 ],
                 "type": "object"
               },
@@ -18935,6 +18963,7 @@
                     "enum": [
                       "model",
                       "provider",
+                      "purpose",
                       "workspace",
                       "cost_center",
                       "key",
@@ -19117,6 +19146,7 @@
                     "enum": [
                       "model",
                       "provider",
+                      "purpose",
                       "workspace",
                       "cost_center",
                       "key",
@@ -19237,6 +19267,7 @@
                     "enum": [
                       "model",
                       "provider",
+                      "purpose",
                       "workspace",
                       "cost_center",
                       "key",
@@ -19308,6 +19339,7 @@
                     "enum": [
                       "model",
                       "provider",
+                      "purpose",
                       "workspace",
                       "cost_center",
                       "key",
@@ -19511,6 +19543,7 @@
                     "enum": [
                       "model",
                       "provider",
+                      "purpose",
                       "workspace",
                       "cost_center",
                       "key",
@@ -19659,6 +19692,7 @@
                     "enum": [
                       "model",
                       "provider",
+                      "purpose",
                       "workspace",
                       "cost_center",
                       "key",
@@ -19725,6 +19759,7 @@
             "enum": [
               "model",
               "provider",
+              "purpose",
               "workspace",
               "cost_center",
               "key",
@@ -19897,6 +19932,7 @@
                 "enum": [
                   "model",
                   "provider",
+                  "purpose",
                   "workspace",
                   "cost_center",
                   "key",
@@ -21829,6 +21865,55 @@
           "count",
           "refused",
           "created_at"
+        ],
+        "type": "object"
+      },
+      "S6GuardrailRequest": {
+        "additionalProperties": false,
+        "description": "A guardrail detector call a request made (#843): its own request, billed to the same key, shown under the caller's own visibility.",
+        "properties": {
+          "attempts": {
+            "minimum": 1,
+            "type": "integer"
+          },
+          "cost_microusd": {
+            "anyOf": [
+              {
+                "pattern": "^(0|[1-9][0-9]*)$",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "held_microusd": {
+            "pattern": "^(0|[1-9][0-9]*)$",
+            "type": "string"
+          },
+          "model": {
+            "type": "string"
+          },
+          "root_request_id": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "started_at": {
+            "format": "date-time",
+            "type": "string"
+          },
+          "status": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "root_request_id",
+          "started_at",
+          "model",
+          "status",
+          "attempts",
+          "cost_microusd",
+          "held_microusd"
         ],
         "type": "object"
       },
@@ -24116,6 +24201,15 @@
             },
             "type": "array"
           },
+          "guardrail_parent_request_id": {
+            "$ref": "#/components/schemas/IdentityNullableUuid"
+          },
+          "guardrail_requests": {
+            "items": {
+              "$ref": "#/components/schemas/S6GuardrailRequest"
+            },
+            "type": "array"
+          },
           "held_microusd": {
             "$ref": "#/components/schemas/IdentityUnsignedDecimal"
           },
@@ -24496,7 +24590,9 @@
           "prev_id",
           "next_id",
           "guardrail",
-          "guardrail_decisions"
+          "guardrail_decisions",
+          "guardrail_requests",
+          "guardrail_parent_request_id"
         ],
         "type": "object"
       },
@@ -25662,6 +25758,15 @@
             },
             "type": "array"
           },
+          "guardrail_parent_request_id": {
+            "$ref": "#/components/schemas/IdentityNullableUuid"
+          },
+          "guardrail_requests": {
+            "items": {
+              "$ref": "#/components/schemas/S6GuardrailRequest"
+            },
+            "type": "array"
+          },
           "held_microusd": {
             "$ref": "#/components/schemas/IdentityUnsignedDecimal"
           },
@@ -26046,7 +26151,9 @@
           "prev_id",
           "next_id",
           "guardrail",
-          "guardrail_decisions"
+          "guardrail_decisions",
+          "guardrail_requests",
+          "guardrail_parent_request_id"
         ],
         "type": "object"
       },
@@ -80169,6 +80276,7 @@
               "enum": [
                 "model",
                 "provider",
+                "purpose",
                 "workspace",
                 "cost_center",
                 "key",
@@ -80187,6 +80295,7 @@
               "enum": [
                 "model",
                 "provider",
+                "purpose",
                 "workspace",
                 "cost_center",
                 "key",
@@ -94552,6 +94661,7 @@
               "enum": [
                 "model",
                 "provider",
+                "purpose",
                 "workspace",
                 "cost_center",
                 "key",
@@ -94570,6 +94680,7 @@
               "enum": [
                 "model",
                 "provider",
+                "purpose",
                 "workspace",
                 "cost_center",
                 "key",

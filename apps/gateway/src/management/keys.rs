@@ -164,7 +164,7 @@ pub(super) async fn update_key(
     Ok(ok())
 }
 /// Usage totals of one key lineage between two instants (started_at), as a JSON object.
-const KEY_TOTALS: &str = "jsonb_build_object('spend_microusd',coalesce(sum(r.actual_microusd),0)::text,'held_microusd',coalesce(sum(r.held_microusd) FILTER(WHERE r.actual_microusd IS NULL AND r.state IN('pending','unknown')),0)::text,'requests',count(DISTINCT e.root_request_id)::text,'attempts',count(e.id)::text,'unresolved_attempts',count(e.id) FILTER(WHERE r.actual_microusd IS NULL)::text)";
+const KEY_TOTALS: &str = "jsonb_build_object('spend_microusd',coalesce(sum(r.actual_microusd),0)::text,'held_microusd',coalesce(sum(r.held_microusd) FILTER(WHERE r.actual_microusd IS NULL AND r.state IN('pending','unknown')),0)::text,'requests',count(DISTINCT e.root_request_id) FILTER(WHERE e.guardrail_parent_request_id IS NULL)::text,'attempts',count(e.id)::text,'unresolved_attempts',count(e.id) FILTER(WHERE r.actual_microusd IS NULL)::text)";
 /// Key detail: 30-day daily series, today/week/month totals and every
 /// applicable budget window. Key lineage scope (rotations continue the series).
 pub(super) async fn key_stats(
