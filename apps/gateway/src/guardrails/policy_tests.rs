@@ -1318,7 +1318,7 @@ fn a_workspace_tightens_a_model_rule_only_as_its_detector_allows() {
     assert_eq!(
         tighten(json!({"output":{"mode":"monitor"}})).unwrap_err(),
         Refusal::DetectorField(DetectorField::OutputMode),
-        "a model rule reads input only"
+        "a tightening sets only the output modes its detector takes (`output_modes`)"
     );
     assert_eq!(
         tighten(json!({"scope":"new_content"})).unwrap_err(),
@@ -1544,4 +1544,41 @@ fn a_model_rule_is_written_with_output_off_only() {
         )
         .is_ok()
     );
+}
+
+/// A tightening and a write take the same output modes of a model rule:
+/// `DetectorKind::output_modes` and `available::MODEL_WRITE_OUTPUT_MODES`
+/// move together when the API takes the output modes.
+#[test]
+fn a_model_rule_s_output_modes_are_the_same_to_write_and_to_tighten() {
+    for kind in [DetectorKind::Systemone, DetectorKind::LlmJudge] {
+        assert_eq!(
+            kind.output_modes(),
+            available::MODEL_WRITE_OUTPUT_MODES,
+            "{kind:?}"
+        );
+    }
+}
+
+/// A stored model rule with an output mode the API does not write yet is
+/// neither dropped nor rewritten by a PUT: keeping it could only set its
+/// output `off`, so the PUT is refused naming it either way.
+#[test]
+fn a_put_never_turns_off_a_stored_model_rule_s_output_check() {
+    let monitoring = holding(|r| r.output_mode = OutputMode::Monitor);
+    let stored = monitoring.rules[0].id;
+    let mut kept = systemone(json!({}));
+    kept["id"] = json!(stored);
+    for rules in [json!([]), json!([kept])] {
+        assert_eq!(
+            write(
+                Layer::TypeDefault,
+                None,
+                Some(&monitoring),
+                body(Some(false), rules)
+            )
+            .unwrap_err(),
+            Refusal::Unwritable(stored)
+        );
+    }
 }

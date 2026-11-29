@@ -46,19 +46,39 @@ const RECORDING_TIME: std::time::Duration = std::time::Duration::from_millis(250
 mod output;
 pub(in crate::inference) use output::{Judged, OutputCalls, OutputStage};
 
+/// What an output detector call's admissions said: whether any attempt was
+/// admitted (then something may have been sent), and whether the last was
+/// refused as `Busy`.
+#[derive(Clone, Copy, Default)]
+struct Admissions {
+    admitted: bool,
+    busy: bool,
+}
+impl Admissions {
+    /// Only a call no attempt of which was admitted, refused as `Busy` (its
+    /// request's own rate or requests-at-once limits): nothing was sent, so
+    /// it may be asked again. A `Busy` once any attempt was admitted (a
+    /// provider's 429, a failover's later refusal, a route plan used up) is
+    /// never retried.
+    fn retry(self) -> bool {
+        self.busy && !self.admitted
+    }
+}
+
 tokio::task_local! {
-    /// Within an output detector call: whether its last admission refused it
-    /// as `Busy` (its request's own rate or requests-at-once limits), when
-    /// nothing was sent upstream. A `Busy` after an admitted attempt (a
-    /// provider's 429, a route plan used up) is never retried.
-    static ADMISSION_BUSY: std::cell::Cell<bool>;
+    /// Within an output detector call: what its admissions said.
+    static ADMISSIONS: std::cell::Cell<Admissions>;
 }
 
 /// Note a detector call attempt's admission (outside an output call,
-/// nothing): refused as `Busy`, or admitted.
+/// nothing): admitted, or refused (as `Busy` or otherwise).
 pub(in crate::inference) fn note_admission<T>(result: &Result<T, InferenceError>) {
-    let busy = matches!(result, Err(InferenceError::Busy));
-    let _ = ADMISSION_BUSY.try_with(|noted| noted.set(busy));
+    let _ = ADMISSIONS.try_with(|noted| {
+        let mut a = noted.get();
+        a.admitted |= result.is_ok();
+        a.busy = matches!(result, Err(InferenceError::Busy));
+        noted.set(a);
+    });
 }
 
 /// Output calls asked again after a `Busy` from their request's own
@@ -282,10 +302,10 @@ impl crate::inference::Engine {
             if room {
                 let asked = async {
                     let answer = self.call(principal, parent, call, until).await;
-                    (answer, ADMISSION_BUSY.with(std::cell::Cell::get))
+                    (answer, ADMISSIONS.with(std::cell::Cell::get).retry())
                 };
-                let (answer, refused) = ADMISSION_BUSY
-                    .scope(std::cell::Cell::new(false), asked)
+                let (answer, refused) = ADMISSIONS
+                    .scope(std::cell::Cell::new(Admissions::default()), asked)
                     .await;
                 let busy = matches!(answer, Err(DetectError::NotMade))
                     || (refused
@@ -400,4 +420,50 @@ fn verdict(
         decision.wait_at_least(seconds);
     }
     None
+}
+
+#[cfg(test)]
+mod admission_tests {
+    use super::*;
+
+    /// Only a call no attempt of which was admitted is asked again: a later
+    /// attempt's `Busy` after one was admitted (and may have been sent) is
+    /// not, nor an admitted call's provider `Busy`, nor another refusal.
+    #[tokio::test]
+    async fn only_a_call_never_admitted_and_refused_busy_is_retried() {
+        let after = |results: Vec<Result<(), InferenceError>>| {
+            ADMISSIONS.scope(std::cell::Cell::new(Admissions::default()), async move {
+                for r in &results {
+                    note_admission(r);
+                }
+                ADMISSIONS.with(std::cell::Cell::get).retry()
+            })
+        };
+        assert!(after(vec![Err(InferenceError::Busy)]).await);
+        assert!(
+            after(vec![
+                Err(InferenceError::Timeout),
+                Err(InferenceError::Busy)
+            ])
+            .await
+        );
+        assert!(
+            !after(vec![Ok(()), Err(InferenceError::Busy)]).await,
+            "failover after a send"
+        );
+        assert!(
+            !after(vec![Ok(())]).await,
+            "admitted: a later Busy is the provider's"
+        );
+        assert!(
+            !after(vec![
+                Err(InferenceError::Busy),
+                Err(InferenceError::Timeout)
+            ])
+            .await
+        );
+        assert!(!after(vec![]).await);
+        // Outside an output call nothing is noted.
+        note_admission::<()>(&Err(InferenceError::Busy));
+    }
 }

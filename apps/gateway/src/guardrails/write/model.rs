@@ -133,15 +133,18 @@ pub(super) fn judge_runnable(r: &Rule) -> Result<(), Refusal> {
 /// A PUT replaces the whole layer: one that would drop a stored rule this
 /// API cannot write back (a judge rule and its rubric, a System One rule
 /// naming personal-data kinds, a model rule this release cannot run) is
-/// refused, naming the rule, so no write erases it silently.
+/// refused, naming the rule, so no write erases it silently. So is one that
+/// keeps a stored model rule whose output mode the API does not write
+/// (`MODEL_WRITE_OUTPUT_MODES`): the PUT could only set it `off`.
 pub(super) fn keeps_unwritable(cx: &WriteContext<'_>, kept: &HashSet<Uuid>) -> Result<(), Refusal> {
     let Some(current) = cx.current else {
         return Ok(());
     };
     for stored in &current.rules {
         if let Entry::Rule(r) = &stored.entry
-            && !kept.contains(&stored.id)
-            && !writable(r)
+            && (!kept.contains(&stored.id) && !writable(r)
+                || r.detector.kind.model()
+                    && !available::MODEL_WRITE_OUTPUT_MODES.contains(&r.output_mode))
         {
             return Err(Refusal::Unwritable(stored.id));
         }

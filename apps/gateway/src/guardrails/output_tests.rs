@@ -373,7 +373,16 @@ fn decoded_arguments_undo_escapes_and_nothing_else() {
             Some(r#"{"s":"say \"hi\" \\ \n done","kéy":[true,null,{"x":"/"}]}"#),
         ),
         (r#"  [ "a" , "b" ]  "#, Some(r#"  [ "a" , "b" ]  "#)),
-        (r#""\ud800""#, None),
+        // A lone surrogate is U+FFFD, as a client decodes it; the rest of
+        // its string and the document are still decoded.
+        (
+            r#"{"q":"\u0073ecret\ud800","r":"\u0041"}"#,
+            Some("{\"q\":\"secret\u{fffd}\",\"r\":\"A\"}"),
+        ),
+        (
+            r#""\ud83d\ude00 \udc00x \ud800\n""#,
+            Some("\"😀 \u{fffd}x \u{fffd}\\n\""),
+        ),
         (r#"{"q":"cut"#, None),
         ("not json", None),
         ("", None),

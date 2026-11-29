@@ -267,8 +267,8 @@ impl PendingChecks {
     }
     /// A place to record a check's decision in, held output's (`held`, which
     /// may take the reserved places) or not, waiting until `deadline` at the
-    /// latest: a check gives its place back while its model rules' calls
-    /// run, and takes one again to record.
+    /// latest: held output gives its place back while its model rules'
+    /// calls run, and takes one again to record.
     pub async fn reenter(
         &'static self,
         workspace: Uuid,
