@@ -34,22 +34,75 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use super::error::InferenceError;
-use super::output_check::{Collected, OutputCheck, lock, spawn_record};
+use super::output_check::{Collected, OutputCheck, lock};
 use super::types::{ChatEvent, ToolCallDelta};
 use crate::guardrails::enforce::Refusal;
 use crate::guardrails::limits::{HeldBytes, OUTPUT_CHECKS};
 use crate::guardrails::output::OutputText;
 
 /// A held stream's queue may weigh at most this many times the per-attempt
-/// cap (its events' framing beside the text the rules read).
-pub(super) const QUEUE_FACTOR: usize = 4;
+/// cap (`GATEWAY_GUARDRAIL_MAX_OUTPUT_BYTES`): its events' framing beside
+/// the text the rules read. A native Messages text delta of a few
+/// characters weighs about 150 bytes held, so at the default 4 MiB cap
+/// (64 MiB) a stream of about 400,000 events is held before it stops; a
+/// workspace's whole share of the default budget is the same 64 MiB.
+pub(super) const QUEUE_FACTOR: usize = 16;
+
+/// An event as it waits in a hold: the same content in a compact form
+/// (`ChatEvent` keeps usage inline, about half a kilobyte per event; a
+/// native block's tree is several times its JSON), turned back into the
+/// same event when it is released (a block's JSON parses to the same tree,
+/// its maps being ordered).
+pub(super) enum HeldEvent {
+    Delta(Option<Box<str>>, Box<[ToolCallDelta]>),
+    Reasoning(Box<str>),
+    MessagesBlock(Box<str>),
+    MessagesTree(Box<serde_json::Value>),
+    Finish(crate::inference::types::FinishReason),
+    Usage(Box<crate::inference::types::Usage>),
+}
+impl HeldEvent {
+    fn of(event: ChatEvent) -> Option<Self> {
+        Some(match event {
+            ChatEvent::Delta { text, tool_calls } => Self::Delta(
+                text.map(String::into_boxed_str),
+                tool_calls.into_boxed_slice(),
+            ),
+            ChatEvent::Reasoning(text) => Self::Reasoning(text.into_boxed_str()),
+            ChatEvent::MessagesBlock(v) => match serde_json::to_string(&v) {
+                Ok(json) => Self::MessagesBlock(json.into_boxed_str()),
+                Err(_) => Self::MessagesTree(Box::new(v)),
+            },
+            ChatEvent::Finish(reason) => Self::Finish(reason),
+            ChatEvent::Usage(usage) => Self::Usage(Box::new(usage)),
+            ChatEvent::Done => return None,
+        })
+    }
+    /// The event again; `None` when a block's own JSON does not parse back
+    /// (it always does), which ends the stream with an error.
+    fn event(self) -> Option<ChatEvent> {
+        Some(match self {
+            Self::Delta(text, tool_calls) => ChatEvent::Delta {
+                text: text.map(String::from),
+                tool_calls: tool_calls.into_vec(),
+            },
+            Self::Reasoning(text) => ChatEvent::Reasoning(text.into()),
+            Self::MessagesBlock(json) => {
+                ChatEvent::MessagesBlock(serde_json::from_str(&json).ok()?)
+            }
+            Self::MessagesTree(v) => ChatEvent::MessagesBlock(*v),
+            Self::Finish(reason) => ChatEvent::Finish(reason),
+            Self::Usage(usage) => ChatEvent::Usage(*usage),
+        })
+    }
+}
 /// What is left of a check once its client is gone (it must not start paid
 /// work then: `Audience::left`).
 const LEFT_BOUND: std::time::Duration = std::time::Duration::from_secs(5);
 
 /// A streamed attempt's held events and the budget they hold.
 pub(super) struct Hold {
-    queue: Vec<ChatEvent>,
+    queue: Vec<HeldEvent>,
     bytes: usize,
     held: HeldBytes,
     /// The queue's bound (`QUEUE_FACTOR` times the cap).
@@ -77,20 +130,46 @@ pub(super) enum Step {
     /// The hold ended unchecked (fail-open): forward these, then the rest as
     /// it comes.
     Release(Released),
-    /// The hold refused: end the stream with this error.
-    Stop(InferenceError),
+    /// The hold refused: end the stream with this error, once recorded.
+    Stop(Stopped),
+}
+
+/// A stop of a held stream: its error, sent once its decision is recorded
+/// (a failed insert still stops; counted and logged).
+pub(super) struct Stopped {
+    error: InferenceError,
+    record: Option<(
+        super::output_check::Facts,
+        crate::guardrails::enforce::Decision,
+    )>,
+}
+impl Stopped {
+    fn unrecorded(error: InferenceError) -> Self {
+        Self {
+            error,
+            record: None,
+        }
+    }
+    /// Record the decision, then give the error to send.
+    pub(super) async fn recorded(self) -> InferenceError {
+        if let Some((facts, decision)) = &self.record {
+            super::output_check::record_now(facts, decision).await;
+        }
+        self.error
+    }
 }
 
 /// Events released from a hold, forwarded one at a time. The queue and its
 /// held bytes end at the request's deadline at the latest: then what is left
 /// is dropped, the bytes go back, and the stream ends with the timeout error.
 pub(super) struct Released {
-    left: Arc<Mutex<Option<(VecDeque<ChatEvent>, Option<HeldBytes>)>>>,
+    left: Arc<Mutex<Option<(VecDeque<HeldEvent>, Option<HeldBytes>)>>>,
+    deadline: tokio::time::Instant,
     timer: Option<tokio::task::JoinHandle<()>>,
 }
 impl Released {
     pub(super) fn new(
-        queue: Vec<ChatEvent>,
+        queue: Vec<HeldEvent>,
         held: Option<HeldBytes>,
         deadline: tokio::time::Instant,
     ) -> Self {
@@ -108,7 +187,15 @@ impl Released {
                 }
             })
         });
-        Self { left, timer }
+        Self {
+            left,
+            deadline,
+            timer,
+        }
+    }
+    /// One event that was never queued, released at once.
+    fn one(event: ChatEvent, deadline: tokio::time::Instant) -> Self {
+        Self::new(HeldEvent::of(event).into_iter().collect(), None, deadline)
     }
     /// The next event; `Ok(None)` once all were forwarded (the bytes go back
     /// then); `Err(Timeout)` once the deadline took what was left.
@@ -117,11 +204,21 @@ impl Released {
             .left
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
+        // The deadline itself, not only its timer, ends the queue.
+        if tokio::time::Instant::now() >= self.deadline {
+            *left = None;
+        }
         let Some((queue, _)) = left.as_mut() else {
             return Err(InferenceError::Timeout);
         };
         match queue.pop_front() {
-            Some(event) => Ok(Some(event)),
+            Some(event) => match event.event() {
+                Some(event) => Ok(Some(event)),
+                None => {
+                    *left = None;
+                    Err(InferenceError::InvalidUpstream)
+                }
+            },
             None => {
                 *left = None;
                 Ok(None)
@@ -137,9 +234,10 @@ impl Drop for Released {
     }
 }
 
-/// What an event holds in memory, counted conservatively: its structure,
-/// every entry (empty ones too), its strings' capacities, its JSON nodes.
-fn weight(event: &ChatEvent) -> usize {
+/// What a held event holds in memory, counted conservatively: its place in
+/// the queue twice (a growing queue's spare room), every entry (empty ones
+/// too), its strings, its JSON.
+fn weight(event: &HeldEvent) -> usize {
     fn string(s: &str) -> usize {
         std::mem::size_of::<String>() + s.len()
     }
@@ -156,12 +254,13 @@ fn weight(event: &ChatEvent) -> usize {
                 _ => 0,
             }
     }
-    std::mem::size_of::<ChatEvent>()
+    2 * std::mem::size_of::<HeldEvent>()
         + match event {
-            ChatEvent::MessagesBlock(v) => json(v),
-            ChatEvent::Reasoning(text) => text.capacity(),
-            ChatEvent::Delta { text, tool_calls } => {
-                text.as_ref().map_or(0, String::capacity)
+            HeldEvent::MessagesBlock(json) => json.len(),
+            HeldEvent::MessagesTree(v) => json(v),
+            HeldEvent::Reasoning(text) => text.len(),
+            HeldEvent::Delta(text, tool_calls) => {
+                text.as_ref().map_or(0, |t| t.len())
                     + tool_calls
                         .iter()
                         .map(|c| {
@@ -173,7 +272,8 @@ fn weight(event: &ChatEvent) -> usize {
                         })
                         .sum::<usize>()
             }
-            ChatEvent::Finish(_) | ChatEvent::Usage(_) | ChatEvent::Done => 0,
+            HeldEvent::Usage(_) => std::mem::size_of::<crate::inference::types::Usage>(),
+            HeldEvent::Finish(_) => 0,
         }
 }
 
@@ -187,7 +287,10 @@ impl OutputCheck {
     pub(super) fn hold(&mut self, event: ChatEvent, deadline: tokio::time::Instant) -> Step {
         self.observe(&event);
         let Some(hold) = self.hold.as_mut() else {
-            return Step::Release(Released::new(vec![event], None, deadline));
+            return Step::Release(Released::one(event, deadline));
+        };
+        let Some(event) = HeldEvent::of(event) else {
+            return Step::Kept;
         };
         let overflowed = lock(&self.collected)
             .as_ref()
@@ -211,7 +314,9 @@ impl OutputCheck {
             // The copy is gone (it never is while holding): fail closed.
             self.hold = None;
             return match fallback {
-                Some(refusal) => Step::Stop(InferenceError::Guardrail(refusal)),
+                Some(refusal) => {
+                    Step::Stop(Stopped::unrecorded(InferenceError::Guardrail(refusal)))
+                }
                 None => Step::Release(Released::new(vec![event], None, deadline)),
             };
         };
@@ -228,8 +333,10 @@ impl OutputCheck {
             };
             self.hold = None;
             let error = decision.refusal.or(fallback).map(InferenceError::Guardrail);
-            spawn_record(collected.facts, decision);
-            return Step::Stop(error.unwrap_or(InferenceError::GuardrailUnavailable));
+            return Step::Stop(Stopped {
+                error: error.unwrap_or(InferenceError::GuardrailUnavailable),
+                record: Some((collected.facts, decision)),
+            });
         }
         // Fail-open: forward what is held (its bytes kept until it is sent,
         // or the deadline) and the rest unchecked; the block rules record
@@ -303,7 +410,8 @@ pub(super) async fn decided(
 }
 
 /// Decide on `text` within `deadline` in a task of its own, holding one of
-/// the replica's pending output checks (without one, as without a slot). A
+/// the replica's pending output checks (waited for until the deadline; none
+/// by then decides as one without a slot, counted as `busy`). A
 /// refusal is recorded before the stream is told (a failed insert still
 /// withholds; it is counted and logged); a release is told first and
 /// recorded after. A client that leaves meanwhile leaves the check
@@ -322,30 +430,45 @@ fn decide_apart(
     runtime.spawn(async move {
         let workspace = facts.principal.workspace_id;
         let audience = Audience::default();
-        let decision = match OUTPUT_CHECKS.try_enter(workspace) {
-            None => {
-                crate::metrics::METRICS.guardrail_output_unrecorded("busy");
-                facts.policy.output_skipped()
+        text.shrink();
+        // A client that leaves gives what remains (the wait for a place,
+        // the check) `LEFT_BOUND` from then.
+        let mut left_by = None;
+        let place = tokio::select! {
+            place = OUTPUT_CHECKS.enter(workspace, deadline) => place,
+            () = tell.closed() => {
+                audience.0.store(true, Ordering::Relaxed);
+                let by = tokio::time::Instant::now() + LEFT_BOUND;
+                left_by = Some(by);
+                OUTPUT_CHECKS.enter(workspace, by.min(deadline)).await
             }
+        };
+        let decision = match place {
             Some(_pending) => {
-                text.shrink();
                 let check = facts.engine.decide_output(
                     &facts.policy,
                     workspace,
                     Arc::new(text),
-                    deadline,
+                    left_by.map_or(deadline, |by| by.min(deadline)),
                     &audience,
                 );
                 tokio::pin!(check);
-                tokio::select! {
-                    decision = &mut check => decision,
-                    () = tell.closed() => {
-                        audience.0.store(true, Ordering::Relaxed);
-                        tokio::time::timeout(LEFT_BOUND, &mut check)
-                            .await
-                            .unwrap_or_else(|_| facts.policy.output_skipped())
-                    }
+                match left_by {
+                    Some(_) => check.await,
+                    None => tokio::select! {
+                        decision = &mut check => decision,
+                        () = tell.closed() => {
+                            audience.0.store(true, Ordering::Relaxed);
+                            tokio::time::timeout(LEFT_BOUND, &mut check)
+                                .await
+                                .unwrap_or_else(|_| facts.policy.output_skipped())
+                        }
+                    },
                 }
+            }
+            None => {
+                crate::metrics::METRICS.guardrail_output_unrecorded("busy");
+                facts.policy.output_skipped()
             }
         };
         if audience.left() || tell.is_closed() {
@@ -356,7 +479,11 @@ fn decide_apart(
             super::output_check::record_now(&facts, &decision).await;
             let _ = tell.send(decision.refusal);
         } else {
-            let _ = tell.send(None);
+            let decision = match tell.send(None) {
+                Ok(()) => decision,
+                // The client left after all: nothing was delivered.
+                Err(_) => decision.undelivered(),
+            };
             super::output_check::record_now(&facts, &decision).await;
         }
     });

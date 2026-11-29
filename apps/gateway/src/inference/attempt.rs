@@ -590,11 +590,21 @@ fn track_stream(
             if let Some(released) = pending.as_mut() {
                 match released.next() {
                     Ok(Some(event)) => { yield Ok(event); continue; }
-                    Ok(None) if settled_done => { yield Ok(ChatEvent::Done); break; }
+                    Ok(None) if settled_done => {
+                        telemetry.finish(telemetry::Outcome::Completed, None);
+                        yield Ok(ChatEvent::Done);
+                        break;
+                    }
                     Ok(None) => pending = None,
-                    // Past the deadline: what the client had not read is gone.
-                    Err(late) if settled_done => { yield Err(late); break; }
+                    // Past the deadline: what the client had not read is
+                    // gone. The deadline is the request's, not the route's.
+                    Err(late) if settled_done => {
+                        telemetry.finish(telemetry::Outcome::Error, Some(late));
+                        yield Err(late);
+                        break;
+                    }
                     Err(late) => {
+                        guard.health_observation = false;
                         upstream.close();
                         let span = AttemptSpan { number, wall_start, id, provider: &streaming_provider, streamed };
                         yield Err(span.fail(&mut telemetry, &mut guard, late).await);
@@ -649,11 +659,13 @@ fn track_stream(
                             }
                             // The released events (their held bytes kept until
                             // they are sent, or the deadline), then `Done`.
+                            // Telemetry finishes when they are, or at the
+                            // deadline.
                             released => {
-                                telemetry.finish(telemetry::Outcome::Completed, None);
                                 pending = released.and_then(Result::ok);
                                 settled_done = true;
                                 if pending.is_some() { continue; }
+                                telemetry.finish(telemetry::Outcome::Completed, None);
                                 yield Ok(ChatEvent::Done);
                             }
                         },
@@ -671,8 +683,10 @@ fn track_stream(
                         // Cut like a cancelled stream: the upstream is
                         // dropped and the attempt settles with what the
                         // provider reported (the rest unknown, its hold kept).
-                        super::output_hold::Step::Stop(refused) => {
+                        // The decision is recorded before the error is sent.
+                        super::output_hold::Step::Stop(stopped) => {
                             upstream.close();
+                            let refused = stopped.recorded().await;
                             let span = AttemptSpan { number, wall_start, id, provider: &streaming_provider, streamed };
                             yield Err(span.fail(&mut telemetry, &mut guard, refused).await);
                             break;

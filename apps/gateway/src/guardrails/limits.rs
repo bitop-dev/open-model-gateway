@@ -172,6 +172,7 @@ pub static OUTPUT_CHECKS: LazyLock<PendingChecks> = LazyLock::new(|| PendingChec
     total: Semaphore::new(OUTPUT_PENDING),
     per_workspace: Mutex::new(HashMap::new()),
     max_per_workspace: OUTPUT_PENDING_PER_WORKSPACE,
+    freed: tokio::sync::Notify::new(),
 });
 
 /// A bound on checks in flight, per replica and per workspace.
@@ -179,10 +180,11 @@ pub struct PendingChecks {
     total: Semaphore,
     per_workspace: Mutex<HashMap<Uuid, usize>>,
     max_per_workspace: usize,
+    freed: tokio::sync::Notify,
 }
 /// One check in flight: leaves both bounds when dropped.
 pub struct PendingCheck {
-    _total: tokio::sync::SemaphorePermit<'static>,
+    total: Option<tokio::sync::SemaphorePermit<'static>>,
     workspace: Uuid,
     of: &'static PendingChecks,
 }
@@ -204,10 +206,29 @@ impl PendingChecks {
         let total = self.total.try_acquire().ok()?;
         *map.entry(workspace).or_insert(0) += 1;
         Some(PendingCheck {
-            _total: total,
+            total: Some(total),
             workspace,
             of: self,
         })
+    }
+    /// A place for a check of `workspace`, waiting for one until `deadline`
+    /// at the latest (`None` past it).
+    pub async fn enter(
+        &'static self,
+        workspace: Uuid,
+        deadline: tokio::time::Instant,
+    ) -> Option<PendingCheck> {
+        loop {
+            // Registered before the attempt, so a place freed in between
+            // wakes this waiter.
+            let freed = self.freed.notified();
+            tokio::pin!(freed);
+            freed.as_mut().enable();
+            if let Some(place) = self.try_enter(workspace) {
+                return Some(place);
+            }
+            tokio::time::timeout_at(deadline, freed).await.ok()?;
+        }
     }
     /// Checks of `workspace` in flight (tests).
     #[cfg(test)]
@@ -233,6 +254,11 @@ impl Drop for PendingCheck {
                 map.remove(&self.workspace);
             }
         }
+        drop(map);
+        // Both places are free before any waiter is woken; every waiter is
+        // woken, since the place may be its workspace's.
+        drop(self.total.take());
+        self.of.freed.notify_waiters();
     }
 }
 

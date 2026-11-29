@@ -121,16 +121,6 @@ impl Collected {
     }
 }
 
-/// Record a decision the stream already acted on (a hold's end), in a task
-/// of its own, as any output decision is.
-pub(super) fn spawn_record(facts: Facts, decision: Decision) {
-    let Ok(runtime) = tokio::runtime::Handle::try_current() else {
-        crate::metrics::METRICS.guardrail_output_unrecorded("no_runtime");
-        return;
-    };
-    runtime.spawn(async move { record(&facts, &decision).await });
-}
-
 /// One delivered attempt's output check: collects its text, and hands it
 /// off when dropped (or at the deadline, whichever comes first).
 pub(super) struct OutputCheck {
