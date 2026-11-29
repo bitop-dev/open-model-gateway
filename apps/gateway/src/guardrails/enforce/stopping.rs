@@ -50,14 +50,16 @@ impl StopCheck {
     }
 }
 
-/// Which part of the `stop` rules a window read covers: the built-in shapes
-/// on the stream's task (`Inline`; a slot rule's built-in shapes too), or
-/// what may cost more (`Slot`: custom patterns, anyone's on a local layer,
-/// and personal data when `personal` says a window can pass what is read
-/// inline), off the async workers in a scan slot.
+/// Which part of the `stop` rules a window read covers: what costs little
+/// on the stream's task (`Inline`: the built-in shapes, and personal data
+/// unless `personal`), or what may cost more off the async workers in a
+/// scan slot (`Slot`: custom patterns, anyone's on a local layer, and
+/// personal data when `personal` says a window can pass what is read inline).
+/// Both parts of one read take the same `personal`, so every part of every
+/// rule is in exactly one of them.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum StopPart {
-    Inline,
+    Inline { personal: bool },
     Slot { personal: bool },
 }
 
@@ -99,37 +101,40 @@ impl Policy {
         let mut pending: Option<usize> = None;
         let mut skipped = Vec::new();
         let mut hold = |at: usize| pending = Some(pending.map_or(at, |p| p.min(at)));
-        let personal = match part {
-            StopPart::Inline => true,
-            StopPart::Slot { personal } => personal,
-        };
+        let (StopPart::Inline { personal } | StopPart::Slot { personal }) = part;
+        let inline = matches!(part, StopPart::Inline { .. });
         for r in self.stop_rules() {
             let slot = Self::slot_rule(r, personal);
-            let found = match (part, slot) {
-                // A slot rule's built-in shapes are read inline too.
-                (StopPart::Inline, true) if r.categories.contains(&Category::Secret) => {
-                    crate::guardrails::secrets::builtin(&window)
-                }
-                (StopPart::Inline, true) | (StopPart::Slot { .. }, false) => continue,
-                _ => {
-                    let fits = r
-                        .detector
-                        .as_ref()
-                        .filter(|d| fits_reach(d.reach(), holdback));
-                    let read = fits.map(|d| d.spans(&window, &budget));
-                    let Some(Ok(Spans::Found(found))) = read else {
-                        let kind = if fits.is_some() {
-                            RefusalKind::Unavailable
-                        } else {
-                            RefusalKind::DetectorFailed
-                        };
-                        if r.on_error == OnError::FailClosed {
-                            return StopCheck::Stop(stop_failed(r, kind));
-                        }
-                        skipped.push(r.event(r.first(), Action::Skipped, 1));
-                        continue;
+            let read = match (inline, slot) {
+                (false, false) => continue,
+                // A slot rule's cheap part (its built-in shapes, its personal
+                // data while windows stay small) is read inline.
+                (true, true) => r
+                    .detector
+                    .as_ref()
+                    .map(|d| d.cheap_spans(&window, &budget, !personal)),
+                _ => r
+                    .detector
+                    .as_ref()
+                    .filter(|d| fits_reach(d.reach(), holdback))
+                    .map(|d| d.spans(&window, &budget)),
+            };
+            let found = match read {
+                Some(Ok(Spans::Found(found))) => found,
+                // The cheap part of a rule whose patterns no longer compile
+                // is the slot part's failure.
+                None if inline && slot => continue,
+                other => {
+                    let kind = if other.is_some() {
+                        RefusalKind::Unavailable
+                    } else {
+                        RefusalKind::DetectorFailed
                     };
-                    found
+                    if r.on_error == OnError::FailClosed {
+                        return StopCheck::Stop(stop_failed(r, kind));
+                    }
+                    skipped.push(r.event(r.first(), Action::Skipped, 1));
+                    continue;
                 }
             };
             for f in found.0 {
@@ -144,7 +149,7 @@ impl Policy {
             // An AWS secret key's label with only whitespace (a separator,
             // part of a value) after it, open at the window's end; read with
             // the built-in shapes.
-            if due.open && part == StopPart::Inline && r.categories.contains(&Category::Secret) {
+            if due.open && inline && r.categories.contains(&Category::Secret) {
                 // The window's own text, without `OPEN` after it.
                 let open = due.text.len() - due.text.chars().last().map_or(0, char::len_utf8);
                 if let Some(start) = crate::guardrails::secrets::open_label(&due.text[..open]) {

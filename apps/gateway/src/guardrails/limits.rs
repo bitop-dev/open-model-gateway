@@ -42,7 +42,10 @@ pub struct ScanSlots {
     share: usize,
     waiters: usize,
     wait: Duration,
-    workspaces: Mutex<HashMap<Uuid, (usize, Arc<Semaphore>)>>,
+    /// Per workspace: its bounded requests in the step, its stream window
+    /// reads in the step (`acquire_for_stream`, never counted against
+    /// `waiters`), and its share.
+    workspaces: Mutex<HashMap<Uuid, (usize, usize, Arc<Semaphore>)>>,
 }
 
 /// No slot now: the scan cannot run (retryable).
@@ -61,6 +64,7 @@ pub struct ScanSlot {
 struct Entered {
     slots: Arc<ScanSlots>,
     workspace: Uuid,
+    stream: bool,
 }
 impl Drop for Entered {
     fn drop(&mut self) {
@@ -70,8 +74,13 @@ impl Drop for Entered {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         if let Some(entry) = map.get_mut(&self.workspace) {
-            entry.0 -= 1;
-            if entry.0 == 0 {
+            if self.stream {
+                entry.1 -= 1;
+            } else {
+                entry.0 -= 1;
+            }
+            // Removed only when nothing of the workspace holds its share.
+            if entry.0 + entry.1 == 0 {
                 map.remove(&self.workspace);
             }
         }
@@ -121,16 +130,21 @@ impl ScanSlots {
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             let entry = map
                 .entry(workspace)
-                .or_insert_with(|| (0, Arc::new(Semaphore::new(self.share))));
+                .or_insert_with(|| (0, 0, Arc::new(Semaphore::new(self.share))));
             if bounded && entry.0 >= self.waiters {
                 return Err(NoSlot);
             }
-            entry.0 += 1;
-            Arc::clone(&entry.1)
+            if bounded {
+                entry.0 += 1;
+            } else {
+                entry.1 += 1;
+            }
+            Arc::clone(&entry.2)
         };
         let entered = Entered {
             slots: Arc::clone(self),
             workspace,
+            stream: !bounded,
         };
         let share = tokio::time::timeout_at(deadline, share.acquire_owned())
             .await

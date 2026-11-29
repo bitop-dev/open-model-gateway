@@ -66,7 +66,8 @@ enum Feed {
 
 /// Read what `feed` adds under the stop rules: the built-in shapes, and the
 /// slot rules when `slotted` (a scan slot is held, or none is needed), else
-/// the slot rules as rules that could not read the windows. Text is pushed
+/// the slot rules as rules that could not read the windows (also past
+/// `deadline`). Text is pushed
 /// in slices that keep what a window has not read to at most half a
 /// holdback, so a read covers at most about a holdback and a half however
 /// large the event. Returns the decision that stops the stream, if any, and
@@ -75,19 +76,21 @@ fn read_feed(
     scan: &mut StopScan,
     policy: &Policy,
     feed: &Feed,
-    personal: bool,
-    slotted: bool,
+    (personal, slotted): (bool, bool),
+    deadline: std::time::Instant,
 ) -> (Option<Decision>, Vec<Event>) {
     let holdback = scan.holdback();
     let mut skipped = Vec::new();
     let mut read = |scan: &mut StopScan, due: Due| {
-        let slot = if slotted {
+        // Past the request's deadline the slot rules read no more: as
+        // windows they could not read.
+        let slot = if slotted && std::time::Instant::now() < deadline {
             policy.stop_window(&due, holdback, StopPart::Slot { personal })
         } else {
             policy.stop_unread(personal)
         };
         let check = policy
-            .stop_window(&due, holdback, StopPart::Inline)
+            .stop_window(&due, holdback, StopPart::Inline { personal })
             .merge(slot);
         if let StopCheck::Clear { skipped: s, .. } = &check {
             skipped.extend(s.iter().copied());
@@ -257,6 +260,7 @@ impl Stopping {
         deadline: tokio::time::Instant,
     ) -> Option<Decision> {
         let personal = self.personal;
+        let until = deadline.into_std();
         let costly = policy.stop_has_slot_rules(personal) && self.makes_due(&feed);
         let slot = if costly {
             let [shared, local] = self.slots.unwrap_or([&OUTPUT_SCANS, &LOCAL_OUTPUT_SCANS]);
@@ -280,7 +284,7 @@ impl Stopping {
                 let rules = Arc::clone(policy);
                 let read = tokio::task::spawn_blocking(move || {
                     let _slot = slot;
-                    let read = read_feed(&mut scan, &rules, &feed, personal, true);
+                    let read = read_feed(&mut scan, &rules, &feed, (personal, true), until);
                     (scan, read)
                 })
                 .await;
@@ -292,7 +296,7 @@ impl Stopping {
                 self.scan = scan;
                 read
             }
-            None => read_feed(&mut self.scan, policy, &feed, personal, !costly),
+            None => read_feed(&mut self.scan, policy, &feed, (personal, !costly), until),
         };
         for e in skipped {
             if !self.skipped_rules.contains(&e.rule_id) {

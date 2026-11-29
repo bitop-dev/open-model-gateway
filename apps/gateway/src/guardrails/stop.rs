@@ -240,7 +240,7 @@ impl StopScan {
     }
     fn read_whole(&mut self, due: &Due, policy: &Policy) -> Option<Decision> {
         let check = policy
-            .stop_window(due, self.holdback, StopPart::Inline)
+            .stop_window(due, self.holdback, StopPart::Inline { personal: true })
             .merge(policy.stop_window(due, self.holdback, StopPart::Slot { personal: true }));
         self.apply(due, check)
     }

@@ -560,3 +560,62 @@ async fn a_slot_is_never_awaited_past_the_deadline() {
     assert!(started.elapsed() < std::time::Duration::from_secs(2));
     drop(taken);
 }
+
+/// A rule of personal-data kinds alone is read in its windows at the
+/// default holdback (inline: its windows stay well under what personal data
+/// is read inline), so an address is cut before any byte of it leaves.
+#[tokio::test]
+async fn a_personal_data_rule_is_read_in_its_windows() {
+    let rule = Rule {
+        name: "P".into(),
+        protection: Protection::PersonalData,
+        detector: Detector {
+            kind: DetectorKind::Pattern,
+            categories: [Category::PersonalData].into_iter().collect(),
+            patterns: Vec::new(),
+            kinds: [crate::guardrails::policy::Kind::Email]
+                .into_iter()
+                .collect(),
+            reference: None,
+            rubric: None,
+        },
+        input_action: InputAction::Off,
+        redact_scope: RedactScope::UserText,
+        output_mode: OutputMode::Stop,
+        threshold: None,
+        on_error: OnError::FailClosed,
+        timeout_ms: None,
+        workloads: [Workload::Generation].into_iter().collect(),
+        uninspectable: Uninspectable::Deny,
+    };
+    let set = RuleSet {
+        id: Uuid::now_v7(),
+        layer: Layer::TypeDefault,
+        revision: 1,
+        local_only: Some(false),
+        rules: vec![StoredRule {
+            id: Uuid::now_v7(),
+            entry: Entry::Rule(Box::new(rule)),
+        }],
+    };
+    let p = std::sync::Arc::new(Policy::compile(&compose(Some(&set), None)));
+    for holdback in [
+        crate::guardrails::stop::MIN_HOLDBACK,
+        DEFAULT_HOLDBACK,
+        4096,
+    ] {
+        let mut stop = Stopping::new(holdback, false, Uuid::now_v7());
+        let lead = "words before it, ".repeat(300);
+        let mut events = carried(
+            &lead,
+            &format!("{}@{}", "ana.lima", "acme-corp.io"),
+            9,
+            |t| vec![text(t)],
+        );
+        // Text after it, past a step at the largest holdback.
+        events.extend((0..20).map(|_| text(&"z ".repeat(64))));
+        let (stopped, left) = fed(&mut stop, &p, &events).await;
+        assert!(stopped, "H={holdback}");
+        assert!(left * 9 <= lead.len(), "H={holdback}: {left} events left");
+    }
+}

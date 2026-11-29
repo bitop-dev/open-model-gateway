@@ -225,6 +225,18 @@ pub trait Detector: Send + Sync {
     fn reach(&self) -> Option<usize> {
         None
     }
+    /// [`Detector::spans`] of only what costs little to read: the built-in
+    /// shapes, and the personal-data kinds when `personal` (a `stop` window
+    /// reads these on the stream's task, the rest in a scan slot). A
+    /// detector that is no pattern scan finds nothing here.
+    fn cheap_spans(
+        &self,
+        _input: &Inspection<'_>,
+        _budget: &Budget,
+        _personal: bool,
+    ) -> Result<Spans, DetectorError> {
+        Ok(Spans::Found(Findings::default()))
+    }
 }
 
 /// Every occurrence a scan found, or why it stopped before the end (what
