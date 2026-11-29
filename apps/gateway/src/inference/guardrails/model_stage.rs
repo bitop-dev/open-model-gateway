@@ -41,14 +41,22 @@ impl DetectorParent {
 /// `detector_failed` before the request's own deadline drops the stage.
 const RECORDING_TIME: std::time::Duration = std::time::Duration::from_millis(250);
 
-/// The request a model stage decides on (`Engine::model_stage`,
-/// `Engine::output_model_stage`): the client request its detector calls are
-/// linked to, its workload and its deadline.
+mod output;
+pub(in crate::inference) use output::{Judged, OutputCalls, OutputStage};
+
+/// The first wait of an output call for room in the pool, the workspace's
+/// share or the request's own limits; each wait doubles, up to
+/// `OUTPUT_WAIT_MAX`.
+const OUTPUT_WAIT: std::time::Duration = std::time::Duration::from_millis(25);
+const OUTPUT_WAIT_MAX: std::time::Duration = std::time::Duration::from_millis(500);
+
+/// The request a model stage decides on (`Engine::model_stage`): the client
+/// request its detector calls are linked to, its workload and its deadline.
 #[derive(Clone, Copy)]
-pub(in crate::inference) struct ModelStage {
-    pub(in crate::inference) parent: Uuid,
-    pub(in crate::inference) workload: Workload,
-    pub(in crate::inference) deadline: tokio::time::Instant,
+pub(super) struct ModelStage {
+    pub(super) parent: Uuid,
+    pub(super) workload: Workload,
+    pub(super) deadline: tokio::time::Instant,
 }
 
 /// One detector call of the stage: the model rules it answers (each reads
@@ -146,76 +154,6 @@ impl crate::inference::Engine {
         decision.denied(event).then_some(error)
     }
 
-    /// The output model rules' part of an output decision (#844, design §14
-    /// "Output model rules"): after the pattern rules, and only when none of
-    /// them refused, the model rules with an output mode judge what the
-    /// client receives (`model_rules::output_content`), grouped and bounded
-    /// as on input, by `stage.deadline`. Their calls are linked to the client
-    /// request `stage.parent`. Once the client has left (`audience`), no call
-    /// starts: those rules record `skipped`. A finding is `monitored`, or
-    /// `blocked` (withholding the output) under a block rule; a failure
-    /// records `detector_failed` and withholds the output only under a
-    /// fail-closed block rule. No output, answer or score is kept.
-    pub(in crate::inference) async fn output_model_stage(
-        &self,
-        principal: &Principal,
-        policy: &Policy,
-        stage: ModelStage,
-        output: &crate::guardrails::output::OutputText,
-        audience: &crate::inference::output_hold::Audience,
-        decision: &mut Decision,
-    ) {
-        if decision.refusal.is_some() {
-            return;
-        }
-        let rules: Vec<_> = policy.output_model_rules().collect();
-        let Some(cap) = rules
-            .iter()
-            .map(|(_, m)| m.detector.max_input_bytes())
-            .max()
-        else {
-            return;
-        };
-        // Output past the per-attempt cap was not all read: too large for
-        // every rule, whatever the part read holds (blank text included).
-        if output.overflowed() {
-            for (r, _) in rules {
-                decision.output_model_verdict(r, Err(RefusalKind::OutputTooLarge));
-            }
-            decision.model_refused();
-            return;
-        }
-        let Some(text) = crate::guardrails::enforce::output_content(output, cap) else {
-            return;
-        };
-        let (fits, too_large): (Vec<_>, Vec<_>) = rules
-            .into_iter()
-            .partition(|(_, m)| text.bytes() <= m.detector.max_input_bytes());
-        for (r, _) in too_large {
-            decision.output_model_verdict(r, Err(RefusalKind::OutputTooLarge));
-        }
-        let ModelText::Text(text) = text else {
-            decision.model_refused();
-            return;
-        };
-        let (calls, answers) = self
-            .answers(
-                principal,
-                stage.parent,
-                fits,
-                &text,
-                stage.deadline,
-                Some(audience),
-            )
-            .await;
-        for (c, answer) in calls.iter().zip(&answers) {
-            for &(r, m) in &c.rules {
-                output_verdict(decision, r, m, answer, audience.left());
-            }
-        }
-        decision.model_refused();
-    }
-
     /// The detector calls of `rules` about `text` and their answers, in the
     /// order of [`calls`]: by `deadline` (less the time recording takes),
     /// never more of them at once than the workspace's share of the pool; one
@@ -266,10 +204,15 @@ impl crate::inference::Engine {
     }
 
     /// One detector call about `text`, by `deadline` and its own
-    /// `timeout_ms` (from when it starts), one arm per model detector. With
-    /// an `audience` whose client has left, it is not made
-    /// ([`DetectError::NotMade`]): no work that costs money starts for a
-    /// client that is gone.
+    /// `timeout_ms` (from when it starts), one arm per model detector.
+    ///
+    /// An output call (with an `audience`) answers a response already
+    /// generated and charged, so it waits for room rather than give up at
+    /// once: for the pool and the workspace's share, and again after a
+    /// `Busy` from the request's own limits (requests at once), within the
+    /// same `timeout_ms` and deadline. Once its client has left it is not
+    /// made ([`DetectError::NotMade`]): no work that costs money starts for
+    /// a client that is gone.
     async fn ask(
         &self,
         principal: &Principal,
@@ -279,16 +222,53 @@ impl crate::inference::Engine {
         deadline: tokio::time::Instant,
         audience: Option<&crate::inference::output_hold::Audience>,
     ) -> Result<Answers, DetectError> {
-        use crate::guardrails::{judge, model::ModelDetector, systemone};
-        if audience.is_some_and(crate::inference::output_hold::Audience::left) {
-            return Err(DetectError::NotMade);
-        }
-        let started = std::time::Instant::now();
-        let model = call.model;
         let until = deadline.min(
             tokio::time::Instant::now()
-                + std::time::Duration::from_millis(u64::from(model.timeout_ms)),
+                + std::time::Duration::from_millis(u64::from(call.model.timeout_ms)),
         );
+        let Some(audience) = audience else {
+            return self.call(principal, parent, call, text, until).await;
+        };
+        let mut wait = OUTPUT_WAIT;
+        loop {
+            if audience.left() {
+                return Err(DetectError::NotMade);
+            }
+            let room = self.guardrail_shares.has_room(principal.workspace_id)
+                && self.guardrail_capacity.available_permits() > 0;
+            let last = tokio::time::Instant::now() + wait >= until;
+            if room {
+                let answer = self.call(principal, parent, call, text, until).await;
+                let busy = matches!(
+                    answer,
+                    Err(DetectError::NotMade | DetectError::Failed(InferenceError::Busy))
+                );
+                if !busy || tokio::time::Instant::now() + wait >= until {
+                    return answer;
+                }
+            } else if last {
+                // No room until its time ran out: counted once, as a call
+                // the pool or share refused.
+                crate::metrics::guardrail_capacity_denied();
+                return Err(DetectError::NotMade);
+            }
+            tokio::time::sleep(wait).await;
+            wait = (wait * 2).min(OUTPUT_WAIT_MAX);
+        }
+    }
+
+    /// The detector call itself, by `until`.
+    async fn call(
+        &self,
+        principal: &Principal,
+        parent: DetectorParent,
+        call: &Asked<'_>,
+        text: &str,
+        until: tokio::time::Instant,
+    ) -> Result<Answers, DetectError> {
+        use crate::guardrails::{judge, model::ModelDetector, systemone};
+        let started = std::time::Instant::now();
+        let model = call.model;
         let answers = match model.detector {
             ModelDetector::Systemone { .. } => {
                 let request = systemone::request(&model.model, &call.categories, text);
@@ -366,35 +346,4 @@ fn verdict(
         decision.wait_at_least(seconds);
     }
     None
-}
-
-/// Record one output model rule's verdict on its call's answer. A call not
-/// made because the client left records `skipped`; one the pool or share
-/// refused is decided as an output check without a slot; a failure is
-/// classed as on input, except that the request's own denial of the call (a
-/// budget, a rate) cannot answer a response already generated and charged:
-/// it withholds as unavailable under a fail-closed block rule.
-fn output_verdict(
-    decision: &mut Decision,
-    r: &CompiledRule,
-    m: &ModelRule,
-    answer: &Result<Answers, DetectError>,
-    left: bool,
-) {
-    let error = match answer {
-        Ok(answers) => {
-            let found = m.detector.found(&r.categories, answers);
-            decision.output_model_verdict(r, found.as_deref().ok_or(RefusalKind::DetectorFailed));
-            return;
-        }
-        Err(DetectError::NotMade) if left => return decision.output_model_unasked(r),
-        Err(DetectError::NotMade) => return decision.output_model_not_made(r),
-        Err(DetectError::Failed(error)) => *error,
-    };
-    let kind = match failure(error) {
-        Failure::Unavailable | Failure::Denied(_) => RefusalKind::Unavailable,
-        Failure::DetectorFailed => RefusalKind::DetectorFailed,
-        Failure::TooLarge => RefusalKind::OutputTooLarge,
-    };
-    decision.output_model_verdict(r, Err(kind));
 }

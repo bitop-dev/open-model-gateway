@@ -287,16 +287,16 @@ impl Decision {
     }
 }
 
-/// The text an output model rule judges (#844): what the client receives,
-/// as the output rules read it (`OutputText::inspection`: the answer, the
-/// reasoning a client is shown, each tool call's id, name and arguments, raw
-/// and decoded, a text seen twice kept once), joined by blank lines, or its
-/// length when that is more than `cap`; `None` when there is no text.
+/// The text an output model rule judges (#844): what the client receives
+/// (`OutputText::judged`: the answer, the reasoning a client is shown, each
+/// tool call's id, name and arguments, the arguments once, decoded when they
+/// parse; a text seen twice kept once), joined by blank lines, or its length
+/// when that is more than `cap`; `None` when there is no text.
 pub fn output_content(
     output: &crate::guardrails::output::OutputText,
     cap: usize,
 ) -> Option<ModelText> {
-    let inspection = output.inspection();
+    let inspection = output.judged();
     let texts: Vec<&str> = inspection
         .segments
         .iter()

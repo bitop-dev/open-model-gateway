@@ -180,6 +180,21 @@ pub static OUTPUT_CHECKS: LazyLock<PendingChecks> = LazyLock::new(|| {
     )
 });
 
+/// Output model checks a replica holds at once after their responses ended
+/// (a monitored response's, or the monitor-only calls of held output after
+/// its release), each waiting for or making its detector calls with at most
+/// the largest detector input (64 KiB) of judged text, never the output:
+/// at most `OUTPUT_MODEL_PENDING_PER_WORKSPACE` of one workspace, four times
+/// a workspace's default share of the detector pool. Beyond them no call is
+/// made (the rules record `skipped`, counted under
+/// `scope="guardrail_capacity"`). Held output's calls run within its
+/// request, which keeps its engine permit, and take none of these.
+pub const OUTPUT_MODEL_PENDING: usize = 256;
+pub const OUTPUT_MODEL_PENDING_PER_WORKSPACE: usize = 32;
+pub static OUTPUT_MODEL_CHECKS: LazyLock<PendingChecks> = LazyLock::new(|| {
+    PendingChecks::new(OUTPUT_MODEL_PENDING, OUTPUT_MODEL_PENDING_PER_WORKSPACE, 0)
+});
+
 /// A bound on checks in flight, per replica and per workspace.
 pub struct PendingChecks {
     total: Semaphore,
@@ -246,13 +261,33 @@ impl PendingChecks {
         workspace: Uuid,
         deadline: tokio::time::Instant,
     ) -> Option<PendingCheck> {
+        self.wait(workspace, true, deadline).await
+    }
+    /// A place to record a check's decision in, held output's (`held`, which
+    /// may take the reserved places) or not, waiting until `deadline` at the
+    /// latest: a check gives its place back while its model rules' calls
+    /// run, and takes one again to record.
+    pub async fn reenter(
+        &'static self,
+        workspace: Uuid,
+        held: bool,
+        deadline: tokio::time::Instant,
+    ) -> Option<PendingCheck> {
+        self.wait(workspace, held, deadline).await
+    }
+    async fn wait(
+        &'static self,
+        workspace: Uuid,
+        held: bool,
+        deadline: tokio::time::Instant,
+    ) -> Option<PendingCheck> {
         loop {
             // Registered before the attempt, so a place freed in between
             // wakes this waiter.
             let freed = self.freed.notified();
             tokio::pin!(freed);
             freed.as_mut().enable();
-            if let Some(place) = self.take(workspace, true) {
+            if let Some(place) = self.take(workspace, held) {
                 return Some(place);
             }
             tokio::time::timeout_at(deadline, freed).await.ok()?;

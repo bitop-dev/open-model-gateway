@@ -30,6 +30,12 @@ impl Shares {
     pub(crate) fn share(&self) -> usize {
         self.share
     }
+    /// Whether `workspace` holds less than its share now (an output call
+    /// waits for room without taking it: [`Shares::take`] still decides).
+    pub(crate) fn has_room(&self, workspace: Uuid) -> bool {
+        let held = self.held.lock().unwrap_or_else(|e| e.into_inner());
+        held.get(&workspace).is_none_or(|n| *n < self.share)
+    }
     /// One more detector call for `workspace`, unless it holds its share.
     pub(crate) fn take(self: &Arc<Self>, workspace: Uuid) -> Option<Share> {
         let mut held = self.held.lock().unwrap_or_else(|e| e.into_inner());

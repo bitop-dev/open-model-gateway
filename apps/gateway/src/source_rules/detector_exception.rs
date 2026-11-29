@@ -18,6 +18,13 @@
 //!   guardrails' model stage (`inference/guardrails/model_stage.rs`) and
 //!   `detect`'s own call in `inference/workload.rs`: these calls take the
 //!   exception for whatever request and parent they are given;
+//! * a model stage entered only by the step it belongs to: the input stage
+//!   (`model_stage`) by the guardrail step (`inference/guardrails.rs`), the
+//!   output stage (`output_model_stage`) by the output check
+//!   (`inference/output_check.rs`). A stage makes detector calls for the
+//!   request and parent it is given, so another caller could make them for
+//!   a request no rule judged; the calls' own helpers (`answers`, `ask`)
+//!   are private to the model stage's module;
 //! * the path `Purpose::Guardrail` only in `inference/repository.rs` (its
 //!   definition, the guardrail candidate lookup and the restriction it
 //!   leaves out) and `governance.rs` (admission deriving it from
@@ -53,6 +60,11 @@ const CALLS: &[&str] = &[
 ];
 /// The detector calls.
 const CALL_NAMES: &[&str] = &["try_detect", "detect", "try_judge"];
+/// Each model stage's entry point and where it may be entered.
+const STAGES: &[(&str, &[&str])] = &[
+    ("model_stage", &["inference/guardrails.rs"]),
+    ("output_model_stage", &["inference/output_check.rs"]),
+];
 /// Where `Purpose::Guardrail` may be named.
 const PURPOSE: &[&str] = &["inference/repository.rs", "governance.rs"];
 
@@ -63,6 +75,8 @@ struct Finder {
     parent_forward: usize,
     /// Detector calls made.
     calls: usize,
+    /// Model stages entered, by entry point.
+    stages: Vec<&'static str>,
     purpose: usize,
 }
 fn is_none(expr: &syn::Expr) -> bool {
@@ -96,6 +110,9 @@ impl<'a> Visit<'a> for Finder {
     fn visit_expr_method_call(&mut self, call: &'a syn::ExprMethodCall) {
         if CALL_NAMES.iter().any(|n| call.method.unraw() == n) {
             self.calls += 1;
+        }
+        if let Some((name, _)) = STAGES.iter().find(|(n, _)| call.method.unraw() == n) {
+            self.stages.push(name);
         }
         syn::visit::visit_expr_method_call(self, call);
     }
@@ -181,6 +198,14 @@ fn problems(sources: &[Source]) -> Vec<String> {
         if f.calls > 0 && !CALLS.contains(&path) {
             out.push(format!("{}: makes a detector call", s.path));
         }
+        let entered_elsewhere = f.stages.iter().any(|name| {
+            STAGES
+                .iter()
+                .any(|(n, allowed)| n == name && !allowed.contains(&path))
+        });
+        if entered_elsewhere {
+            out.push(format!("{}: enters a model stage", s.path));
+        }
         if f.purpose > 0 && !PURPOSE.contains(&s.path.as_str()) {
             out.push(format!("{}: names Purpose::Guardrail", s.path));
         }
@@ -217,6 +242,17 @@ mod tests {
         }
         assert!(taken("inference/repository.rs").2 > 0);
         assert!(taken("governance.rs").2 > 0);
+        for (name, allowed) in STAGES {
+            for path in *allowed {
+                let s = sources.iter().find(|s| s.path == *path).unwrap();
+                let mut f = Finder::default();
+                f.visit_file(&s.file);
+                assert!(
+                    f.stages.contains(name),
+                    "{path} is allowed and enters {name}"
+                );
+            }
+        }
     }
 
     #[test]
@@ -264,6 +300,27 @@ mod tests {
                 "jobs/runner/line.rs",
                 "async fn f(e: Engine) { let _ = e.try_detect(p, parent, request, deadline).await; }",
                 "makes a detector call",
+            ),
+            // A model stage entered anywhere but its own step.
+            (
+                "inference/output_hold.rs",
+                "async fn f(e: Engine) { e.output_model_stage(policy, stage, judged, &mut d).await; }",
+                "enters a model stage",
+            ),
+            (
+                "inference/output_check.rs",
+                "async fn f(e: Engine) { e.model_stage(p, policy, stage, text, &mut d).await; }",
+                "enters a model stage",
+            ),
+            (
+                "inference/guardrails.rs",
+                "async fn f(e: Engine) { e.r#output_model_stage(policy, stage, judged, &mut d).await; }",
+                "enters a model stage",
+            ),
+            (
+                "jobs/runner/line.rs",
+                "async fn f(e: Engine) { e.model_stage(p, policy, stage, text, &mut d).await; }",
+                "enters a model stage",
             ),
             // Raw identifiers are the same names.
             (

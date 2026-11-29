@@ -159,6 +159,15 @@ impl Policy {
     pub fn output_patterns_skipped(&self) -> Decision {
         self.skipped_of(|r| r.model.is_none())
     }
+    /// As [`Policy::output_skipped`] for every rule but those `left_out`
+    /// (the rules another part of the check decides).
+    pub fn output_skipped_except(&self, left_out: &[uuid::Uuid]) -> Decision {
+        self.skipped_of(|r| !left_out.contains(&r.id))
+    }
+    /// As [`Policy::output_skipped`] for the rules `only`.
+    pub fn output_skipped_only(&self, only: &[uuid::Uuid]) -> Decision {
+        self.skipped_of(|r| only.contains(&r.id))
+    }
     /// Whether an output rule is a pattern rule (the pattern pass has work).
     pub fn output_has_patterns(&self) -> bool {
         self.output.iter().any(|r| r.model.is_none())
@@ -252,6 +261,13 @@ impl Decision {
 /// Whether an output rule enforces (withholds output) rather than monitors.
 fn enforces(r: &super::CompiledRule) -> bool {
     r.output_mode >= OutputMode::Block
+}
+
+impl super::CompiledRule {
+    /// Whether this rule withholds output until it is checked (`block`).
+    pub fn enforces_output(&self) -> bool {
+        enforces(self)
+    }
 }
 
 #[cfg(test)]

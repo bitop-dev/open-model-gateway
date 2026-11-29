@@ -639,10 +639,11 @@ fn track_stream(
                     // attempt is charged and no longer counts toward its
                     // key's requests at once), then released or refused.
                     let mut held = check.take_if(|c| c.holding());
-                    super::output_check::OutputCheck::ended(check.take());
+                    // Handed off once settled: its calls never meet this slot.
+                    let monitored = check.take();
                     // The upstream ended: its transport goes now, held or not.
                     upstream.close();
-                    let settled = AttemptSpan { number, wall_start, id, provider: &streaming_provider, streamed }.settle(&mut telemetry, &mut guard, Outcome::Succeeded, None).await;
+                    let settled = AttemptSpan { number, wall_start, id, provider: &streaming_provider, streamed }.settle(&mut telemetry, &mut guard, Outcome::Succeeded, None).await; drop(monitored);
                     let ended = super::output_hold::conclude_settled(settled, held.as_mut(), deadline).await;
                     drop(held);
                     // Released events (their held bytes kept until they are
@@ -680,9 +681,10 @@ fn track_stream(
                     }
                 },
                 Err(error) => {
-                    super::output_check::OutputCheck::ended(check.take());
-                    let span = AttemptSpan { number, wall_start, id, provider: &streaming_provider, streamed };
-                    yield Err(span.fail(&mut telemetry, &mut guard, error).await);
+                    // Handed off once the attempt is settled, as at the end.
+                    let (monitored, span) = (check.take(), AttemptSpan { number, wall_start, id, provider: &streaming_provider, streamed });
+                    let failed = span.fail(&mut telemetry, &mut guard, error).await; drop(monitored);
+                    yield Err(failed);
                     break;
                 }
             }

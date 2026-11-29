@@ -40,17 +40,19 @@ impl SecretResolver for Resolver {
 /// What the mocks answer: the client model's answer text, the judge's
 /// answer, System One's answer; and what each was asked.
 #[derive(Default)]
-struct Upstream {
-    answer: Mutex<String>,
-    judge: Mutex<Option<Value>>,
+pub(super) struct Upstream {
+    pub(super) answer: Mutex<String>,
+    /// A complete answer's one tool call's arguments, beside its text.
+    pub(super) tool_arguments: Mutex<Option<String>>,
+    pub(super) judge: Mutex<Option<Value>>,
     systemone: Mutex<Option<Value>>,
-    judged: Mutex<Vec<Value>>,
+    pub(super) judged: Mutex<Vec<Value>>,
     asked_systemone: Mutex<Vec<Value>>,
-    chats: AtomicUsize,
+    pub(super) chats: AtomicUsize,
     /// How long the judge takes to answer, in milliseconds.
-    delay_ms: AtomicUsize,
+    pub(super) delay_ms: AtomicUsize,
     /// The next client stream sends its answer, then never ends.
-    hang: std::sync::atomic::AtomicBool,
+    pub(super) hang: std::sync::atomic::AtomicBool,
 }
 fn mock(up: Arc<Upstream>) -> Router {
     Router::new().fallback(move |uri: Uri, body: String| {
@@ -111,20 +113,25 @@ fn mock(up: Arc<Upstream>) -> Router {
                 )
                     .into_response();
             }
+            let mut message = json!({"role":"assistant","content":text});
+            if let Some(arguments) = up.tool_arguments.lock().unwrap().clone() {
+                message["tool_calls"] = json!([{"id":"call_9","type":"function",
+                    "function":{"name":"lookup","arguments":arguments}}]);
+            }
             axum::Json(json!({"id":"c1","object":"chat.completion","created":1,"model":"m",
-                "choices":[{"index":0,"message":{"role":"assistant","content":text},"finish_reason":"stop"}],
+                "choices":[{"index":0,"message":message,"finish_reason":"stop"}],
                 "usage":{"prompt_tokens":1,"completion_tokens":1,"total_tokens":2}}))
             .into_response()
         }
     })
 }
-fn reported(arguments: &str, content: Option<&str>) -> Value {
+pub(super) fn reported(arguments: &str, content: Option<&str>) -> Value {
     json!({"id":"j","object":"chat.completion","created":1,"model":"judge-up","choices":[{"index":0,
         "message":{"role":"assistant","content":content,"tool_calls":[{"id":"call_1","type":"function","function":{"name":"report","arguments":arguments}}]},
         "finish_reason":"tool_calls"}],
         "usage":{"prompt_tokens":12,"completion_tokens":5,"total_tokens":17}})
 }
-fn verdict(entries: &[(&str, bool, f64)]) -> Value {
+pub(super) fn verdict(entries: &[(&str, bool, f64)]) -> Value {
     let arguments: serde_json::Map<String, Value> = entries
         .iter()
         .map(|(c, f, s)| ((*c).to_owned(), json!({"flagged":f,"score":s})))
@@ -136,18 +143,25 @@ fn verdict(entries: &[(&str, bool, f64)]) -> Value {
 /// what a detector reads (64 KiB), below what a provider may answer.
 const OUTPUT_CAP: usize = 2 * crate::guardrails::output::MIN_MAX_OUTPUT_BYTES;
 
-struct World {
-    f: Fixture,
-    token: String,
-    base: String,
-    up: Arc<Upstream>,
-    engine: super::Engine,
+pub(super) struct World {
+    pub(super) f: Fixture,
+    pub(super) token: String,
+    pub(super) base: String,
+    pub(super) up: Arc<Upstream>,
+    pub(super) engine: super::Engine,
     _servers: [Server; 2],
 }
 /// `company/smart` serves chat on the mock; `company/judge` (a chat model)
 /// and `company/guard` (a System One model) are priced and available to
 /// the workspace.
-async fn world(pool: PgPool) -> World {
+pub(super) async fn world(pool: PgPool) -> World {
+    world_with(pool, |_| {}).await
+}
+/// [`world`] with the engine's limits changed by `limits`.
+pub(super) async fn world_with(
+    pool: PgPool,
+    limits: impl FnOnce(&mut super::EngineLimits),
+) -> World {
     let mut f = fixture(pool.clone()).await;
     let token = issue_key(&mut f).await;
     sqlx::query("UPDATE deployments SET enabled=false WHERE id=$1")
@@ -208,9 +222,10 @@ async fn world(pool: PgPool) -> World {
             format!("{upstream}/api/v1"),
         )))
         .unwrap();
-    let mut limits = super::EngineLimits::default();
-    limits.guardrail_output.max_output_bytes = OUTPUT_CAP;
-    let engine = super::Engine::new(Arc::new(f.store.clone()), registry, limits).unwrap();
+    let mut engine_limits = super::EngineLimits::default();
+    engine_limits.guardrail_output.max_output_bytes = OUTPUT_CAP;
+    limits(&mut engine_limits);
+    let engine = super::Engine::new(Arc::new(f.store.clone()), registry, engine_limits).unwrap();
     let (base, gateway) = serve(crate::http::router_with_engine(
         f.store.clone(),
         None,
@@ -229,7 +244,7 @@ async fn world(pool: PgPool) -> World {
 
 /// An output model rule of the workspace type's default layer: input `off`,
 /// output `mode`, on `detector` (`llm_judge` or `systemone`) naming `model`.
-async fn output_rule(
+pub(super) async fn output_rule(
     w: &World,
     detector: &str,
     model: &str,
@@ -289,7 +304,7 @@ async fn output_rule(
     tx.commit().await.unwrap();
 }
 /// Remove every stored rule (a new revision of each rule set).
-async fn reset_rules(w: &World) {
+pub(super) async fn reset_rules(w: &World) {
     let mut tx = w.f.store.pool.begin().await.unwrap();
     sqlx::query("UPDATE guardrail_rule_sets SET revision=revision+1,updated_by=$1")
         .bind(w.f.owner)
@@ -302,7 +317,7 @@ async fn reset_rules(w: &World) {
         .unwrap();
     tx.commit().await.unwrap();
 }
-async fn judge_output_rule(w: &World, mode: &str, on_error: &str) {
+pub(super) async fn judge_output_rule(w: &World, mode: &str, on_error: &str) {
     output_rule(
         w,
         "llm_judge",
@@ -314,7 +329,7 @@ async fn judge_output_rule(w: &World, mode: &str, on_error: &str) {
     .await;
 }
 
-async fn chat(w: &World, stream: bool) -> (StatusCode, String, axum::http::HeaderMap) {
+pub(super) async fn chat(w: &World, stream: bool) -> (StatusCode, String, axum::http::HeaderMap) {
     let response = reqwest::Client::builder()
         .no_proxy()
         .build()
@@ -330,7 +345,7 @@ async fn chat(w: &World, stream: bool) -> (StatusCode, String, axum::http::Heade
     (status, response.text().await.unwrap_or_default(), headers)
 }
 /// (action, detector, stage, refused) of each decision row on output.
-async fn output_events(w: &World) -> Vec<(String, String, bool)> {
+pub(super) async fn output_events(w: &World) -> Vec<(String, String, bool)> {
     sqlx::query_as(
         "SELECT action,detector_kind,refused FROM guardrail_events WHERE stage='output' ORDER BY created_at,id",
     )
@@ -340,7 +355,7 @@ async fn output_events(w: &World) -> Vec<(String, String, bool)> {
 }
 /// The output decisions once `n` are recorded (a monitor check records
 /// after the response, in a task of its own).
-async fn recorded(w: &World, n: usize) -> Vec<(String, String, bool)> {
+pub(super) async fn recorded(w: &World, n: usize) -> Vec<(String, String, bool)> {
     for _ in 0..100 {
         let events = output_events(w).await;
         if events.len() >= n {
@@ -351,7 +366,7 @@ async fn recorded(w: &World, n: usize) -> Vec<(String, String, bool)> {
     output_events(w).await
 }
 /// The judged text of the `n`-th judge request.
-fn judged(w: &World, n: usize) -> Value {
+pub(super) fn judged(w: &World, n: usize) -> Value {
     let asked = w.up.judged.lock().unwrap();
     let user = asked[n]["messages"][1]["content"]
         .as_str()
@@ -557,6 +572,33 @@ async fn output_rules_share_a_call_and_system_one_runs_on_output_too(pool: PgPoo
     );
 }
 
+/// The output decision on `text` under `policy`, made directly (as held
+/// output's or a monitor check's), for a client request of `w`'s key.
+pub(super) async fn decide(
+    w: &World,
+    policy: &Arc<crate::guardrails::enforce::Policy>,
+    text: crate::guardrails::output::OutputText,
+    audience: &super::output_hold::Audience,
+    calls: super::guardrails::OutputCalls,
+) -> crate::guardrails::enforce::Decision {
+    let facts = super::output_check::Facts::for_test(
+        w.engine.clone(),
+        Arc::clone(policy),
+        w.f.principal,
+        Uuid::now_v7(),
+    );
+    let judged = super::guardrails::Judged::of(policy, &text);
+    let mut place = crate::guardrails::limits::OUTPUT_CHECKS.try_enter(w.f.principal.workspace_id);
+    let check = super::output_check::Check {
+        deadline: tokio::time::Instant::now() + std::time::Duration::from_secs(10),
+        audience,
+        calls,
+    };
+    w.engine
+        .decide_output(&facts, Arc::new(text), judged.as_ref(), check, &mut place)
+        .await
+}
+
 /// Once the client has left, no detector call starts: the rule records
 /// `skipped`, nothing is sent or charged.
 #[dbtest::test]
@@ -572,17 +614,14 @@ async fn no_judge_call_starts_once_the_client_has_left(pool: PgPool) {
         text: Some("an answer no one reads".into()),
         tool_calls: Vec::new(),
     });
-    let decision = w
-        .engine
-        .decide_output(
-            &policy,
-            &w.f.principal,
-            Uuid::now_v7(),
-            Arc::new(text),
-            tokio::time::Instant::now() + std::time::Duration::from_secs(10),
-            &super::output_hold::Audience::gone(),
-        )
-        .await;
+    let decision = decide(
+        &w,
+        &policy,
+        text,
+        &super::output_hold::Audience::gone(),
+        super::guardrails::OutputCalls::Held,
+    )
+    .await;
     assert!(w.up.judged.lock().unwrap().is_empty(), "never asked");
     assert_eq!(decision.events.len(), 1);
     assert_eq!(
@@ -592,13 +631,10 @@ async fn no_judge_call_starts_once_the_client_has_left(pool: PgPool) {
     assert!(decision.refusal.is_none(), "no one to refuse");
 }
 
-/// A stream its client drops has no one reading it: its model rules make no
-/// detector call and record `skipped`, a held stream's (never delivered)
-/// and a monitor rule's (delivered as it came) alike.
-#[dbtest::test]
-async fn a_stream_its_client_dropped_is_not_judged(pool: PgPool) {
-    let w = world(pool).await;
-    let drop_one = || async {
+/// Drop a stream after its first content has arrived (the upstream sends
+/// the answer, then never ends).
+pub(super) async fn drop_one(w: &World) {
+    {
         w.up.hang.store(true, Ordering::SeqCst);
         let mut response = reqwest::Client::builder()
             .no_proxy()
@@ -624,30 +660,21 @@ async fn a_stream_its_client_dropped_is_not_judged(pool: PgPool) {
         }
         tokio::time::sleep(std::time::Duration::from_millis(200)).await;
         drop(response);
-    };
+    }
+}
+
+/// A held stream its client drops was never released: its model rules
+/// make no detector call and record `skipped`.
+#[dbtest::test]
+async fn a_held_stream_never_released_is_not_judged(pool: PgPool) {
+    let w = world(pool).await;
     judge_output_rule(&w, "block", "fail_closed").await;
-    drop_one().await;
+    drop_one(&w).await;
     assert_eq!(
         recorded(&w, 1).await,
         [("skipped".into(), "llm_judge".into(), false)]
     );
     assert!(w.up.judged.lock().unwrap().is_empty(), "never asked");
-    reset_rules(&w).await;
-    judge_output_rule(&w, "monitor", "fail_open").await;
-    *w.up.judge.lock().unwrap() = Some(verdict(&[("moderation", true, 0.9)]));
-    drop_one().await;
-    assert_eq!(
-        recorded(&w, 2).await[1],
-        ("skipped".into(), "llm_judge".into(), false)
-    );
-    assert!(w.up.judged.lock().unwrap().is_empty(), "never asked");
-    // A stream that reaches its end is judged.
-    let (status, _, _) = chat(&w, true).await;
-    assert_eq!(status, StatusCode::OK);
-    assert_eq!(
-        recorded(&w, 3).await[2],
-        ("monitored".into(), "llm_judge".into(), false)
-    );
 }
 
 /// The request's own limits refusing its output detector call (here its

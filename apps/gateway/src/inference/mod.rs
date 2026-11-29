@@ -730,6 +730,8 @@ mod judge_call_tests;
 #[cfg(all(test, feature = "integration-tests"))]
 mod judge_guard_tests;
 #[cfg(all(test, feature = "integration-tests"))]
+mod judge_output_bounds_tests;
+#[cfg(all(test, feature = "integration-tests"))]
 mod judge_output_tests;
 #[cfg(all(test, feature = "integration-tests"))]
 mod residency_race_tests;

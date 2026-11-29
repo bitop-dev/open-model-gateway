@@ -286,6 +286,24 @@ impl OutputText {
         }
         input
     }
+    /// The kept text a model detector judges: as [`Self::inspection`], but
+    /// each tool call's arguments once, so a call never pays for two copies
+    /// of one value: parsed and written back as JSON (which undoes escapes
+    /// such as `\u0041` and `\/`), or raw when they do not parse.
+    pub fn judged(&self) -> Inspection<'_> {
+        let mut input = Inspection::default();
+        input.push(&self.text, Part::Content);
+        input.push(&self.reasoning, Part::Content);
+        for call in self.calls.values() {
+            input.push(&call.id, Part::ToolArguments);
+            input.push(&call.name, Part::ToolArguments);
+            match crate::inference::json_weight::parse_document(&call.arguments) {
+                Some(parsed) => input.push_owned(parsed.to_string(), Part::ToolArguments),
+                None => input.push(&call.arguments, Part::ToolArguments),
+            }
+        }
+        input
+    }
 }
 
 #[derive(Clone, Copy)]
