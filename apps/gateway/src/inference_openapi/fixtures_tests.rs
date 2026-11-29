@@ -792,7 +792,12 @@ async fn inference_openapi_completed_area_fixtures(pool: PgPool) {
                 });
                 pattern && crate::protocols::image_edits::json::data_url(url, "images").is_err()
             });
-        if not_an_image && captured.status == StatusCode::BAD_REQUEST {
+        // The handler's refusal names the image's field.
+        let names_field = serde_json::from_slice::<Value>(&captured.bytes)
+            .ok()
+            .and_then(|v| v["error"]["message"].as_str().map(str::to_owned))
+            .is_some_and(|m| m == "images" || m == "mask");
+        if not_an_image && names_field && captured.status == StatusCode::BAD_REQUEST {
             return crate::management::openapi::http_vectors::Probe::decided(captured, true);
         }
         probe(captured)

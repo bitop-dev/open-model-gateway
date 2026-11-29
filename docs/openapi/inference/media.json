@@ -332,7 +332,7 @@
             "status": 400,
             "envelope": "OpenAiErrorEnvelope",
             "code": "unsupported_file_type",
-            "trigger": "A file_id whose bytes are not a PNG, JPEG, WebP or GIF image (text, a PDF); the message names the field."
+            "trigger": "A file_id whose bytes are not an image the resolver takes (text, a PDF); the message names the field. A stored GIF is read and then refused as 400 invalid_request_error naming the field: edits take PNG, JPEG or WebP only."
           }
         ],
         "requestBody": {
@@ -837,8 +837,8 @@
                   "properties": {
                     "image_url": {
                       "type": "string",
-                      "pattern": "^data:image/(png|jpeg|webp);base64,([A-Za-z0-9+/]{4})*([A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=|[A-Za-z0-9+/]{4})$",
-                      "description": "A base64 data URL of a PNG, JPEG or WebP image whose bytes are that type and whose header states its dimensions, no side over 16384 pixels; at most 5 MiB decoded (the image input bound). Any other URL is refused naming the field: the gateway never fetches a caller's URL. The handler checks the bytes; any violation is 400 naming the field.",
+                      "pattern": "^data:image/png;base64,([A-Za-z0-9+/]{4})*([A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=|[A-Za-z0-9+/]{4})$",
+                      "description": "A base64 data URL of a PNG of the first image's dimensions whose colour type can carry alpha (greyscale or truecolour with alpha; a palette PNG is left to the provider); at most 5 MiB decoded. The handler checks the bytes; any violation is 400 naming mask.",
                       "x-omg-max-decoded-bytes": 5242880,
                       "x-omg-max-encoded-bytes": 6990508
                     }

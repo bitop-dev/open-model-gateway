@@ -1018,3 +1018,31 @@ async fn a_file_an_edit_cannot_take_is_refused_before_admission(pool: PgPool) {
     assert_eq!((executions(&w).await, sent(&w)), (0, 0));
     assert_eq!(in_use(), 0);
 }
+
+/// The JSON form is held to the edits cap too, refused from its length
+/// before a byte is read, naming the limit.
+#[dbtest::test]
+async fn the_json_form_is_held_to_the_edits_cap(pool: PgPool) {
+    let w = world(
+        pool,
+        ImageInputLimits::default(),
+        2 * MIB + MIB / 2,
+        &["gpt-image-1.5"],
+    )
+    .await;
+    let body = json!({"model":"company/smart","prompt":"p",
+        "images":[{"image_url":data_url(&png(2 * MIB, "j"))}]});
+    let (status, retry, value, pulled) = send_json(&w, body).await;
+    assert_eq!(
+        (status, retry, pulled),
+        (StatusCode::PAYLOAD_TOO_LARGE, None, 0)
+    );
+    assert!(
+        value["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains(&(2 * MIB + MIB / 2).to_string()),
+        "{value}"
+    );
+    assert_eq!((executions(&w).await, sent(&w), in_use()), (0, 0, 0));
+}

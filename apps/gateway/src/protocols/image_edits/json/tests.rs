@@ -97,3 +97,56 @@ fn refusals_name_their_field() {
     );
     assert!(parse(b"not json", 1 << 20).is_err());
 }
+
+#[test]
+fn a_null_option_outside_the_subset_is_still_refused_by_name() {
+    for field in UNSUPPORTED {
+        let mut v = base();
+        v[field] = Value::Null;
+        assert_eq!(
+            parse_value(v).err(),
+            Some(InferenceError::InvalidField(field)),
+            "{field}"
+        );
+    }
+}
+
+#[test]
+fn an_inline_mask_is_checked_before_any_stored_file_is_read() {
+    use crate::inference::image_edits::fixtures::png_coloured;
+    // Stored images, and an inline mask that cannot be one: refused by the
+    // parser, so no file is resolved.
+    let with_mask = |mask: Bytes, images: Value| {
+        parse_value(
+            json!({"model":"m","prompt":"p","images":images,"mask":{"image_url":url("png",&mask)}}),
+        )
+        .err()
+    };
+    let stored = json!([{"file_id":"f"}]);
+    assert_eq!(
+        with_mask(png(), stored.clone()),
+        Some(InferenceError::InvalidField("mask")),
+        "truecolour, no alpha"
+    );
+    assert!(with_mask(mask_png(), stored).is_none());
+    // Of another size than an inline first image.
+    let inline = json!([{"image_url":url("png",&png())}]);
+    assert_eq!(
+        with_mask(png_coloured(2, 2, 6), inline.clone()),
+        Some(InferenceError::InvalidField("mask"))
+    );
+    assert!(with_mask(mask_png(), inline).is_none());
+}
+
+#[test]
+fn an_inline_image_is_at_most_five_mib_decoded() {
+    let limit = crate::protocols::image_input::MAX_DECODED_BYTES;
+    let mut bytes = png().to_vec();
+    bytes.resize(limit, 0);
+    assert!(data_url(&url("png", &bytes), "images").is_ok());
+    bytes.push(0);
+    assert_eq!(
+        data_url(&url("png", &bytes), "images").err(),
+        Some(InferenceError::InvalidField("images"))
+    );
+}

@@ -57,13 +57,13 @@ Both use the connection's approved base, pinned destinations and client (no redi
 
 Registry ID `openrouter`; connection profile `openrouter` (fixed base, `env:` key, no `none`). Server configuration, never request fields:
 
-OpenRouter does not serve image edits (`/v1/images/edits`): its Images API takes an edit's images as `input_references` ("Pass one or more reference images via `input_references` to edit an existing image or guide a new generation."), but its usage reports image input tokens only inside `prompt_tokens`, with no breakdown, and it has no mask, so an edit could only settle unknown with its hold kept. The adapter does not declare edit support, so OpenRouter routes are skipped before the route plan.
-
 | Variable | Meaning |
 | --- | --- |
 | `GATEWAY_OPENROUTER_DATA_COLLECTION` | Optional override, `deny` or `allow`; sent as `provider.data_collection` on every request. Unset, Admin › Settings › Data & privacy decides (default `deny`); see [settings](settings.md#data--privacy). |
 | `GATEWAY_OPENROUTER_HTTP_REFERER` | Optional absolute http(s) URL sent as `HTTP-Referer` (attribution only). |
 | `GATEWAY_OPENROUTER_TITLE` | Optional 1–128 printable ASCII characters sent as `X-Title`. |
+
+OpenRouter does not serve image edits (`/v1/images/edits`): its Images API takes an edit's images as `input_references` ("Pass one or more reference images via `input_references` to edit an existing image or guide a new generation."), but its usage reports image input tokens only inside `prompt_tokens`, with no breakdown, and it has no mask, so an edit could only settle unknown with its hold kept. The adapter does not declare edit support, so OpenRouter routes are skipped before the route plan.
 
 Redirects, ambient proxies and implicit retries are disabled (reqwest's retry policy only: the connection pool beneath it may re-dispatch a request it never wrote, see [Lost connections](operations.md#lost-connections-483)). Non-success bodies are never read: OpenRouter error bodies carry the account `user_id` and embedded provider errors. Statuses map to sanitized kinds: 401/402 (bad key, or no credit on the gateway's account) → `provider_configuration_error`; 403 (moderation) and other 4xx → `upstream_rejected`; 408/524 → `timeout_error`; 429 → `rate_limit_error`; 5xx → `upstream_unavailable`; 3xx → `provider_configuration_error`. A 200 body carrying `error` is classified as the same error inside a stream is ([non-stream 200 errors](#a-provider-error-inside-a-non-stream-200)); a non-JSON 200 is invalid.
 

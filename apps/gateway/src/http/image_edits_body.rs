@@ -107,6 +107,16 @@ async fn image_edits_body(
     // like the image input routes: the same budget, deadlines, structure
     // bound and buffer, and the extensions `file_input` resolves with.
     if super::json_content_type(request.headers()) {
+        // The edits cap holds too: a declared length over it is refused for
+        // good, naming it, before a byte is read.
+        let declared = request
+            .headers()
+            .get(header::CONTENT_LENGTH)
+            .and_then(|v| v.to_str().ok())
+            .and_then(|v| v.parse::<u64>().ok());
+        if declared.is_some_and(|n| n > cap as u64) {
+            return too_large(cap);
+        }
         return super::image_input_body(State((buffer, request_timeout)), request, next).await;
     }
     if !multipart(&request) {

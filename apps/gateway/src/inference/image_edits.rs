@@ -71,7 +71,7 @@ impl EditImage {
     /// (greyscale) and 2 (truecolour) cannot; 3 (palette) carries its
     /// transparency in a later chunk the header does not show, so it is
     /// left to the provider. `new` has read this header for the dimensions.
-    fn may_have_alpha(&self) -> bool {
+    pub(crate) fn may_have_alpha(&self) -> bool {
         self.media_type == ImageType::Png && matches!(self.bytes.get(25), Some(3 | 4 | 6))
     }
 }

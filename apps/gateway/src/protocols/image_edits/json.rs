@@ -36,19 +36,38 @@ struct Wire {
     quality: Option<String>,
     response_format: Option<String>,
     stream: Option<bool>,
-    // OpenAI options outside the subset: read only to be refused by name.
-    background: Option<IgnoredAny>,
-    input_fidelity: Option<IgnoredAny>,
-    output_format: Option<IgnoredAny>,
-    output_compression: Option<IgnoredAny>,
-    partial_images: Option<IgnoredAny>,
-    moderation: Option<IgnoredAny>,
-    user: Option<IgnoredAny>,
-    safety_identifier: Option<IgnoredAny>,
-    markup: Option<IgnoredAny>,
-    complexity: Option<IgnoredAny>,
-    frame_count: Option<IgnoredAny>,
-    frame_duration_ms: Option<IgnoredAny>,
+    // OpenAI options outside the subset: read only to be refused by name,
+    // `null` included (the key alone is refused).
+    #[serde(default, deserialize_with = "present")]
+    background: bool,
+    #[serde(default, deserialize_with = "present")]
+    input_fidelity: bool,
+    #[serde(default, deserialize_with = "present")]
+    output_format: bool,
+    #[serde(default, deserialize_with = "present")]
+    output_compression: bool,
+    #[serde(default, deserialize_with = "present")]
+    partial_images: bool,
+    #[serde(default, deserialize_with = "present")]
+    moderation: bool,
+    #[serde(default, deserialize_with = "present")]
+    user: bool,
+    #[serde(default, deserialize_with = "present")]
+    safety_identifier: bool,
+    #[serde(default, deserialize_with = "present")]
+    markup: bool,
+    #[serde(default, deserialize_with = "present")]
+    complexity: bool,
+    #[serde(default, deserialize_with = "present")]
+    frame_count: bool,
+    #[serde(default, deserialize_with = "present")]
+    frame_duration_ms: bool,
+}
+
+/// The key was present, whatever its value (`null` included).
+fn present<'de, D: serde::Deserializer<'de>>(d: D) -> std::result::Result<bool, D::Error> {
+    IgnoredAny::deserialize(d)?;
+    Ok(true)
 }
 
 #[derive(Deserialize)]
@@ -75,6 +94,14 @@ pub(crate) struct Form {
 /// padded base64 of bytes `EditImage::new` takes.
 pub(crate) fn data_url(url: &str, field: &'static str) -> Result<EditImage> {
     let invalid = InferenceError::InvalidField(field);
+    // The image input bound: at most 5 MiB decoded, checked on the base64
+    // length before decoding (the body scan sets aside no longer string).
+    if url.len()
+        > crate::inference::image_buffer::LONGEST_IMAGE_PREFIX
+            + crate::protocols::image_input::MAX_BASE64_BYTES
+    {
+        return Err(invalid);
+    }
     let kind = [ImageType::Png, ImageType::Jpeg, ImageType::Webp]
         .into_iter()
         .find(|t| url.starts_with(t.data_url_prefix()))
@@ -82,6 +109,9 @@ pub(crate) fn data_url(url: &str, field: &'static str) -> Result<EditImage> {
     let bytes = base64::engine::general_purpose::STANDARD
         .decode(&url[kind.data_url_prefix().len()..])
         .map_err(|_| invalid)?;
+    if bytes.len() > crate::protocols::image_input::MAX_DECODED_BYTES {
+        return Err(invalid);
+    }
     let image = EditImage::new(Bytes::from(bytes)).ok_or(invalid)?;
     // The declared type is the one the bytes are.
     (image.media_type() == kind).then_some(image).ok_or(invalid)
@@ -99,18 +129,18 @@ fn source(image: WireImage, field: &'static str) -> Result<Source> {
 pub(crate) fn parse(body: &[u8], max_response_bytes: usize) -> Result<Form> {
     let wire: Wire = serde_json::from_slice(body).map_err(|_| InferenceError::InvalidRequest)?;
     let named = [
-        wire.background.is_some(),
-        wire.input_fidelity.is_some(),
-        wire.output_format.is_some(),
-        wire.output_compression.is_some(),
-        wire.partial_images.is_some(),
-        wire.moderation.is_some(),
-        wire.user.is_some(),
-        wire.safety_identifier.is_some(),
-        wire.markup.is_some(),
-        wire.complexity.is_some(),
-        wire.frame_count.is_some(),
-        wire.frame_duration_ms.is_some(),
+        wire.background,
+        wire.input_fidelity,
+        wire.output_format,
+        wire.output_compression,
+        wire.partial_images,
+        wire.moderation,
+        wire.user,
+        wire.safety_identifier,
+        wire.markup,
+        wire.complexity,
+        wire.frame_count,
+        wire.frame_duration_ms,
     ];
     if let Some((field, _)) = UNSUPPORTED.into_iter().zip(named).find(|(_, set)| *set) {
         return Err(InferenceError::InvalidField(field));
@@ -146,6 +176,18 @@ pub(crate) fn parse(body: &[u8], max_response_bytes: usize) -> Result<Form> {
         .map(|i| source(i, "images"))
         .collect::<Result<Vec<_>>>()?;
     let mask = wire.mask.map(|m| source(m, "mask")).transpose()?;
+    // An inline mask is checked now, so a request it refuses reads no
+    // stored file: a PNG that can carry alpha, of the first image's size
+    // when that one is inline too.
+    if let Some(Source::Inline(m)) = &mask {
+        let fits = match images.first() {
+            Some(Source::Inline(first)) => m.dimensions() == first.dimensions(),
+            _ => true,
+        };
+        if !m.may_have_alpha() || !fits {
+            return Err(InferenceError::InvalidField("mask"));
+        }
+    }
     let request = ImageEditRequest {
         model: wire.model,
         prompt: wire.prompt,
