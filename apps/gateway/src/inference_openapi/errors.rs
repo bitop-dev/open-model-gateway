@@ -392,7 +392,7 @@ pub(super) fn components() -> Result<Value> {
     schemas.insert("GuardrailRefusal".into(), json!({"type":"object","additionalProperties":false,
         "required":["policy_id","rule_id","stage","category","detector"],
         "description":"The guardrail rule a request was refused by (#840), or whose response it withheld (#845): the rule set (policy) and rule ids, the stage, the category family and the detector; never matched text. Present exactly on guardrail refusals (on the Anthropic shape, the only way to tell them apart).",
-        "properties":{"policy_id":{"type":"string","format":"uuid"},"rule_id":{"type":"string","format":"uuid"},"stage":{"enum":["input","output"],"description":"input: the request was refused before anything was sent; output (#845): the delivered response was withheld after the attempt was settled and charged."},
+        "properties":{"policy_id":{"type":"string","format":"uuid"},"rule_id":{"type":"string","format":"uuid"},"stage":{"enum":["input","output"],"description":"input: the request was refused before anything was sent; output (#845): the refusal is an output rule's, nearly always a delivered response withheld after the attempt was settled and charged; a native batch an output rule refuses at create time (`guardrail_not_supported`) was never sent."},
             "category":{"enum":["secret","personal_data","moderation","prompt_injection","custom"]},
             "detector":{"enum":["pattern","systemone","llm_judge","external"]}}}));
 

@@ -94,11 +94,17 @@ fn mock(up: Arc<Upstream>) -> Router {
                             "choices":[{"index":0,"delta":delta,"finish_reason":finish}]})
                     )
                 };
-                let head = format!(
-                    "{}{}",
-                    chunk(json!({"role":"assistant","content":""}), Value::Null),
-                    chunk(json!({"content":text}), Value::Null),
-                );
+                // The answer in pieces of at most 1 KiB, each its own event.
+                let mut head = chunk(json!({"role":"assistant","content":""}), Value::Null);
+                let mut rest = text.as_str();
+                while !rest.is_empty() {
+                    let mut cut = rest.len().min(1024);
+                    while !rest.is_char_boundary(cut) {
+                        cut += 1;
+                    }
+                    head.push_str(&chunk(json!({"content":&rest[..cut]}), Value::Null));
+                    rest = &rest[cut..];
+                }
                 let tail = format!(
                     "{}data: {}\n\ndata: [DONE]\n\n",
                     chunk(json!({}), json!("stop")),

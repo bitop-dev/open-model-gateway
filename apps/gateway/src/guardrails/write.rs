@@ -418,8 +418,8 @@ fn parse_tightening(e: &EntryIn) -> Result<Tightening, Refusal> {
 }
 
 /// The refusal of a rule this release cannot write (after the egress
-/// check): one it cannot run, or a redact rule on a workload other than
-/// generation.
+/// check): one it cannot run, a redact rule on a workload other than
+/// generation, or a stop rule whose patterns its window cannot hold.
 pub(crate) fn availability(r: &Rule) -> Result<(), Refusal> {
     runnable(r)?;
     if r.input_action == InputAction::Redact && !redacts_only_generation(r) {
@@ -429,6 +429,18 @@ pub(crate) fn availability(r: &Rule) -> Result<(), Refusal> {
     // it would be stored and never run.
     if r.output_mode != OutputMode::Off && !r.workloads.contains(&Workload::Generation) {
         return Err(Refusal::DetectorUnavailable);
+    }
+    if r.output_mode == OutputMode::Stop && !stops_within(r) {
+        return Err(Refusal::PatternUnbounded);
+    }
+    Ok(())
+}
+
+/// A tightening to `stop` needs its platform rule's patterns to fit the
+/// window (`stops_within`).
+fn stop_tightening(base: &Rule, t: &Tightening) -> Result<(), Refusal> {
+    if t.output_mode == Some(OutputMode::Stop) && !stops_within(base) {
+        return Err(Refusal::PatternUnbounded);
     }
     Ok(())
 }
@@ -592,10 +604,24 @@ pub fn validate(
     Ok((local_only, out))
 }
 
+/// Whether every custom pattern of a rule fits a `stop` window of this
+/// replica's holdback (one that does not parse is the compile check's
+/// `guardrail_pattern_invalid`). Replicas may differ: the engine checks
+/// again when it reads a window, and a rule that does not fit fails under
+/// its `on_error`.
+fn stops_within(r: &Rule) -> bool {
+    let holdback = super::stop::holdback();
+    r.detector
+        .patterns
+        .iter()
+        .all(|p| super::stop::fits(p, holdback) || !super::patterns::parses(p))
+}
+
 /// Whether a tightening entry fits the platform rule it names: an action and
 /// output mode this release provides and the rule's detector takes (a model
 /// rule is never redacted), a scope and a threshold of a model rule only,
-/// redaction of a generation-only rule only, and nothing weaker.
+/// redaction of a generation-only rule only, nothing weaker, and for `stop`
+/// patterns its window holds.
 fn tightening_fits(base: &Rule, t: &Tightening, target: Uuid) -> Result<(), Refusal> {
     if t.input_action
         .is_some_and(|a| !available::INPUT_ACTIONS.contains(&a))
@@ -630,7 +656,7 @@ fn tightening_fits(base: &Rule, t: &Tightening, target: Uuid) -> Result<(), Refu
     if loosens(base, t) {
         return Err(Refusal::LoosenNotAllowed(target));
     }
-    Ok(())
+    stop_tightening(base, t)
 }
 
 /// Whether a rule names generation and no other workload (the only one a

@@ -136,7 +136,6 @@ fn personal_data_rules_name_their_kinds_each_once() {
 fn rules_that_need_a_later_phase_are_refused_not_stored() {
     let variants = [
         json!({"detector":{"kind":"external","categories":["secret"]}}),
-        json!({"output":{"mode":"stop"}}),
         json!({"workloads":["audio_speech"]}),
         json!({"workloads":["generation","rerank"]}),
     ];
@@ -158,6 +157,20 @@ fn rules_that_need_a_later_phase_are_refused_not_stored() {
             );
         }
     }
+    // A model rule does not cut a stream: `stop` is a pattern rule's mode.
+    assert_eq!(
+        write(
+            Layer::TypeDefault,
+            None,
+            None,
+            body(
+                Some(false),
+                json!([systemone(json!({"output":{"mode":"stop"}}))])
+            )
+        )
+        .unwrap_err(),
+        Refusal::DetectorUnavailable
+    );
 }
 
 #[test]
@@ -987,119 +1000,68 @@ fn output_monitor_is_accepted_and_never_loosened() {
     );
 }
 
-/// A model rule (System One, the LLM judge) cannot redact, nor `stop` its
-/// output: a tightening never makes a platform model rule one this release
-/// cannot run, which a fail-open rule would let through on input and drop
-/// from output. The write refuses a tightening to redact of one (by its
-/// field, before the loosening check), and composition applies neither (the
-/// platform may change a rule later).
+/// A stop rule's custom patterns must fit its window: a pattern whose
+/// longest match (with its context) passes the holdback is
+/// `guardrail_pattern_unbounded`, as rule and as a tightening to `stop` of a
+/// platform rule with one; a bounded one is stored.
 #[test]
-fn a_tightening_never_makes_a_model_rule_unrunnable() {
-    for kind in [DetectorKind::LlmJudge, DetectorKind::Systemone] {
-        let rule = Rule {
-            name: "Model".into(),
-            protection: Protection::Moderation,
-            detector: Detector {
-                reference: Some("company/model".into()),
-                ..Detector::written(
-                    kind,
-                    [Category::Moderation].into(),
-                    vec![],
-                    Default::default(),
-                )
-            },
-            input_action: InputAction::Monitor,
-            redact_scope: RedactScope::UserText,
-            output_mode: OutputMode::Block,
-            threshold: None,
-            on_error: OnError::FailOpen,
-            timeout_ms: None,
-            workloads: [Workload::Generation].into(),
-            uninspectable: Uninspectable::Deny,
-        };
+fn a_stop_rule_needs_patterns_its_window_holds() {
+    let custom = |pattern: &str, mode: &str| json!({"name":"C","protection":"custom","detector":{"kind":"pattern","categories":["custom"],"patterns":[pattern]},"input":{"action":"off"},"output":{"mode":mode}});
+    for layer in [Layer::TypeDefault, Layer::WorkspaceLocal] {
+        let lo = (layer != Layer::WorkspaceLocal).then_some(false);
+        assert_eq!(
+            write(
+                layer,
+                None,
+                None,
+                body(lo, json!([custom("NEVER-[0-9]+", "stop")]))
+            )
+            .unwrap_err(),
+            Refusal::PatternUnbounded,
+            "{layer:?}"
+        );
         assert!(
-            crate::guardrails::write::runnable(&rule).is_ok(),
-            "{kind:?}"
+            write(
+                layer,
+                None,
+                None,
+                body(lo, json!([custom("NEVER-[0-9]{9}", "stop")]))
+            )
+            .is_ok()
         );
-        let platform = set(
-            Layer::TypeDefault,
-            Some(false),
-            vec![StoredRule {
-                id: Uuid::now_v7(),
-                entry: Entry::Rule(Box::new(rule.clone())),
-            }],
+        // Block holds the whole response: no window to fit.
+        assert!(
+            write(
+                layer,
+                None,
+                None,
+                body(lo, json!([custom("NEVER-[0-9]+", "block")]))
+            )
+            .is_ok()
         );
-        let (target, _) = only_rule(&platform);
-        let refused = write(
+    }
+    let (_, rules) = write(
+        Layer::TypeDefault,
+        None,
+        None,
+        body(Some(false), json!([custom("NEVER-[0-9]+", "monitor")])),
+    )
+    .unwrap();
+    let platform = set(Layer::TypeDefault, Some(false), rules);
+    let (target, _) = only_rule(&platform);
+    let tighten = |mode: &str| {
+        write(
             Layer::WorkspaceLocal,
             Some(&platform),
             None,
             body(
                 None,
-                json!([{"tightens": target, "input": {"action": "redact"}}]),
+                json!([{"tightens": target, "output": {"mode": mode}}]),
             ),
-        );
-        assert_eq!(
-            refused.unwrap_err(),
-            Refusal::DetectorField(DetectorField::InputAction),
-            "{kind:?}"
-        );
-        let redact = Tightening {
-            input_action: Some(InputAction::Redact),
-            ..Tightening::default()
-        };
-        let stop = Tightening {
-            output_mode: Some(OutputMode::Stop),
-            ..Tightening::default()
-        };
-        let redacted = tighten(&rule, &redact);
-        assert_eq!(redacted.input_action, InputAction::Monitor, "{kind:?}");
-        // A stored model rule runs on output, never `stop`: a tightening to
-        // it does not apply.
-        let monitoring = Rule {
-            output_mode: OutputMode::Monitor,
-            ..rule.clone()
-        };
-        assert!(crate::guardrails::write::runnable(&monitoring).is_ok());
-        let stopped = tighten(&monitoring, &stop);
-        assert_eq!(stopped.output_mode, OutputMode::Monitor, "{kind:?}");
-        // A block rule tightened to redact: refused by its field too.
-        let blocking = set(
-            Layer::TypeDefault,
-            Some(false),
-            vec![StoredRule {
-                id: Uuid::now_v7(),
-                entry: Entry::Rule(Box::new(Rule {
-                    input_action: InputAction::Block,
-                    ..rule.clone()
-                })),
-            }],
-        );
-        let (target, _) = only_rule(&blocking);
-        let loosened = write(
-            Layer::WorkspaceLocal,
-            Some(&blocking),
-            None,
-            body(
-                None,
-                json!([{"tightens": target, "input": {"action": "redact"}}]),
-            ),
-        );
-        assert_eq!(
-            loosened.unwrap_err(),
-            Refusal::DetectorField(DetectorField::InputAction),
-            "{kind:?}"
-        );
-        for r in [redacted, stopped] {
-            assert!(crate::guardrails::write::runnable(&r).is_ok(), "{kind:?}");
-        }
-        // Still tightened where it can be: block on input.
-        let block = Tightening {
-            input_action: Some(InputAction::Block),
-            ..Tightening::default()
-        };
-        assert_eq!(tighten(&rule, &block).input_action, InputAction::Block);
-    }
+        )
+    };
+    assert_eq!(tighten("stop").unwrap_err(), Refusal::PatternUnbounded);
+    assert!(tighten("block").is_ok());
 }
 
 fn systemone(extra: Value) -> Value {
@@ -1512,6 +1474,121 @@ fn a_model_name_with_a_control_character_is_refused_before_any_lookup() {
         write(Layer::TypeDefault, None, None, b).unwrap_err(),
         Refusal::DetectorField(DetectorField::Model)
     );
+}
+
+/// A model rule (System One, the LLM judge) cannot redact, nor `stop` its
+/// output: a tightening never makes a platform model rule one this release
+/// cannot run, which a fail-open rule would let through on input and drop
+/// from output. The write refuses a tightening to redact of one (by its
+/// field, before the loosening check), and composition applies neither (the
+/// platform may change a rule later).
+#[test]
+fn a_tightening_never_makes_a_model_rule_unrunnable() {
+    for kind in [DetectorKind::LlmJudge, DetectorKind::Systemone] {
+        let rule = Rule {
+            name: "Model".into(),
+            protection: Protection::Moderation,
+            detector: Detector {
+                reference: Some("company/model".into()),
+                ..Detector::written(
+                    kind,
+                    [Category::Moderation].into(),
+                    vec![],
+                    Default::default(),
+                )
+            },
+            input_action: InputAction::Monitor,
+            redact_scope: RedactScope::UserText,
+            output_mode: OutputMode::Block,
+            threshold: None,
+            on_error: OnError::FailOpen,
+            timeout_ms: None,
+            workloads: [Workload::Generation].into(),
+            uninspectable: Uninspectable::Deny,
+        };
+        assert!(
+            crate::guardrails::write::runnable(&rule).is_ok(),
+            "{kind:?}"
+        );
+        let platform = set(
+            Layer::TypeDefault,
+            Some(false),
+            vec![StoredRule {
+                id: Uuid::now_v7(),
+                entry: Entry::Rule(Box::new(rule.clone())),
+            }],
+        );
+        let (target, _) = only_rule(&platform);
+        let refused = write(
+            Layer::WorkspaceLocal,
+            Some(&platform),
+            None,
+            body(
+                None,
+                json!([{"tightens": target, "input": {"action": "redact"}}]),
+            ),
+        );
+        assert_eq!(
+            refused.unwrap_err(),
+            Refusal::DetectorField(DetectorField::InputAction),
+            "{kind:?}"
+        );
+        let redact = Tightening {
+            input_action: Some(InputAction::Redact),
+            ..Tightening::default()
+        };
+        let stop = Tightening {
+            output_mode: Some(OutputMode::Stop),
+            ..Tightening::default()
+        };
+        let redacted = tighten(&rule, &redact);
+        assert_eq!(redacted.input_action, InputAction::Monitor, "{kind:?}");
+        // A stored model rule runs on output, never `stop`: a tightening to
+        // it does not apply.
+        let monitoring = Rule {
+            output_mode: OutputMode::Monitor,
+            ..rule.clone()
+        };
+        assert!(crate::guardrails::write::runnable(&monitoring).is_ok());
+        let stopped = tighten(&monitoring, &stop);
+        assert_eq!(stopped.output_mode, OutputMode::Monitor, "{kind:?}");
+        // A block rule tightened to redact: refused by its field too.
+        let blocking = set(
+            Layer::TypeDefault,
+            Some(false),
+            vec![StoredRule {
+                id: Uuid::now_v7(),
+                entry: Entry::Rule(Box::new(Rule {
+                    input_action: InputAction::Block,
+                    ..rule.clone()
+                })),
+            }],
+        );
+        let (target, _) = only_rule(&blocking);
+        let loosened = write(
+            Layer::WorkspaceLocal,
+            Some(&blocking),
+            None,
+            body(
+                None,
+                json!([{"tightens": target, "input": {"action": "redact"}}]),
+            ),
+        );
+        assert_eq!(
+            loosened.unwrap_err(),
+            Refusal::DetectorField(DetectorField::InputAction),
+            "{kind:?}"
+        );
+        for r in [redacted, stopped] {
+            assert!(crate::guardrails::write::runnable(&r).is_ok(), "{kind:?}");
+        }
+        // Still tightened where it can be: block on input.
+        let block = Tightening {
+            input_action: Some(InputAction::Block),
+            ..Tightening::default()
+        };
+        assert_eq!(tighten(&rule, &block).input_action, InputAction::Block);
+    }
 }
 
 /// The API writes a model rule with output `off` only for now, though a

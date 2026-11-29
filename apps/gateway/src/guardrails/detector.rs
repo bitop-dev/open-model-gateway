@@ -217,6 +217,36 @@ pub trait Detector: Send + Sync {
     fn spans(&self, _input: &Inspection<'_>, _budget: &Budget) -> Result<Spans, DetectorError> {
         Err(DetectorError::Unavailable)
     }
+    /// The longest match its own patterns can make, in bytes, when that is
+    /// bounded (`None`: unbounded, or a detector that is no pattern scan),
+    /// for a `stop` rule's window (`guardrails::stop`). The built-in shapes
+    /// and personal-data kinds do not count: the window holds their matches
+    /// back while they can still grow.
+    fn reach(&self) -> Option<usize> {
+        None
+    }
+    /// [`Detector::spans`] of only what costs little to read: the built-in
+    /// shapes, and the personal-data kinds when `personal` (a `stop` window
+    /// reads these on the stream's task, the rest in a scan slot). A
+    /// detector that is no pattern scan finds nothing here.
+    fn cheap_spans(
+        &self,
+        _input: &Inspection<'_>,
+        _budget: &Budget,
+        _personal: bool,
+    ) -> Result<Spans, DetectorError> {
+        Ok(Spans::Found(Findings::default()))
+    }
+    /// The rest of [`Detector::spans`]: the custom patterns, and the
+    /// personal-data kinds when `personal` (what `cheap_spans` leaves out).
+    fn costly_spans(
+        &self,
+        input: &Inspection<'_>,
+        budget: &Budget,
+        _personal: bool,
+    ) -> Result<Spans, DetectorError> {
+        self.spans(input, budget)
+    }
 }
 
 /// Every occurrence a scan found, or why it stopped before the end (what

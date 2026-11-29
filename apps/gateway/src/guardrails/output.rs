@@ -50,14 +50,17 @@ pub fn max_output_bytes(get: impl Fn(&str) -> Option<String>) -> anyhow::Result<
 }
 
 /// The output checks' settings (`GATEWAY_GUARDRAIL_MAX_OUTPUT_BYTES`,
-/// `GATEWAY_GUARDRAIL_HELD_OUTPUT_BYTES`, and the insert bound taken from
-/// `GATEWAY_DATABASE_MAX_CONNECTIONS`).
+/// `GATEWAY_GUARDRAIL_HELD_OUTPUT_BYTES`,
+/// `GATEWAY_GUARDRAIL_OUTPUT_HOLDBACK_BYTES`, and the insert bound taken
+/// from `GATEWAY_DATABASE_MAX_CONNECTIONS`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct OutputLimits {
     /// How much of a delivered attempt's output the output rules read.
     pub max_output_bytes: usize,
     /// Output held until its check (block rules), per replica.
     pub held_output_bytes: usize,
+    /// What a `stop` rule holds back of a stream's text (`guardrails::stop`).
+    pub holdback: usize,
     /// Inserts of output decisions run at once: one in ten database
     /// connections, at least one.
     pub records: usize,
@@ -67,6 +70,7 @@ impl Default for OutputLimits {
         Self {
             max_output_bytes: DEFAULT_MAX_OUTPUT_BYTES,
             held_output_bytes: DEFAULT_HELD_OUTPUT_BYTES,
+            holdback: super::stop::DEFAULT_HOLDBACK,
             records: 1,
         }
     }
@@ -100,6 +104,7 @@ impl OutputLimits {
         Ok(Self {
             max_output_bytes: max_output_bytes(&get)?,
             held_output_bytes: held,
+            holdback: super::stop::holdback_from_lookup(&get)?,
             records: (connections / 10).max(1),
         })
     }

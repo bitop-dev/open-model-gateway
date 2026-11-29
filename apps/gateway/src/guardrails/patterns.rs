@@ -118,6 +118,26 @@ pub fn compile_within(pattern: &str, limit: Limit) -> Option<Regex> {
     (!empty).then_some(regex)
 }
 
+/// The longest match a pattern can make, in bytes, when that is bounded
+/// (`None`: unbounded, as with `+` or `*`, or a pattern that does not parse).
+pub fn reach(pattern: &str) -> Option<usize> {
+    parsed(pattern)?.properties().maximum_len()
+}
+/// Whether a pattern parses (what it costs is `compile_within`'s check).
+pub fn parses(pattern: &str) -> bool {
+    parsed(pattern).is_some()
+}
+fn parsed(pattern: &str) -> Option<regex_syntax::hir::Hir> {
+    if pattern.len() > super::policy::MAX_PATTERN_BYTES {
+        return None;
+    }
+    regex_syntax::ParserBuilder::new()
+        .nest_limit(NEST_LIMIT)
+        .build()
+        .parse(pattern)
+        .ok()
+}
+
 /// Whether a pattern compiles within a local layer's limits.
 pub fn valid(pattern: &str) -> bool {
     compile(pattern).is_some()

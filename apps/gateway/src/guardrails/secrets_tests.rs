@@ -269,8 +269,9 @@ fn a_label_before_or_after_a_token_does_not_hide_it() {
     }
 }
 
-#[test]
-fn ordinary_and_encoded_data_matches_nothing() {
+/// Ordinary code, identifiers, hashes and encoded data: no built-in shape
+/// matches any of them.
+pub(crate) fn negatives() -> Vec<String> {
     let mut corpus = Vec::new();
     // 1 MiB each of random base64 and base64url.
     for (seed, alphabet) in [
@@ -312,7 +313,12 @@ fn ordinary_and_encoded_data_matches_nothing() {
         ]
         .map(str::to_owned),
     );
-    for text in &corpus {
+    corpus
+}
+
+#[test]
+fn ordinary_and_encoded_data_matches_nothing() {
+    for text in &negatives() {
         assert_eq!(found(text), 0, "{}", &text[..text.len().min(80)]);
     }
 }

@@ -314,3 +314,39 @@ async fn a_provider_s_429_for_an_output_call_is_never_retried(pool: PgPool) {
     assert_eq!(headers["x-should-retry"], "false");
     assert_eq!(w.up.judged.lock().unwrap().len(), 1, "asked once");
 }
+
+/// After a stop rule cuts a stream, the rules that do not enforce check
+/// what arrived before the stop (as monitor pattern rules do): a monitor
+/// model rule among them judges it, its call made after the refusal was
+/// sent. Output a block rule withholds is never released: its monitor-only
+/// rules record `skipped`.
+#[dbtest::test]
+async fn a_monitor_model_rule_judges_what_a_stop_rule_let_through(pool: PgPool) {
+    let w = world(pool).await;
+    judge_output_rule(&w, "monitor", "fail_open").await;
+    email_rule(&w, "stop", "fail_closed").await;
+    // Past the stop rule's holdback, so its start is delivered before the
+    // cut.
+    let delivered = "calm words ".repeat(2_000);
+    *w.up.answer.lock().unwrap() = format!("{delivered}write to ana.lima@acme-corp.io");
+    *w.up.judge.lock().unwrap() = Some(verdict(&[("moderation", true, 0.9)]));
+    let (status, body, _) = chat(&w, true).await;
+    assert_eq!(status, StatusCode::OK, "a stream opens before the cut");
+    assert!(body.contains("calm words"), "delivered before the cut");
+    assert!(
+        !body.contains("ana.lima@acme-corp.io") && !body.contains("[DONE]"),
+        "{body}"
+    );
+    let mut events = recorded(&w, 2).await;
+    events.sort();
+    assert!(
+        events.contains(&("monitored".into(), "llm_judge".into(), false)),
+        "{events:?}"
+    );
+    assert_eq!(w.up.judged.lock().unwrap().len(), 1);
+    let text = judged(&w, 0)["judged_text"].as_str().unwrap().to_owned();
+    assert!(
+        text.starts_with("calm words"),
+        "what arrived before the stop"
+    );
+}

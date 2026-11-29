@@ -203,8 +203,11 @@ impl Decision {
                 // The action its refusal records: output past the cap is
                 // `skipped`, as for the pattern rules; any other failure
                 // `detector_failed`.
-                self.events
-                    .push(r.event(r.first(), super::refusal::refusing_action(kind), 1));
+                self.events.push(r.event(
+                    r.first(),
+                    super::refusal::refusing_action(kind, r.output_mode),
+                    1,
+                ));
                 if blocking && r.on_error == OnError::FailClosed {
                     refuse(self, r, kind, r.first());
                 }

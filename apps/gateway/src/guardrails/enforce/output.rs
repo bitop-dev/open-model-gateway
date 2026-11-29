@@ -5,7 +5,10 @@
 //! `monitored`, output past the cap `skipped` (once per rule), a scan that
 //! could not finish `detector_failed`. A block rule's output is held until
 //! this decision: what it finds is `blocked` and refuses the output, and
-//! under `fail_closed` output it could not check is refused too.
+//! under `fail_closed` output it could not check is refused too. A stop
+//! rule's output is read in windows as it streams (`stop_window`) and cut at
+//! its first finding (`stopped`); at the end it decides on the whole output
+//! like a block rule.
 use std::cell::{OnceCell, RefCell};
 use std::collections::HashMap;
 
@@ -38,10 +41,20 @@ impl Policy {
             .any(|r| r.local_custom || r.local_personal)
     }
 
-    /// Whether a rule withholds output until it is checked (`block`): the
-    /// engine then holds the delivered attempt's output (`output_hold`).
+    /// Whether a rule holds output back until it is checked (`stop` or
+    /// `block`): the engine then holds the delivered attempt's output
+    /// (`output_hold`).
     pub fn holds_output(&self) -> bool {
         self.output.iter().any(enforces)
+    }
+    /// Whether the held output is released as `stop` rules read it (no
+    /// `block` rule holds the whole response).
+    pub fn stops_output(&self) -> bool {
+        self.holds_output()
+            && !self
+                .output
+                .iter()
+                .any(|r| r.output_mode == OutputMode::Block)
     }
     /// Whether a rule that holds output fails closed (then output it could
     /// not check is withheld, else it is released and recorded).
@@ -127,10 +140,10 @@ impl Policy {
             for (category, kind, count) in inspected.counts {
                 if count > 0 {
                     let count = u32::try_from(count).unwrap_or(u32::MAX).min(1_000_000);
-                    let action = if enforces(r) {
-                        Action::Blocked
-                    } else {
-                        Action::Monitored
+                    let action = match r.output_mode {
+                        OutputMode::Block => Action::Blocked,
+                        OutputMode::Stop => Action::Stopped,
+                        _ => Action::Monitored,
                     };
                     decision.events.push(Event {
                         kind,
@@ -240,7 +253,46 @@ impl Policy {
     }
 }
 
+impl Policy {
+    /// Whether an output rule does not enforce (a monitor rule), and those
+    /// rules as a policy of their own (`unenforced_output`): what checks the
+    /// text that arrived before another rule stopped a stream. Without one,
+    /// nothing is left to check.
+    pub fn has_unenforced_output(&self) -> bool {
+        self.output.iter().any(|r| !enforces(r))
+    }
+    /// See [`Policy::has_unenforced_output`].
+    pub fn unenforced_output(&self) -> Option<Policy> {
+        let output: Vec<_> = self
+            .output
+            .iter()
+            .filter(|r| !enforces(r))
+            .cloned()
+            .collect();
+        (!output.is_empty()).then(|| Policy {
+            rules: Vec::new(),
+            output,
+        })
+    }
+}
+
 impl Decision {
+    /// This decision with only the rules that do not enforce on output
+    /// (monitor rules): what they found in output another rule cut.
+    pub fn unenforced(mut self, policy: &Policy) -> Self {
+        self.refusal = None;
+        self.events.retain(|e| {
+            policy
+                .output
+                .iter()
+                .any(|r| r.id == e.rule_id && !enforces(r))
+        });
+        for e in &mut self.events {
+            e.refused = false;
+            e.refuses = false;
+        }
+        self
+    }
     /// This decision on output that never reached the client (it dropped the
     /// stream while the output was held, or the upstream failed): nothing
     /// was enforced on it, so a block rule's findings are `monitored` and
@@ -248,7 +300,7 @@ impl Decision {
     pub fn undelivered(mut self) -> Self {
         self.refusal = None;
         for e in &mut self.events {
-            if e.action == Action::Blocked {
+            if matches!(e.action, Action::Blocked | Action::Stopped) {
                 e.action = Action::Monitored;
             }
             e.refused = false;
@@ -258,9 +310,10 @@ impl Decision {
     }
 }
 
-/// Whether an output rule enforces (withholds output) rather than monitors.
-fn enforces(r: &super::CompiledRule) -> bool {
-    r.output_mode >= OutputMode::Block
+/// Whether an output rule enforces (stops or withholds output) rather than
+/// monitors.
+pub(super) fn enforces(r: &super::CompiledRule) -> bool {
+    r.output_mode >= OutputMode::Stop
 }
 
 impl super::CompiledRule {

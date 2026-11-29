@@ -139,6 +139,11 @@ async fn a_native_batch_under_an_output_block_rule_is_refused(pool: PgPool) {
         ),
         "a native batch is refused"
     );
+    // Nothing was generated or charged, and the message says so.
+    let Err(CreateError::Job(JobError::Inference(e))) = refused else {
+        unreachable!()
+    };
+    assert!(e.message().contains("nothing was sent") && !e.message().contains("charged"));
     let recorded: (String, String, bool, bool) =
         sqlx::query_as("SELECT stage,action,refused,refuses FROM guardrail_events")
             .fetch_one(&f.store.pool)

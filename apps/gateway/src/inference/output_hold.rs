@@ -100,6 +100,15 @@ impl HeldEvent {
         })
     }
 }
+/// The policy of a check's copy (while it holds one).
+fn policy_of(
+    collected: &Mutex<Option<Collected>>,
+) -> Option<Arc<crate::guardrails::enforce::Policy>> {
+    lock(collected)
+        .as_ref()
+        .map(|c| Arc::clone(&c.facts.policy))
+}
+
 /// Whether a JSON tree holds a number that is not an integer.
 fn has_fraction(v: &serde_json::Value) -> bool {
     match v {
@@ -124,16 +133,37 @@ pub(super) struct Hold {
     /// What a fail-closed block rule refuses with when the check cannot run
     /// (`Policy::output_skipped`); `None` when every block rule fails open.
     fallback: Option<Refusal>,
+    /// Under `stop` rules only: what releases the queue as it is read
+    /// (`output_stop`); `None` holds the whole response.
+    stop: Option<stop::Stopping>,
 }
 impl Hold {
-    pub(super) fn new(held: HeldBytes, cap: usize, fallback: Option<Refusal>) -> Self {
+    pub(super) fn new(
+        held: HeldBytes,
+        cap: usize,
+        fallback: Option<Refusal>,
+        stop: Option<stop::Stopping>,
+    ) -> Self {
         Self {
             queue: Vec::new(),
             bytes: 0,
             held,
             bound: cap.saturating_mul(QUEUE_FACTOR),
             fallback,
+            stop,
         }
+    }
+    /// The first events a `stop` rule's window let go, with their weight.
+    fn releasable(&mut self) -> Option<Vec<HeldEvent>> {
+        let stop = self.stop.as_mut()?;
+        let n = stop.releasable();
+        if n == 0 {
+            return None;
+        }
+        stop.released(n);
+        let out: Vec<HeldEvent> = self.queue.drain(..n).collect();
+        self.bytes -= out.iter().map(weight).sum::<usize>();
+        Some(out)
     }
 }
 
@@ -148,6 +178,21 @@ pub(super) enum Step {
     Stop(Box<Stopped>),
 }
 
+/// A stop's decision with its facts, and the text that arrived before it
+/// when a rule that does not enforce will check it (else it is dropped
+/// now).
+fn kept(
+    collected: Collected,
+    decision: Decision,
+) -> (super::output_check::Facts, Decision, Option<OutputText>) {
+    let text = collected
+        .facts
+        .policy
+        .has_unenforced_output()
+        .then_some(collected.text);
+    (collected.facts, decision, text)
+}
+
 /// What a release has not sent yet, with its held bytes; `None` once it
 /// ended (sent, or the deadline).
 type Left = Option<(VecDeque<HeldEvent>, Option<HeldBytes>)>;
@@ -156,9 +201,12 @@ type Left = Option<(VecDeque<HeldEvent>, Option<HeldBytes>)>;
 /// (a failed insert still stops; counted and logged).
 pub(super) struct Stopped {
     error: InferenceError,
+    /// The decision to record, and the text that arrived before the stop:
+    /// the rules that do not enforce check it after (`check_unenforced`).
     record: Option<(
         super::output_check::Facts,
         crate::guardrails::enforce::Decision,
+        Option<OutputText>,
     )>,
 }
 impl Stopped {
@@ -168,19 +216,29 @@ impl Stopped {
             record: None,
         }
     }
-    /// Record the decision, then give the error to send. The record runs in
-    /// a task of its own, so a client that leaves meanwhile does not cancel
-    /// it.
+    /// Record the decision, then give the error to send; then the rules
+    /// that do not enforce check what arrived before the stop, as after a
+    /// monitored response. Both run in tasks of their own, so a client that
+    /// leaves meanwhile cancels neither.
     pub(super) async fn recorded(self) -> InferenceError {
-        if let Some((facts, decision)) = self.record {
-            let record = async move { super::output_check::record_now(&facts, &decision).await };
-            match tokio::runtime::Handle::try_current() {
-                Ok(runtime) => {
-                    let _ = runtime.spawn(record).await;
-                }
-                Err(_) => record.await,
+        let Some((facts, decision, text)) = self.record else {
+            return self.error;
+        };
+        let Ok(runtime) = tokio::runtime::Handle::try_current() else {
+            crate::metrics::METRICS.guardrail_output_unrecorded("no_runtime");
+            return self.error;
+        };
+        // One task records and then checks; the stream waits for the record
+        // only, so a client that leaves during it cancels neither.
+        let (done, recorded) = tokio::sync::oneshot::channel();
+        runtime.spawn(async move {
+            super::output_check::record_now(&facts, &decision).await;
+            let _ = done.send(());
+            if let Some(text) = text {
+                super::output_check::check_unenforced(facts, text).await;
             }
-        }
+        });
+        let _ = recorded.await;
         self.error
     }
 }
@@ -199,9 +257,14 @@ impl Released {
         held: Option<HeldBytes>,
         deadline: tokio::time::Instant,
     ) -> Self {
+        // Held bytes go back at the deadline by a timer; a queue without
+        // them (released as a `stop` window lets it) ends at the deadline
+        // when next read (`next`).
+        let timed = held.is_some();
         let left = Arc::new(Mutex::new(Some((VecDeque::from(queue), held))));
         let weak = Arc::downgrade(&left);
-        let timer = tokio::runtime::Handle::try_current().ok().map(|runtime| {
+        let runtime = tokio::runtime::Handle::try_current().ok().filter(|_| timed);
+        let timer = runtime.map(|runtime| {
             runtime.spawn(async move {
                 tokio::time::sleep_until(deadline).await;
                 if let Some(left) = weak.upgrade() {
@@ -316,22 +379,47 @@ impl OutputCheck {
     }
 
     /// Read and queue one event (never `Done`).
-    pub(super) fn hold(&mut self, event: ChatEvent, deadline: tokio::time::Instant) -> Step {
+    pub(super) async fn hold(&mut self, event: ChatEvent, deadline: tokio::time::Instant) -> Step {
         self.observe(&event);
         let Some(hold) = self.hold.as_mut() else {
             return Step::Release(Released::one(event, deadline));
         };
+        // Under `stop` rules the event is read in its window first.
+        let stopped = match hold.stop.as_mut().zip(policy_of(&self.collected)) {
+            Some((stop, policy)) => {
+                let read = stop.read(&event, &policy, deadline).await;
+                // Rules that let a window go unread record `skipped` with
+                // the stream's decisions.
+                let skipped = stop.take_skipped();
+                if let Some(c) = lock(&self.collected).as_mut() {
+                    c.facts.skipped.extend(skipped);
+                }
+                match read {
+                    stop::Read::Marked(stopped) => stopped,
+                    stop::Read::Whole => {
+                        hold.stop = None;
+                        None
+                    }
+                }
+            }
+            None => None,
+        };
         let Some(event) = HeldEvent::of(event) else {
             return Step::Kept;
         };
+        if let Some(decision) = stopped {
+            return self.stopped(decision);
+        }
         let overflowed = lock(&self.collected)
             .as_ref()
             .is_none_or(|c| c.text.overflowed());
         let need = hold.bytes.saturating_add(weight(&event));
-        let too_large = overflowed || need > hold.bound;
+        // A `stop` rule's windows are held beside the queue.
+        let with_windows = need.saturating_add(hold.stop.as_ref().map_or(0, |s| s.len()));
+        let too_large = overflowed || with_windows > hold.bound;
         let room = too_large || {
             let mut grown = true;
-            while grown && hold.held.bytes() < need {
+            while grown && hold.held.bytes() < with_windows {
                 grown = hold.held.grow();
             }
             grown
@@ -339,7 +427,10 @@ impl OutputCheck {
         if !too_large && room {
             hold.bytes = need;
             hold.queue.push(event);
-            return Step::Kept;
+            return match hold.releasable() {
+                Some(events) => Step::Release(Released::new(events, None, deadline)),
+                None => Step::Kept,
+            };
         }
         let fallback = hold.fallback;
         let Some(collected) = lock(&self.collected).take() else {
@@ -370,7 +461,7 @@ impl OutputCheck {
             let error = decision.refusal.or(fallback).map(InferenceError::Guardrail);
             return Step::Stop(Box::new(Stopped {
                 error: error.unwrap_or(InferenceError::Unsupported),
-                record: Some((collected.facts, decision)),
+                record: Some(kept(collected, decision)),
             }));
         }
         // Fail-open: forward what is held (its bytes kept until it is sent,
@@ -388,6 +479,23 @@ impl OutputCheck {
             ..collected
         });
         Step::Release(Released::new(queue, Some(held), deadline))
+    }
+
+    /// A `stop` rule's finding (or a window it could not read, failing
+    /// closed): the stream stops with `decision`, recorded first.
+    fn stopped(&mut self, decision: Decision) -> Step {
+        let fallback = self.hold.take().and_then(|h| h.fallback);
+        let error = decision.refusal.or(fallback).map(InferenceError::Guardrail);
+        let error = error.unwrap_or(InferenceError::Unsupported);
+        Step::Stop(Box::new(match lock(&self.collected).take() {
+            Some(collected) => Stopped {
+                error,
+                record: Some(kept(collected, decision)),
+            },
+            // The copy is gone (it never is while holding): stopped all the
+            // same, unrecorded.
+            None => Stopped::unrecorded(error),
+        }))
     }
 
     /// The hold's end, when the upstream ended and the attempt was settled:
@@ -512,10 +620,35 @@ fn decide_apart(
             return;
         }
         if decision.refusal.is_some() {
-            let _place = record(place).await;
             let refusal = decision.refusal;
-            super::output_check::record_now(&facts, &unreleased(decision)).await;
+            // A stop rule's cut: the output before it was delivered (a
+            // holdback behind what was read), so its monitor-only rules judge
+            // what arrived, as after a cut mid-stream (`check_unenforced`),
+            // after the refusal is recorded and sent. A block rule's refusal
+            // released nothing: they record `skipped`.
+            let cut = decision
+                .events
+                .iter()
+                .any(|e| e.refused && e.action == crate::guardrails::enforce::Action::Stopped);
+            let place = record(place).await;
+            if !cut {
+                super::output_check::record_now(&facts, &unreleased(decision)).await;
+                let _ = tell.send(refusal);
+                return;
+            }
+            super::output_check::record_now(&facts, &decision).await;
             let _ = tell.send(refusal);
+            if let Some(judged) = &judged {
+                drop(place);
+                let mut place = None;
+                let after = facts
+                    .engine
+                    .decide_after_release(&facts, judged, &mut place)
+                    .await;
+                let _place = record(place).await;
+                // The stop's own rows (and its unread windows) are recorded.
+                super::output_check::record_now(&facts.without_skipped(), &after).await;
+            }
             return;
         }
         let late = tokio::time::Instant::now() >= deadline;
@@ -646,6 +779,9 @@ pub(super) fn finished(
         }
     }
 }
+
+#[path = "output_stop.rs"]
+pub(super) mod stop;
 
 #[cfg(test)]
 #[path = "output_hold_tests.rs"]

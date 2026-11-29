@@ -91,6 +91,20 @@ pub(super) struct Facts {
     operation: &'static str,
     model: String,
     streamed: bool,
+    /// Stop rules that let a window go unread (`skipped`, once each),
+    /// recorded with whatever this attempt's output records.
+    pub(super) skipped: Vec<crate::guardrails::enforce::Event>,
+}
+
+impl Facts {
+    /// These facts without the windows a stop rule let go unread: for a
+    /// second record of one attempt's output, once they are recorded.
+    pub(super) fn without_skipped(self) -> Self {
+        Self {
+            skipped: Vec::new(),
+            ..self
+        }
+    }
 }
 
 #[cfg(all(test, feature = "integration-tests"))]
@@ -110,6 +124,7 @@ impl Facts {
             operation: "chat_completions",
             model: "company/smart".into(),
             streamed: false,
+            skipped: Vec::new(),
         }
     }
 }
@@ -234,6 +249,66 @@ pub(super) fn lock(
 ) -> std::sync::MutexGuard<'_, Option<Collected>> {
     slot.lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// The rules that do not enforce on output (monitor rules) on what arrived
+/// before another rule stopped the stream, as after a monitored response;
+/// held to one of the replica's pending output checks (none free: counted).
+pub(super) async fn check_unenforced(facts: Facts, mut text: OutputText) {
+    // Only those rules are read; without any, nothing is (no pending place,
+    // no scan slot).
+    let Some(monitors) = facts
+        .policy
+        .unenforced_output()
+        .filter(|_| !text.is_empty())
+    else {
+        return;
+    };
+    let monitors = Arc::new(monitors);
+    let Some(pending) = OUTPUT_CHECKS.try_enter(facts.principal.workspace_id) else {
+        crate::metrics::METRICS.guardrail_output_unrecorded("busy");
+        return;
+    };
+    text.shrink();
+    let bound = tokio::time::Instant::now() + MONITOR_BOUND;
+    // Monitor model rules are among them: they judge what was delivered
+    // before the cut, as after any response; block model rules are not.
+    let judged = Judged::of(&monitors, &text);
+    let deciding = Facts {
+        engine: facts.engine.clone(),
+        policy: Arc::clone(&monitors),
+        principal: facts.principal,
+        request_id: facts.request_id,
+        operation: facts.operation,
+        model: facts.model.clone(),
+        streamed: facts.streamed,
+        skipped: Vec::new(),
+    };
+    let mut place = Some(pending);
+    let check = Check {
+        deadline: bound,
+        audience: &super::output_hold::Audience::default(),
+        calls: OutputCalls::All,
+    };
+    let decision = facts
+        .engine
+        .decide_output(
+            &deciding,
+            Arc::new(text),
+            judged.as_ref(),
+            check,
+            &mut place,
+        )
+        .await
+        .unenforced(&monitors);
+    let facts = Facts {
+        skipped: Vec::new(),
+        ..facts
+    };
+    // Recorded under the place it holds (its own, or the output model check
+    // its calls ran under).
+    let _place = place;
+    record(&facts, &decision).await;
 }
 
 /// Scan `text` under the output rules and record what they found, after
@@ -501,6 +576,27 @@ pub(super) async fn record_now(facts: &Facts, decision: &Decision) {
 }
 
 async fn record(facts: &Facts, decision: &Decision) {
+    // With the windows a stop rule let go unread (unless the decision has
+    // the rule's own `skipped`).
+    let merged;
+    let decision = if facts.skipped.is_empty() {
+        decision
+    } else {
+        let mut events = decision.events.clone();
+        events.extend(facts.skipped.iter().copied().filter(|s| {
+            !decision
+                .events
+                .iter()
+                .any(|e| e.rule_id == s.rule_id && e.action == s.action)
+        }));
+        merged = Decision {
+            events,
+            refusal: decision.refusal,
+            redact: decision.redact,
+            output: decision.output,
+        };
+        &merged
+    };
     let (events, omitted) = rows(decision, "output");
     if events.is_empty() {
         return;
@@ -600,6 +696,7 @@ impl super::Engine {
                 engine: self.clone(),
                 policy: Arc::clone(&watch.policy),
                 principal: scope.principal,
+                skipped: Vec::new(),
                 request_id: scope.request_id,
                 operation: scope.operation,
                 model: scope.request.model.clone(),
@@ -613,7 +710,15 @@ impl super::Engine {
             .flatten();
         let mut check = OutputCheck::new(collected, scope.streamed.then_some(scope.deadline));
         let fallback = watch.policy.output_skipped().refusal;
-        check.hold = held.map(|held| super::output_hold::Hold::new(held, watch.cap, fallback));
+        // Under `stop` rules alone the hold is released as their windows
+        // read it; a `block` rule holds the whole response.
+        let holdback = self.limits.guardrail_output.holdback;
+        let workspace = scope.principal.workspace_id;
+        let stop = || super::output_hold::stop::Stopping::new(holdback, reasoning, workspace);
+        check.hold = held.map(|held| {
+            let stop = watch.policy.stops_output().then(stop);
+            super::output_hold::Hold::new(held, watch.cap, fallback, stop)
+        });
         Some(check)
     }
 }

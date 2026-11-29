@@ -160,8 +160,12 @@ impl Metrics {
             .inc();
     }
 
-    /// A request the guardrail step refused without a scan (`rate_limited`
-    /// or `no_slot`).
+    /// Text a guardrail rule did not scan: a request the guardrail step
+    /// refused without a scan (`rate_limited`, `no_slot`), a held stream
+    /// without room in the held-output budget (`held_full`), a `stop`
+    /// window no scan slot was free for in time (`stop_no_slot`), a stop
+    /// rule that let a stream's window go unread (`stop_unread`, once per
+    /// rule and stream).
     pub(crate) fn guardrail_unscanned(&self, reason: &'static str) {
         self.guardrails
             .unscanned

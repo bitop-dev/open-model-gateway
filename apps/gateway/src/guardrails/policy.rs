@@ -220,10 +220,13 @@ pub mod available {
         InputAction::Block,
     ];
     /// Output rules run on generation output only: monitor after the
-    /// response (#842), block before it is released (#845); stop is #845's
-    /// next part.
-    pub const OUTPUT_MODES: &[OutputMode] =
-        &[OutputMode::Off, OutputMode::Monitor, OutputMode::Block];
+    /// response (#842); stop and block hold it back until it is read (#845).
+    pub const OUTPUT_MODES: &[OutputMode] = &[
+        OutputMode::Off,
+        OutputMode::Monitor,
+        OutputMode::Stop,
+        OutputMode::Block,
+    ];
     pub const WORKLOADS: &[Workload] = &[
         Workload::Generation,
         Workload::Embeddings,
@@ -387,6 +390,9 @@ pub enum Refusal {
     LoosenNotAllowed(Uuid),
     /// 400 `guardrail_pattern_invalid`: does not compile within the limits.
     PatternInvalid,
+    /// 400 `guardrail_pattern_unbounded`: a `stop` rule's custom pattern can
+    /// match more than its window holds (`guardrails::stop::fits`).
+    PatternUnbounded,
     /// 400 `guardrail_redact_generation_only`: redaction rewrites the text a
     /// generation request sends; other workloads cannot be redacted.
     RedactGenerationOnly,
