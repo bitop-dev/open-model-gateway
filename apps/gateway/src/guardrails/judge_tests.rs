@@ -167,3 +167,39 @@ fn anything_but_exactly_the_report_call_is_an_invalid_verdict() {
     // Blank text beside the call is no text.
     assert!(invalid(&|r| r.content = Some(" \n".into())).is_some());
 }
+
+#[test]
+fn a_score_that_reaches_the_threshold_in_thousandths_is_found() {
+    for (score, threshold) in [(0.145, 145), (0.29, 290), (0.57, 570), (1.0, 1000)] {
+        let v = verdict(
+            &[Category::Moderation],
+            &answered(&format!(
+                r#"{{"moderation":{{"flagged":true,"score":{score}}}}}"#
+            )),
+        )
+        .unwrap();
+        assert_eq!(
+            v.found(threshold, &[Category::Moderation]),
+            [Category::Moderation],
+            "{score}"
+        );
+        assert_eq!(
+            v.found(threshold + 1, &[Category::Moderation]),
+            [],
+            "{score}"
+        );
+    }
+}
+
+#[test]
+fn the_judge_and_system_one_never_share_a_call() {
+    use crate::guardrails::model::ModelDetector;
+    let (judge, systemone) = (
+        ModelDetector::Judge { threshold: 500 },
+        ModelDetector::Systemone { threshold: 500 },
+    );
+    assert!(judge.same_call(ModelDetector::Judge { threshold: 900 }));
+    assert!(!judge.same_call(systemone) && !systemone.same_call(judge));
+    assert_eq!(judge.max_input_bytes(), MAX_INPUT_BYTES);
+    assert_eq!(judge.label(), "llm_judge");
+}

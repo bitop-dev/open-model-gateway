@@ -1,6 +1,6 @@
 //! One generation request through the route plan (`Engine::generate`): a
 //! client's (`Engine::execute_protocol`) or a guardrail detector call's
-//! (`Engine::judge`, #844). They differ only where a detector call must:
+//! (`Engine::try_judge`, #844). They differ only where a detector call must:
 //! its permit is the guardrail pool's, its candidates and admission leave
 //! out the key's model restriction, it carries no client labels, it runs no
 //! guardrails itself, and its executions name their client request
@@ -48,7 +48,7 @@ impl Engine {
                 &principal,
                 &request.model,
                 request_id,
-                guardrail_parent,
+                guardrail_parent.is_some(),
                 deadline,
             )
             .await?;
@@ -150,14 +150,14 @@ impl Engine {
         principal: &Principal,
         model: &str,
         request_id: Uuid,
-        guardrail_parent: Option<Uuid>,
+        detector: bool,
         deadline: Instant,
     ) -> Result<Vec<Deployment>, InferenceError> {
-        let deployments = match guardrail_parent {
-            None => self
-                .repository
-                .candidate_deployments(principal, model, request_id),
-            Some(_) => self.repository.guardrail_deployments(principal, model),
+        let deployments = if detector {
+            self.repository.guardrail_deployments(principal, model)
+        } else {
+            self.repository
+                .candidate_deployments(principal, model, request_id)
         };
         let deployments = timeout_at(deadline, deployments)
             .await

@@ -577,3 +577,32 @@ async fn a_canary_in_the_judge_s_input_and_answer_is_kept_nowhere(pool: PgPool) 
         assert!(!text.contains(&canary), "found in the {name}");
     }
 }
+
+/// New content above what a judge call sends refuses under a fail-closed
+/// rule, with nothing sent to either model.
+#[dbtest::test]
+async fn new_content_above_the_judge_s_cap_is_too_large(pool: PgPool) {
+    let w = world(pool).await;
+    judge_rule(&w, "moderation", "block", "fail_closed", "0.5", false).await;
+    let long = "a".repeat(crate::guardrails::judge::MAX_INPUT_BYTES + 1);
+    let (status, body, _) = chat(&w, said(&long)).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    assert_eq!(body["error"]["code"], "guardrail_input_too_large");
+    assert!(w.up.asked.lock().unwrap().is_empty());
+    assert_eq!(w.up.chats.load(Ordering::SeqCst), 0);
+}
+
+/// The cap counts the text as it is sent, written as JSON: control
+/// characters escape to six bytes each, so 20 KiB of them is past it.
+#[dbtest::test]
+async fn the_judge_s_cap_counts_the_text_as_it_is_sent(pool: PgPool) {
+    let w = world(pool).await;
+    judge_rule(&w, "moderation", "block", "fail_closed", "0.5", false).await;
+    let controls = "\u{1}".repeat(20 * 1024);
+    assert!(controls.len() <= crate::guardrails::judge::MAX_INPUT_BYTES);
+    let (status, body, _) = chat(&w, said(&controls)).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    assert_eq!(body["error"]["code"], "guardrail_input_too_large");
+    assert!(w.up.asked.lock().unwrap().is_empty(), "never sent");
+    assert_eq!(w.up.chats.load(Ordering::SeqCst), 0);
+}

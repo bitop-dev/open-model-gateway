@@ -164,6 +164,10 @@ impl crate::inference::Engine {
                     .await
                     .map(Answers::Systemone)
             }
+            // Past the cap once written as JSON: more than the judge reads.
+            ModelDetector::Judge { .. } if !judge::fits(text) => {
+                Err(DetectError::Failed(InferenceError::ContextLength))
+            }
             ModelDetector::Judge { .. } => {
                 let request = judge::request(&model.model, &call.categories, text, &judge::nonce());
                 // The verdict is read for the call's categories; the

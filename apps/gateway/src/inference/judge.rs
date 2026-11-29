@@ -16,7 +16,7 @@ impl Engine {
     /// streamed, and it returns by `deadline` at the latest, settlement
     /// included. [`DetectError::NotMade`] when the pool or the workspace's
     /// share is full: no call was made, nothing reserved or sent.
-    pub(crate) async fn try_judge(
+    pub(super) async fn try_judge(
         &self,
         principal: Principal,
         parent: Uuid,

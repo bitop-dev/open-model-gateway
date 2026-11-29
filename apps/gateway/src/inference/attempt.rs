@@ -356,7 +356,7 @@ pub(super) struct RequestScope<'a> {
     pub(super) output: Option<&'a super::output_check::OutputWatch>,
     /// `guardrail_events.operation` of the request.
     pub(super) operation: &'static str,
-    /// The client request a detector call judges for (`Engine::judge`), set
+    /// The client request a detector call judges for (`Engine::try_judge`), set
     /// only by `Engine::generate`; `None` for a client's request.
     pub(super) guardrail_parent: Option<Uuid>,
 }

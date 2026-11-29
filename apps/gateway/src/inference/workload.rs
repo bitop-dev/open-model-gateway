@@ -394,7 +394,7 @@ impl Engine {
     /// guardrails itself. It returns by `deadline` at the latest, settlement
     /// included. [`DetectError::NotMade`] when the pool or the workspace's
     /// share is full: no call was made, nothing reserved or sent.
-    pub(crate) async fn try_detect<W: Workload>(
+    pub(super) async fn try_detect<W: Workload>(
         &self,
         principal: Principal,
         parent: Uuid,
@@ -454,7 +454,7 @@ impl Engine {
     }
     /// [`Engine::try_detect`] with a call not made answered as `Busy`.
     #[cfg(all(test, feature = "integration-tests"))]
-    pub(crate) async fn detect<W: Workload>(
+    pub(super) async fn detect<W: Workload>(
         &self,
         principal: Principal,
         parent: Uuid,

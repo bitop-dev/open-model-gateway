@@ -637,5 +637,9 @@ An LLM-judge rule asks its detector model (`detector.reference`, a public model 
 
 **Steering.** The judged text cannot be part of the instructions, and a verdict steered into another shape is invalid. A model can still be steered into a clean verdict of the right shape, which no check can tell from a real one: a Block rule on `prompt_injection` judged by the same model that reads the text is a signal, not a boundary.
 
+**A fail-open judge rule can be bypassed.** Input that makes the judge fail (text that leads a reasoning model to spend its output before it calls the tool, so the answer is cut off; content past the cap) is an invalid verdict or too large, and a fail-open rule lets the request through unjudged. Use `fail_closed` where the request must not go on unjudged. The cap of 64 KiB counts the text as it is sent, written as JSON (a control character costs six bytes).
+
+**A call that times out keeps its hold.** Its usage is unknown, so its reservation stays until reconciliation resolves it, as for every request whose cost is unknown; a slow judge with a short `timeout_ms` holds budget this way in normal use.
+
 **When it runs, what is judged, billing and failures.** As for System One (above): after the pattern rules and redaction; rules naming the same judge model with the same `timeout_ms` are one call with the union of their categories, each rule applying its own threshold, action and `on_error`; new content only, at most 64 KiB; a token count is never judged; the call is billed when it was made. An invalid verdict is `guardrail_detector_failed` under a fail-closed rule (`x-should-retry: false`), a timeout `guardrail_unavailable` (retryable); a fail-open rule records `detector_failed` and the request goes on.
 
