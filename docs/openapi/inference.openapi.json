@@ -3693,7 +3693,7 @@
             "type": "string"
           },
           "stage": {
-            "description": "input: the request was refused before anything was sent; output (#845): the delivered response was withheld after the attempt was settled and charged.",
+            "description": "input: the request was refused before anything was sent; output (#845): the refusal is an output rule's, nearly always a delivered response withheld after the attempt was settled and charged; a native batch an output rule refuses at create time (`guardrail_not_supported`) was never sent.",
             "enum": [
               "input",
               "output"
