@@ -237,6 +237,18 @@ fn the_finish_waits_for_the_end() {
     ));
     let (stopped, left) = fed(&mut stop, &p, &events);
     assert!(!stopped && left > 0 && left < 40);
+    // Nor after an answer with no text (hidden reasoning cut at its length).
+    let mut stop = Stopping::new(DEFAULT_HOLDBACK, false);
+    let events = [
+        text(""),
+        ChatEvent::Finish(crate::inference::types::FinishReason::Length),
+        ChatEvent::Usage(crate::inference::types::Usage::default()),
+    ];
+    assert_eq!(
+        fed(&mut stop, &p, &events),
+        (false, 1),
+        "only the empty delta"
+    );
 }
 
 /// A native thinking block's end lets its reasoning go to its end; thinking

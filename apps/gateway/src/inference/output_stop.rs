@@ -113,10 +113,15 @@ impl Stopping {
         if let Some((stream, piece)) = text.filter(|(_, t)| !t.is_empty()) {
             self.scan.push(stream, piece);
         }
-        let mark = [
-            self.scan.end(Stream::Text),
-            self.scan.end(Stream::Reasoning),
-        ];
+        // The end of the answer never leaves before the decision at the end,
+        // even after an answer with no text.
+        let mark = match event {
+            ChatEvent::Finish(_) | ChatEvent::Usage(_) => [usize::MAX; 2],
+            _ => [
+                self.scan.end(Stream::Text),
+                self.scan.end(Stream::Reasoning),
+            ],
+        };
         // A block's text travels in the deltas after it: its mark is theirs.
         if let Some(b) = self.block.filter(|&b| b < self.marks.len()) {
             self.marks[b] = mark;
