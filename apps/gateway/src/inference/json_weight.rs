@@ -308,8 +308,10 @@ pub const LINE_STRINGS: usize = 5;
 
 /// A JSON document held in a string of a request (a tool call's
 /// `arguments`), parsed only when it is within [`BUDGET`]; `None` when it
-/// is over it or is not JSON. Every parse of such a string goes through
-/// this (a test keeps it so), and the request it came from was refused
+/// is over it or is not JSON. Every tree parse of such a string goes
+/// through this (a test keeps it so; `guardrails::json_strings` builds no
+/// tree: it scans for string literals, or validates within the same
+/// budget), and the request it came from was refused
 /// before admission when its documents, summed with its body, were over the
 /// budget ([`inner_documents`]), so this refuses only what that let through
 /// by a change of the budget.
