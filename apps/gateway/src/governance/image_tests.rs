@@ -339,7 +339,7 @@ async fn an_edit_is_admitted_only_on_a_pinned_price_that_rates_image_tokens(pool
     finish(&f.store, &finished(start.id, u)).await.unwrap();
     assert_eq!(
         amounts(&f, start.id).await,
-        ("unknown".into(), Some(4000), None, true)
+        ("unknown".into(), Some(4000), None, false)
     );
     // An operator supplies the count: 9 text, 291 image tokens, 600 output.
     let wrong = Usage {

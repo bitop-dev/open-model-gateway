@@ -649,7 +649,7 @@ fn management_openapi_money_reconcile_request_vectors() {
                 money(&v, false).map_err(|e| serde::de::Error::custom(e.1))?;
             }
             if let Some(v) = b.input_image_tokens {
-                money(&v, false).map_err(|e| serde::de::Error::custom(e.1))?;
+                image_tokens(&v).map_err(|e| serde::de::Error::custom(e.1))?;
             }
             Ok(Self)
         }
@@ -659,6 +659,14 @@ fn management_openapi_money_reconcile_request_vectors() {
         "/api/v1/workspaces/{ws}/costs/{execution}/reconcile",
         json!({"input_tokens":"3","output_tokens":"2","billing_usage":crate::billing::BillingUsage::default(),"evidence":"receipt:test","meter_usage":crate::billing::MeterUsage::default(),"output_image_variant":"1024x1024","provider_cost_microusd":"5","input_image_tokens":"1"}),
     );
+}
+/// An image edit's image input tokens: canonical decimal digits only (no
+/// zero padding), at most `i64::MAX`.
+fn image_tokens(v: &str) -> Result<u64, ApiError> {
+    if v.len() > 1 && v.starts_with('0') {
+        return Err(invalid());
+    }
+    money(v, false).map(|n| n as u64)
 }
 pub(super) async fn reconcile(
     State(s): State<Store>,
@@ -696,7 +704,7 @@ pub(super) async fn reconcile(
         input_image_tokens: p
             .input_image_tokens
             .as_deref()
-            .map(|v| money(v, false).map(|n| n as u64))
+            .map(image_tokens)
             .transpose()?,
     };
     // Operator evidence is client input, unlike provider settlement observations.

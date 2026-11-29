@@ -191,7 +191,7 @@ async fn resolve_usage_once(
         return Err(InferenceError::InvalidRequest);
     }
     operator_authorized(&mut tx, actor, workspace).await?;
-    let usage = workload_usage(&r, usage, InferenceError::InvalidRequest)?;
+    let mut usage = workload_usage(&r, usage, InferenceError::InvalidRequest)?;
     let (input, output) = usage_values(usage)?;
     let billing = billing_json(usage)?;
     let m = meter_evidence(usage)?;
@@ -233,8 +233,12 @@ async fn resolve_usage_once(
         .is_none_or(|old| m.variant.as_ref() == Some(old))
         && r.provider_cost_microusd
             .is_none_or(|old| m.provider_cost == Some(old));
-    // An image count belongs to an edit, fits in its uncached input, and,
-    // once recorded, is kept.
+    // An image count values only an edit: on any other hold it is evidence
+    // of nothing and is neither checked, recorded nor valued. On an edit it
+    // fits in the uncached input and, once recorded, is kept.
+    if !r.image_edit {
+        usage.input_image_tokens = None;
+    }
     let image_ok = match usage.input_image_tokens {
         None => true,
         Some(n) => {
