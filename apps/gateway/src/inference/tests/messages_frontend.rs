@@ -54,6 +54,7 @@ fn frontend_adapter(adapter: Arc<dyn ProviderAdapter>) -> (Router, Arc<MemoryRep
     let repository = Arc::new(MemoryRepository::default());
     repository.deployments.lock().unwrap().push(Deployment {
         image_input: false,
+        document_input: false,
         id: Uuid::new_v4(),
         provider: adapter.id().into(),
         upstream_model: "private".into(),

@@ -101,6 +101,7 @@ async fn serve(server: Arc<Server>) -> (String, tokio::task::JoinHandle<()>) {
 fn target() -> Deployment {
     Deployment {
         image_input: false,
+        document_input: false,
         id: uuid::Uuid::new_v4(),
         provider: "openrouter".into(),
         upstream_model: "google/veo-3.1".into(),
