@@ -73,7 +73,8 @@ impl ModelDetector {
 
 /// What one detector call answered.
 pub enum Answers {
-    Systemone(SystemoneResponse),
+    /// Boxed: a System One answer is large beside a verdict.
+    Systemone(Box<SystemoneResponse>),
     /// The judge's verdict for the call's categories; `None` when its answer
     /// was not exactly the `report` call (an invalid verdict).
     Judge(Option<super::judge::Verdict>),

@@ -24,15 +24,14 @@ impl Engine {
         request_id: Uuid,
         protocol: ApiProtocol,
     ) -> Result<ProviderOutput, InferenceError> {
-        let Generation {
-            permit,
-            deadline,
-            guardrail_parent,
-        } = call;
+        let (deadline, detector) = (call.deadline, call.guardrail_parent.is_some());
         // A detector call carries no client labels: it is found through its
         // client request's link, never in session views or filters.
-        let labels =
-            guardrail_parent.map_or_else(client::current, |_| client::ClientMetadata::default());
+        let labels = if detector {
+            client::ClientMetadata::default()
+        } else {
+            client::current()
+        };
         // Reserved before anything else: routing/admission/attempt/
         // settlement spans all name this as `parent`. Export never happens
         // without a later shared-workspace admission commit (#98).
@@ -43,15 +42,9 @@ impl Engine {
             request.stream,
         );
         let routing_start = telemetry.active().then(telemetry::now_unix_nanos);
-        let deployments = self
-            .deployments_of(
-                &principal,
-                &request.model,
-                request_id,
-                guardrail_parent.is_some(),
-                deadline,
-            )
-            .await?;
+        let lookup =
+            self.deployments_of(&principal, &request.model, request_id, detector, deadline);
+        let deployments = lookup.await?;
         let (candidates, refused) = self.eligible_candidates(deployments, &request, protocol);
         if candidates.is_empty() {
             if refused.is_empty() {
@@ -66,17 +59,10 @@ impl Engine {
         let op = guardrails::operation(protocol);
         // The workspace's output rules come from the same policy: the
         // delivered attempt's output is checked after it.
-        // A detector call runs none: it is the guardrails' own work.
-        let (request, unadmitted, output) = match guardrail_parent {
-            Some(_) => (request, guardrails::Unadmitted::none(), None),
-            None => {
-                let checked = self.guard_generation(&principal, request, request_id, op, deadline);
-                let (request, unadmitted, output, _) = checked
-                    .await
-                    .inspect_err(|&e| telemetry.finish(telemetry::Outcome::Error, Some(e)))?;
-                (request, unadmitted, output)
-            }
-        };
+        let checked = self.guarded(detector, &principal, request, request_id, op, deadline);
+        let (request, unadmitted, output) = checked
+            .await
+            .inspect_err(|&e| telemetry.finish(telemetry::Outcome::Error, Some(e)))?;
         let plan = timeout_at(
             deadline,
             self.repository
@@ -96,13 +82,13 @@ impl Engine {
             request_id,
             deadline,
             labels: &labels,
-            permit: &permit,
+            permit: &call.permit,
             plan: &plan,
             protocol,
             streamed,
             output: output.as_ref(),
             operation: op,
-            guardrail_parent,
+            guardrail_parent: call.guardrail_parent,
         };
         let (mut attempt, mut passed, mut failed_over) = (0, Passed::default(), None);
         for id in &plan.deployment_ids {
@@ -166,5 +152,33 @@ impl Engine {
             return Err(InferenceError::ModelUnavailable);
         }
         Ok(deployments)
+    }
+
+    /// The request after its guardrail step: a client's runs it
+    /// (`guard_generation`); a detector call runs none, being the
+    /// guardrails' own work.
+    async fn guarded(
+        &self,
+        detector: bool,
+        principal: &Principal,
+        request: ChatRequest,
+        request_id: Uuid,
+        operation: &'static str,
+        deadline: Instant,
+    ) -> Result<
+        (
+            ChatRequest,
+            guardrails::Unadmitted,
+            Option<output_check::OutputWatch>,
+        ),
+        InferenceError,
+    > {
+        if detector {
+            return Ok((request, guardrails::Unadmitted::none(), None));
+        }
+        let (request, unadmitted, output, _) = self
+            .guard_generation(principal, request, request_id, operation, deadline)
+            .await?;
+        Ok((request, unadmitted, output))
     }
 }

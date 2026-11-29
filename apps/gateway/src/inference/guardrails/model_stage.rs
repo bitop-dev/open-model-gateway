@@ -162,7 +162,7 @@ impl crate::inference::Engine {
                 let request = systemone::request(&model.model, &call.categories, text);
                 self.try_detect(*principal, parent, request, until)
                     .await
-                    .map(Answers::Systemone)
+                    .map(|r| Answers::Systemone(Box::new(r)))
             }
             // Past the cap once written as JSON: more than the judge reads.
             ModelDetector::Judge { .. } if !judge::fits(text) => {
