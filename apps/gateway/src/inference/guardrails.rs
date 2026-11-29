@@ -23,7 +23,7 @@ use crate::cache::Lookup;
 use crate::guardrails::detector::Inspection;
 use crate::guardrails::enforce::{Decision, Event, Policy, RefusalKind};
 use crate::guardrails::limits::{self, LOCAL_SCANS, MAX_EVENT_ROWS, RECORDED, SHARED_SCANS};
-use model_stage::ModelStage;
+pub(super) use model_stage::ModelStage;
 
 mod model_stage;
 use crate::guardrails::policy::{Workload, compose};

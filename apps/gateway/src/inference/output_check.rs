@@ -83,7 +83,7 @@ pub(super) struct Facts {
     pub(super) engine: super::Engine,
     pub(super) policy: Arc<Policy>,
     pub(super) principal: Principal,
-    request_id: Uuid,
+    pub(super) request_id: Uuid,
     operation: &'static str,
     model: String,
     streamed: bool,
@@ -222,14 +222,25 @@ async fn check(facts: Facts, text: OutputText, released: bool) {
     // After the response: bounded like a rule's longest timeout, so a hung
     // detector never keeps a pending check.
     let bound = tokio::time::Instant::now() + MONITOR_BOUND;
+    // Held output that reaches this check was never delivered (its client
+    // dropped the stream, its upstream failed, or the deadline took it): no
+    // detector call is made for output no one receives, so its model rules
+    // record `skipped`. Delivered output (monitor rules, or block rules that
+    // let it through unheld) is judged as received.
+    let audience = if facts.policy.holds_output() && !released {
+        super::output_hold::Audience::gone()
+    } else {
+        super::output_hold::Audience::default()
+    };
     let mut decision = facts
         .engine
         .decide_output(
             &facts.policy,
-            facts.principal.workspace_id,
+            &facts.principal,
+            facts.request_id,
             Arc::new(text),
             bound,
-            &super::output_hold::Audience::default(),
+            &audience,
         )
         .await;
     if facts.policy.holds_output() {
@@ -260,19 +271,34 @@ impl super::Engine {
     /// a slot). Pattern rules run inline when the scan is small, else in an
     /// output scan slot (never an input slot), waiting at most
     /// `limits::WAIT`; without one the decision is `Policy::output_skipped`
-    /// (a fail-closed block rule refuses). `audience` says whether the
-    /// client is still there: once it left, no work that costs money (a
-    /// detector model's call) may start.
+    /// (a fail-closed block rule refuses). Then the output model rules
+    /// (#844), through detector calls of the client request `parent` billed
+    /// to `principal` (`Engine::output_model_stage`). `audience` says
+    /// whether the client is still there: once it left, no work that costs
+    /// money (a detector model's call) starts.
     pub(super) async fn decide_output(
         &self,
         policy: &Arc<Policy>,
-        workspace: Uuid,
+        principal: &Principal,
+        parent: Uuid,
         text: Arc<OutputText>,
         deadline: tokio::time::Instant,
-        // Pattern rules cost nothing to run; a model rule's call checks it.
-        _audience: &super::output_hold::Audience,
+        audience: &super::output_hold::Audience,
     ) -> Decision {
-        tokio::time::timeout_at(deadline, self.decide_patterns(policy, workspace, text))
+        let decided = async {
+            let mut decision = self
+                .decide_patterns(policy, principal.workspace_id, Arc::clone(&text))
+                .await;
+            let stage = super::guardrails::ModelStage {
+                parent,
+                workload: crate::guardrails::policy::Workload::Generation,
+                deadline,
+            };
+            self.output_model_stage(principal, policy, stage, &text, audience, &mut decision)
+                .await;
+            decision
+        };
+        tokio::time::timeout_at(deadline, decided)
             .await
             .unwrap_or_else(|_| policy.output_skipped())
     }
@@ -293,6 +319,13 @@ impl super::Engine {
                 proceed.notified().await;
             }
         }
+        // Only the pattern rules: the model rules decide after this pass.
+        if !policy.output_has_patterns() {
+            return Decision {
+                output: true,
+                ..Decision::default()
+            };
+        }
         let large = text.len() > LARGE_INPUT
             || policy.output_has_custom()
             || (policy.output_has_personal() && text.len() > PERSONAL_INLINE);
@@ -311,11 +344,13 @@ impl super::Engine {
                     let _slot = slot;
                     timed(|| scan.decide_output(&text))
                 });
-                decided.await.unwrap_or_else(|_| policy.output_skipped())
+                decided
+                    .await
+                    .unwrap_or_else(|_| policy.output_patterns_skipped())
             }
             Err(limits::NoSlot) => {
                 crate::metrics::METRICS.guardrail_output_unrecorded("no_slot");
-                policy.output_skipped()
+                policy.output_patterns_skipped()
             }
         }
     }

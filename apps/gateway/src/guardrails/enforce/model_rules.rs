@@ -56,6 +56,13 @@ impl Policy {
             .filter(move |r| r.workloads.contains(&workload))
             .filter_map(|r| r.model.as_ref().map(|m| (r, m)))
     }
+    /// The output rules with a detector model (#844): they decide after the
+    /// output's pattern rules (`Engine::output_model_stage`).
+    pub fn output_model_rules(&self) -> impl Iterator<Item = (&CompiledRule, &ModelRule)> {
+        self.output
+            .iter()
+            .filter_map(|r| r.model.as_ref().map(|m| (r, m)))
+    }
     /// The most text any of `workload`'s model rules reads (`None`: no
     /// model rule applies).
     pub fn model_input_cap(&self, workload: Workload) -> Option<usize> {
@@ -95,6 +102,59 @@ impl ModelText {
 }
 
 impl Decision {
+    /// Record an output model rule's verdict (#844): each category found
+    /// is `blocked` under a block rule, withholding the output
+    /// (`guardrail_output_blocked`), else `monitored`; a failure (`Err`, the
+    /// refusal it makes) records `detector_failed` and withholds the output
+    /// only under a fail-closed block rule (an output refusal never invites
+    /// a retry). Call [`Decision::model_refused`] once every verdict is in.
+    pub fn output_model_verdict(
+        &mut self,
+        r: &CompiledRule,
+        verdict: Result<&[Category], RefusalKind>,
+    ) {
+        let blocking = r.output_mode >= OutputMode::Block;
+        let found = match verdict {
+            Ok(found) => found,
+            Err(kind) => {
+                self.events
+                    .push(r.event(r.first(), Action::DetectorFailed, 1));
+                if blocking && r.on_error == OnError::FailClosed {
+                    refuse(self, r, kind, r.first());
+                }
+                return;
+            }
+        };
+        for category in found {
+            let action = if blocking {
+                Action::Blocked
+            } else {
+                Action::Monitored
+            };
+            self.events.push(r.event(*category, action, 1));
+            if blocking {
+                refuse(self, r, RefusalKind::OutputBlocked, *category);
+            }
+        }
+    }
+    /// Record an output model rule whose call the guardrail pool or the
+    /// workspace's share refused, as an output check without a slot: a
+    /// fail-closed block rule withholds the output (`guardrail_unavailable`),
+    /// every other rule records `skipped`.
+    pub fn output_model_not_made(&mut self, r: &CompiledRule) {
+        if r.output_mode >= OutputMode::Block && r.on_error == OnError::FailClosed {
+            self.events
+                .push(r.event(r.first(), Action::DetectorFailed, 1));
+            refuse(self, r, RefusalKind::Unavailable, r.first());
+        } else {
+            self.events.push(r.event(r.first(), Action::Skipped, 1));
+        }
+    }
+    /// Record an output model rule not asked because the client left: the
+    /// output reaches no one, so nothing is withheld: `skipped`.
+    pub fn output_model_unasked(&mut self, r: &CompiledRule) {
+        self.events.push(r.event(r.first(), Action::Skipped, 1));
+    }
     /// Record a model rule's verdict, as `decide` records a pattern rule's:
     /// each category found is monitored or blocked (one value: a model
     /// answers whether, not how many); a failure (`Err`, the refusal it
@@ -222,6 +282,24 @@ impl Decision {
             r.retry_after = r.retry_after.max(seconds);
         }
     }
+}
+
+/// The text an output model rule judges (#844): what the client receives,
+/// as the output rules read it (`OutputText::inspection`: the answer, the
+/// reasoning a client is shown, each tool call's id, name and arguments, raw
+/// and decoded, a text seen twice kept once), joined by blank lines, or its
+/// length when that is more than `cap`; `None` when there is no text.
+pub fn output_content(
+    output: &crate::guardrails::output::OutputText,
+    cap: usize,
+) -> Option<ModelText> {
+    let inspection = output.inspection();
+    let texts: Vec<&str> = inspection
+        .segments
+        .iter()
+        .map(|s| s.text.as_ref())
+        .collect();
+    ModelText::of(texts, cap)
 }
 
 /// The text a model rule judges in a generation request: its new content,

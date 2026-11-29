@@ -86,6 +86,11 @@ impl Policy {
             personal: &personal,
         };
         for r in &self.output {
+            // A model rule decides after the pattern rules, through its own
+            // detector call (`Engine::output_model_stage`).
+            if r.model.is_some() {
+                continue;
+            }
             let closed = enforces(r) && r.on_error == OnError::FailClosed;
             if output.overflowed() {
                 decision.events.push(r.event(r.first(), Action::Skipped, 1));
@@ -145,11 +150,25 @@ impl Policy {
     /// block rule withholds it (retryable `guardrail_unavailable`), every
     /// other output rule records `skipped`.
     pub fn output_skipped(&self) -> Decision {
+        self.skipped_of(|_| true)
+    }
+    /// As [`Policy::output_skipped`] for the pattern rules only: what the
+    /// pattern pass decides when it cannot scan now. The model rules then
+    /// decide on their own (`Engine::output_model_stage`), so each rule is
+    /// recorded once.
+    pub fn output_patterns_skipped(&self) -> Decision {
+        self.skipped_of(|r| r.model.is_none())
+    }
+    /// Whether an output rule is a pattern rule (the pattern pass has work).
+    pub fn output_has_patterns(&self) -> bool {
+        self.output.iter().any(|r| r.model.is_none())
+    }
+    fn skipped_of(&self, of: impl Fn(&super::CompiledRule) -> bool) -> Decision {
         let mut decision = Decision {
             output: true,
             ..Decision::default()
         };
-        for r in &self.output {
+        for r in self.output.iter().filter(|r| of(r)) {
             if enforces(r) && r.on_error == OnError::FailClosed {
                 decision
                     .events

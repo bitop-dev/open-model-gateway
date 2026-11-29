@@ -413,3 +413,48 @@ fn a_stored_rule_with_its_own_rubric_runs_only_as_custom_alone() {
         Some(OWN)
     )));
 }
+
+/// A model rule (a judge or System One) runs on output in `monitor` or
+/// `block`, never `stop`: a model judges the whole output once, after it
+/// is generated, so there is no point in a stream at which to stop it.
+#[test]
+fn a_model_rule_runs_on_output_in_monitor_or_block_never_stop() {
+    use crate::guardrails::policy::{
+        Detector, DetectorKind, InputAction, OnError, OutputMode, Protection, RedactScope, Rule,
+        Uninspectable, Workload,
+    };
+    let rule = |kind: DetectorKind, output_mode: OutputMode| Rule {
+        name: "Output".into(),
+        protection: Protection::Moderation,
+        detector: Detector {
+            reference: Some("company/model".into()),
+            ..Detector::written(
+                kind,
+                [Category::Moderation].into(),
+                vec![],
+                Default::default(),
+            )
+        },
+        input_action: InputAction::Off,
+        redact_scope: RedactScope::UserText,
+        output_mode,
+        threshold: None,
+        on_error: OnError::FailClosed,
+        timeout_ms: None,
+        workloads: [Workload::Generation].into(),
+        uninspectable: Uninspectable::Deny,
+    };
+    for kind in [DetectorKind::LlmJudge, DetectorKind::Systemone] {
+        for (mode, runs) in [
+            (OutputMode::Monitor, true),
+            (OutputMode::Block, true),
+            (OutputMode::Stop, false),
+        ] {
+            assert_eq!(
+                crate::guardrails::write::runnable(&rule(kind, mode)).is_ok(),
+                runs,
+                "{kind:?} {mode:?}"
+            );
+        }
+    }
+}

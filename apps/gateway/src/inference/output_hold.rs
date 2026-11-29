@@ -424,6 +424,10 @@ impl Audience {
     pub(crate) fn left(&self) -> bool {
         self.0.load(Ordering::Relaxed)
     }
+    /// An audience that is gone already: the check starts no detector call.
+    pub(crate) fn gone() -> Self {
+        Self(Arc::new(AtomicBool::new(true)))
+    }
 }
 
 /// The refusal of the decision on `text` (`decide_apart`). A check whose
@@ -481,7 +485,8 @@ fn decide_apart(
             Some(_pending) => {
                 let check = facts.engine.decide_output(
                     &facts.policy,
-                    workspace,
+                    &facts.principal,
+                    facts.request_id,
                     Arc::new(text),
                     left_by.map_or(deadline, |by| by.min(deadline)),
                     &audience,

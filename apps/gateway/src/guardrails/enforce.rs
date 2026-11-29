@@ -793,7 +793,7 @@ mod output;
 mod refusal;
 use refusal::refusing_action;
 mod redact;
-pub use model_rules::{ModelText, inspected_text, new_content};
+pub use model_rules::{ModelText, inspected_text, new_content, output_content};
 
 #[cfg(test)]
 #[path = "enforce_tests.rs"]

@@ -190,6 +190,15 @@ fn threshold(v: f64) -> Result<Threshold, Refusal> {
     }
     Ok(t as Threshold)
 }
+/// A model rule's output modes. A model judges the whole output once,
+/// after it is generated (the output check), so there is no point in a
+/// stream at which to `stop` it: `stop` is not runnable for one.
+const MODEL_OUTPUT_MODES: &[super::policy::OutputMode] = &[
+    super::policy::OutputMode::Off,
+    super::policy::OutputMode::Monitor,
+    super::policy::OutputMode::Block,
+];
+
 fn needs<T: PartialEq>(allowed: &[T], v: &T) -> Result<(), Refusal> {
     if allowed.contains(v) {
         Ok(())
@@ -410,7 +419,7 @@ fn pattern_runnable(r: &Rule) -> Result<(), Refusal> {
 /// cover, monitoring or blocking input. No write sends a detector model yet,
 /// so a System One rule written through the API is never runnable.
 fn systemone_runnable(r: &Rule) -> Result<(), Refusal> {
-    use super::policy::{OutputMode, available::systemone};
+    use super::policy::available::systemone;
     if r.detector.reference.is_none()
         || r.detector.categories.is_empty()
         || !r.detector.patterns.is_empty()
@@ -427,7 +436,7 @@ fn systemone_runnable(r: &Rule) -> Result<(), Refusal> {
         return Err(Refusal::DetectorUnavailable);
     }
     needs(systemone::INPUT_ACTIONS, &r.input_action)?;
-    needs(&[OutputMode::Off], &r.output_mode)?;
+    needs(MODEL_OUTPUT_MODES, &r.output_mode)?;
     for w in &r.workloads {
         needs(available::WORKLOADS, w)?;
     }
@@ -440,7 +449,7 @@ fn systemone_runnable(r: &Rule) -> Result<(), Refusal> {
 /// rubric of its own (0105). No write sends a detector model yet, so a judge
 /// rule written through the API is never runnable.
 fn judge_runnable(r: &Rule) -> Result<(), Refusal> {
-    use super::policy::{Category, OutputMode, Protection, available::judge};
+    use super::policy::{Category, Protection, available::judge};
     if r.detector.reference.is_none()
         || r.detector.categories.is_empty()
         || !r.detector.patterns.is_empty()
@@ -470,7 +479,7 @@ fn judge_runnable(r: &Rule) -> Result<(), Refusal> {
         }
     }
     needs(judge::INPUT_ACTIONS, &r.input_action)?;
-    needs(&[OutputMode::Off], &r.output_mode)?;
+    needs(MODEL_OUTPUT_MODES, &r.output_mode)?;
     for w in &r.workloads {
         needs(available::WORKLOADS, w)?;
     }

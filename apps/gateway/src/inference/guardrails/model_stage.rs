@@ -41,13 +41,14 @@ impl DetectorParent {
 /// `detector_failed` before the request's own deadline drops the stage.
 const RECORDING_TIME: std::time::Duration = std::time::Duration::from_millis(250);
 
-/// The request a model stage decides on (`Engine::model_stage`): the client
-/// request its detector calls are linked to, its workload and its deadline.
+/// The request a model stage decides on (`Engine::model_stage`,
+/// `Engine::output_model_stage`): the client request its detector calls are
+/// linked to, its workload and its deadline.
 #[derive(Clone, Copy)]
-pub(super) struct ModelStage {
-    pub(super) parent: Uuid,
-    pub(super) workload: Workload,
-    pub(super) deadline: tokio::time::Instant,
+pub(in crate::inference) struct ModelStage {
+    pub(in crate::inference) parent: Uuid,
+    pub(in crate::inference) workload: Workload,
+    pub(in crate::inference) deadline: tokio::time::Instant,
 }
 
 /// One detector call of the stage: the model rules it answers (each reads
@@ -115,7 +116,6 @@ impl crate::inference::Engine {
         text: Option<&ModelText>,
         decision: &mut Decision,
     ) -> Option<InferenceError> {
-        use futures_util::StreamExt as _;
         if decision.refusal.is_some() {
             return None;
         }
@@ -130,37 +130,9 @@ impl crate::inference::Engine {
             decision.model_refused();
             return None;
         };
-        let deadline = stage
-            .deadline
-            .checked_sub(RECORDING_TIME)
-            .unwrap_or(stage.deadline);
-        let calls = calls(fits);
-        let asking: Vec<_> = calls
-            .iter()
-            .map(|c| {
-                self.ask(
-                    principal,
-                    DetectorParent::new(stage.parent),
-                    c,
-                    text,
-                    deadline,
-                )
-            })
-            .collect();
-        let mut answers: Vec<_> = futures_util::stream::iter(asking)
-            .buffered(self.guardrail_shares.share())
-            .collect()
+        let (calls, answers) = self
+            .answers(principal, stage.parent, fits, text, stage.deadline, None)
             .await;
-        if calls.len() > 1 {
-            for (c, answer) in calls.iter().zip(answers.iter_mut()) {
-                if matches!(answer, Err(DetectError::Failed(InferenceError::Busy))) {
-                    // Boxed: a detector call's future contains a workload's
-                    // guardrail step, which contains this stage.
-                    let parent = DetectorParent::new(stage.parent);
-                    *answer = Box::pin(self.ask(principal, parent, c, text, deadline)).await;
-                }
-            }
-        }
         let mut denial = None;
         for (c, answer) in calls.iter().zip(&answers) {
             for &(r, m) in &c.rules {
@@ -174,8 +146,127 @@ impl crate::inference::Engine {
         decision.denied(event).then_some(error)
     }
 
+    /// The output model rules' part of an output decision (#844, design §14
+    /// "Output model rules"): after the pattern rules, and only when none of
+    /// them refused, the model rules with an output mode judge what the
+    /// client receives (`model_rules::output_content`), grouped and bounded
+    /// as on input, by `stage.deadline`. Their calls are linked to the client
+    /// request `stage.parent`. Once the client has left (`audience`), no call
+    /// starts: those rules record `skipped`. A finding is `monitored`, or
+    /// `blocked` (withholding the output) under a block rule; a failure
+    /// records `detector_failed` and withholds the output only under a
+    /// fail-closed block rule. No output, answer or score is kept.
+    pub(in crate::inference) async fn output_model_stage(
+        &self,
+        principal: &Principal,
+        policy: &Policy,
+        stage: ModelStage,
+        output: &crate::guardrails::output::OutputText,
+        audience: &crate::inference::output_hold::Audience,
+        decision: &mut Decision,
+    ) {
+        if decision.refusal.is_some() {
+            return;
+        }
+        let rules: Vec<_> = policy.output_model_rules().collect();
+        let Some(cap) = rules
+            .iter()
+            .map(|(_, m)| m.detector.max_input_bytes())
+            .max()
+        else {
+            return;
+        };
+        let Some(text) = crate::guardrails::enforce::output_content(output, cap) else {
+            return;
+        };
+        // Output past the per-attempt cap was not all read: as too large.
+        let too_large_bytes = if output.overflowed() {
+            usize::MAX
+        } else {
+            text.bytes()
+        };
+        let (fits, too_large): (Vec<_>, Vec<_>) = rules
+            .into_iter()
+            .partition(|(_, m)| too_large_bytes <= m.detector.max_input_bytes());
+        for (r, _) in too_large {
+            decision.output_model_verdict(r, Err(RefusalKind::OutputTooLarge));
+        }
+        let ModelText::Text(text) = text else {
+            decision.model_refused();
+            return;
+        };
+        let (calls, answers) = self
+            .answers(
+                principal,
+                stage.parent,
+                fits,
+                &text,
+                stage.deadline,
+                Some(audience),
+            )
+            .await;
+        for (c, answer) in calls.iter().zip(&answers) {
+            for &(r, m) in &c.rules {
+                output_verdict(decision, r, m, answer, audience.left());
+            }
+        }
+        decision.model_refused();
+    }
+
+    /// The detector calls of `rules` about `text` and their answers, in the
+    /// order of [`calls`]: by `deadline` (less the time recording takes),
+    /// never more of them at once than the workspace's share of the pool; one
+    /// that the request's own requests-at-once limit refused while another
+    /// ran is asked again once they have all ended. With an `audience`, a
+    /// call whose client has left is not started ([`Self::ask`]).
+    async fn answers<'p>(
+        &self,
+        principal: &Principal,
+        parent: Uuid,
+        rules: Vec<(&'p CompiledRule, &'p ModelRule)>,
+        text: &str,
+        deadline: tokio::time::Instant,
+        audience: Option<&crate::inference::output_hold::Audience>,
+    ) -> (Vec<Asked<'p>>, Vec<Result<Answers, DetectError>>) {
+        use futures_util::StreamExt as _;
+        let deadline = deadline.checked_sub(RECORDING_TIME).unwrap_or(deadline);
+        let calls = calls(rules);
+        let asking: Vec<_> = calls
+            .iter()
+            .map(|c| {
+                self.ask(
+                    principal,
+                    DetectorParent::new(parent),
+                    c,
+                    text,
+                    deadline,
+                    audience,
+                )
+            })
+            .collect();
+        let mut answers: Vec<_> = futures_util::stream::iter(asking)
+            .buffered(self.guardrail_shares.share())
+            .collect()
+            .await;
+        if calls.len() > 1 {
+            for (c, answer) in calls.iter().zip(answers.iter_mut()) {
+                if matches!(answer, Err(DetectError::Failed(InferenceError::Busy))) {
+                    // Boxed: a detector call's future contains a workload's
+                    // guardrail step, which contains this stage.
+                    let parent = DetectorParent::new(parent);
+                    *answer =
+                        Box::pin(self.ask(principal, parent, c, text, deadline, audience)).await;
+                }
+            }
+        }
+        (calls, answers)
+    }
+
     /// One detector call about `text`, by `deadline` and its own
-    /// `timeout_ms` (from when it starts), one arm per model detector.
+    /// `timeout_ms` (from when it starts), one arm per model detector. With
+    /// an `audience` whose client has left, it is not made
+    /// ([`DetectError::NotMade`]): no work that costs money starts for a
+    /// client that is gone.
     async fn ask(
         &self,
         principal: &Principal,
@@ -183,8 +274,12 @@ impl crate::inference::Engine {
         call: &Asked<'_>,
         text: &str,
         deadline: tokio::time::Instant,
+        audience: Option<&crate::inference::output_hold::Audience>,
     ) -> Result<Answers, DetectError> {
         use crate::guardrails::{judge, model::ModelDetector, systemone};
+        if audience.is_some_and(crate::inference::output_hold::Audience::left) {
+            return Err(DetectError::NotMade);
+        }
         let started = std::time::Instant::now();
         let model = call.model;
         let until = deadline.min(
@@ -268,4 +363,35 @@ fn verdict(
         decision.wait_at_least(seconds);
     }
     None
+}
+
+/// Record one output model rule's verdict on its call's answer. A call not
+/// made because the client left records `skipped`; one the pool or share
+/// refused is decided as an output check without a slot; a failure is
+/// classed as on input, except that the request's own denial of the call (a
+/// budget, a rate) cannot answer a response already generated and charged:
+/// it withholds as unavailable under a fail-closed block rule.
+fn output_verdict(
+    decision: &mut Decision,
+    r: &CompiledRule,
+    m: &ModelRule,
+    answer: &Result<Answers, DetectError>,
+    left: bool,
+) {
+    let error = match answer {
+        Ok(answers) => {
+            let found = m.detector.found(&r.categories, answers);
+            decision.output_model_verdict(r, found.as_deref().ok_or(RefusalKind::DetectorFailed));
+            return;
+        }
+        Err(DetectError::NotMade) if left => return decision.output_model_unasked(r),
+        Err(DetectError::NotMade) => return decision.output_model_not_made(r),
+        Err(DetectError::Failed(error)) => *error,
+    };
+    let kind = match failure(error) {
+        Failure::Unavailable | Failure::Denied(_) => RefusalKind::Unavailable,
+        Failure::DetectorFailed => RefusalKind::DetectorFailed,
+        Failure::TooLarge => RefusalKind::OutputTooLarge,
+    };
+    decision.output_model_verdict(r, Err(kind));
 }
