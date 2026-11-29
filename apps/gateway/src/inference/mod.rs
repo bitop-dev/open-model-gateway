@@ -368,7 +368,7 @@ impl Engine {
         // The workspace's output rules come from the same policy: the
         // delivered attempt's output is checked after it.
         let checked = self.guard_generation(&principal, request, request_id, op, deadline);
-        let (request, unadmitted, output) = checked
+        let (request, unadmitted, output, _) = checked
             .await
             .inspect_err(|&e| telemetry.finish(telemetry::Outcome::Error, Some(e)))?;
         let plan = timeout_at(

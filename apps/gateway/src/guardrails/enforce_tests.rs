@@ -854,7 +854,11 @@ fn an_admission_denial_answers_unless_a_rule_blocked() {
 #[test]
 fn new_content_follows_the_last_assistant_turn_and_a_prefill_is_not_one() {
     let tool = said(Role::Tool, "tool says");
-    let new = |messages| new_content(&request(messages, vec![], MessagesOptions::default()));
+    let new =
+        |messages| match new_content(&request(messages, vec![], MessagesOptions::default()), 64) {
+            Some(ModelText::Text(text)) => text,
+            other => panic!("{other:?}"),
+        };
     assert_eq!(
         new(vec![
             said(Role::System, "system"),
@@ -884,4 +888,26 @@ fn new_content_follows_the_last_assistant_turn_and_a_prefill_is_not_one() {
         ]),
         "new"
     );
+}
+
+#[test]
+fn model_text_above_the_cap_is_measured_never_joined() {
+    let long = "a".repeat(40);
+    let messages = vec![said(Role::User, &long), said(Role::Tool, &long)];
+    let req = request(messages, vec![], MessagesOptions::default());
+    assert_eq!(
+        new_content(&req, 82),
+        Some(ModelText::Text(format!("{long}\n\n{long}")))
+    );
+    assert_eq!(
+        new_content(&req, 81),
+        Some(ModelText::TooLarge(82)),
+        "pieces and separators"
+    );
+    let empty = request(
+        vec![said(Role::User, "  ")],
+        vec![],
+        MessagesOptions::default(),
+    );
+    assert_eq!(new_content(&empty, 64), None, "nothing to judge");
 }

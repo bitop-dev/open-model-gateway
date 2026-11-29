@@ -44,6 +44,8 @@ struct Upstream {
     chats: AtomicUsize,
     /// Token counts a provider was asked for.
     counts: AtomicUsize,
+    /// How long the detector takes to answer, in milliseconds.
+    delay_ms: AtomicUsize,
 }
 fn mock(up: Arc<Upstream>) -> Router {
     Router::new().fallback(move |uri: Uri, body: String| {
@@ -54,6 +56,8 @@ fn mock(up: Arc<Upstream>) -> Router {
                     .lock()
                     .unwrap()
                     .push(serde_json::from_str(&body).unwrap_or(Value::Null));
+                let delay = up.delay_ms.load(Ordering::SeqCst) as u64;
+                tokio::time::sleep(std::time::Duration::from_millis(delay)).await;
                 let (status, answer) = up
                     .detector
                     .lock()
@@ -107,28 +111,34 @@ async fn world_on(pool: PgPool, guardrail_pool: usize, provider: &str) -> World 
         .await
         .unwrap();
     add_deployment(&f, provider, "env:NOT_RESOLVED", None, "gpt-test", 1).await;
-    sqlx::query("UPDATE models SET supported_protocols=ARRAY['chat_completions','messages'] WHERE id<>ALL(SELECT model_id FROM deployments WHERE upstream_model='guard-up')")
+    sqlx::query("UPDATE models SET supported_protocols=ARRAY['chat_completions','messages'] WHERE NOT ('systemone'=ANY(supported_protocols))")
         .execute(&pool)
         .await
         .unwrap();
-    let (model, connection, deployment) = (Uuid::now_v7(), Uuid::now_v7(), Uuid::now_v7());
-    sqlx::query("INSERT INTO models(id,public_name,supported_protocols) VALUES($1,'company/guard',ARRAY['systemone'])")
-        .bind(model).execute(&pool).await.unwrap();
+    let connection = Uuid::now_v7();
     sqlx::query("INSERT INTO provider_connections(id,name,provider,credential_ref,enabled) VALUES($1,'Guard','openrouter','env:NOT_RESOLVED',true)")
         .bind(connection).execute(&pool).await.unwrap();
-    sqlx::query("INSERT INTO deployments(id,model_id,provider_connection_id,upstream_model,enabled) VALUES($1,$2,$3,'guard-up',true)")
-        .bind(deployment).bind(model).bind(connection).execute(&pool).await.unwrap();
-    let na = |m: &str| json!({"meter":m,"not_applicable":true});
-    let lines = json!([
-        {"meter":"input_tokens","microusd_per_batch":"1000000","batch":1_000_000,"unit_label":"/M tokens","sku_label":"Input"},
-        {"meter":"output_tokens","microusd_per_batch":"0","batch":1_000_000,"unit_label":"/M tokens","sku_label":"Output"},
-        {"meter":"requests","microusd_per_batch":"0","batch":1,"unit_label":"/request","sku_label":"Request"},
-        na("cache_read_tokens"), na("cache_write_tokens"), na("cache_write_5m_tokens"), na("cache_write_1h_tokens"),
-        na("output_images"), na("input_characters"), na("input_audio_seconds_ms"), na("output_audio_seconds_ms"), na("search_units")
-    ]);
-    sqlx::query("INSERT INTO deployment_prices(id,deployment_id,input_token_limit,output_token_limit,pricing_version,price_lines,max_units,created_at) VALUES($1,$2,70000,50,3,$3,'{}',clock_timestamp())")
+    // Two System One models: `company/guard` and `company/guard2`.
+    for (name, upstream) in [
+        ("company/guard", "guard-up"),
+        ("company/guard2", "guard-up-2"),
+    ] {
+        let (model, deployment) = (Uuid::now_v7(), Uuid::now_v7());
+        sqlx::query("INSERT INTO models(id,public_name,supported_protocols) VALUES($1,$2,ARRAY['systemone'])")
+        .bind(model).bind(name).execute(&pool).await.unwrap();
+        sqlx::query("INSERT INTO deployments(id,model_id,provider_connection_id,upstream_model,enabled) VALUES($1,$2,$3,$4,true)")
+        .bind(deployment).bind(model).bind(connection).bind(upstream).execute(&pool).await.unwrap();
+        let na = |m: &str| json!({"meter":m,"not_applicable":true});
+        let lines = json!([
+            {"meter":"input_tokens","microusd_per_batch":"1000000","batch":1_000_000,"unit_label":"/M tokens","sku_label":"Input"},
+            {"meter":"output_tokens","microusd_per_batch":"0","batch":1_000_000,"unit_label":"/M tokens","sku_label":"Output"},
+            {"meter":"requests","microusd_per_batch":"0","batch":1,"unit_label":"/request","sku_label":"Request"},
+            na("cache_read_tokens"), na("cache_write_tokens"), na("cache_write_5m_tokens"), na("cache_write_1h_tokens"),
+            na("output_images"), na("input_characters"), na("input_audio_seconds_ms"), na("output_audio_seconds_ms"), na("search_units")
+        ]);
+        sqlx::query("INSERT INTO deployment_prices(id,deployment_id,input_token_limit,output_token_limit,pricing_version,price_lines,max_units,created_at) VALUES($1,$2,70000,50,3,$3,'{}',clock_timestamp())")
         .bind(Uuid::new_v4()).bind(deployment).bind(lines).execute(&pool).await.unwrap();
-    sqlx::query(
+        sqlx::query(
         "INSERT INTO workspace_model_grants(workspace_id,model_id,source) VALUES($1,$2,'direct')",
     )
     .bind(f.principal.workspace_id)
@@ -136,6 +146,7 @@ async fn world_on(pool: PgPool, guardrail_pool: usize, provider: &str) -> World 
     .execute(&pool)
     .await
     .unwrap();
+    }
     let up = Arc::new(Upstream::default());
     let (upstream, mock_server) = serve(mock(up.clone())).await;
     let mut registry = ProviderRegistry::default();
@@ -238,10 +249,29 @@ async fn rule(w: &World, columns: &str, values: &str) {
 }
 /// A System One rule for `moderation` on generation.
 async fn systemone(w: &World, action: &str, on_error: &str, threshold: &str) {
+    model_rule(
+        w,
+        "company/guard",
+        "moderation",
+        action,
+        on_error,
+        threshold,
+    )
+    .await;
+}
+/// A System One rule for `category` (its protection too) asking `model`.
+async fn model_rule(
+    w: &World,
+    model: &str,
+    category: &str,
+    action: &str,
+    on_error: &str,
+    threshold: &str,
+) {
     rule(
         w,
         "name,protection,detector_kind,detector_ref,categories,input_action,redact_scope,output_mode,on_error,threshold,workloads,uninspectable",
-        &format!("'Moderation','moderation','systemone','company/guard','{{moderation}}','{action}','user_text','off','{on_error}',{threshold},'{{generation}}','deny'"),
+        &format!("'{category}','{category}','systemone','{model}','{{{category}}}','{action}','user_text','off','{on_error}',{threshold},'{{generation}}','deny'"),
     )
     .await;
 }
@@ -457,18 +487,156 @@ async fn an_admission_denial_of_the_detector_is_answered_unchanged(pool: PgPool)
     );
 }
 
-/// One request's model rules never take more of the detector pool than a
-/// workspace's share: with a share of one, two fail-closed rules are both
+/// One request's calls never take more of the detector pool than a
+/// workspace's share: with a share of one, two detector models are both
 /// asked, one after the other, and the request is answered.
 #[dbtest::test]
-async fn more_model_rules_than_the_workspace_s_share_still_answer(pool: PgPool) {
+async fn more_calls_than_the_workspace_s_share_still_answer(pool: PgPool) {
     let w = world_on(pool, 4, "openai").await;
     systemone(&w, "block", "fail_closed", "0.5").await;
-    systemone(&w, "block", "fail_closed", "0.4").await;
+    model_rule(
+        &w,
+        "company/guard2",
+        "moderation",
+        "block",
+        "fail_closed",
+        "0.5",
+    )
+    .await;
     let (status, body, _) = chat(&w, said("text")).await;
     assert_eq!(status, StatusCode::OK, "{body}");
     assert_eq!(w.up.asked.lock().unwrap().len(), 2);
     assert_eq!(w.up.chats.load(Ordering::SeqCst), 1);
+}
+
+/// Rules that name one detector model are asked in one call, with the
+/// union of their categories, and each reads the answer with its own
+/// threshold and action.
+#[dbtest::test]
+async fn rules_naming_one_model_share_one_call(pool: PgPool) {
+    let w = world(pool).await;
+    systemone(&w, "monitor", "fail_open", "0.95").await;
+    model_rule(
+        &w,
+        "company/guard",
+        "prompt_injection",
+        "block",
+        "fail_closed",
+        "0.5",
+    )
+    .await;
+    systemone(&w, "block", "fail_closed", "0.5").await;
+    *w.up.detector.lock().unwrap() = Some((
+        StatusCode::OK,
+        scores(&[("moderation", 0.9), ("prompt_injection", 0.1)]),
+    ));
+    let (status, body, _) = chat(&w, said("text")).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    assert_eq!(body["error"]["guardrail"]["category"], "moderation");
+    let asked = w.up.asked.lock().unwrap().clone();
+    assert_eq!(asked.len(), 1, "one call for the three rules");
+    let mut questions: Vec<_> = asked[0]["questions"]
+        .as_object()
+        .unwrap()
+        .keys()
+        .cloned()
+        .collect();
+    questions.sort();
+    assert_eq!(questions, ["moderation", "prompt_injection"]);
+    let actions: Vec<_> = events(&w).await.into_iter().map(|e| (e.0, e.3)).collect();
+    assert_eq!(
+        actions,
+        [("blocked".to_owned(), true)],
+        "0.9 is under the monitor rule's 0.95; only the block rule finds it"
+    );
+}
+
+/// A call that was never made (the workspace's share is full) is decided as
+/// a scan with no slot: a fail-closed rule refuses `guardrail_unavailable`
+/// and writes no decision; a fail-open rule records `skipped`.
+#[dbtest::test]
+async fn a_call_not_made_writes_no_decision_and_a_fail_open_rule_skips(pool: PgPool) {
+    let w = Arc::new(world_on(pool, 4, "openai").await);
+    systemone(&w, "block", "fail_closed", "0.5").await;
+    w.up.delay_ms.store(1_500, Ordering::SeqCst);
+    let busy = |w: Arc<World>| async move {
+        let first = tokio::spawn({
+            let w = w.clone();
+            async move { chat(&w, said("first")).await.0 }
+        });
+        while w.up.asked.lock().unwrap().is_empty() {
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        let second = chat(&w, said("second")).await;
+        (first.await.unwrap(), second)
+    };
+    let (first, (status, body, headers)) = busy(w.clone()).await;
+    assert_eq!(first, StatusCode::OK);
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{body}");
+    assert_eq!(body["error"]["code"], "guardrail_unavailable");
+    assert!(headers.get("retry-after").is_some());
+    assert!(events(&w).await.is_empty(), "no call, no decision");
+    reset_rules(&w).await;
+    w.up.asked.lock().unwrap().clear();
+    systemone(&w, "block", "fail_open", "0.5").await;
+    let (first, (status, body, _)) = busy(w.clone()).await;
+    assert_eq!((first, status), (StatusCode::OK, StatusCode::OK), "{body}");
+    let actions: Vec<_> = events(&w).await.into_iter().map(|e| e.0).collect();
+    assert_eq!(actions, ["skipped"]);
+}
+
+/// The request's own requests-at-once limit (one): its second detector call,
+/// refused while the first ran, is asked once the first has ended.
+#[dbtest::test]
+async fn the_request_s_own_limit_on_requests_at_once_serializes_its_calls(pool: PgPool) {
+    let w = world(pool).await;
+    w.f.policy("workspace_local_policies", None, None, Some(1), None)
+        .await;
+    w.up.delay_ms.store(300, Ordering::SeqCst);
+    systemone(&w, "block", "fail_closed", "0.5").await;
+    model_rule(
+        &w,
+        "company/guard2",
+        "moderation",
+        "block",
+        "fail_closed",
+        "0.5",
+    )
+    .await;
+    let (status, body, _) = chat(&w, said("text")).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(w.up.asked.lock().unwrap().len(), 2, "both models answered");
+}
+
+/// A detector call over the request's own requests-per-minute limit is
+/// answered with that limit's 429, not a guardrail error.
+#[dbtest::test]
+async fn a_detector_call_over_the_request_s_rate_is_answered_with_its_429(pool: PgPool) {
+    let w = world(pool).await;
+    w.f.policy("workspace_local_policies", Some(1), None, None, None)
+        .await;
+    systemone(&w, "block", "fail_closed", "0.5").await;
+    model_rule(
+        &w,
+        "company/guard2",
+        "moderation",
+        "block",
+        "fail_closed",
+        "0.5",
+    )
+    .await;
+    let (status, body, _) = chat(&w, said("text")).await;
+    assert_eq!(status, StatusCode::TOO_MANY_REQUESTS, "{body}");
+    assert_ne!(body["error"]["code"], "guardrail_unavailable");
+    assert_eq!(
+        w.up.asked.lock().unwrap().len(),
+        1,
+        "the minute's one request"
+    );
+    assert_eq!(w.up.chats.load(Ordering::SeqCst), 0);
+    let refused: Vec<_> = events(&w).await.into_iter().filter(|e| e.3).collect();
+    assert_eq!(refused.len(), 1);
+    assert_eq!(refused[0].0, "detector_failed");
 }
 
 /// A detector model is asked about the request as it would be sent: a value
@@ -492,46 +660,56 @@ async fn a_detector_is_asked_about_the_redacted_text(pool: PgPool) {
     assert!(state.starts_with("key [REDACTED"), "{state}");
 }
 
-/// A token count is never admitted and sends nothing to a model that
-/// answers, so its model rules make no (paid) detector call: only its
-/// pattern rules apply.
+/// A token count is never judged by a model rule. Under a block rule it
+/// stays in the gateway (its own estimate: the provider receives nothing,
+/// since a provider count would send the prompt past the rule); under a
+/// monitor rule the provider counts it. Each records `skipped`.
 #[dbtest::test]
-async fn a_token_count_asks_no_detector(pool: PgPool) {
+async fn a_token_count_is_never_judged_and_a_block_rule_keeps_it_local(pool: PgPool) {
     let w = world_on(pool, super::GUARDRAIL_CONCURRENCY, "anthropic").await;
-    systemone(&w, "block", "fail_closed", "0.5").await;
-    *w.up.detector.lock().unwrap() = Some((StatusCode::OK, scores(&[("moderation", 0.9)])));
-    let response = reqwest::Client::builder()
-        .no_proxy()
-        .build()
-        .unwrap()
-        .post(format!("{}/v1/messages/count_tokens", w.base))
-        .bearer_auth(&w.token)
-        .header("anthropic-version", "2023-06-01")
-        .json(&json!({"model":"company/smart","messages":[{"role":"user","content":"text"}]}))
-        .send()
-        .await
-        .unwrap();
-    let status = response.status();
-    let body: Value = response.json().await.unwrap_or(Value::Null);
-    assert!(status.is_success(), "{status} {body}");
-    assert_eq!(
-        w.up.counts.load(Ordering::SeqCst),
-        1,
-        "the provider counted"
-    );
-    assert!(w.up.asked.lock().unwrap().is_empty(), "no detector call");
+    let client = reqwest::Client::builder().no_proxy().build().unwrap();
+    let send = |path: &'static str, body: Value| {
+        client
+            .post(format!("{}{path}", w.base))
+            .bearer_auth(&w.token)
+            .header("anthropic-version", "2023-06-01")
+            .json(&body)
+            .send()
+    };
+    let count = json!({"model":"company/smart","messages":[{"role":"user","content":"text"}]});
+    for (action, provider_counts) in [("block", 0), ("monitor", 1)] {
+        reset_rules(&w).await;
+        w.up.counts.store(0, Ordering::SeqCst);
+        systemone(&w, action, "fail_closed", "0.5").await;
+        *w.up.detector.lock().unwrap() = Some((StatusCode::OK, scores(&[("moderation", 0.9)])));
+        let response = send("/v1/messages/count_tokens", count.clone())
+            .await
+            .unwrap();
+        let status = response.status();
+        let body: Value = response.json().await.unwrap_or(Value::Null);
+        assert!(status.is_success(), "{action}: {status} {body}");
+        assert!(body["input_tokens"].as_u64().unwrap() > 0, "{body}");
+        assert_eq!(
+            w.up.counts.load(Ordering::SeqCst),
+            provider_counts,
+            "{action}"
+        );
+        assert!(
+            w.up.asked.lock().unwrap().is_empty(),
+            "{action}: no detector call"
+        );
+        let last = events(&w).await.pop().unwrap();
+        assert_eq!((last.0.as_str(), last.3), ("skipped", false), "{action}");
+    }
     // The same text in a request that is answered is judged (and blocked).
-    let blocked = reqwest::Client::builder()
-        .no_proxy()
-        .build()
-        .unwrap()
-        .post(format!("{}/v1/messages", w.base))
-        .bearer_auth(&w.token)
-        .header("anthropic-version", "2023-06-01")
-        .json(&json!({"model":"company/smart","max_tokens":16,"messages":[{"role":"user","content":"text"}]}))
-        .send()
-        .await
-        .unwrap();
+    reset_rules(&w).await;
+    systemone(&w, "block", "fail_closed", "0.5").await;
+    let blocked = send(
+        "/v1/messages",
+        json!({"model":"company/smart","max_tokens":16,"messages":[{"role":"user","content":"text"}]}),
+    )
+    .await
+    .unwrap();
     assert_eq!(blocked.status().as_u16(), 400);
     assert_eq!(w.up.asked.lock().unwrap().len(), 1);
 }

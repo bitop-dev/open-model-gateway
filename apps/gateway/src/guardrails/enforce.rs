@@ -795,7 +795,7 @@ pub(super) fn owned(v: &Value, part: Part, input: &mut Inspection<'_>) {
 mod model_rules;
 mod output;
 mod redact;
-pub use model_rules::{inspected_text, new_content};
+pub use model_rules::{ModelText, inspected_text, new_content};
 
 #[cfg(test)]
 #[path = "enforce_tests.rs"]

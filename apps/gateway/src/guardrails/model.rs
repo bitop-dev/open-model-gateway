@@ -2,8 +2,8 @@
 //! failures are answered (#843, design §4). System One is the first model
 //! detector; another (the LLM judge, #844) adds its own [`ModelDetector`]
 //! variant and its arm in `Engine::ask`.
-use super::policy::Threshold;
-use crate::inference::error::InferenceError;
+use super::policy::{Category, Threshold};
+use crate::inference::{error::InferenceError, workload_types::SystemoneResponse};
 
 /// A model rule's `timeout_ms` when it sets none (never beyond the request's
 /// deadline).
@@ -38,6 +38,28 @@ impl ModelDetector {
             Self::Systemone { .. } => "systemone",
         }
     }
+    /// Whether two rules of this detector that name the same model (and
+    /// `timeout_ms`) are asked in one call, each reading the shared answer
+    /// with its own settings.
+    pub fn same_call(self, other: Self) -> bool {
+        match (self, other) {
+            (Self::Systemone { .. }, Self::Systemone { .. }) => true,
+        }
+    }
+    /// The categories of `categories` this rule finds in a call's answers,
+    /// or `None` for an invalid answer.
+    pub fn found(self, categories: &[Category], answers: &Answers) -> Option<Vec<Category>> {
+        match (self, answers) {
+            (Self::Systemone { threshold }, Answers::Systemone(r)) => {
+                super::systemone::found(threshold, categories, r)
+            }
+        }
+    }
+}
+
+/// What one detector call answered.
+pub enum Answers {
+    Systemone(SystemoneResponse),
 }
 
 /// How a detector call's failure is answered under a fail-closed rule.
@@ -54,8 +76,12 @@ pub enum Failure {
     DetectorFailed,
     /// The request's own credentials or limits refused the detector call (a
     /// key revoked meanwhile, a budget, unresolved usage, a token
-    /// reservation): that error, unchanged.
+    /// reservation, its key's or workspace's requests at once or per minute,
+    /// a provider's own rate limit): that error, unchanged.
     Denied(InferenceError),
+    /// The text is more than the detector model reads: 400
+    /// `guardrail_input_too_large`, not retryable.
+    TooLarge,
 }
 
 /// The class of a detector call's error. Exhaustive: a new error is classed
@@ -64,7 +90,6 @@ pub fn failure(error: InferenceError) -> Failure {
     use InferenceError as E;
     match error {
         E::Timeout
-        | E::Busy
         | E::ScopeBusy
         | E::UpstreamUnavailable
         | E::Overloaded
@@ -73,7 +98,11 @@ pub fn failure(error: InferenceError) -> Failure {
         | E::Storage
         | E::GuardrailUnavailable
         | E::GuardrailThrottled(_) => Failure::Unavailable,
-        E::Unauthenticated
+        // `Busy` is a requests-at-once or per-minute limit of the request's
+        // key or workspace (a full guardrail pool or share is not an error
+        // of the call: `DetectError::NotMade`), or the provider's 429.
+        E::Busy
+        | E::Unauthenticated
         | E::BudgetExceeded(_)
         | E::UnresolvedUsage(_)
         | E::TokenReservationExceedsLimit(_)
@@ -81,7 +110,6 @@ pub fn failure(error: InferenceError) -> Failure {
         E::InvalidRequest
         | E::InvalidField(_)
         | E::UnknownField(_)
-        | E::ContextLength
         | E::ModelUnavailable
         | E::Unsupported
         | E::Configuration
@@ -89,6 +117,7 @@ pub fn failure(error: InferenceError) -> Failure {
         | E::UpstreamRejected
         | E::InvalidUpstream
         | E::Guardrail(_) => Failure::DetectorFailed,
+        E::ContextLength => Failure::TooLarge,
     }
 }
 
@@ -99,9 +128,9 @@ mod tests {
     #[test]
     fn failures_are_classed_as_the_design_says() {
         use InferenceError as E;
+        assert_eq!(failure(E::ContextLength), Failure::TooLarge);
         for e in [
             E::Timeout,
-            E::Busy,
             E::UpstreamUnavailable,
             E::RouteCoolingDown(3),
             E::Storage,
@@ -111,6 +140,7 @@ mod tests {
         for e in [
             E::BudgetExceeded(crate::inference::error::LimitScope::Workspace),
             E::Unauthenticated,
+            E::Busy,
         ] {
             assert_eq!(failure(e), Failure::Denied(e), "{e:?}");
         }

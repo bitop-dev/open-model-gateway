@@ -49,6 +49,42 @@ impl Policy {
             .filter(move |r| r.workloads.contains(&workload))
             .filter_map(|r| r.model.as_ref().map(|m| (r, m)))
     }
+    /// The most text any of `workload`'s model rules reads (`None`: no
+    /// model rule applies).
+    pub fn model_input_cap(&self, workload: Workload) -> Option<usize> {
+        self.model_rules(workload)
+            .map(|(_, m)| m.detector.max_input_bytes())
+            .max()
+    }
+}
+
+/// The text the model rules read, or its length when that is more than any
+/// of them reads (it is then never joined).
+#[derive(Debug, PartialEq, Eq)]
+pub enum ModelText {
+    Text(String),
+    TooLarge(usize),
+}
+impl ModelText {
+    /// The text's length in bytes of UTF-8.
+    pub fn len(&self) -> usize {
+        match self {
+            Self::Text(t) => t.len(),
+            Self::TooLarge(n) => *n,
+        }
+    }
+    /// `pieces` joined by blank lines, unless longer than `cap`; `None` when
+    /// no piece has text.
+    fn of(mut pieces: Vec<&str>, cap: usize) -> Option<Self> {
+        pieces.retain(|t| !t.trim().is_empty());
+        let separators = 2 * pieces.len().checked_sub(1)?;
+        let len = pieces.iter().map(|t| t.len()).sum::<usize>() + separators;
+        Some(if len > cap {
+            Self::TooLarge(len)
+        } else {
+            Self::Text(pieces.join("\n\n"))
+        })
+    }
 }
 
 impl Decision {
@@ -94,6 +130,55 @@ impl Decision {
         self.events.push(event);
         event.refuses.then(|| self.events.len() - 1)
     }
+    /// Record a model rule whose detector call was not made (the guardrail
+    /// pool or the workspace's share was full), as a pattern scan that found
+    /// no slot: nothing was inspected, so a fail-closed rule refuses
+    /// `Unavailable` with no decision of its own (`scanned: false`: it does
+    /// not count toward the key's bound, and a batch line is tried again;
+    /// `scope="guardrail_capacity"` counts it), and a fail-open rule records
+    /// `skipped`.
+    pub fn model_not_made(&mut self, r: &CompiledRule) {
+        if r.on_error == OnError::FailOpen {
+            self.events.push(r.event(r.first(), Action::Skipped, 1));
+            return;
+        }
+        if self
+            .refusal
+            .is_none_or(|c| rank(RefusalKind::Unavailable) < rank(c.kind))
+        {
+            self.refusal = Some(Refusal {
+                kind: RefusalKind::Unavailable,
+                rule_set_id: r.rule_set_id,
+                rule_id: r.id,
+                category: r.first(),
+                detector: r.kind,
+                scanned: false,
+                retry_after: 0,
+            });
+        }
+    }
+    /// A token count's model rules: a count is never judged, so each records
+    /// `skipped`. An enforcing (block) rule keeps the prompt in the gateway:
+    /// the count is the gateway's own estimate, or, when the estimate cannot
+    /// read the request (`estimable` false: an image), it is refused
+    /// `guardrail_not_supported`. Returns whether the count must stay local.
+    pub fn count_unjudged(&mut self, policy: &Policy, estimable: bool) -> bool {
+        if self.refusal.is_some() {
+            return false;
+        }
+        let mut local = false;
+        for (r, _) in policy.model_rules(Workload::Generation) {
+            self.events.push(r.event(r.first(), Action::Skipped, 1));
+            if r.action == InputAction::Block {
+                local = true;
+                if !estimable {
+                    refuse(self, r, RefusalKind::NotSupported, r.first());
+                }
+            }
+        }
+        mark_refused(self);
+        local
+    }
     /// Mark the decision the request is refused with, once every model
     /// rule's verdict is recorded.
     pub fn model_refused(&mut self) {
@@ -136,7 +221,7 @@ impl Decision {
 /// prefill does not count), the user's and the
 /// tools' text, not the system prompt or earlier turns. Image parts are not
 /// text; what cannot be read is decided by `decide` (`uninspectable`).
-pub fn new_content(request: &ChatRequest) -> String {
+pub fn new_content(request: &ChatRequest, cap: usize) -> Option<ModelText> {
     // A trailing assistant turn is a prefill (the start of the answer the
     // client asks for), not history: the boundary is the last assistant turn
     // before the last turn of anyone else.
@@ -166,18 +251,17 @@ pub fn new_content(request: &ChatRequest) -> String {
             None => {}
         }
     }
-    texts.retain(|t| !t.trim().is_empty());
-    texts.join("\n\n")
+    ModelText::of(texts, cap)
 }
 
 /// The text a model rule judges in a request of another workload: every
 /// content segment of its inspection (it has no turns: all of it is new).
-pub fn inspected_text(input: &Inspection<'_>) -> String {
-    input
+pub fn inspected_text(input: &Inspection<'_>, cap: usize) -> Option<ModelText> {
+    let pieces = input
         .segments
         .iter()
         .filter(|s| s.part == Part::Content)
         .map(|s| s.text.as_ref())
-        .collect::<Vec<_>>()
-        .join("\n\n")
+        .collect();
+    ModelText::of(pieces, cap)
 }

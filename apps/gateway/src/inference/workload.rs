@@ -375,7 +375,7 @@ impl Engine {
         request_id: Uuid,
     ) -> Result<W::Response, InferenceError> {
         let call = Call {
-            capacity: self.capacity.clone(),
+            capacity: Capacity::Pool(self.capacity.clone()),
             guardrail_parent: None,
             deadline: Instant::now() + self.limits.request_timeout,
         };
@@ -392,27 +392,41 @@ impl Engine {
     /// parent holds one of those); its candidates and admission leave out
     /// the key's model restriction (`Purpose::Guardrail`); and it runs no
     /// guardrails itself. It returns by `deadline` at the latest, settlement
-    /// included.
-    pub(crate) async fn detect<W: Workload>(
+    /// included. [`DetectError::NotMade`] when the pool or the workspace's
+    /// share is full: no call was made, nothing reserved or sent.
+    pub(crate) async fn try_detect<W: Workload>(
         &self,
         principal: Principal,
         parent: Uuid,
         request: W,
         deadline: Instant,
-    ) -> Result<W::Response, InferenceError> {
+    ) -> Result<W::Response, DetectError> {
         // A detector's answer is one bounded response: a streamed workload
         // would hold a guardrail permit for the life of its stream.
         if W::STREAMED {
-            return Err(InferenceError::Configuration);
+            return Err(DetectError::Failed(InferenceError::Configuration));
         }
         let deadline = deadline.min(Instant::now() + self.limits.request_timeout);
         // At most its workspace's share of the pool: one workspace never
-        // holds every permit (`guardrail_share`).
-        let Some(_share) = self.guardrail_shares.take(principal.workspace_id) else {
-            return Err(crate::metrics::guardrail_capacity_denied());
+        // holds every permit (`guardrail_share`). Counted under
+        // `scope="guardrail_capacity"` either way.
+        let not_made = |_| {
+            crate::metrics::guardrail_capacity_denied();
+            DetectError::NotMade
         };
+        let _share = self
+            .guardrail_shares
+            .take(principal.workspace_id)
+            .ok_or(())
+            .map_err(not_made)?;
+        let permit = self
+            .guardrail_capacity
+            .clone()
+            .try_acquire_owned()
+            .map_err(|_| ())
+            .map_err(not_made)?;
         let call = Call {
-            capacity: self.guardrail_capacity.clone(),
+            capacity: Capacity::Taken(permit),
             guardrail_parent: Some(parent),
             deadline,
         };
@@ -435,7 +449,24 @@ impl Engine {
             engine.run_workload(call, principal, request, Uuid::now_v7()),
         )
         .await
-        .map_err(|_| InferenceError::Timeout)?
+        .map_err(|_| DetectError::Failed(InferenceError::Timeout))?
+        .map_err(DetectError::Failed)
+    }
+    /// [`Engine::try_detect`] with a call not made answered as `Busy`.
+    #[cfg(test)]
+    pub(crate) async fn detect<W: Workload>(
+        &self,
+        principal: Principal,
+        parent: Uuid,
+        request: W,
+        deadline: Instant,
+    ) -> Result<W::Response, InferenceError> {
+        self.try_detect(principal, parent, request, deadline)
+            .await
+            .map_err(|e| match e {
+                DetectError::NotMade => InferenceError::Busy,
+                DetectError::Failed(e) => e,
+            })
     }
 
     #[cfg_attr(not(test), expect(clippy::too_many_lines, reason = "#499"))]
@@ -452,15 +483,12 @@ impl Engine {
             return Err(InferenceError::Configuration);
         }
         let input_only = admission.output == OutputReservation::None;
-        let permit = Arc::new(Mutex::new(Some(
-            call.capacity.clone().try_acquire_owned().map_err(|_| {
-                if call.guardrail_parent.is_some() {
-                    crate::metrics::guardrail_capacity_denied()
-                } else {
-                    crate::metrics::capacity_denied()
-                }
-            })?,
-        )));
+        let permit = Arc::new(Mutex::new(Some(match call.capacity {
+            Capacity::Pool(pool) => pool
+                .try_acquire_owned()
+                .map_err(|_| crate::metrics::capacity_denied())?,
+            Capacity::Taken(permit) => permit,
+        })));
         let deadline = call.deadline;
         // A detector call carries no client labels: it is found through its
         // client request's link, never in session views or filters.
@@ -688,11 +716,28 @@ impl Engine {
     }
 }
 
+/// The permit a workload request runs with: one it takes of a pool, or one
+/// a detector call took before it started (`Engine::try_detect`).
+enum Capacity {
+    Pool(Arc<tokio::sync::Semaphore>),
+    Taken(tokio::sync::OwnedSemaphorePermit),
+}
+
+/// Why a detector call did not answer.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum DetectError {
+    /// The guardrail pool or the workspace's share of it was full: no call
+    /// was made.
+    NotMade,
+    /// The call was made, and failed.
+    Failed(InferenceError),
+}
+
 /// How one workload request runs: the pool it takes a permit of, whether it
 /// is a guardrail detector call (and for which client request), and its
 /// deadline.
 struct Call {
-    capacity: Arc<tokio::sync::Semaphore>,
+    capacity: Capacity,
     guardrail_parent: Option<Uuid>,
     deadline: Instant,
 }

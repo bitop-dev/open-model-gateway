@@ -578,6 +578,23 @@ async fn world_with(
     concurrency: usize,
     openai_adapter: Option<Arc<dyn crate::providers::ProviderAdapter>>,
 ) -> World {
+    world_with_engine(
+        pool,
+        (openai_native, anthropic_native, concurrency),
+        openai_adapter,
+        EngineLimits::default(),
+        None,
+    )
+    .await
+}
+/// [`world_with`] with the engine's limits and one more adapter.
+async fn world_with_engine(
+    pool: PgPool,
+    (openai_native, anthropic_native, concurrency): (bool, bool, usize),
+    openai_adapter: Option<Arc<dyn crate::providers::ProviderAdapter>>,
+    limits: EngineLimits,
+    extra: Option<Arc<dyn crate::providers::ProviderAdapter>>,
+) -> World {
     let f = fixture(pool).await;
     sqlx::query("UPDATE installation_settings SET file_batch_enabled=true WHERE singleton")
         .execute(&f.store.pool)
@@ -606,12 +623,10 @@ async fn world_with(
         .register(openai_adapter.unwrap_or_else(|| Arc::new(openai.clone())))
         .unwrap();
     registry.register(Arc::new(anthropic.clone())).unwrap();
-    let engine = Engine::new(
-        Arc::new(f.store.clone()),
-        registry.clone(),
-        EngineLimits::default(),
-    )
-    .unwrap();
+    if let Some(extra) = extra {
+        registry.register(extra).unwrap();
+    }
+    let engine = Engine::new(Arc::new(f.store.clone()), registry.clone(), limits).unwrap();
     let runtime = FileStoreRuntime::memory();
     let jobs = Jobs::with(
         f.store.clone(),
