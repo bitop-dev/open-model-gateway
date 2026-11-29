@@ -355,10 +355,14 @@ pub fn tighten(base: &Rule, t: &Tightening) -> Rule {
     if let Some(a) = t.input_action.filter(|_| !redacts_elsewhere) {
         r.input_action = r.input_action.max(a);
     }
-    // A model rule runs on output in `block` at most (`write::runnable`): a
-    // tightening to `stop` makes it block.
+    // A model rule never runs `stop` (`write::runnable`): a tightening to
+    // `stop` of one applies as `block`, the next stricter mode.
     if let Some(m) = t.output_mode {
-        let m = if model { m.min(OutputMode::Block) } else { m };
+        let m = if model && m == OutputMode::Stop {
+            OutputMode::Block
+        } else {
+            m
+        };
         r.output_mode = r.output_mode.max(m);
     }
     if let Some(o) = t.on_error {

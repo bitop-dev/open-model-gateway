@@ -1045,8 +1045,41 @@ fn a_tightening_never_makes_a_model_rule_unrunnable() {
         };
         let redacted = tighten(&rule, &redact);
         assert_eq!(redacted.input_action, InputAction::Monitor, "{kind:?}");
-        let stopped = tighten(&rule, &stop);
+        // From monitor: `stop` sits between monitor and block, and a model
+        // rule runs it as block.
+        let monitoring = Rule {
+            output_mode: OutputMode::Monitor,
+            ..rule.clone()
+        };
+        let stopped = tighten(&monitoring, &stop);
         assert_eq!(stopped.output_mode, OutputMode::Block, "{kind:?}");
+        // A block rule tightened to redact is a loosening first.
+        let blocking = set(
+            Layer::TypeDefault,
+            Some(false),
+            vec![StoredRule {
+                id: Uuid::now_v7(),
+                entry: Entry::Rule(Box::new(Rule {
+                    input_action: InputAction::Block,
+                    ..rule.clone()
+                })),
+            }],
+        );
+        let (target, _) = only_rule(&blocking);
+        let loosened = write(
+            Layer::WorkspaceLocal,
+            Some(&blocking),
+            None,
+            body(
+                None,
+                json!([{"tightens": target, "input": {"action": "redact"}}]),
+            ),
+        );
+        assert_eq!(
+            loosened.unwrap_err(),
+            Refusal::LoosenNotAllowed(target),
+            "{kind:?}"
+        );
         for r in [redacted, stopped] {
             assert!(crate::guardrails::write::runnable(&r).is_ok(), "{kind:?}");
         }

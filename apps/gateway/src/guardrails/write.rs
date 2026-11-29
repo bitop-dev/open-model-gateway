@@ -577,6 +577,13 @@ pub fn validate(
                 if loosens(base, &t) {
                     return Err(Refusal::LoosenNotAllowed(target));
                 }
+                // A model detector answers whether, never where: it cannot
+                // redact (`policy::tighten` would not apply it).
+                if t.input_action == Some(InputAction::Redact)
+                    && base.detector.kind.egress() == Egress::Model
+                {
+                    return Err(Refusal::DetectorUnavailable);
+                }
                 Entry::Tightens(target, t)
             }
             None => {
@@ -601,9 +608,8 @@ pub fn validate(
 }
 
 /// The refusal of a tightening whose values this release cannot run on
-/// `base`: an action or mode no rule runs, or a redact no detector of it
-/// can do (a model detector cannot redact; a rule covering more than
-/// generation cannot be rewritten).
+/// `base`: an action or mode no rule runs, or a redact of a rule covering
+/// more than generation (which cannot be rewritten).
 fn tightening_runs(base: &Rule, t: &Tightening) -> Result<(), Refusal> {
     if t.input_action
         .is_some_and(|a| !available::INPUT_ACTIONS.contains(&a))
@@ -612,14 +618,8 @@ fn tightening_runs(base: &Rule, t: &Tightening) -> Result<(), Refusal> {
     {
         return Err(Refusal::DetectorUnavailable);
     }
-    if t.input_action == Some(InputAction::Redact) {
-        // `policy::tighten` would not apply it.
-        if base.detector.kind.egress() == Egress::Model {
-            return Err(Refusal::DetectorUnavailable);
-        }
-        if !redacts_only_generation(base) {
-            return Err(Refusal::RedactGenerationOnly);
-        }
+    if t.input_action == Some(InputAction::Redact) && !redacts_only_generation(base) {
+        return Err(Refusal::RedactGenerationOnly);
     }
     Ok(())
 }

@@ -98,8 +98,8 @@ pub(super) struct Collected {
     pub(super) released: bool,
     /// The stream reached its end or its error, with its client still
     /// reading ([`OutputCheck::ended`]). A stream handed off without it was
-    /// dropped by its client (or taken at the deadline): no model rule's
-    /// detector call starts for it.
+    /// dropped by its client, or its client stopped reading until the
+    /// deadline hand-off: no model rule's detector call starts for it.
     pub(super) ended: bool,
 }
 impl Collected {
