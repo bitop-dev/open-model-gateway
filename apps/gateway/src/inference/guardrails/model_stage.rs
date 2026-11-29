@@ -46,7 +46,8 @@ const RECORDING_TIME: std::time::Duration = std::time::Duration::from_millis(250
 mod output;
 pub(in crate::inference) use output::{Judged, OutputCalls, OutputStage};
 
-/// What an output detector call's admissions said: whether any attempt was
+/// What a detector call's admissions said (one asked through
+/// `Engine::noted_call`, on input or output): whether any attempt was
 /// admitted (then something may have been sent), and whether the last was
 /// refused as `Busy`.
 #[derive(Clone, Copy, Default)]
@@ -66,11 +67,12 @@ impl Admissions {
 }
 
 tokio::task_local! {
-    /// Within an output detector call: what its admissions said.
+    /// Within a detector call asked through `Engine::noted_call` (input or
+    /// output): what its admissions said.
     static ADMISSIONS: std::cell::Cell<Admissions>;
 }
 
-/// Note a detector call attempt's admission (outside an output call,
+/// Note a detector call attempt's admission (outside `Engine::noted_call`,
 /// nothing): admitted, or refused (as `Busy` or otherwise).
 pub(in crate::inference) fn note_admission<T>(result: &Result<T, InferenceError>) {
     let _ = ADMISSIONS.try_with(|noted| {
@@ -87,6 +89,14 @@ pub(in crate::inference) fn note_admission<T>(result: &Result<T, InferenceError>
 pub(in crate::inference) static OUTPUT_BUSY_RETRIES: std::sync::LazyLock<
     std::sync::Mutex<std::collections::HashMap<Uuid, usize>>,
 > = std::sync::LazyLock::new(Default::default);
+
+/// When a call ends: by `deadline` and its own `timeout_ms` from now.
+fn until_of(call: &Asked<'_>, deadline: tokio::time::Instant) -> tokio::time::Instant {
+    deadline.min(
+        tokio::time::Instant::now()
+            + std::time::Duration::from_millis(u64::from(call.model.timeout_ms)),
+    )
+}
 
 /// The first wait of an output call for room in the pool, the workspace's
 /// share or the request's own limits; each wait doubles, up to
@@ -235,25 +245,33 @@ impl crate::inference::Engine {
         let calls = calls(rules);
         let asking: Vec<_> = calls
             .iter()
-            .map(|c| {
-                self.ask(
-                    principal,
-                    DetectorParent::new(parent),
-                    c,
-                    deadline,
-                    audience,
-                )
+            .map(|c| async move {
+                let parent = DetectorParent::new(parent);
+                match audience {
+                    // An output call waits for its own limits within its
+                    // `timeout_ms` ([`Self::ask`]): never asked again here.
+                    Some(_) => (
+                        self.ask(principal, parent, c, deadline, audience).await,
+                        false,
+                    ),
+                    None => {
+                        let until = until_of(c, deadline);
+                        self.noted_call(principal, parent, c, until).await
+                    }
+                }
             })
             .collect();
         let mut answers: Vec<_> = futures_util::stream::iter(asking)
             .buffered(self.guardrail_shares.share())
             .collect()
             .await;
-        // An output call already waited for its own limits within its
-        // `timeout_ms` ([`Self::ask`]): it is not asked again.
-        if calls.len() > 1 && audience.is_none() {
-            for (c, answer) in calls.iter().zip(answers.iter_mut()) {
-                if matches!(answer, Err(DetectError::Failed(InferenceError::Busy))) {
+        // On input, a call its admission refused as `Busy` (the request's
+        // own requests at once, while another of its calls ran) before any
+        // attempt of it was admitted is asked again once they have all
+        // ended; one a provider answered (a 429) never is.
+        if calls.len() > 1 {
+            for (c, (answer, retry)) in calls.iter().zip(answers.iter_mut()) {
+                if *retry {
                     // Boxed: a detector call's future contains a workload's
                     // guardrail step, which contains this stage.
                     let parent = DetectorParent::new(parent);
@@ -261,7 +279,10 @@ impl crate::inference::Engine {
                 }
             }
         }
-        (calls, answers)
+        (
+            calls,
+            answers.into_iter().map(|(answer, _)| answer).collect(),
+        )
     }
 
     /// One detector call about `text`, by `deadline` and its own
@@ -284,10 +305,7 @@ impl crate::inference::Engine {
         deadline: tokio::time::Instant,
         audience: Option<&crate::inference::output_hold::Audience>,
     ) -> Result<Answers, DetectError> {
-        let until = deadline.min(
-            tokio::time::Instant::now()
-                + std::time::Duration::from_millis(u64::from(call.model.timeout_ms)),
-        );
+        let until = until_of(call, deadline);
         let Some(audience) = audience else {
             return self.call(principal, parent, call, until).await;
         };
@@ -308,16 +326,8 @@ impl crate::inference::Engine {
             }
             let last = tokio::time::Instant::now() + wait >= until;
             if room {
-                let asked = async {
-                    let answer = self.call(principal, parent, call, until).await;
-                    (answer, ADMISSIONS.with(std::cell::Cell::get).retry())
-                };
-                let (answer, refused) = ADMISSIONS
-                    .scope(std::cell::Cell::new(Admissions::default()), asked)
-                    .await;
-                let busy = matches!(answer, Err(DetectError::NotMade))
-                    || (refused
-                        && matches!(answer, Err(DetectError::Failed(InferenceError::Busy))));
+                let (answer, refused) = self.noted_call(principal, parent, call, until).await;
+                let busy = matches!(answer, Err(DetectError::NotMade)) || refused;
                 if !busy || tokio::time::Instant::now() + wait >= until {
                     return answer;
                 }
@@ -338,6 +348,27 @@ impl crate::inference::Engine {
             tokio::time::sleep(wait).await;
             wait = (wait * 2).min(OUTPUT_WAIT_MAX);
         }
+    }
+
+    /// The detector call, by `until`, and whether it may be asked again: its
+    /// admission refused it as `Busy` before any attempt of it was admitted
+    /// (nothing was sent; [`Admissions::retry`]).
+    async fn noted_call(
+        &self,
+        principal: &Principal,
+        parent: DetectorParent,
+        call: &Asked<'_>,
+        until: tokio::time::Instant,
+    ) -> (Result<Answers, DetectError>, bool) {
+        let asked = async {
+            let answer = self.call(principal, parent, call, until).await;
+            (answer, ADMISSIONS.with(std::cell::Cell::get).retry())
+        };
+        let (answer, refused) = ADMISSIONS
+            .scope(std::cell::Cell::new(Admissions::default()), asked)
+            .await;
+        let retry = refused && matches!(answer, Err(DetectError::Failed(InferenceError::Busy)));
+        (answer, retry)
     }
 
     /// The detector call itself, by `until`.
