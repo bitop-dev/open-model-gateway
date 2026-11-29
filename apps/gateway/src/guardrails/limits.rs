@@ -37,15 +37,17 @@ pub const WAITERS: usize = 4;
 pub const WAIT: Duration = Duration::from_secs(1);
 
 /// A pool of scan slots with per-workspace shares.
+/// One workspace in a pool's step: its bounded requests, its stream window
+/// reads (`acquire_for_stream`, never counted against `waiters`), and its
+/// share.
+type InStep = (usize, usize, Arc<Semaphore>);
+
 pub struct ScanSlots {
     pool: Arc<Semaphore>,
     share: usize,
     waiters: usize,
     wait: Duration,
-    /// Per workspace: its bounded requests in the step, its stream window
-    /// reads in the step (`acquire_for_stream`, never counted against
-    /// `waiters`), and its share.
-    workspaces: Mutex<HashMap<Uuid, (usize, usize, Arc<Semaphore>)>>,
+    workspaces: Mutex<HashMap<Uuid, InStep>>,
 }
 
 /// No slot now: the scan cannot run (retryable).
