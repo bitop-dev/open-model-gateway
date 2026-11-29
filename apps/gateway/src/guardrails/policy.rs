@@ -344,12 +344,21 @@ pub fn tighten(base: &Rule, t: &Tightening) -> Rule {
     // rule that has since come to cover another workload no longer applies
     // (the rule runs as the platform set it, never as one this release
     // cannot run), and the dashboard marks the entry.
+    // A model detector answers whether, never where, so it cannot redact:
+    // a tightening to redact of a model rule does not apply either (the
+    // write refuses one; the platform may have changed the rule since).
+    // Otherwise it would be a rule this release cannot run, which a
+    // fail-open rule lets through on input and drops from output.
+    let model = base.detector.kind.egress() == Egress::Model;
     let redacts_elsewhere = t.input_action == Some(InputAction::Redact)
-        && base.workloads.iter().any(|w| *w != Workload::Generation);
+        && (model || base.workloads.iter().any(|w| *w != Workload::Generation));
     if let Some(a) = t.input_action.filter(|_| !redacts_elsewhere) {
         r.input_action = r.input_action.max(a);
     }
+    // A model rule runs on output in `block` at most (`write::runnable`): a
+    // tightening to `stop` makes it block.
     if let Some(m) = t.output_mode {
+        let m = if model { m.min(OutputMode::Block) } else { m };
         r.output_mode = r.output_mode.max(m);
     }
     if let Some(o) = t.on_error {

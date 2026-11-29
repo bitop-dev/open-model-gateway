@@ -132,6 +132,10 @@ fn verdict(entries: &[(&str, bool, f64)]) -> Value {
     reported(&Value::Object(arguments).to_string(), None)
 }
 
+/// The per-attempt output cap (`GATEWAY_GUARDRAIL_MAX_OUTPUT_BYTES`): above
+/// what a detector reads (64 KiB), below what a provider may answer.
+const OUTPUT_CAP: usize = 2 * crate::guardrails::output::MIN_MAX_OUTPUT_BYTES;
+
 struct World {
     f: Fixture,
     token: String,
@@ -204,12 +208,9 @@ async fn world(pool: PgPool) -> World {
             format!("{upstream}/api/v1"),
         )))
         .unwrap();
-    let engine = super::Engine::new(
-        Arc::new(f.store.clone()),
-        registry,
-        super::EngineLimits::default(),
-    )
-    .unwrap();
+    let mut limits = super::EngineLimits::default();
+    limits.guardrail_output.max_output_bytes = OUTPUT_CAP;
+    let engine = super::Engine::new(Arc::new(f.store.clone()), registry, limits).unwrap();
     let (base, gateway) = serve(crate::http::router_with_engine(
         f.store.clone(),
         None,
@@ -469,8 +470,8 @@ async fn a_failing_judge_follows_the_block_rule_s_on_error(pool: PgPool) {
 
 /// Output past what a judge call sends (64 KiB, counted as it is sent) is
 /// too large, and never sent: a fail-closed block rule withholds it
-/// (`guardrail_output_too_large`); otherwise it is released and the rule
-/// records `detector_failed`.
+/// (`guardrail_output_too_large`); otherwise it is released. Each records
+/// `skipped`, as a pattern rule does past the per-attempt cap.
 #[dbtest::test]
 async fn output_past_the_judge_s_cap_is_too_large(pool: PgPool) {
     let w = world(pool).await;
@@ -479,8 +480,21 @@ async fn output_past_the_judge_s_cap_is_too_large(pool: PgPool) {
     let (status, body, _) = chat(&w, false).await;
     assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
     assert!(body.contains("guardrail_output_too_large"), "{body}");
+    assert_eq!(
+        recorded(&w, 1).await,
+        [("skipped".into(), "llm_judge".into(), true)],
+        "the row the client was refused with"
+    );
+    // Past the per-attempt cap the output was not all read: too large too,
+    // whatever the part read holds (here only blank text).
+    let blank = " ".repeat(OUTPUT_CAP + 1);
+    *w.up.answer.lock().unwrap() = format!("{blank}the rest");
+    let (status, body, _) = chat(&w, false).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    assert!(body.contains("guardrail_output_too_large"), "{body}");
+    *w.up.answer.lock().unwrap() = "a".repeat(crate::guardrails::judge::MAX_INPUT_BYTES + 1);
     // fail_open releases it, and a monitor rule only records: each
-    // `detector_failed`, nothing sent to the judge.
+    // `skipped`, nothing sent to the judge.
     for (mode, on_error) in [("block", "fail_open"), ("monitor", "fail_closed")] {
         reset_rules(&w).await;
         judge_output_rule(&w, mode, on_error).await;
@@ -489,7 +503,7 @@ async fn output_past_the_judge_s_cap_is_too_large(pool: PgPool) {
         assert_eq!(status, StatusCode::OK, "{mode} {on_error}: {body}");
         assert_eq!(
             recorded(&w, before + 1).await.last().unwrap(),
-            &("detector_failed".to_owned(), "llm_judge".to_owned(), false)
+            &("skipped".to_owned(), "llm_judge".to_owned(), false)
         );
     }
     assert!(w.up.judged.lock().unwrap().is_empty(), "never sent");
@@ -578,11 +592,11 @@ async fn no_judge_call_starts_once_the_client_has_left(pool: PgPool) {
     assert!(decision.refusal.is_none(), "no one to refuse");
 }
 
-/// A held stream its client drops was never delivered: its model rules make
-/// no detector call and record `skipped`. A monitor rule's stream was
-/// delivered as it came, so what arrived is judged.
+/// A stream its client drops has no one reading it: its model rules make no
+/// detector call and record `skipped`, a held stream's (never delivered)
+/// and a monitor rule's (delivered as it came) alike.
 #[dbtest::test]
-async fn a_dropped_held_stream_is_not_judged(pool: PgPool) {
+async fn a_stream_its_client_dropped_is_not_judged(pool: PgPool) {
     let w = world(pool).await;
     let drop_one = || async {
         w.up.hang.store(true, Ordering::SeqCst);
@@ -624,9 +638,44 @@ async fn a_dropped_held_stream_is_not_judged(pool: PgPool) {
     drop_one().await;
     assert_eq!(
         recorded(&w, 2).await[1],
+        ("skipped".into(), "llm_judge".into(), false)
+    );
+    assert!(w.up.judged.lock().unwrap().is_empty(), "never asked");
+    // A stream that reaches its end is judged.
+    let (status, _, _) = chat(&w, true).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        recorded(&w, 3).await[2],
         ("monitored".into(), "llm_judge".into(), false)
     );
-    assert_eq!(judged(&w, 0), json!({"judged_text":"a calm answer"}));
+}
+
+/// The request's own limits refusing its output detector call (here its
+/// one request per minute, which the client request took) withhold the
+/// output under a fail-closed block rule as unavailable, not with the 429:
+/// the response was generated and charged, and a 429 invites a retry.
+#[dbtest::test]
+async fn the_request_s_own_denial_of_an_output_call_is_not_passed_on(pool: PgPool) {
+    let w = world(pool).await;
+    // Every call in one requests-per-minute window, whenever the test runs.
+    w.f.store.freeze_admission_clock().await.unwrap();
+    w.f.policy("workspace_local_policies", Some(1), None, None, None)
+        .await;
+    judge_output_rule(&w, "block", "fail_closed").await;
+    let (status, body, headers) = chat(&w, false).await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{body}");
+    assert!(body.contains("guardrail_unavailable"), "{body}");
+    assert_eq!(headers["x-should-retry"], "false");
+    assert!(headers.get("retry-after").is_none());
+    assert_eq!(w.up.chats.load(Ordering::SeqCst), 1, "generated");
+    assert!(
+        w.up.judged.lock().unwrap().is_empty(),
+        "refused before sending"
+    );
+    assert_eq!(
+        recorded(&w, 1).await,
+        [("detector_failed".into(), "llm_judge".into(), true)]
+    );
 }
 
 /// A canary in the client model's answer reaches the judge (it is what it

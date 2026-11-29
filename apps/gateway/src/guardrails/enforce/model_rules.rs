@@ -105,7 +105,7 @@ impl Decision {
     /// Record an output model rule's verdict (#844): each category found
     /// is `blocked` under a block rule, withholding the output
     /// (`guardrail_output_blocked`), else `monitored`; a failure (`Err`, the
-    /// refusal it makes) records `detector_failed` and withholds the output
+    /// refusal it makes) records `detector_failed` (`skipped` past the cap) and withholds the output
     /// only under a fail-closed block rule (an output refusal never invites
     /// a retry). Call [`Decision::model_refused`] once every verdict is in.
     pub fn output_model_verdict(
@@ -117,8 +117,11 @@ impl Decision {
         let found = match verdict {
             Ok(found) => found,
             Err(kind) => {
+                // The action its refusal records: output past the cap is
+                // `skipped`, as for the pattern rules; any other failure
+                // `detector_failed`.
                 self.events
-                    .push(r.event(r.first(), Action::DetectorFailed, 1));
+                    .push(r.event(r.first(), super::refusal::refusing_action(kind), 1));
                 if blocking && r.on_error == OnError::FailClosed {
                     refuse(self, r, kind, r.first());
                 }

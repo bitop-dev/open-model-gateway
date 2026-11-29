@@ -978,3 +978,83 @@ fn output_monitor_is_accepted_and_never_loosened() {
         .is_ok()
     );
 }
+
+/// A model rule (System One, the LLM judge) cannot redact, nor `stop` its
+/// output: a tightening never makes a platform model rule one this release
+/// cannot run, which a fail-open rule would let through on input and drop
+/// from output. The write refuses a tightening to redact of one, and
+/// composition applies neither (the platform may change a rule later).
+#[test]
+fn a_tightening_never_makes_a_model_rule_unrunnable() {
+    for kind in [DetectorKind::LlmJudge, DetectorKind::Systemone] {
+        let rule = Rule {
+            name: "Model".into(),
+            protection: Protection::Moderation,
+            detector: Detector {
+                reference: Some("company/model".into()),
+                ..Detector::written(
+                    kind,
+                    [Category::Moderation].into(),
+                    vec![],
+                    Default::default(),
+                )
+            },
+            input_action: InputAction::Monitor,
+            redact_scope: RedactScope::UserText,
+            output_mode: OutputMode::Block,
+            threshold: None,
+            on_error: OnError::FailOpen,
+            timeout_ms: None,
+            workloads: [Workload::Generation].into(),
+            uninspectable: Uninspectable::Deny,
+        };
+        assert!(
+            crate::guardrails::write::runnable(&rule).is_ok(),
+            "{kind:?}"
+        );
+        let platform = set(
+            Layer::TypeDefault,
+            Some(false),
+            vec![StoredRule {
+                id: Uuid::now_v7(),
+                entry: Entry::Rule(Box::new(rule.clone())),
+            }],
+        );
+        let (target, _) = only_rule(&platform);
+        let refused = write(
+            Layer::WorkspaceLocal,
+            Some(&platform),
+            None,
+            body(
+                None,
+                json!([{"tightens": target, "input": {"action": "redact"}}]),
+            ),
+        );
+        assert_eq!(
+            refused.unwrap_err(),
+            Refusal::DetectorUnavailable,
+            "{kind:?}"
+        );
+        let redact = Tightening {
+            input_action: Some(InputAction::Redact),
+            ..Tightening::default()
+        };
+        let stop = Tightening {
+            output_mode: Some(OutputMode::Stop),
+            ..Tightening::default()
+        };
+        let redacted = tighten(&rule, &redact);
+        assert_eq!(redacted.input_action, InputAction::Monitor, "{kind:?}");
+        let stopped = tighten(&rule, &stop);
+        assert_eq!(stopped.output_mode, OutputMode::Block, "{kind:?}");
+        for r in [redacted, stopped] {
+            assert!(crate::guardrails::write::runnable(&r).is_ok(), "{kind:?}");
+        }
+        // Still tightened where it can be: block on input.
+        let block = Tightening {
+            input_action: Some(InputAction::Block),
+            ..Tightening::default()
+        };
+        assert_eq!(tighten(&rule, &block).input_action, InputAction::Block);
+    }
+}

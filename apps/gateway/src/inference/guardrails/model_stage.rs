@@ -176,18 +176,21 @@ impl crate::inference::Engine {
         else {
             return;
         };
+        // Output past the per-attempt cap was not all read: too large for
+        // every rule, whatever the part read holds (blank text included).
+        if output.overflowed() {
+            for (r, _) in rules {
+                decision.output_model_verdict(r, Err(RefusalKind::OutputTooLarge));
+            }
+            decision.model_refused();
+            return;
+        }
         let Some(text) = crate::guardrails::enforce::output_content(output, cap) else {
             return;
         };
-        // Output past the per-attempt cap was not all read: as too large.
-        let too_large_bytes = if output.overflowed() {
-            usize::MAX
-        } else {
-            text.bytes()
-        };
         let (fits, too_large): (Vec<_>, Vec<_>) = rules
             .into_iter()
-            .partition(|(_, m)| too_large_bytes <= m.detector.max_input_bytes());
+            .partition(|(_, m)| text.bytes() <= m.detector.max_input_bytes());
         for (r, _) in too_large {
             decision.output_model_verdict(r, Err(RefusalKind::OutputTooLarge));
         }

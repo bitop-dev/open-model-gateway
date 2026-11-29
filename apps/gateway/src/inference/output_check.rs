@@ -96,6 +96,11 @@ pub(super) struct Collected {
     /// The output was not held although a block rule applies (released
     /// fail-open): those rules record `skipped`.
     pub(super) released: bool,
+    /// The stream reached its end or its error, with its client still
+    /// reading ([`OutputCheck::ended`]). A stream handed off without it was
+    /// dropped by its client (or taken at the deadline): no model rule's
+    /// detector call starts for it.
+    pub(super) ended: bool,
 }
 impl Collected {
     /// Start the check (once).
@@ -116,7 +121,8 @@ impl Collected {
         runtime.spawn(async move {
             let _pending = pending;
             self.text.shrink();
-            check(self.facts, self.text, self.released).await;
+            let left = self.facts.streamed && !self.ended;
+            check(self.facts, self.text, self.released, left).await;
         });
     }
 }
@@ -170,6 +176,15 @@ impl OutputCheck {
             None => {}
         }
     }
+    /// The stream reached its end or its error while its client read it:
+    /// hand its copy off (when there is one) as one whose client is still
+    /// there.
+    pub(super) fn ended(check: Option<Self>) {
+        let Some(check) = check else { return };
+        if let Some(c) = lock(&check.collected).as_mut() {
+            c.ended = true;
+        }
+    }
     /// Read a complete response the client receives, and hand it off; under
     /// a block rule, decide on it first (within `deadline`): `Err` withholds
     /// it (the attempt was settled and is charged).
@@ -217,17 +232,18 @@ pub(super) fn lock(
 /// left, the upstream failed, or the rule let it through fail-open), so it is
 /// recorded as `monitored` and refuses nothing; a block rule that let the
 /// output through records `skipped`.
-async fn check(facts: Facts, text: OutputText, released: bool) {
+async fn check(facts: Facts, text: OutputText, released: bool, left: bool) {
     let overflowed = text.overflowed();
     // After the response: bounded like a rule's longest timeout, so a hung
     // detector never keeps a pending check.
     let bound = tokio::time::Instant::now() + MONITOR_BOUND;
-    // Held output that reaches this check was never delivered (its client
-    // dropped the stream, its upstream failed, or the deadline took it): no
-    // detector call is made for output no one receives, so its model rules
-    // record `skipped`. Delivered output (monitor rules, or block rules that
-    // let it through unheld) is judged as received.
-    let audience = if facts.policy.holds_output() && !released {
+    // No detector call starts for output no one receives, so those model
+    // rules record `skipped`: held output that reaches this check was never
+    // delivered (its client dropped the stream, its upstream failed, or the
+    // deadline took it), and a stream its client dropped (`left`) has no one
+    // reading. Output delivered to a client still there (monitor rules, or
+    // block rules that let it through unheld) is judged as received.
+    let audience = if left || (facts.policy.holds_output() && !released) {
         super::output_hold::Audience::gone()
     } else {
         super::output_hold::Audience::default()
@@ -463,6 +479,7 @@ impl super::Engine {
         // for thinking (`protocols::messages`); no other protocol shows it.
         let reasoning = scope.protocol == ApiProtocol::Messages && scope.request.shows_thinking();
         let collected = Collected {
+            ended: false,
             text: OutputText::new(watch.cap).reading_reasoning(reasoning),
             facts: Facts {
                 engine: self.clone(),

@@ -639,7 +639,7 @@ fn track_stream(
                     // attempt is charged and no longer counts toward its
                     // key's requests at once), then released or refused.
                     let mut held = check.take_if(|c| c.holding());
-                    drop(check.take());
+                    super::output_check::OutputCheck::ended(check.take());
                     // The upstream ended: its transport goes now, held or not.
                     upstream.close();
                     let settled = AttemptSpan { number, wall_start, id, provider: &streaming_provider, streamed }.settle(&mut telemetry, &mut guard, Outcome::Succeeded, None).await;
@@ -680,7 +680,7 @@ fn track_stream(
                     }
                 },
                 Err(error) => {
-                    drop(check.take());
+                    super::output_check::OutputCheck::ended(check.take());
                     let span = AttemptSpan { number, wall_start, id, provider: &streaming_provider, streamed };
                     yield Err(span.fail(&mut telemetry, &mut guard, error).await);
                     break;

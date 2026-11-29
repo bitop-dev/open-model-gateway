@@ -569,16 +569,7 @@ pub fn validate(
                 if !tightened.insert(target) {
                     return Err(Refusal::Invalid);
                 }
-                if t.input_action
-                    .is_some_and(|a| !available::INPUT_ACTIONS.contains(&a))
-                    || t.output_mode
-                        .is_some_and(|m| !available::OUTPUT_MODES.contains(&m))
-                {
-                    return Err(Refusal::DetectorUnavailable);
-                }
-                if t.input_action == Some(InputAction::Redact) && !redacts_only_generation(base) {
-                    return Err(Refusal::RedactGenerationOnly);
-                }
+                tightening_runs(base, &t)?;
                 if t.threshold.is_some() && base.threshold.is_none() {
                     // A threshold for a rule whose detector does not score.
                     return Err(Refusal::Invalid);
@@ -607,6 +598,30 @@ pub fn validate(
         out.push(StoredRule { id, entry });
     }
     Ok((local_only, out))
+}
+
+/// The refusal of a tightening whose values this release cannot run on
+/// `base`: an action or mode no rule runs, or a redact no detector of it
+/// can do (a model detector cannot redact; a rule covering more than
+/// generation cannot be rewritten).
+fn tightening_runs(base: &Rule, t: &Tightening) -> Result<(), Refusal> {
+    if t.input_action
+        .is_some_and(|a| !available::INPUT_ACTIONS.contains(&a))
+        || t.output_mode
+            .is_some_and(|m| !available::OUTPUT_MODES.contains(&m))
+    {
+        return Err(Refusal::DetectorUnavailable);
+    }
+    if t.input_action == Some(InputAction::Redact) {
+        // `policy::tighten` would not apply it.
+        if base.detector.kind.egress() == Egress::Model {
+            return Err(Refusal::DetectorUnavailable);
+        }
+        if !redacts_only_generation(base) {
+            return Err(Refusal::RedactGenerationOnly);
+        }
+    }
+    Ok(())
 }
 
 /// Whether a rule names generation and no other workload (the only one a
