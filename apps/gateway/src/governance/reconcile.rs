@@ -154,6 +154,24 @@ pub(super) async fn operator_authorized(
     }
     Ok(())
 }
+/// An operator's image count for `r`: on an edit, not zero (every edit has
+/// an image), within the uncached input, and equal to any count recorded.
+fn image_count_ok(r: &super::settlement::Reservation, usage: Usage) -> bool {
+    match usage.input_image_tokens {
+        None => true,
+        Some(0) => false,
+        Some(n) => {
+            r.image_edit
+                && r.input_image_tokens
+                    .is_none_or(|old| u64::try_from(old).ok() == Some(n))
+                && usage
+                    .billing
+                    .and_then(|b| b.uncached_input_tokens)
+                    .is_none_or(|u| n <= u)
+                && i64::try_from(n).is_ok()
+        }
+    }
+}
 /// Authorization remains live after waiting. Personal details never become platform-public.
 pub async fn resolve_usage(
     store: &Store,
@@ -244,25 +262,8 @@ async fn resolve_usage_once(
         .is_none_or(|old| m.variant.as_ref() == Some(old))
         && r.provider_cost_microusd
             .is_none_or(|old| m.provider_cost == Some(old));
-    // On an edit, an image count fits in the uncached input and, once
-    // recorded, is kept.
-    let image_ok = match usage.input_image_tokens {
-        None => true,
-        // Every edit has an image: a count of zero contradicts it.
-        Some(0) => false,
-        Some(n) => {
-            r.image_edit
-                && r.input_image_tokens
-                    .is_none_or(|old| u64::try_from(old).ok() == Some(n))
-                && usage
-                    .billing
-                    .and_then(|b| b.uncached_input_tokens)
-                    .is_none_or(|u| n <= u)
-                && i64::try_from(n).is_ok()
-        }
-    };
     if r.state != "unknown"
-        || !image_ok
+        || !image_count_ok(&r, usage)
         || !preserved_meters
         || !terminal
         || r.input_tokens
