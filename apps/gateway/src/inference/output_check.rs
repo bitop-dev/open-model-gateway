@@ -416,8 +416,9 @@ impl super::Engine {
         Ok(())
     }
     /// The output check of the attempt `scope` delivers; a stream's is
-    /// handed off at the request's deadline at the latest, unless its output
-    /// is held (then the hold ends it).
+    /// handed off at the request's deadline at the latest, held or not: a
+    /// held stream's hold ends before then, and one released unchecked
+    /// (`fail_open`) mid-stream then holds its copy like a monitor stream.
     pub(super) fn output_check(
         &self,
         scope: &super::attempt::RequestScope<'_>,
@@ -443,10 +444,7 @@ impl super::Engine {
             .streamed
             .then(|| lock_held(&watch.held).take())
             .flatten();
-        let mut check = OutputCheck::new(
-            collected,
-            (scope.streamed && held.is_none()).then_some(scope.deadline),
-        );
+        let mut check = OutputCheck::new(collected, scope.streamed.then_some(scope.deadline));
         let fallback = watch.policy.output_skipped().refusal;
         check.hold = held.map(|held| super::output_hold::Hold::new(held, watch.cap, fallback));
         Some(check)
