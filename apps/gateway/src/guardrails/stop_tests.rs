@@ -298,7 +298,11 @@ fn a_fail_open_rule_that_cannot_read_a_window_is_skipped() {
     let mut scan = StopScan::new(DEFAULT_HOLDBACK);
     scan.push(Stream::Text, &filler(400));
     let due = scan.due().unwrap();
-    let StopCheck::Clear { skipped, .. } = open.stop_window(&due, DEFAULT_HOLDBACK) else {
+    let StopCheck::Clear { skipped, .. } = open.stop_window(
+        &due,
+        DEFAULT_HOLDBACK,
+        crate::guardrails::enforce::StopPart::Slot { personal: true },
+    ) else {
         panic!("fail-open never stops");
     };
     assert_eq!(skipped.len(), 1);

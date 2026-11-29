@@ -212,13 +212,15 @@ impl Stopped {
             crate::metrics::METRICS.guardrail_output_unrecorded("no_runtime");
             return self.error;
         };
-        let recorded = runtime.spawn(async move {
+        // One task records and then checks; the stream waits for the record
+        // only, so a client that leaves during it cancels neither.
+        let (done, recorded) = tokio::sync::oneshot::channel();
+        runtime.spawn(async move {
             super::output_check::record_now(&facts, &decision).await;
-            facts
+            let _ = done.send(());
+            super::output_check::check_unenforced(facts, text).await;
         });
-        if let Ok(facts) = recorded.await {
-            runtime.spawn(super::output_check::check_unenforced(facts, text));
-        }
+        let _ = recorded.await;
         self.error
     }
 }
@@ -367,7 +369,7 @@ impl OutputCheck {
         // Under `stop` rules the event is read in its window first.
         let stopped = match hold.stop.as_mut().zip(policy_of(&self.collected)) {
             Some((stop, policy)) => {
-                let read = stop.read(&event, &policy).await;
+                let read = stop.read(&event, &policy, deadline).await;
                 // Rules that let a window go unread record `skipped` with
                 // the stream's decisions.
                 let skipped = stop.take_skipped();

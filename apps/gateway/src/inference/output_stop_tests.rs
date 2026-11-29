@@ -42,6 +42,10 @@ fn secrets() -> std::sync::Arc<Policy> {
     };
     std::sync::Arc::new(Policy::compile(&compose(Some(&set), None)))
 }
+/// A deadline the tests never reach.
+fn later() -> tokio::time::Instant {
+    tokio::time::Instant::now() + std::time::Duration::from_secs(600)
+}
 fn text(piece: &str) -> ChatEvent {
     ChatEvent::Delta {
         text: Some(piece.to_owned()),
@@ -49,7 +53,10 @@ fn text(piece: &str) -> ChatEvent {
     }
 }
 async fn marked(stop: &mut Stopping, event: &ChatEvent, p: &std::sync::Arc<Policy>) {
-    assert!(matches!(stop.read(event, p).await, Read::Marked(None)));
+    assert!(matches!(
+        stop.read(event, p, later()).await,
+        Read::Marked(None)
+    ));
 }
 
 /// Translated deltas leave once their text is a holdback behind what was
@@ -113,12 +120,12 @@ async fn a_tool_call_holds_the_rest_whole() {
             arguments: None,
         }],
     };
-    assert!(matches!(stop.read(&call, &p).await, Read::Whole));
+    assert!(matches!(stop.read(&call, &p, later()).await, Read::Whole));
     let native = ChatEvent::MessagesBlock(serde_json::json!({
         "type": "content_block_start", "index": 1,
         "content_block": {"type": "tool_use", "id": "t", "name": "n", "input": {}},
     }));
-    assert!(matches!(stop.read(&native, &p).await, Read::Whole));
+    assert!(matches!(stop.read(&native, &p, later()).await, Read::Whole));
 }
 
 /// A secret of the corpus, a byte offset into `events` where it begins, and
@@ -146,7 +153,7 @@ async fn fed(
 ) -> (bool, usize) {
     let mut left = 0;
     for e in events {
-        match stop.read(e, p).await {
+        match stop.read(e, p, later()).await {
             Read::Marked(Some(_)) => return (true, left),
             Read::Marked(None) => {}
             Read::Whole => panic!("no tool call here"),
@@ -298,7 +305,7 @@ async fn a_native_thinking_block_ends_its_reasoning() {
     let again = block(
         serde_json::json!({"type":"content_block_start","index":2,"content_block":{"type":"thinking","thinking":"","signature":""}}),
     );
-    assert!(matches!(stop.read(&again, &p).await, Read::Whole));
+    assert!(matches!(stop.read(&again, &p, later()).await, Read::Whole));
 }
 
 fn custom_local(patterns: usize, on_error: OnError) -> std::sync::Arc<Policy> {
@@ -344,6 +351,10 @@ async fn a_mebibyte_delta_is_read_in_slices() {
     let p = secrets();
     let mut stop = Stopping::new(DEFAULT_HOLDBACK, false, Uuid::now_v7());
     marked(&mut stop, &text(&"plain words ".repeat(90_000)), &p).await;
+    // Text a window has not read yet is counted in the next event's first
+    // slice: a short event, then a long one.
+    marked(&mut stop, &text(&"w".repeat(127)), &p).await;
+    marked(&mut stop, &text(&"plain words ".repeat(1_000)), &p).await;
     let bound = DEFAULT_HOLDBACK * 3 / 2 + 2 * crate::guardrails::stop::CONTEXT;
     assert!(stop.widest() <= bound, "{} > {bound}", stop.widest());
     assert!(stop.len() <= bound);
@@ -373,7 +384,7 @@ async fn custom_windows_take_their_workspace_s_share_of_the_slots() {
         let mut stop = Stopping::new(DEFAULT_HOLDBACK, false, ws).with_slots([shared, local]);
         let piece = "plain words, nothing to find in them. ".repeat(4);
         for _ in 0..reads {
-            if let Read::Marked(Some(_)) = stop.read(&text(&piece), &p).await {
+            if let Read::Marked(Some(_)) = stop.read(&text(&piece), &p, later()).await {
                 return (true, stop.take_skipped().len());
             }
         }
@@ -399,5 +410,153 @@ async fn custom_windows_take_their_workspace_s_share_of_the_slots() {
             "unread, fail-open, recorded once"
         );
     }
+    drop(taken);
+}
+
+fn mixed(on_error: OnError) -> std::sync::Arc<Policy> {
+    // A platform built-in secrets rule and a local custom rule, both stop.
+    let rule = |protection, categories: &[Category], patterns: Vec<String>| Rule {
+        name: "R".into(),
+        protection,
+        detector: Detector {
+            kind: DetectorKind::Pattern,
+            categories: categories.iter().copied().collect(),
+            patterns,
+            kinds: Default::default(),
+            reference: None,
+            rubric: None,
+        },
+        input_action: InputAction::Off,
+        redact_scope: RedactScope::UserText,
+        output_mode: OutputMode::Stop,
+        threshold: None,
+        on_error,
+        timeout_ms: None,
+        workloads: [Workload::Generation].into_iter().collect(),
+        uninspectable: Uninspectable::Deny,
+    };
+    let set = |layer, local_only, rule: Rule| RuleSet {
+        id: Uuid::now_v7(),
+        layer,
+        revision: 1,
+        local_only,
+        rules: vec![StoredRule {
+            id: Uuid::now_v7(),
+            entry: Entry::Rule(Box::new(rule)),
+        }],
+    };
+    let platform = set(
+        Layer::TypeDefault,
+        Some(false),
+        rule(Protection::Secrets, &[Category::Secret], Vec::new()),
+    );
+    let local = set(
+        Layer::WorkspaceLocal,
+        None,
+        rule(
+            Protection::Custom,
+            &[Category::Custom],
+            vec!["NEVER-[0-9]{9}".into()],
+        ),
+    );
+    std::sync::Arc::new(Policy::compile(&compose(Some(&platform), Some(&local))))
+}
+fn busy_slots(
+    wait_ms: u64,
+) -> (
+    &'static std::sync::Arc<crate::guardrails::limits::ScanSlots>,
+    [&'static std::sync::Arc<crate::guardrails::limits::ScanSlots>; 2],
+) {
+    use crate::guardrails::limits::ScanSlots;
+    let wait = std::time::Duration::from_millis(wait_ms);
+    let local: &'static _ = Box::leak(Box::new(ScanSlots::new(4, 2, 4, wait)));
+    let shared: &'static _ = Box::leak(Box::new(ScanSlots::new(4, 2, 4, wait)));
+    (local, [shared, local])
+}
+
+/// With no scan slot for the custom rule, the built-in shapes are still
+/// read on the stream's task: an AWS secret key's label held back by them
+/// stays held, and its value never leaves after a padded run.
+#[tokio::test]
+async fn no_slot_never_clears_what_the_built_in_shapes_hold() {
+    let p = mixed(OnError::FailOpen);
+    let (local, slots) = busy_slots(20);
+    let ws = Uuid::now_v7();
+    let taken = [
+        local.acquire(ws).await.unwrap(),
+        local.acquire(ws).await.unwrap(),
+    ];
+    let mut stop = Stopping::new(DEFAULT_HOLDBACK, false, ws).with_slots(slots);
+    let key: String = "aB3dE5gH7jK9mN1pQ2rS4tU6vW8xY0zaB3dE5gH7j"
+        .chars()
+        .take(40)
+        .collect();
+    let lead = "words before it, ".repeat(60);
+    let events = carried(
+        &lead,
+        &format!("aws_secret_{}_key ={}{key}", "access", " ".repeat(400)),
+        37,
+        |t| vec![text(t)],
+    );
+    let (stopped, left) = fed(&mut stop, &p, &events).await;
+    assert!(stopped, "the built-in shapes stop it");
+    assert!(left * 37 <= lead.len(), "{left} events left");
+    assert_eq!(
+        stop.take_skipped().len(),
+        1,
+        "the custom rule, unread, once"
+    );
+    drop(taken);
+}
+
+/// A stream's window reads wait for their workspace's share, never refused
+/// at once for the workspace's requests in the step: more concurrent
+/// streams than that bound are all read (fail-closed, none cut).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn more_streams_than_the_waiters_bound_are_all_read() {
+    let p = mixed(OnError::FailClosed);
+    let (_, slots) = busy_slots(1_000);
+    let ws = Uuid::now_v7();
+    let streams: Vec<_> = (0..8)
+        .map(|_| {
+            let p = p.clone();
+            tokio::spawn(async move {
+                let mut stop = Stopping::new(DEFAULT_HOLDBACK, false, ws).with_slots(slots);
+                let piece = "plain words, nothing to find in them. ".repeat(8);
+                for _ in 0..20 {
+                    if let Read::Marked(Some(_)) = stop.read(&text(&piece), &p, later()).await {
+                        return true;
+                    }
+                }
+                false
+            })
+        })
+        .collect();
+    for s in streams {
+        assert!(!s.await.unwrap(), "no stream cut");
+    }
+}
+
+/// A window read never waits for a slot past the request's deadline.
+#[tokio::test]
+async fn a_slot_is_never_awaited_past_the_deadline() {
+    let p = mixed(OnError::FailClosed);
+    let (local, slots) = busy_slots(5_000);
+    let ws = Uuid::now_v7();
+    let taken = [
+        local.acquire(ws).await.unwrap(),
+        local.acquire(ws).await.unwrap(),
+    ];
+    let mut stop = Stopping::new(DEFAULT_HOLDBACK, false, ws).with_slots(slots);
+    let started = std::time::Instant::now();
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_millis(50);
+    let read = stop
+        .read(&text(&"plain words ".repeat(100)), &p, deadline)
+        .await;
+    assert!(
+        matches!(read, Read::Marked(Some(_))),
+        "fail-closed: no slot in time stops it"
+    );
+    assert!(started.elapsed() < std::time::Duration::from_secs(2));
     drop(taken);
 }

@@ -215,11 +215,6 @@ pub(super) fn lock(
         .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
-/// Scan `text` under the output rules and record what they found, after
-/// the response: what a block rule finds here was not withheld (the client
-/// left, the upstream failed, or the rule let it through fail-open), so it is
-/// recorded as `monitored` and refuses nothing; a block rule that let the
-/// output through records `skipped`.
 /// The rules that do not enforce on output (monitor rules) on what arrived
 /// before another rule stopped the stream, as after a monitored response;
 /// held to one of the replica's pending output checks (none free: counted).
@@ -251,6 +246,11 @@ pub(super) async fn check_unenforced(facts: Facts, mut text: OutputText) {
     record(&facts, &decision).await;
 }
 
+/// Scan `text` under the output rules and record what they found, after
+/// the response: what a block rule finds here was not withheld (the client
+/// left, the upstream failed, or the rule let it through fail-open), so it is
+/// recorded as `monitored` and refuses nothing; a block rule that let the
+/// output through records `skipped`.
 async fn check(facts: Facts, text: OutputText, released: bool) {
     let overflowed = text.overflowed();
     // After the response: bounded like a rule's longest timeout, so a hung

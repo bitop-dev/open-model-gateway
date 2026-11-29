@@ -776,7 +776,7 @@ pub(super) fn owned(v: &Value, part: Part, input: &mut Inspection<'_>) {
 mod model_rules;
 mod output;
 mod stopping;
-pub use stopping::StopCheck;
+pub use stopping::{StopCheck, StopPart};
 mod refusal;
 pub use refusal::Action;
 use refusal::refusing_action;

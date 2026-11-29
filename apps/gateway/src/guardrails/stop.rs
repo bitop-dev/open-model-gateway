@@ -22,7 +22,7 @@
 //!   nothing here is stored or logged.
 use std::sync::OnceLock;
 
-use super::enforce::{Decision, Policy, StopCheck};
+use super::enforce::{Decision, Policy, StopCheck, StopPart};
 
 /// `GATEWAY_GUARDRAIL_OUTPUT_HOLDBACK_BYTES` when unset, and its range: at
 /// least an email address (254 bytes) with its context on either side.
@@ -220,14 +220,13 @@ impl StopScan {
         None
     }
 
-    /// Read every due window under `policy`'s `stop` rules, here (the
-    /// engine reads them in a scan slot when they may cost more:
+    /// Read every due window under `policy`'s `stop` rules, all of them
+    /// here (the engine reads what may cost more in a scan slot:
     /// `inference::output_stop`). `Some` is the decision that stops the
     /// stream.
     pub fn read(&mut self, policy: &Policy) -> Option<Decision> {
         while let Some(due) = self.due() {
-            let check = policy.stop_window(&due, self.holdback);
-            if let Some(decision) = self.apply(&due, check) {
+            if let Some(decision) = self.read_whole(&due, policy) {
                 return Some(decision);
             }
         }
@@ -237,11 +236,25 @@ impl StopScan {
     /// leave then.
     pub fn close(&mut self, stream: Stream, policy: &Policy) -> Option<Decision> {
         let due = self.due_to_end(stream)?;
-        let check = policy.stop_window(&due, self.holdback);
-        self.apply(&due, check)
+        self.read_whole(&due, policy)
+    }
+    fn read_whole(&mut self, due: &Due, policy: &Policy) -> Option<Decision> {
+        let check = policy
+            .stop_window(due, self.holdback, StopPart::Inline)
+            .merge(policy.stop_window(due, self.holdback, StopPart::Slot { personal: true }));
+        self.apply(due, check)
     }
     pub fn holdback(&self) -> usize {
         self.holdback
+    }
+    /// How much new text makes a window due.
+    pub fn step(&self) -> usize {
+        self.step
+    }
+    /// Text of a stream not read yet.
+    pub fn unread(&self, stream: Stream) -> usize {
+        let w = &self.windows[stream as usize];
+        w.end() - w.read
     }
 
     /// Drop what is released and more than `CONTEXT` bytes before the rest.

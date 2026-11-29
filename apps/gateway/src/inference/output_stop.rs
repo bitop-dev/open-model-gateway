@@ -28,8 +28,8 @@ use std::sync::Arc;
 
 use uuid::Uuid;
 
-use crate::guardrails::enforce::{Decision, Event, Policy, StopCheck};
-use crate::guardrails::limits::{LOCAL_OUTPUT_SCANS, NoSlot, OUTPUT_SCANS, ScanSlots};
+use crate::guardrails::enforce::{Decision, Event, Policy, StopCheck, StopPart};
+use crate::guardrails::limits::{LOCAL_OUTPUT_SCANS, OUTPUT_SCANS, ScanSlots};
 use crate::guardrails::stop::{Due, StopScan, Stream};
 use crate::inference::types::ChatEvent;
 
@@ -50,9 +50,75 @@ pub(in crate::inference) struct Stopping {
     workspace: Uuid,
     /// The slots (the replica's output scan slots; tests give their own).
     slots: Option<[&'static Arc<ScanSlots>; 2]>,
+    /// Whether a window can pass what personal data is read inline (then a
+    /// personal-data rule's reads take a scan slot).
+    personal: bool,
     /// Rules that let a window go unread (once per rule), not yet recorded.
     skipped: Vec<Event>,
     skipped_rules: Vec<Uuid>,
+}
+
+/// Text an event adds to a stream, or the end of a stream.
+enum Feed {
+    Text(Stream, String),
+    End(Stream),
+}
+
+/// Read what `feed` adds under the stop rules: the built-in shapes, and the
+/// slot rules when `slotted` (a scan slot is held, or none is needed), else
+/// the slot rules as rules that could not read the windows. Text is pushed
+/// in slices that keep what a window has not read to at most half a
+/// holdback, so a read covers at most about a holdback and a half however
+/// large the event. Returns the decision that stops the stream, if any, and
+/// the rules that let a window go unread.
+fn read_feed(
+    scan: &mut StopScan,
+    policy: &Policy,
+    feed: &Feed,
+    personal: bool,
+    slotted: bool,
+) -> (Option<Decision>, Vec<Event>) {
+    let holdback = scan.holdback();
+    let mut skipped = Vec::new();
+    let mut read = |scan: &mut StopScan, due: Due| {
+        let slot = if slotted {
+            policy.stop_window(&due, holdback, StopPart::Slot { personal })
+        } else {
+            policy.stop_unread(personal)
+        };
+        let check = policy
+            .stop_window(&due, holdback, StopPart::Inline)
+            .merge(slot);
+        if let StopCheck::Clear { skipped: s, .. } = &check {
+            skipped.extend(s.iter().copied());
+        }
+        scan.apply(&due, check)
+    };
+    let decision = match feed {
+        Feed::End(stream) => scan.due_to_end(*stream).and_then(|due| read(scan, due)),
+        Feed::Text(stream, text) => 'slices: {
+            let half = (holdback / 2).max(4);
+            let mut piece = text.as_str();
+            while !piece.is_empty() {
+                let mut cut = half
+                    .saturating_sub(scan.unread(*stream))
+                    .max(1)
+                    .min(piece.len());
+                while !piece.is_char_boundary(cut) {
+                    cut += 1;
+                }
+                scan.push(*stream, &piece[..cut]);
+                piece = &piece[cut..];
+                while let Some(due) = scan.due() {
+                    if let Some(decision) = read(scan, due) {
+                        break 'slices Some(decision);
+                    }
+                }
+            }
+            None
+        }
+    };
+    (decision, skipped)
 }
 
 /// What reading one event did.
@@ -75,6 +141,8 @@ impl Stopping {
             thought: false,
             workspace,
             slots: None,
+            personal: holdback * 7 / 4 + 2 * crate::guardrails::stop::CONTEXT
+                > super::super::guardrails::PERSONAL_INLINE,
             skipped: Vec::new(),
             skipped_rules: Vec::new(),
         }
@@ -105,6 +173,7 @@ impl Stopping {
         &mut self,
         event: &ChatEvent,
         policy: &Arc<Policy>,
+        deadline: tokio::time::Instant,
     ) -> Read {
         let mut text = None;
         match event {
@@ -134,8 +203,9 @@ impl Stopping {
                 if v["type"] == "content_block_stop" && self.thinking {
                     self.thinking = false;
                     self.thought = true;
-                    if let Some(due) = self.scan.due_to_end(Stream::Reasoning)
-                        && let Some(decision) = self.read_due(policy, due).await
+                    if let Some(decision) = self
+                        .feed(policy, Feed::End(Stream::Reasoning), deadline)
+                        .await
                     {
                         return Read::Marked(Some(decision));
                     }
@@ -150,19 +220,12 @@ impl Stopping {
         // In slices of at most half a holdback, each read as it comes, so a
         // read never covers more than about a holdback and a half, however
         // large a provider's event.
-        if let Some((stream, mut piece)) = text {
-            let slice = (self.scan.holdback() / 2).max(4);
-            while !piece.is_empty() {
-                let mut cut = slice.min(piece.len());
-                while !piece.is_char_boundary(cut) {
-                    cut += 1;
-                }
-                self.scan.push(stream, &piece[..cut]);
-                piece = &piece[cut..];
-                if let Some(decision) = self.read_due_all(policy).await {
-                    return Read::Marked(Some(decision));
-                }
-            }
+        if let Some((stream, piece)) = text.filter(|(_, t)| !t.is_empty())
+            && let Some(decision) = self
+                .feed(policy, Feed::Text(stream, piece.to_owned()), deadline)
+                .await
+        {
+            return Read::Marked(Some(decision));
         }
         // The end of the answer never leaves before the decision at the end,
         // even after an answer with no text.
@@ -181,59 +244,71 @@ impl Stopping {
         Read::Marked(None)
     }
 
-    /// Read every window due.
-    async fn read_due_all(&mut self, policy: &Arc<Policy>) -> Option<Decision> {
-        while let Some(due) = self.scan.due() {
-            if let Some(decision) = self.read_due(policy, due).await {
-                return Some(decision);
-            }
-        }
-        None
-    }
-    /// Read one window: the built-in shapes on it here (a window is at most
-    /// about a holdback and a half: a few microseconds a kilobyte), custom
-    /// patterns and personal data past `PERSONAL_INLINE` off the async
-    /// workers in an output scan slot, with its workspace's share and
-    /// bounded wait (none in time: as a window its rules could not read).
-    async fn read_due(&mut self, policy: &Arc<Policy>, due: Due) -> Option<Decision> {
-        let holdback = self.scan.holdback();
-        let check =
-            if policy.stop_needs_slot(due.text.len(), super::super::guardrails::PERSONAL_INLINE) {
-                let [shared, local] = self.slots.unwrap_or([&OUTPUT_SCANS, &LOCAL_OUTPUT_SCANS]);
-                let slots = if policy.stop_is_local() {
-                    local
-                } else {
-                    shared
-                };
-                match slots.acquire(self.workspace).await {
-                    Ok(slot) => {
-                        let read = Arc::clone(policy);
-                        let window = due.clone();
-                        tokio::task::spawn_blocking(move || {
-                            let _slot = slot;
-                            read.stop_window(&window, holdback)
-                        })
-                        .await
-                        .unwrap_or_else(|_| policy.stop_unread())
-                    }
-                    Err(NoSlot) => {
-                        crate::metrics::METRICS.guardrail_unscanned("stop_no_slot");
-                        policy.stop_unread()
-                    }
-                }
+    /// Read what `feed` adds to the windows. Without a stop rule whose
+    /// reads may cost more, or when it makes no window due, here. Else in
+    /// one scan slot for all of it (the workspace's share, waited for until
+    /// the request's deadline at the latest), off the async workers; with
+    /// no slot in time, the built-in shapes here and the slot rules as
+    /// rules that could not read the windows (under their `on_error`).
+    async fn feed(
+        &mut self,
+        policy: &Arc<Policy>,
+        feed: Feed,
+        deadline: tokio::time::Instant,
+    ) -> Option<Decision> {
+        let personal = self.personal;
+        let costly = policy.stop_has_slot_rules(personal) && self.makes_due(&feed);
+        let slot = if costly {
+            let [shared, local] = self.slots.unwrap_or([&OUTPUT_SCANS, &LOCAL_OUTPUT_SCANS]);
+            let slots = if policy.stop_is_local() {
+                local
             } else {
-                policy.stop_window(&due, holdback)
+                shared
             };
-        if let StopCheck::Clear { skipped, .. } = &check {
-            for e in skipped {
-                if !self.skipped_rules.contains(&e.rule_id) {
-                    self.skipped_rules.push(e.rule_id);
-                    crate::metrics::METRICS.guardrail_unscanned("stop_unread");
-                    self.skipped.push(*e);
-                }
+            let slot = slots.acquire_for_stream(self.workspace, deadline).await;
+            if slot.is_err() {
+                crate::metrics::METRICS.guardrail_unscanned("stop_no_slot");
+            }
+            slot.ok()
+        } else {
+            None
+        };
+        let (decision, skipped) = match slot {
+            Some(slot) => {
+                let holdback = self.scan.holdback();
+                let mut scan = std::mem::replace(&mut self.scan, StopScan::new(holdback));
+                let rules = Arc::clone(policy);
+                let read = tokio::task::spawn_blocking(move || {
+                    let _slot = slot;
+                    let read = read_feed(&mut scan, &rules, &feed, personal, true);
+                    (scan, read)
+                })
+                .await;
+                let Ok((scan, read)) = read else {
+                    // The read failed (it never does): its windows are gone,
+                    // so the stream stops.
+                    return Some(policy.stop_broken());
+                };
+                self.scan = scan;
+                read
+            }
+            None => read_feed(&mut self.scan, policy, &feed, personal, !costly),
+        };
+        for e in skipped {
+            if !self.skipped_rules.contains(&e.rule_id) {
+                self.skipped_rules.push(e.rule_id);
+                crate::metrics::METRICS.guardrail_unscanned("stop_unread");
+                self.skipped.push(e);
             }
         }
-        self.scan.apply(&due, check)
+        decision
+    }
+    /// Whether `feed` makes a window due for reading.
+    fn makes_due(&self, feed: &Feed) -> bool {
+        match feed {
+            Feed::Text(stream, text) => self.scan.unread(*stream) + text.len() >= self.scan.step(),
+            Feed::End(stream) => self.scan.due_to_end(*stream).is_some(),
+        }
     }
 
     /// How many queued events may leave now (the first ones).
