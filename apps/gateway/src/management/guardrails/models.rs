@@ -6,6 +6,10 @@
 //! the workspace cannot use, and the rule then fails under its `on_error`.
 use super::*;
 
+/// A catalog model: its name, whether it is enabled, its protocols, whether
+/// the workspace may use it, and the providers of its enabled routes.
+type ModelRow = (String, bool, Vec<String>, bool, Vec<String>);
+
 /// Mark each effective model rule of `view` (a workspace's guardrails view)
 /// with `detector.model_status`: `usable`, the `reason` it is not (`missing`,
 /// `disabled`, `unsupported`: not serving the detector's protocol,
@@ -26,7 +30,7 @@ pub(super) async fn mark(
     if named.is_empty() {
         return Ok(());
     }
-    let rows: Vec<(String, bool, Vec<String>, bool, Vec<String>)> = sqlx::query_as("SELECT m.public_name,m.enabled,m.supported_protocols,workspace_model_allowed($1,m.id),coalesce((SELECT array_agg(DISTINCT p.provider ORDER BY p.provider) FROM deployments d JOIN provider_connections p ON p.id=d.provider_connection_id WHERE d.model_id=m.id AND d.enabled AND p.enabled),'{}') FROM models m WHERE m.public_name=ANY($2)")
+    let rows: Vec<ModelRow> = sqlx::query_as("SELECT m.public_name,m.enabled,m.supported_protocols,workspace_model_allowed($1,m.id),coalesce((SELECT array_agg(DISTINCT p.provider ORDER BY p.provider) FROM deployments d JOIN provider_connections p ON p.id=d.provider_connection_id WHERE d.model_id=m.id AND d.enabled AND p.enabled),'{}') FROM models m WHERE m.public_name=ANY($2)")
         .bind(ws)
         .bind(&named)
         .fetch_all(&mut **tx)

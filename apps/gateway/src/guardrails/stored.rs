@@ -42,6 +42,10 @@ fn names<T: Copy + Ord>(
 ) -> Option<std::collections::BTreeSet<T>> {
     v.iter().map(|s| parse(s)).collect()
 }
+/// An optional stored value: absent, or one this release reads.
+fn stored<T>(v: Option<&str>, parse: fn(&str) -> Option<T>) -> Result<Option<T>, Unreadable> {
+    v.map(|v| parse(v).ok_or(Unreadable)).transpose()
+}
 /// A stored row as an entry. Values come from the table's CHECK constraints;
 /// anything unknown is a storage error (never a silently skipped rule).
 fn decode(row: RuleRow) -> Result<StoredRule, Unreadable> {
@@ -79,23 +83,11 @@ fn decode(row: RuleRow) -> Result<StoredRule, Unreadable> {
         Some(target) => Entry::Tightens(
             target,
             Tightening {
-                input_action: input
-                    .as_deref()
-                    .map(|v| InputAction::parse(v).ok_or_else(bad))
-                    .transpose()?,
-                output_mode: output
-                    .as_deref()
-                    .map(|v| OutputMode::parse(v).ok_or_else(bad))
-                    .transpose()?,
-                on_error: on_error
-                    .as_deref()
-                    .map(|v| OnError::parse(v).ok_or_else(bad))
-                    .transpose()?,
+                input_action: stored(input.as_deref(), InputAction::parse)?,
+                output_mode: stored(output.as_deref(), OutputMode::parse)?,
+                on_error: stored(on_error.as_deref(), OnError::parse)?,
                 threshold,
-                uninspectable: uninspectable
-                    .as_deref()
-                    .map(|v| Uninspectable::parse(v).ok_or_else(bad))
-                    .transpose()?,
+                uninspectable: stored(uninspectable.as_deref(), Uninspectable::parse)?,
                 scope: detector_scope,
             },
         ),

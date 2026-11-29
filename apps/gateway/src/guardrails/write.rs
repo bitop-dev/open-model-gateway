@@ -285,22 +285,7 @@ fn parse_rule(e: EntryIn) -> Result<Rule, Refusal> {
         ),
         |v| name_of(OnError::parse, v),
     )?;
-    let workloads = match e.workloads {
-        // A redact rule covers generation only (the one workload whose text
-        // it can rewrite); others cover generation and embeddings.
-        None if input_action == InputAction::Redact => BTreeSet::from([Workload::Generation]),
-        None => BTreeSet::from([Workload::Generation, Workload::Embeddings]),
-        Some(list) => {
-            let set = list
-                .iter()
-                .map(|w| name_of(Workload::parse, w))
-                .collect::<Result<BTreeSet<_>, _>>()?;
-            if set.is_empty() || set.len() != list.len() {
-                return Err(Refusal::Invalid);
-            }
-            set
-        }
-    };
+    let workloads = workloads_of(e.workloads, input_action)?;
     let uninspectable = e
         .uninspectable
         .as_deref()
@@ -350,6 +335,32 @@ fn parse_rule(e: EntryIn) -> Result<Rule, Refusal> {
     })
 }
 
+/// A rule's workloads: each once, at least one. Without them a redact rule
+/// covers generation only (the one workload whose text it can rewrite);
+/// others cover generation and embeddings.
+fn workloads_of(
+    listed: Option<Vec<String>>,
+    input_action: InputAction,
+) -> Result<BTreeSet<Workload>, Refusal> {
+    Ok(match listed {
+        None if input_action == InputAction::Redact => BTreeSet::from([Workload::Generation]),
+        None => BTreeSet::from([Workload::Generation, Workload::Embeddings]),
+        Some(list) => {
+            let set = list
+                .iter()
+                .map(|w| name_of(Workload::parse, w))
+                .collect::<Result<BTreeSet<_>, _>>()?;
+            if set.is_empty() || set.len() != list.len() {
+                return Err(Refusal::Invalid);
+            }
+            set
+        }
+    })
+}
+
+/// A model rule's detector model, its scope and its threshold.
+type ModelFields = (Option<String>, Option<DetectorScope>, Option<Threshold>);
+
 /// A model rule's detector model, scope and threshold (#843): the model is
 /// 1 to 200 characters (`validate` requires one, after the egress check, and
 /// checks it against the catalog), every category is one the detector asks
@@ -362,7 +373,7 @@ fn model_fields(
     model: Option<String>,
     scope: Option<String>,
     threshold: Option<Threshold>,
-) -> Result<(Option<String>, Option<DetectorScope>, Option<Threshold>), Refusal> {
+) -> Result<ModelFields, Refusal> {
     let field = |f| Err(Refusal::DetectorField(f));
     if !kind.model() {
         return match (model, scope) {
@@ -653,33 +664,7 @@ pub fn validate(
                 if !tightened.insert(target) {
                     return Err(Refusal::Invalid);
                 }
-                if t.input_action
-                    .is_some_and(|a| !available::INPUT_ACTIONS.contains(&a))
-                    || t.output_mode
-                        .is_some_and(|m| !available::OUTPUT_MODES.contains(&m))
-                {
-                    return Err(Refusal::DetectorUnavailable);
-                }
-                if t.input_action
-                    .is_some_and(|a| !base.detector.kind.input_actions().contains(&a))
-                {
-                    // An action the rule's detector does not take (redact
-                    // of a model rule).
-                    return Err(Refusal::DetectorField(DetectorField::InputAction));
-                }
-                if t.scope.is_some() && !base.detector.kind.model() {
-                    return Err(Refusal::DetectorField(DetectorField::Scope));
-                }
-                if t.input_action == Some(InputAction::Redact) && !redacts_only_generation(base) {
-                    return Err(Refusal::RedactGenerationOnly);
-                }
-                if t.threshold.is_some() && base.threshold.is_none() {
-                    // A threshold for a rule whose detector does not score.
-                    return Err(Refusal::Invalid);
-                }
-                if loosens(base, &t) {
-                    return Err(Refusal::LoosenNotAllowed(target));
-                }
+                tightening_fits(base, &t, target)?;
                 Entry::Tightens(target, t)
             }
             None => {
@@ -688,17 +673,7 @@ pub fn validate(
                     return Err(Refusal::EgressNotAllowed);
                 }
                 if rule.detector.kind.model() {
-                    // A model rule is the platform's: a workspace's own
-                    // layer may tighten one, never add one (the 0106 trigger
-                    // holds the same).
-                    if !platform_layer {
-                        return Err(Refusal::DetectorField(DetectorField::Kind));
-                    }
-                    needs(available::MODEL_WRITES, &rule.detector.kind)?;
-                    let named = rule.detector.reference.as_deref();
-                    if !named.is_some_and(|m| (cx.model)(m, rule.detector.kind)) {
-                        return Err(Refusal::DetectorField(DetectorField::Model));
-                    }
+                    model_rule_fits(&rule, platform_layer, cx)?;
                 }
                 availability(&rule)?;
                 patterns += rule.detector.patterns.len();
@@ -714,6 +689,59 @@ pub fn validate(
         out.push(StoredRule { id, entry });
     }
     Ok((local_only, out))
+}
+
+/// Whether a tightening entry fits the platform rule it names: an action and
+/// output mode this release provides and the rule's detector takes (a model
+/// rule is never redacted), a scope and a threshold of a model rule only,
+/// redaction of a generation-only rule only, and nothing weaker.
+fn tightening_fits(base: &Rule, t: &Tightening, target: Uuid) -> Result<(), Refusal> {
+    if t.input_action
+        .is_some_and(|a| !available::INPUT_ACTIONS.contains(&a))
+        || t.output_mode
+            .is_some_and(|m| !available::OUTPUT_MODES.contains(&m))
+    {
+        return Err(Refusal::DetectorUnavailable);
+    }
+    if t.input_action
+        .is_some_and(|a| !base.detector.kind.input_actions().contains(&a))
+    {
+        return Err(Refusal::DetectorField(DetectorField::InputAction));
+    }
+    if t.scope.is_some() && !base.detector.kind.model() {
+        return Err(Refusal::DetectorField(DetectorField::Scope));
+    }
+    if t.input_action == Some(InputAction::Redact) && !redacts_only_generation(base) {
+        return Err(Refusal::RedactGenerationOnly);
+    }
+    if t.threshold.is_some() && base.threshold.is_none() {
+        // A threshold for a rule whose detector does not score.
+        return Err(Refusal::Invalid);
+    }
+    if loosens(base, t) {
+        return Err(Refusal::LoosenNotAllowed(target));
+    }
+    Ok(())
+}
+
+/// Whether a model rule may be written here: a model rule is the platform's
+/// (a workspace's own layer may tighten one, never add one: the 0106 trigger
+/// holds the same), of a detector this release writes, naming a model the
+/// catalog serves it with.
+fn model_rule_fits(
+    rule: &Rule,
+    platform_layer: bool,
+    cx: &WriteContext<'_>,
+) -> Result<(), Refusal> {
+    if !platform_layer {
+        return Err(Refusal::DetectorField(DetectorField::Kind));
+    }
+    needs(available::MODEL_WRITES, &rule.detector.kind)?;
+    let named = rule.detector.reference.as_deref();
+    if !named.is_some_and(|m| (cx.model)(m, rule.detector.kind)) {
+        return Err(Refusal::DetectorField(DetectorField::Model));
+    }
+    Ok(())
 }
 
 /// Whether a rule names generation and no other workload (the only one a

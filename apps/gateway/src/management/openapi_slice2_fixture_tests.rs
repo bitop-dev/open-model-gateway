@@ -4160,7 +4160,9 @@ async fn guardrail_fixtures(
 ) {
     /// A platform rule's action, `on_error`, and whether it covers
     /// generation alone (the only workload a redact action rewrites).
-    type Platform = std::collections::HashMap<String, (String, String, bool)>;
+    // Each platform rule's action, failure mode, whether it covers
+    // generation alone and whether it is a model rule (#843).
+    type Platform = std::collections::HashMap<String, (String, String, bool, bool)>;
     const TEAM_TYPE: &str = "/api/v1/platform/workspace-types/team/guardrails";
     const PROJECT_TYPE: &str = "/api/v1/platform/workspace-types/project/guardrails";
     let secrets = |action: &str| json!({"name":"Secrets","protection":"secrets","detector":{"kind":"pattern","categories":["secret"]},"input":{"action":action}});
@@ -4218,12 +4220,23 @@ async fn guardrail_fixtures(
                 return true; // An id names one of the layer's rules; vectors invent them.
             }
             if let Some(target) = rule.get("tightens") {
-                let Some((action, on_error, generation_only)) =
+                let Some((action, on_error, generation_only, _)) =
                     target.as_str().and_then(|t| platform.get(t))
                 else {
                     return true;
                 };
                 if !targets.insert(target.to_string()) {
+                    return true;
+                }
+                // A threshold or a scope tightens a model rule only (#843).
+                let model_rule = target
+                    .as_str()
+                    .and_then(|t| platform.get(t))
+                    .is_some_and(|p| p.3);
+                if !model_rule
+                    && (rule.get("threshold").is_some_and(|t| !t.is_null())
+                        || rule.get("scope").is_some())
+                {
                     return true;
                 }
                 let tightened = rule.pointer("/input/action").and_then(Value::as_str);
@@ -4240,6 +4253,23 @@ async fn guardrail_fixtures(
                 if tightened.is_some_and(|a| rank(a) < rank(action))
                     || (failure == Some("fail_open") && on_error == "fail_closed")
                     || (tightened == Some("redact") && !generation_only)
+                {
+                    return true;
+                }
+                continue;
+            }
+            // A model rule (#843) names a model the catalog serves System One
+            // with, looks for its protection's category, and sends text out,
+            // which a body's local_only refuses.
+            if rule.pointer("/detector/kind").and_then(Value::as_str) == Some("systemone") {
+                let model = rule.pointer("/detector/model").and_then(Value::as_str);
+                let categories = rule
+                    .pointer("/detector/categories")
+                    .and_then(Value::as_array);
+                let protection = rule.get("protection").and_then(Value::as_str);
+                if !matches!(model, Some("contract/guard" | "contract/guard-off"))
+                    || !categories.is_some_and(|c| c.iter().any(|v| v.as_str() == protection))
+                    || body.get("local_only") == Some(&json!(true))
                 {
                     return true;
                 }
@@ -4302,6 +4332,7 @@ async fn guardrail_fixtures(
                         r["workloads"]
                             .as_array()
                             .is_some_and(|w| w.iter().all(|v| v == "generation")),
+                        r.pointer("/detector/kind").and_then(Value::as_str) == Some("systemone"),
                     ),
                 ))
             })
@@ -4327,6 +4358,19 @@ async fn guardrail_fixtures(
         }
     };
     let none = Platform::new();
+    // Two System One models (#843), each on an enabled route: one every
+    // workspace may use, one none may, so the views mark both a usable and an
+    // unusable model rule.
+    for (name, granted) in [("contract/guard", true), ("contract/guard-off", false)] {
+        let (model, connection, deployment) = (Uuid::now_v7(), Uuid::now_v7(), Uuid::now_v7());
+        sqlx::query("INSERT INTO models(id,public_name,supported_protocols) VALUES($1,$2,ARRAY['systemone'])").bind(model).bind(name).execute(pool).await.unwrap();
+        sqlx::query("INSERT INTO provider_connections(id,name,provider,credential_ref,enabled) VALUES($1,$2,'openrouter','env:UNUSED',true)").bind(connection).bind(format!("{name} route")).execute(pool).await.unwrap();
+        sqlx::query("INSERT INTO deployments(id,model_id,provider_connection_id,upstream_model,enabled) VALUES($1,$2,$3,'guard-up',true)").bind(deployment).bind(model).bind(connection).execute(pool).await.unwrap();
+        if granted {
+            sqlx::query("INSERT INTO workspace_model_grants(workspace_id,model_id,source) SELECT id,$1,'direct' FROM workspaces").bind(model).execute(pool).await.unwrap();
+        }
+    }
+    let systemone = |model: &str| json!({"name":"Moderation","protection":"moderation","detector":{"kind":"systemone","categories":["moderation"],"model":model},"input":{"action":"monitor"},"scope":"all"});
     // Seeds walk the optional ids: an id names one of the layer's own rules
     // (each vector replaces the layer, so a seeded id is a described refusal).
     let seeded = Uuid::now_v7().to_string();
@@ -4358,10 +4402,14 @@ async fn guardrail_fixtures(
             admin,
             "PUT",
             TEAM_TYPE,
-            Some(with_expected(pool, TEAM_TYPE, json!({"local_only":false,"rules":[{"name":"Secrets","protection":"secrets","detector":{"kind":"pattern","categories":["secret"]},"input":{"action":"off"},"on_error":"fail_open"}, custom("PROJECT-[0-9]{4}"), personal()]})).await),
+            Some(with_expected(pool, TEAM_TYPE, json!({"local_only":false,"rules":[{"name":"Secrets","protection":"secrets","detector":{"kind":"pattern","categories":["secret"]},"input":{"action":"off"},"on_error":"fail_open"}, custom("PROJECT-[0-9]{4}"), personal(), systemone("contract/guard"), systemone("contract/guard-off"), {"name":"Model target","protection":"moderation","detector":{"kind":"systemone","categories":["moderation"],"model":"contract/guard"},"input":{"action":"off"},"on_error":"fail_open","threshold":1.0}]})).await),
         )
         .await;
     let rules = platform_rules(&team_type["rule_set"]);
+    // A System One rule that is off, fails open and finds nothing below a
+    // probability of 1: every action, failure mode, threshold and scope a
+    // vector picks tightens it (#843).
+    let model_target = team_type["rule_set"]["rules"][5]["id"].clone();
     let target = team_type["rule_set"]["rules"][0]["id"].clone();
     let custom_rule = team_type["rule_set"]["rules"][1]["id"].clone();
     {
@@ -4372,15 +4420,23 @@ async fn guardrail_fixtures(
         )
         .await;
     }
+    {
+        let mut o = c.observed.lock().await;
+        c.guarded(
+            "PUT /workspaces/{ws}/guardrails (a model rule's tightening)",
+            body_vectors_seeded(&mut o, "PUT", "/api/v1/workspaces/{ws}/guardrails", json!({"expected":{"rule_set_id":"00000000-0000-4000-8000-000000000000","revision":1},"rules":[{"tightens":model_target,"input":{"action":"block"},"on_error":"fail_closed","threshold":0.3,"uninspectable":"deny","scope":"all"}]}), &[], async |body| probe(owner, &local_team, body, &rules).await),
+        )
+        .await;
+    }
     // The reset's query: each vector removes a freshly written override.
     // Its two parameters go together and must name the override stored now,
     // which the schema cannot state: a well-formed query refused for that
     // (400 for one of the two, 409 for another override) is a described
     // refusal.
-    let resettable = format!(
-        "/api/v1/platform/workspaces/{}/guardrails",
-        workspace(pool, "Guardrail reset vectors", "team", f.owner.user_id).await
-    );
+    let reset_ws = workspace(pool, "Guardrail reset vectors", "team", f.owner.user_id).await;
+    // It may use the first System One model, as the Team may.
+    sqlx::query("INSERT INTO workspace_model_grants(workspace_id,model_id,source) SELECT $1,id,'direct' FROM models WHERE public_name='contract/guard'").bind(reset_ws).execute(pool).await.unwrap();
+    let resettable = format!("/api/v1/platform/workspaces/{reset_ws}/guardrails");
     {
         let mut o = c.observed.lock().await;
         c.guarded(
@@ -4459,7 +4515,7 @@ async fn guardrail_fixtures(
         rule
     };
     // Type defaults with custom patterns (the personal one stays unwritten).
-    c.ok(admin, "PUT", TEAM_TYPE, Some(with_expected(pool, TEAM_TYPE, json!({"local_only":false,"rules":[keep(&target, secrets("monitor")), keep(&custom_rule, custom("PROJECT-[0-9]{4}")), personal()]})).await)).await;
+    c.ok(admin, "PUT", TEAM_TYPE, Some(with_expected(pool, TEAM_TYPE, json!({"local_only":false,"rules":[keep(&target, secrets("monitor")), keep(&custom_rule, custom("PROJECT-[0-9]{4}")), personal(), systemone("contract/guard"), systemone("contract/guard-off")]})).await)).await;
     c.ok(
         admin,
         "PUT",
@@ -4491,7 +4547,7 @@ async fn guardrail_fixtures(
                 with_expected(
                     pool,
                     &platform_project,
-                    json!({"local_only":false,"rules":[secrets("monitor"), custom("acme-[a-z]+"), personal()]}),
+                    json!({"local_only":false,"rules":[secrets("monitor"), custom("acme-[a-z]+"), personal(), systemone("contract/guard"), systemone("contract/guard-off")]}),
                 )
                 .await,
             ),
@@ -4499,7 +4555,7 @@ async fn guardrail_fixtures(
         .await;
     let overridden = first["override"]["rules"][0]["id"].clone();
     c.ok(owner, "PUT", &local_project, Some(with_expected(pool, &local_project, json!({"rules":[{"tightens":overridden,"input":{"action":"block"}}, custom("internal-[0-9]+"), personal()]})).await)).await;
-    c.ok(admin, "PUT", &platform_project, Some(with_expected(pool, &platform_project, json!({"local_only":false,"rules":[keep(&overridden, secrets("monitor")), custom("acme-[a-z]+"), personal()]})).await)).await;
+    c.ok(admin, "PUT", &platform_project, Some(with_expected(pool, &platform_project, json!({"local_only":false,"rules":[keep(&overridden, secrets("monitor")), custom("acme-[a-z]+"), personal(), systemone("contract/guard"), systemone("contract/guard-off")]})).await)).await;
     c.ok(auditor, "GET", &platform_project, None).await;
     c.ok(owner, "GET", &local_project, None).await;
     // An Auditor who administers a Team reads and writes its local layer with
