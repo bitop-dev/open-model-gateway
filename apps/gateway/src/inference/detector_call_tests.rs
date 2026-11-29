@@ -675,3 +675,45 @@ impl super::repository::InferenceRepository for Unusable {
         unreachable!("a detector call asked the line's repository")
     }
 }
+
+/// One workspace never holds the whole guardrail pool: with a pool of four
+/// a workspace's share is one, so while its detector call is in flight its
+/// next one is `Busy`, and another workspace's detector call still runs.
+#[dbtest::test]
+async fn a_workspace_at_its_share_is_busy_while_another_s_call_runs(pool: PgPool) {
+    let w = world_on(pool, 4, answered(), false, Duration::from_millis(800)).await;
+    let f = &w.f;
+    let engine = w.engine.clone();
+    let principal = f.principal;
+    let held = tokio::spawn(async move {
+        engine
+            .detect(principal, Uuid::now_v7(), request(), deadline())
+            .await
+    });
+    for _ in 0..100 {
+        if w.hits.load(Ordering::SeqCst) == 1 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert_eq!(
+        w.hits.load(Ordering::SeqCst),
+        1,
+        "the first call is in flight"
+    );
+    let busy = w
+        .engine
+        .detect(f.principal, Uuid::now_v7(), request(), deadline())
+        .await;
+    assert!(
+        matches!(busy, Err(InferenceError::Busy)),
+        "{:?}",
+        busy.err()
+    );
+    w.engine
+        .detect(f.team, Uuid::now_v7(), request(), deadline())
+        .await
+        .unwrap();
+    held.await.unwrap().unwrap();
+    assert_eq!(w.hits.load(Ordering::SeqCst), 2);
+}

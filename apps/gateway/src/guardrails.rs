@@ -11,6 +11,7 @@
 pub mod detector;
 pub mod enforce;
 pub mod limits;
+pub mod model;
 pub mod output;
 pub mod patterns;
 pub mod personal;
@@ -18,5 +19,6 @@ pub mod policy;
 pub mod secrets;
 pub mod shared;
 pub mod stored;
+pub mod systemone;
 pub mod view;
 pub mod write;

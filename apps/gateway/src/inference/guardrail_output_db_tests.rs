@@ -1012,8 +1012,10 @@ async fn an_upstream_error_while_held_reaches_the_client_alone(pool: PgPool) {
 /// as found.
 #[dbtest::test]
 async fn the_deadline_while_held_ends_the_stream_with_nothing_held(pool: PgPool) {
-    let mut limits = crate::inference::EngineLimits::default();
-    limits.request_timeout = Duration::from_secs(1);
+    let limits = crate::inference::EngineLimits {
+        request_timeout: Duration::from_secs(1),
+        ..Default::default()
+    };
     let w = world_with(pool, Wire::Chat, limits).await;
     w.block_rule(&["ana\\.lima@acme-corp\\.io"], "fail_closed")
         .await;

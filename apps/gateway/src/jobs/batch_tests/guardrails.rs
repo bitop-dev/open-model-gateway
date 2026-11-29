@@ -199,8 +199,14 @@ async fn a_line_whose_output_could_not_be_checked_is_charged_once(pool: PgPool) 
     let file = w
         .upload(&f.principal, &[chat_line("a", "company/smart", "hello")])
         .await;
+    // Ordinary retries the line would spend on an input's `Unavailable`.
     let job = w
-        .create(f.principal, &file, BatchEndpoint::ChatCompletions, None)
+        .create(
+            f.principal,
+            &file,
+            BatchEndpoint::ChatCompletions,
+            Some(json!({"omg_retries":"2"})),
+        )
         .await
         .unwrap();
     let _ = Runner::new(w.jobs.clone()).run_next().await;
@@ -212,6 +218,12 @@ async fn a_line_whose_output_could_not_be_checked_is_charged_once(pool: PgPool) 
         line[0]["response"]["body"]["error"]["code"],
         "guardrail_unavailable"
     );
+    let tries: i16 = sqlx::query_scalar("SELECT attempts FROM batch_lines WHERE job_id=$1")
+        .bind(job.id)
+        .fetch_one(&f.store.pool)
+        .await
+        .unwrap();
+    assert_eq!(tries, 1, "the line ran once");
     assert_eq!(
         line[0]["response"]["body"]["error"]["guardrail"]["stage"],
         "output"
@@ -991,4 +1003,101 @@ async fn a_stopped_retry_of_a_line_that_never_reached_a_provider_is_not_run(pool
     assert_eq!(line, ("failed".into(), Some("batch_cancelled".into()), 2));
     // The line is counted failed exactly once.
     assert_eq!(w.reload(&job).await.request_failed, Some(1));
+}
+
+/// Gateway-run lines retry a detector that could not answer now: with more
+/// lines at once than the workspace's share of the detector pool (one), the
+/// lines that find it full are tried again, and none fails for good.
+#[dbtest::test]
+async fn lines_beyond_the_detector_share_are_retried_and_none_fails(pool: PgPool) {
+    use crate::providers::openrouter::{OpenRouterAdapter, OpenRouterConfig};
+    struct Resolver;
+    impl crate::providers::secrets::SecretResolver for Resolver {
+        fn resolve(&self, _: &str) -> Result<crate::providers::secrets::Secret, InferenceError> {
+            crate::providers::secrets::Secret::new("test-provider-key".into())
+        }
+    }
+    let detector = axum::Router::new().fallback(|| async {
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        axum::Json(json!({"answers":{"moderation":{"type":"noul","noul":0.0}},"usage":{"input_tokens":3,"output_tokens":0}}))
+    });
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let server = tokio::spawn(async move { axum::serve(listener, detector).await });
+    let adapter = OpenRouterAdapter::for_test(
+        Arc::new(Resolver),
+        OpenRouterConfig::default(),
+        format!("{url}/api/v1"),
+    );
+    let w = world_with_engine(
+        pool,
+        (false, false, 3),
+        None,
+        EngineLimits {
+            guardrail_concurrency: 4,
+            ..EngineLimits::default()
+        },
+        Some(Arc::new(adapter)),
+    )
+    .await;
+    let f = &w.f;
+    let (model, connection, deployment) = (Uuid::now_v7(), Uuid::now_v7(), Uuid::now_v7());
+    let pool = &f.store.pool;
+    sqlx::query("INSERT INTO models(id,public_name,supported_protocols) VALUES($1,'company/guard',ARRAY['systemone'])").bind(model).execute(pool).await.unwrap();
+    sqlx::query("INSERT INTO provider_connections(id,name,provider,credential_ref,enabled) VALUES($1,'Guard','openrouter','env:NOT_RESOLVED',true)").bind(connection).execute(pool).await.unwrap();
+    sqlx::query("INSERT INTO deployments(id,model_id,provider_connection_id,upstream_model,enabled) VALUES($1,$2,$3,'guard-up',true)").bind(deployment).bind(model).bind(connection).execute(pool).await.unwrap();
+    let na = |m: &str| json!({"meter":m,"not_applicable":true});
+    let lines = json!([
+        {"meter":"input_tokens","microusd_per_batch":"1000000","batch":1_000_000,"unit_label":"/M tokens","sku_label":"Input"},
+        {"meter":"output_tokens","microusd_per_batch":"0","batch":1_000_000,"unit_label":"/M tokens","sku_label":"Output"},
+        {"meter":"requests","microusd_per_batch":"0","batch":1,"unit_label":"/request","sku_label":"Request"},
+        na("cache_read_tokens"), na("cache_write_tokens"), na("cache_write_5m_tokens"), na("cache_write_1h_tokens"),
+        na("output_images"), na("input_characters"), na("input_audio_seconds_ms"), na("output_audio_seconds_ms"), na("search_units")
+    ]);
+    sqlx::query("INSERT INTO deployment_prices(id,deployment_id,input_token_limit,output_token_limit,pricing_version,price_lines,max_units,created_at) VALUES($1,$2,70000,50,3,$3,'{}',clock_timestamp())").bind(Uuid::new_v4()).bind(deployment).bind(lines).execute(pool).await.unwrap();
+    sqlx::query(
+        "INSERT INTO workspace_model_grants(workspace_id,model_id,source) VALUES($1,$2,'direct')",
+    )
+    .bind(f.principal.workspace_id)
+    .bind(model)
+    .execute(pool)
+    .await
+    .unwrap();
+    let kind: String = sqlx::query_scalar("SELECT kind FROM workspaces WHERE id=$1")
+        .bind(f.principal.workspace_id)
+        .fetch_one(pool)
+        .await
+        .unwrap();
+    let set = Uuid::now_v7();
+    let mut tx = pool.begin().await.unwrap();
+    sqlx::query("INSERT INTO guardrail_rule_sets(id,layer,kind,local_only,updated_by) VALUES($1,'type_default',$2,false,$3)")
+        .bind(set).bind(&kind).bind(f.owner).execute(&mut *tx).await.unwrap();
+    sqlx::query("INSERT INTO guardrail_rules(id,rule_set_id,position,name,protection,detector_kind,detector_ref,categories,input_action,redact_scope,output_mode,on_error,threshold,workloads,uninspectable) VALUES($1,$2,0,'Moderation','moderation','systemone','company/guard','{moderation}','block','user_text','off','fail_closed',0.5,'{generation}','deny')")
+        .bind(Uuid::now_v7()).bind(set).execute(&mut *tx).await.unwrap();
+    tx.commit().await.unwrap();
+    let lines: Vec<Value> = (0..6)
+        .map(|i| chat_line(&format!("l{i}"), "company/smart", "hello"))
+        .collect();
+    let file = w.upload(&f.principal, &lines).await;
+    let job = w
+        .create(f.principal, &file, BatchEndpoint::ChatCompletions, None)
+        .await
+        .unwrap();
+    let _ = Runner::new(w.jobs.clone()).run_next().await;
+    let states: Vec<(String, Option<String>, i64)> = sqlx::query_as(
+        "SELECT state,error_code,count(*) FROM batch_lines WHERE job_id=$1 GROUP BY 1,2 ORDER BY 1",
+    )
+    .bind(job.id)
+    .fetch_all(pool)
+    .await
+    .unwrap();
+    assert_eq!(states, [("succeeded".into(), None, 6)]);
+    let asked: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM inference_executions WHERE guardrail_parent_request_id IS NOT NULL",
+    )
+    .fetch_one(pool)
+    .await
+    .unwrap();
+    assert!(asked >= 6, "every line was judged: {asked}");
+    server.abort();
 }

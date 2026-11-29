@@ -76,6 +76,10 @@ pub const DEFAULT_HELD_OUTPUT_BYTES: usize = 256 * 1024 * 1024;
 pub const MIN_HELD_OUTPUT_BYTES: usize = 1024 * 1024;
 pub const MAX_HELD_OUTPUT_BYTES: usize = 16 * 1024 * 1024 * 1024;
 impl OutputLimits {
+    /// This replica's held-output budget.
+    pub fn held(&self) -> std::sync::Arc<super::limits::HeldOutput> {
+        super::limits::HeldOutput::new(self.held_output_bytes)
+    }
     pub fn from_lookup(get: impl Fn(&str) -> Option<String>) -> anyhow::Result<Self> {
         const HELD: &str = "GATEWAY_GUARDRAIL_HELD_OUTPUT_BYTES";
         let held = match get(HELD) {

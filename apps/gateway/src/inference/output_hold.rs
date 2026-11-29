@@ -69,6 +69,9 @@ impl HeldEvent {
                 tool_calls.into_boxed_slice(),
             ),
             ChatEvent::Reasoning(text) => Self::Reasoning(text.into_boxed_str()),
+            // A block with a fractional number keeps its tree: its JSON
+            // would parse back to a float that may differ in its last bit.
+            ChatEvent::MessagesBlock(v) if has_fraction(&v) => Self::MessagesTree(Box::new(v)),
             ChatEvent::MessagesBlock(v) => match serde_json::to_string(&v) {
                 Ok(json) => Self::MessagesBlock(json.into_boxed_str()),
                 Err(_) => Self::MessagesTree(Box::new(v)),
@@ -96,6 +99,16 @@ impl HeldEvent {
         })
     }
 }
+/// Whether a JSON tree holds a number that is not an integer.
+fn has_fraction(v: &serde_json::Value) -> bool {
+    match v {
+        serde_json::Value::Number(n) => n.is_f64(),
+        serde_json::Value::Array(items) => items.iter().any(has_fraction),
+        serde_json::Value::Object(map) => map.values().any(has_fraction),
+        _ => false,
+    }
+}
+
 /// What is left of a check once its client is gone (it must not start paid
 /// work then: `Audience::left`).
 const LEFT_BOUND: std::time::Duration = std::time::Duration::from_secs(5);
@@ -131,8 +144,12 @@ pub(super) enum Step {
     /// it comes.
     Release(Released),
     /// The hold refused: end the stream with this error, once recorded.
-    Stop(Stopped),
+    Stop(Box<Stopped>),
 }
+
+/// What a release has not sent yet, with its held bytes; `None` once it
+/// ended (sent, or the deadline).
+type Left = Option<(VecDeque<HeldEvent>, Option<HeldBytes>)>;
 
 /// A stop of a held stream: its error, sent once its decision is recorded
 /// (a failed insert still stops; counted and logged).
@@ -150,10 +167,18 @@ impl Stopped {
             record: None,
         }
     }
-    /// Record the decision, then give the error to send.
+    /// Record the decision, then give the error to send. The record runs in
+    /// a task of its own, so a client that leaves meanwhile does not cancel
+    /// it.
     pub(super) async fn recorded(self) -> InferenceError {
-        if let Some((facts, decision)) = &self.record {
-            super::output_check::record_now(facts, decision).await;
+        if let Some((facts, decision)) = self.record {
+            let record = async move { super::output_check::record_now(&facts, &decision).await };
+            match tokio::runtime::Handle::try_current() {
+                Ok(runtime) => {
+                    let _ = runtime.spawn(record).await;
+                }
+                Err(_) => record.await,
+            }
         }
         self.error
     }
@@ -163,7 +188,7 @@ impl Stopped {
 /// held bytes end at the request's deadline at the latest: then what is left
 /// is dropped, the bytes go back, and the stream ends with the timeout error.
 pub(super) struct Released {
-    left: Arc<Mutex<Option<(VecDeque<HeldEvent>, Option<HeldBytes>)>>>,
+    left: Arc<Mutex<Left>>,
     deadline: tokio::time::Instant,
     timer: Option<tokio::task::JoinHandle<()>>,
 }
@@ -234,9 +259,12 @@ impl Drop for Released {
     }
 }
 
+/// What an allocator keeps beside each allocation (its header and rounding).
+const ALLOCATION: usize = 32;
+
 /// What a held event holds in memory, counted conservatively: its place in
 /// the queue twice (a growing queue's spare room), every entry (empty ones
-/// too), its strings, its JSON.
+/// too), its strings, its JSON, and `ALLOCATION` per allocation.
 fn weight(event: &HeldEvent) -> usize {
     fn string(s: &str) -> usize {
         std::mem::size_of::<String>() + s.len()
@@ -256,23 +284,26 @@ fn weight(event: &HeldEvent) -> usize {
     }
     2 * std::mem::size_of::<HeldEvent>()
         + match event {
-            HeldEvent::MessagesBlock(json) => json.len(),
-            HeldEvent::MessagesTree(v) => json(v),
-            HeldEvent::Reasoning(text) => text.len(),
+            HeldEvent::MessagesBlock(json) => ALLOCATION + json.len(),
+            HeldEvent::MessagesTree(v) => ALLOCATION + json(v),
+            HeldEvent::Reasoning(text) => ALLOCATION + text.len(),
             HeldEvent::Delta(text, tool_calls) => {
-                text.as_ref().map_or(0, |t| t.len())
+                text.as_ref().map_or(0, |t| ALLOCATION + t.len())
+                    + ALLOCATION
                     + tool_calls
                         .iter()
                         .map(|c| {
                             std::mem::size_of::<ToolCallDelta>()
                                 + [&c.id, &c.name, &c.arguments]
                                     .iter()
-                                    .map(|s| s.as_ref().map_or(0, String::capacity))
+                                    .map(|s| s.as_ref().map_or(0, |s| ALLOCATION + s.capacity()))
                                     .sum::<usize>()
                         })
                         .sum::<usize>()
             }
-            HeldEvent::Usage(_) => std::mem::size_of::<crate::inference::types::Usage>(),
+            HeldEvent::Usage(_) => {
+                ALLOCATION + std::mem::size_of::<crate::inference::types::Usage>()
+            }
             HeldEvent::Finish(_) => 0,
         }
 }
@@ -314,9 +345,9 @@ impl OutputCheck {
             // The copy is gone (it never is while holding): fail closed.
             self.hold = None;
             return match fallback {
-                Some(refusal) => {
-                    Step::Stop(Stopped::unrecorded(InferenceError::Guardrail(refusal)))
-                }
+                Some(refusal) => Step::Stop(Box::new(Stopped::unrecorded(
+                    InferenceError::Guardrail(refusal),
+                ))),
                 None => Step::Release(Released::new(vec![event], None, deadline)),
             };
         };
@@ -332,11 +363,14 @@ impl OutputCheck {
                 policy.output_skipped()
             };
             self.hold = None;
+            // A fail-closed block rule always gives a refusal; without one
+            // (never) the stream still stops, with an error that invites no
+            // retry.
             let error = decision.refusal.or(fallback).map(InferenceError::Guardrail);
-            return Step::Stop(Stopped {
-                error: error.unwrap_or(InferenceError::GuardrailUnavailable),
+            return Step::Stop(Box::new(Stopped {
+                error: error.unwrap_or(InferenceError::Unsupported),
                 record: Some((collected.facts, decision)),
-            });
+            }));
         }
         // Fail-open: forward what is held (its bytes kept until it is sent,
         // or the deadline) and the rest unchecked; the block rules record
@@ -479,10 +513,12 @@ fn decide_apart(
             super::output_check::record_now(&facts, &decision).await;
             let _ = tell.send(decision.refusal);
         } else {
+            let late = tokio::time::Instant::now() >= deadline;
             let decision = match tell.send(None) {
-                Ok(()) => decision,
-                // The client left after all: nothing was delivered.
-                Err(_) => decision.undelivered(),
+                Ok(()) if !late => decision,
+                // The client left after all, or the deadline passed, which
+                // ends the release before anything is sent: undelivered.
+                _ => decision.undelivered(),
             };
             super::output_check::record_now(&facts, &decision).await;
         }
@@ -490,17 +526,35 @@ fn decide_apart(
     Some(told)
 }
 
-/// A held stream's end once its attempt is `settled`: the hold's decision
-/// (with the released events and their held bytes), or nothing when
-/// settlement failed or nothing was held.
+/// A stream's end once its attempt is `settled`: settlement's error, else
+/// the hold's decision (the released events with their held bytes, or the
+/// refusal); `Ok(None)` when nothing was held.
 pub(super) async fn conclude_settled(
-    settled: &Result<(), InferenceError>,
+    settled: Result<(), InferenceError>,
     held: Option<&mut OutputCheck>,
     deadline: tokio::time::Instant,
-) -> Option<Result<Released, InferenceError>> {
-    match (settled, held) {
-        (Ok(()), Some(hold)) => Some(hold.conclude(deadline).await),
-        _ => None,
+) -> Result<Option<Released>, InferenceError> {
+    settled?;
+    match held {
+        Some(hold) => hold.conclude(deadline).await.map(Some),
+        None => Ok(None),
+    }
+}
+
+/// Finish a stream's telemetry with its end, and give the item that ends it.
+pub(super) fn finished(
+    telemetry: &mut super::request_telemetry::RequestTelemetry,
+    end: Result<(), InferenceError>,
+) -> Result<ChatEvent, InferenceError> {
+    match end {
+        Ok(()) => {
+            telemetry.finish(crate::telemetry::Outcome::Completed, None);
+            Ok(ChatEvent::Done)
+        }
+        Err(error) => {
+            telemetry.finish(crate::telemetry::Outcome::Error, Some(error));
+            Err(error)
+        }
     }
 }
 

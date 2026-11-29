@@ -139,6 +139,15 @@ fn a_held_event_is_released_unchanged() {
             _ => unreachable!("not in this test"),
         }
     }
+    // A block with a fractional number keeps its tree; one without is
+    // held as its JSON.
+    assert!(matches!(
+        held(messages_delta("text", "text_delta", "a")),
+        HeldEvent::MessagesBlock(_)
+    ));
+    let float =
+        ChatEvent::MessagesBlock(serde_json::json!({"delta": {"x": 0.300_000_000_000_000_04}}));
+    assert!(matches!(held(float), HeldEvent::MessagesTree(_)));
     for event in events {
         let before = content(&event);
         assert_eq!(content(&held(event).event().unwrap()), before);
@@ -146,24 +155,39 @@ fn a_held_event_is_released_unchanged() {
 }
 
 /// A place in the replica's pending output checks is waited for until the
-/// deadline, and a freed place wakes its waiter.
+/// deadline, and a freed place wakes its waiter. Monitor checks leave the
+/// reserved places to held ones.
 #[tokio::test(start_paused = true)]
 async fn a_pending_check_waits_for_a_place_until_its_deadline() {
-    use crate::guardrails::limits::{OUTPUT_CHECKS, OUTPUT_PENDING_PER_WORKSPACE};
+    // The replica's 64 places, 4 per workspace, 16 reserved, of its own.
+    let checks: &'static _ = Box::leak(Box::new(crate::guardrails::limits::PendingChecks::new(
+        64, 4, 16,
+    )));
     let workspace = Uuid::now_v7();
-    let places: Vec<_> = (0..OUTPUT_PENDING_PER_WORKSPACE)
-        .map(|_| OUTPUT_CHECKS.try_enter(workspace).unwrap())
+    let places: Vec<_> = (0..4)
+        .map(|_| checks.try_enter(workspace).unwrap())
         .collect();
     let soon = tokio::time::Instant::now() + std::time::Duration::from_secs(1);
     assert!(
-        OUTPUT_CHECKS.enter(workspace, soon).await.is_none(),
+        checks.enter(workspace, soon).await.is_none(),
         "none by the deadline"
     );
     let later = tokio::time::Instant::now() + std::time::Duration::from_secs(60);
-    let waiting = tokio::spawn(OUTPUT_CHECKS.enter(workspace, later));
+    let waiting = tokio::spawn(checks.enter(workspace, later));
     tokio::task::yield_now().await;
     drop(places);
     let place = waiting.await.unwrap();
     assert!(place.is_some(), "a freed place goes to its waiter");
     assert!(tokio::time::Instant::now() < later);
+    drop(place);
+    // Other workspaces' monitor checks take every place they may (48).
+    let others: Vec<_> = (0..64)
+        .filter_map(|_| checks.try_enter(Uuid::now_v7()))
+        .collect();
+    assert_eq!(others.len(), 48);
+    let now = tokio::time::Instant::now();
+    assert!(
+        checks.enter(workspace, now).await.is_some(),
+        "a held check still enters"
+    );
 }

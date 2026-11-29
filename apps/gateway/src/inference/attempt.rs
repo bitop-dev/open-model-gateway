@@ -584,25 +584,16 @@ fn track_stream(
         // `Done` when the attempt is already settled (`settled_done`).
         let mut pending: Option<super::output_hold::Released> = None;
         let mut settled_done = false;
-        let mut finished_choice = false;
-        let mut reported_usage = false;
+        let (mut finished_choice, mut reported_usage) = (false, false);
         loop {
             if let Some(released) = pending.as_mut() {
                 match released.next() {
                     Ok(Some(event)) => { yield Ok(event); continue; }
-                    Ok(None) if settled_done => {
-                        telemetry.finish(telemetry::Outcome::Completed, None);
-                        yield Ok(ChatEvent::Done);
-                        break;
-                    }
+                    Ok(None) if settled_done => { yield super::output_hold::finished(&mut telemetry, Ok(())); break; }
                     Ok(None) => pending = None,
                     // Past the deadline: what the client had not read is
                     // gone. The deadline is the request's, not the route's.
-                    Err(late) if settled_done => {
-                        telemetry.finish(telemetry::Outcome::Error, Some(late));
-                        yield Err(late);
-                        break;
-                    }
+                    Err(late) if settled_done => { yield super::output_hold::finished(&mut telemetry, Err(late)); break; }
                     Err(late) => {
                         guard.health_observation = false;
                         upstream.close();
@@ -649,31 +640,17 @@ fn track_stream(
                     // The upstream ended: its transport goes now, held or not.
                     upstream.close();
                     let settled = AttemptSpan { number, wall_start, id, provider: &streaming_provider, streamed }.settle(&mut telemetry, &mut guard, Outcome::Succeeded, None).await;
-                    let released = super::output_hold::conclude_settled(&settled, held.as_mut(), deadline).await;
+                    let ended = super::output_hold::conclude_settled(settled, held.as_mut(), deadline).await;
                     drop(held);
-                    match settled {
-                        Ok(()) => match released {
-                            Some(Err(refused)) => {
-                                telemetry.finish(telemetry::Outcome::Error, Some(refused));
-                                yield Err(refused);
-                            }
-                            // The released events (their held bytes kept until
-                            // they are sent, or the deadline), then `Done`.
-                            // Telemetry finishes when they are, or at the
-                            // deadline.
-                            released => {
-                                pending = released.and_then(Result::ok);
-                                settled_done = true;
-                                if pending.is_some() { continue; }
-                                telemetry.finish(telemetry::Outcome::Completed, None);
-                                yield Ok(ChatEvent::Done);
-                            }
-                        },
-                        Err(error) => {
-                            telemetry.finish(telemetry::Outcome::Error, Some(error));
-                            yield Err(error);
-                        }
+                    // Released events (their held bytes kept until they are
+                    // sent, or the deadline), then `Done`; telemetry finishes
+                    // with the stream.
+                    if let Ok(Some(released)) = ended {
+                        pending = Some(released);
+                        settled_done = true;
+                        continue;
                     }
+                    yield super::output_hold::finished(&mut telemetry, ended.map(|_| ()));
                     break;
                 }
                 Ok(event) => match check.as_mut() {

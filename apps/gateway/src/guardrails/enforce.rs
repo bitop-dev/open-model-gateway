@@ -44,8 +44,11 @@ pub struct CompiledRule {
     /// outcome may be an owner-made choice.
     tightened: bool,
     /// `None`: a rule this release cannot run (a later release's detector,
-    /// or a pattern that no longer compiles).
+    /// or a pattern that no longer compiles), or a model rule (`model`).
     detector: Option<std::sync::Arc<dyn Detector>>,
+    /// A model rule this release runs (System One): its detector model
+    /// decides, after the pattern rules (`Engine::model_stage`).
+    pub model: Option<super::model::ModelRule>,
     /// The rule has custom patterns from a local layer (user-written).
     local_custom: bool,
     custom: bool,
@@ -113,6 +116,7 @@ impl Policy {
                 },
                 _ => None,
             };
+            let model = runnable.then(|| model_rules::model_rule(rule)).flatten();
             let custom = !rule.detector.patterns.is_empty();
             let personal = !rule.detector.kinds.is_empty();
             let compiled = CompiledRule {
@@ -130,6 +134,7 @@ impl Policy {
                 redact_scope: rule.redact_scope,
                 tightened: !e.tightened_by.is_empty(),
                 detector,
+                model,
                 local_custom: custom && e.layer == Layer::WorkspaceLocal,
                 custom,
                 personal,
@@ -156,7 +161,7 @@ impl Policy {
     pub fn runnable(&self, rule: Uuid) -> bool {
         self.rules
             .iter()
-            .any(|r| r.id == rule && r.detector.is_some())
+            .any(|r| r.id == rule && (r.detector.is_some() || r.model.is_some()))
     }
     /// Whether any rule scans custom patterns.
     pub fn has_custom(&self) -> bool {
@@ -260,6 +265,8 @@ pub enum RefusalKind {
     /// An enforcing rule cannot read some of the request (400
     /// `guardrail_not_supported`).
     NotSupported,
+    /// New content above a model detector's cap (400, not retryable).
+    InputTooLarge,
     /// A block rule found something in the delivered output, which is
     /// withheld (400 `guardrail_output_blocked`, #845).
     OutputBlocked,
@@ -283,24 +290,12 @@ pub struct Refusal {
     /// input, so a batch line is tried again; a spent budget is the input's
     /// own and is not). Not part of the error body.
     pub scanned: bool,
+    /// An `Unavailable`'s least `Retry-After` (a detector route's cooldown).
+    pub retry_after: u32,
     /// The refusal is on the delivered output (stage `output`), not the
     /// request's input.
     pub output: bool,
 }
-impl Refusal {
-    /// The `guardrail` object of an error body: the policy (rule set), the
-    /// rule, the stage, the category family and the detector.
-    pub fn json(&self) -> Value {
-        serde_json::json!({
-            "policy_id": self.rule_set_id,
-            "rule_id": self.rule_id,
-            "stage": if self.output { "output" } else { "input" },
-            "category": self.category.as_str(),
-            "detector": self.detector.as_str(),
-        })
-    }
-}
-
 /// The decision for one request.
 #[derive(Default)]
 pub struct Decision {
@@ -319,6 +314,7 @@ fn rank(kind: RefusalKind) -> u8 {
         RefusalKind::Unavailable => 1,
         RefusalKind::DetectorFailed => 2,
         RefusalKind::NotSupported => 3,
+        RefusalKind::InputTooLarge => 4,
         RefusalKind::OutputBlocked => 0,
         RefusalKind::OutputTooLarge => 1,
     }
@@ -355,6 +351,7 @@ fn refuse(d: &mut Decision, r: &CompiledRule, kind: RefusalKind, category: Categ
         category,
         detector: r.kind,
         scanned: true,
+        retry_after: 0,
         output: d.output,
     };
     if d.refusal.is_none_or(|c| rank(kind) < rank(c.kind)) {
@@ -369,14 +366,6 @@ fn refuse(d: &mut Decision, r: &CompiledRule, kind: RefusalKind, category: Categ
         .find(|e| e.rule_id == r.id && e.category == category && e.action == action)
     {
         e.refuses = true;
-    }
-}
-/// The action a refusal of `kind` records.
-fn refusing_action(kind: RefusalKind) -> Action {
-    match kind {
-        RefusalKind::InputBlocked | RefusalKind::OutputBlocked => Action::Blocked,
-        RefusalKind::NotSupported | RefusalKind::OutputTooLarge => Action::Skipped,
-        RefusalKind::DetectorFailed | RefusalKind::Unavailable => Action::DetectorFailed,
     }
 }
 
@@ -454,10 +443,10 @@ impl Policy {
             .iter()
             .filter(|r| r.workloads.contains(&workload))
         {
-            let Some(detector) = &r.detector else {
+            if r.detector.is_none() && r.model.is_none() {
                 failed(&mut decision, r, r.first(), RefusalKind::DetectorFailed);
                 continue;
-            };
+            }
             // Only a generation request is ever rewritten. A redact rule
             // covers generation alone (the write side refuses any other
             // workload; no database constraint does), so one that reaches
@@ -469,7 +458,9 @@ impl Policy {
             // A redact rule enforces too: what it cannot read it cannot
             // redact, so `deny` refuses it as a Block rule does.
             let enforcing = blocking || redacting;
-            if let Some(input) = input {
+            // A model rule decides on the text later (`model_verdict`); what
+            // it cannot read is decided here, as for every rule.
+            if let (Some(input), Some(detector)) = (input, &r.detector) {
                 let Ok(inspected) = detector.inspect(&ctx, input) else {
                     failed(&mut decision, r, r.first(), RefusalKind::DetectorFailed);
                     continue;
@@ -525,7 +516,7 @@ impl Policy {
             .iter()
             .filter(|r| r.workloads.contains(&workload))
         {
-            let kind = if r.detector.is_some() {
+            let kind = if r.detector.is_some() || r.model.is_some() {
                 RefusalKind::Unavailable
             } else {
                 RefusalKind::DetectorFailed
@@ -542,6 +533,8 @@ impl Policy {
 
 /// Mark the event the request was refused with.
 fn mark_refused(decision: &mut Decision) {
+    // Exactly one event is the refused one: a later, stronger refusal wins.
+    decision.events.iter_mut().for_each(|e| e.refused = false);
     if let Some(r) = decision.refusal {
         let action = refusing_action(r.kind);
         if let Some(e) = decision.events.iter_mut().rev().find(|e| {
@@ -795,8 +788,12 @@ pub(super) fn owned(v: &Value, part: Part, input: &mut Inspection<'_>) {
     }
 }
 
+mod model_rules;
 mod output;
+mod refusal;
+use refusal::refusing_action;
 mod redact;
+pub use model_rules::{ModelText, inspected_text, new_content};
 
 #[cfg(test)]
 #[path = "enforce_tests.rs"]

@@ -76,7 +76,8 @@ fn error_kind_of(error: InferenceError) -> telemetry::ErrorKind {
             crate::guardrails::enforce::RefusalKind::InputBlocked
             | crate::guardrails::enforce::RefusalKind::OutputBlocked
             | crate::guardrails::enforce::RefusalKind::OutputTooLarge => ErrorKind::Forbidden,
-            crate::guardrails::enforce::RefusalKind::NotSupported => ErrorKind::Unsupported,
+            crate::guardrails::enforce::RefusalKind::NotSupported
+            | crate::guardrails::enforce::RefusalKind::InputTooLarge => ErrorKind::Unsupported,
             crate::guardrails::enforce::RefusalKind::DetectorFailed => ErrorKind::Configuration,
             crate::guardrails::enforce::RefusalKind::Unavailable => ErrorKind::Busy,
         },

@@ -361,11 +361,13 @@ impl Engine {
         // A count may send the request's text to the provider (a provider
         // count; a local estimate sends nothing): the guardrails of a Messages
         // request apply before any route is used, and a redact rule's
-        // rewrite is what is counted. A count is never admitted, so one whose
-        // decisions wrote rows counts toward the key's bound of unadmitted
-        // recorded requests (its own per-key bound can be set higher).
-        let (request, _recorded) = self
-            .guard_chat(&principal, request, request_id, "count_tokens", deadline)
+        // rewrite is what is counted. A count is never judged by a model
+        // rule: under an enforcing one it stays in the gateway (`local`). A
+        // count is never admitted, so one whose decisions wrote rows counts
+        // toward the key's bound of unadmitted recorded requests (its own
+        // per-key bound can be set higher).
+        let (request, _recorded, local) = self
+            .guard_count(&principal, request, request_id, deadline)
             .await?;
         let plan = timeout_at(
             deadline,
@@ -383,7 +385,7 @@ impl Engine {
             .registry
             .get(&deployment.provider)
             .ok_or(InferenceError::Configuration)?;
-        if !adapter.counts_input_tokens() {
+        if local || !adapter.counts_input_tokens() {
             return Ok(estimated(&request)?);
         }
         // Checked only now, so a refused or estimated count never spends the

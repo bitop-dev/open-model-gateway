@@ -65,6 +65,7 @@ pub(super) fn all() -> Vec<InferenceError> {
         (RefusalKind::Unavailable, false),
         (RefusalKind::DetectorFailed, false),
         (RefusalKind::NotSupported, false),
+        (RefusalKind::InputTooLarge, false),
         (RefusalKind::OutputBlocked, true),
         (RefusalKind::OutputTooLarge, true),
         (RefusalKind::Unavailable, true),
@@ -77,6 +78,7 @@ pub(super) fn all() -> Vec<InferenceError> {
             category: Category::Secret,
             detector: DetectorKind::Pattern,
             scanned: true,
+            retry_after: 0,
             output,
         }));
     }

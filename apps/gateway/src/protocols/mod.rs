@@ -98,6 +98,7 @@ fn http_status(error: InferenceError) -> StatusCode {
             }
             crate::guardrails::enforce::RefusalKind::InputBlocked
             | crate::guardrails::enforce::RefusalKind::NotSupported
+            | crate::guardrails::enforce::RefusalKind::InputTooLarge
             | crate::guardrails::enforce::RefusalKind::OutputBlocked
             | crate::guardrails::enforce::RefusalKind::OutputTooLarge => StatusCode::BAD_REQUEST,
         },
@@ -195,6 +196,18 @@ pub(crate) fn batch_line_error(anthropic: bool, error: InferenceError) -> (u16, 
         responses::status(error)
     };
     (status.as_u16(), body)
+}
+
+/// A Responses stream's terminal `error` event: the error's code and
+/// message, and a guardrail refusal's `guardrail` object (a blocked output,
+/// #845), as the other protocols' error bodies carry it.
+fn responses_stream_error(error: InferenceError) -> serde_json::Value {
+    let mut v =
+        serde_json::json!({"code": error.code(), "message": error.message(), "param": null});
+    if let InferenceError::Guardrail(r) = error {
+        v["guardrail"] = r.json();
+    }
+    v
 }
 
 /// OpenAI-wire error envelope. Budget denials use `insufficient_quota` as the
@@ -433,6 +446,7 @@ mod tests {
                 category: Category::Secret,
                 detector: DetectorKind::Pattern,
                 scanned: false,
+                retry_after: 7,
                 output,
             })
         };
