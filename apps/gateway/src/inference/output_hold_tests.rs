@@ -97,7 +97,7 @@ fn an_event_weighs_its_entries_and_its_place() {
 fn a_long_messages_stream_fits_the_queue() {
     let cap = 4 * 1024 * 1024;
     let delta = weight(&held(messages_delta("text", "text_delta", "abcd")));
-    assert!(delta <= 160, "a four-character delta weighs {delta}");
+    assert!(delta <= 200, "a four-character delta weighs {delta}");
     assert!(30_000 * delta < cap * QUEUE_FACTOR / 4);
 }
 

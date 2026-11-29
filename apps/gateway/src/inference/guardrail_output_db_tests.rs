@@ -1039,8 +1039,9 @@ async fn a_queue_of_tiny_events_is_stopped_at_its_bound(pool: PgPool) {
     limits.guardrail_output.max_output_bytes = crate::guardrails::output::MIN_MAX_OUTPUT_BYTES;
     let w = world_with(pool, Wire::Messages, limits).await;
     w.block_rule(&["NEVER-[0-9]{9}"], "fail_closed").await;
-    // 4,000 bytes of thinking text, far below the 64 KiB cap.
-    w.hang.tiny.store(4_000, Ordering::SeqCst);
+    // 12,000 bytes of thinking text, far below the 64 KiB cap; about 200
+    // bytes each held, past the 1 MiB bound.
+    w.hang.tiny.store(12_000, Ordering::SeqCst);
     let (status, _, body) = w.raw(Wire::Messages, true).await;
     assert_eq!(status, 200);
     // The Anthropic shape names no code: the stage and the message do.

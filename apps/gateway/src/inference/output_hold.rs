@@ -43,8 +43,8 @@ use crate::guardrails::output::OutputText;
 /// A held stream's queue may weigh at most this many times the per-attempt
 /// cap (`GATEWAY_GUARDRAIL_MAX_OUTPUT_BYTES`): its events' framing beside
 /// the text the rules read. A native Messages text delta of a few
-/// characters weighs about 150 bytes held, so at the default 4 MiB cap
-/// (64 MiB) a stream of about 400,000 events is held before it stops; a
+/// characters weighs about 200 bytes held, so at the default 4 MiB cap
+/// (64 MiB) a stream of about 330,000 events is held before it stops; a
 /// workspace's whole share of the default budget is the same 64 MiB.
 pub(super) const QUEUE_FACTOR: usize = 16;
 
