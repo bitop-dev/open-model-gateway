@@ -116,6 +116,14 @@ names!(Uninspectable {
     Allow = "allow",
     Deny = "deny",
 });
+// What a model detector reads of a generation request (#843): its new
+// content (after the last assistant turn, the default) or every user and
+// tool text. `all` is the stricter value: a client writes its own history,
+// so only `all` judges text a client placed before an assistant turn.
+names!(DetectorScope {
+    NewContent = "new_content",
+    All = "all",
+});
 
 /// Where a detector sends the text it inspects.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -144,6 +152,40 @@ impl DetectorKind {
             Self::External => Egress::Service,
         }
     }
+    /// A detector model the gateway serves decides (a model rule).
+    pub fn model(self) -> bool {
+        self.egress() == Egress::Model
+    }
+    /// The protocol a model rule's detector model must serve (`None`: not a
+    /// model detector): System One's own, or chat for the judge, which asks
+    /// with a forced tool call (every chat adapter takes tools; the catalog
+    /// records no finer capability).
+    pub fn model_protocol(self) -> Option<&'static str> {
+        match self {
+            Self::Systemone => Some("systemone"),
+            Self::LlmJudge => Some("chat_completions"),
+            Self::Pattern | Self::External => None,
+        }
+    }
+    /// The output modes this detector runs: a tightening to another is
+    /// refused at write, and one stored before does not apply.
+    pub fn output_modes(self) -> &'static [OutputMode] {
+        match self {
+            Self::Pattern => available::OUTPUT_MODES,
+            Self::Systemone | Self::LlmJudge => &[OutputMode::Off],
+            Self::External => &[],
+        }
+    }
+    /// The input actions this detector takes: a tightening to another is
+    /// refused at write, and one stored before does not apply.
+    pub fn input_actions(self) -> &'static [InputAction] {
+        match self {
+            Self::Pattern => available::INPUT_ACTIONS,
+            Self::Systemone => available::systemone::INPUT_ACTIONS,
+            Self::LlmJudge => available::judge::INPUT_ACTIONS,
+            Self::External => &[],
+        }
+    }
 }
 
 /// What this release can enforce: the pattern detector, on input only, for
@@ -157,6 +199,13 @@ impl DetectorKind {
 pub mod available {
     use super::*;
     pub const DETECTORS: &[DetectorKind] = &[DetectorKind::Pattern];
+    /// The model detectors a platform layer's write may name (#843): their
+    /// rules are the platform's, and a workspace may only tighten one.
+    pub const MODEL_WRITES: &[DetectorKind] = &[DetectorKind::Systemone];
+    /// The output modes a model rule is written with. A stored model rule
+    /// runs `monitor` and `block` too (`write::runnable`); the API does not
+    /// write them yet.
+    pub const MODEL_WRITE_OUTPUT_MODES: &[OutputMode] = &[OutputMode::Off];
     pub const PROTECTIONS: &[Protection] = &[
         Protection::Secrets,
         Protection::PersonalData,
@@ -244,8 +293,11 @@ pub struct Detector {
     pub patterns: Vec<String>,
     /// Personal-data kinds (category `personal_data` only, at least one).
     pub kinds: BTreeSet<Kind>,
-    /// A later phase's detector model or service.
+    /// A model rule's detector model (its public name); a later phase's
+    /// detector service.
     pub reference: Option<String>,
+    /// What a model rule reads (`None`: its new content, or not a model rule).
+    pub scope: Option<DetectorScope>,
     /// An LLM-judge rule's own rubric (category `custom` only, 0105):
     /// configuration, like custom patterns.
     pub rubric: Option<String>,
@@ -265,6 +317,7 @@ impl Detector {
             patterns,
             kinds,
             reference: None,
+            scope: None,
             rubric: None,
         }
     }
@@ -294,6 +347,8 @@ pub struct Tightening {
     pub threshold: Option<Threshold>,
     /// Only `deny`: `allow` is never stricter than a platform rule's value.
     pub uninspectable: Option<Uninspectable>,
+    /// Only `all`, of a model rule: `new_content` is never stricter.
+    pub scope: Option<DetectorScope>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -335,6 +390,30 @@ pub enum Refusal {
     /// 400 `guardrail_redact_generation_only`: redaction rewrites the text a
     /// generation request sends; other workloads cannot be redacted.
     RedactGenerationOnly,
+    /// 400 `guardrail_detector_unavailable`, naming the field a model rule
+    /// cannot have (#843).
+    DetectorField(DetectorField),
+    /// 400 `guardrail_detector_unavailable`, naming a stored rule this API
+    /// cannot write back, which the PUT would drop.
+    Unwritable(Uuid),
+}
+
+/// The field of a model rule's write that is refused.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DetectorField {
+    /// `detector.model`: missing, unknown, disabled or without the detector's
+    /// protocol.
+    Model,
+    /// `detector.categories`: one the detector has no question for.
+    Categories,
+    /// `detector.kind`: a model detector in a workspace's own layer.
+    Kind,
+    /// `input.action`: an action the rule's detector does not take.
+    InputAction,
+    /// `output.mode`: an output mode the rule's detector does not run.
+    OutputMode,
+    /// `detector.scope` or `scope`: on a rule that is not a model rule.
+    Scope,
 }
 
 /// The rule with a tightening entry applied: the stricter value of each field.
@@ -344,25 +423,20 @@ pub fn tighten(base: &Rule, t: &Tightening) -> Rule {
     // rule that has since come to cover another workload no longer applies
     // (the rule runs as the platform set it, never as one this release
     // cannot run), and the dashboard marks the entry.
-    // A model detector answers whether, never where, so it cannot redact:
-    // a tightening to redact of a model rule does not apply either (the
-    // write refuses one; the platform may have changed the rule since).
-    // Otherwise it would be a rule this release cannot run, which a
-    // fail-open rule lets through on input and drops from output.
-    let model = base.detector.kind.egress() == Egress::Model;
     let redacts_elsewhere = t.input_action == Some(InputAction::Redact)
-        && (model || base.workloads.iter().any(|w| *w != Workload::Generation));
-    if let Some(a) = t.input_action.filter(|_| !redacts_elsewhere) {
+        && base.workloads.iter().any(|w| *w != Workload::Generation);
+    // Likewise a tightening to an action the rule's detector does not take
+    // (redact of a model rule): the rule runs as the platform set it.
+    let foreign = t
+        .input_action
+        .is_some_and(|a| !base.detector.kind.input_actions().contains(&a));
+    if let Some(a) = t.input_action.filter(|_| !redacts_elsewhere && !foreign) {
         r.input_action = r.input_action.max(a);
     }
-    // A model rule never runs `stop` (`write::runnable`): a tightening to
-    // `stop` of one applies as `block`, the next stricter mode.
-    if let Some(m) = t.output_mode {
-        let m = if model && m == OutputMode::Stop {
-            OutputMode::Block
-        } else {
-            m
-        };
+    if let Some(m) = t
+        .output_mode
+        .filter(|m| base.detector.kind.output_modes().contains(m))
+    {
         r.output_mode = r.output_mode.max(m);
     }
     if let Some(o) = t.on_error {
@@ -373,6 +447,14 @@ pub fn tighten(base: &Rule, t: &Tightening) -> Rule {
     }
     if let Some(u) = t.uninspectable {
         r.uninspectable = r.uninspectable.max(u);
+    }
+    if let Some(scope) = t.scope.filter(|_| r.detector.kind.model()) {
+        r.detector.scope = Some(
+            r.detector
+                .scope
+                .unwrap_or(DetectorScope::NewContent)
+                .max(scope),
+        );
     }
     r
 }

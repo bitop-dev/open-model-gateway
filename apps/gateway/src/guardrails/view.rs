@@ -20,6 +20,15 @@ pub fn rule_json(id: Uuid, entry: &Entry, show_patterns: bool) -> Value {
             if show_patterns {
                 detector["patterns"] = json!(r.detector.patterns);
             }
+            // A model rule's detector model (#843).
+            if let Some(model) = r
+                .detector
+                .reference
+                .as_ref()
+                .filter(|_| r.detector.kind.model())
+            {
+                detector["model"] = json!(model);
+            }
             // The kinds a personal-data rule looks for: configuration every
             // reader of the rule may see (labels, never patterns or text).
             if !r.detector.kinds.is_empty() {
@@ -31,7 +40,7 @@ pub fn rule_json(id: Uuid, entry: &Entry, show_patterns: bool) -> Value {
                         .collect::<Vec<_>>()
                 );
             }
-            json!({
+            let mut v = json!({
                 "id": id,
                 "name": r.name,
                 "protection": r.protection.as_str(),
@@ -43,7 +52,18 @@ pub fn rule_json(id: Uuid, entry: &Entry, show_patterns: bool) -> Value {
                 "timeout_ms": r.timeout_ms,
                 "workloads": r.workloads.iter().map(|w| w.as_str()).collect::<Vec<_>>(),
                 "uninspectable": r.uninspectable.as_str(),
-            })
+            });
+            // What a model rule reads (#843), where it is written and where a
+            // tightening names it: at the rule's top level.
+            if r.detector.kind.model() {
+                v["scope"] = json!(
+                    r.detector
+                        .scope
+                        .unwrap_or(DetectorScope::NewContent)
+                        .as_str()
+                );
+            }
+            v
         }
         Entry::Tightens(target, t) => {
             let mut v = json!({"id": id, "tightens": target});
@@ -61,6 +81,9 @@ pub fn rule_json(id: Uuid, entry: &Entry, show_patterns: bool) -> Value {
             }
             if let Some(u) = t.uninspectable {
                 v["uninspectable"] = json!(u.as_str());
+            }
+            if let Some(scope) = t.scope {
+                v["scope"] = json!(scope.as_str());
             }
             v
         }
@@ -101,15 +124,28 @@ pub fn detectors_json() -> Value {
         DetectorKind::ALL
             .iter()
             .map(|k| {
-                let ready = available::DETECTORS.contains(k);
+                let pattern = available::DETECTORS.contains(k);
+                // A model detector a platform layer may name (#843): its
+                // categories and actions, on input only.
+                let model = available::MODEL_WRITES.contains(k);
+                let (categories, actions, modes): (&[Category], &[InputAction], &[OutputMode]) =
+                    if pattern {
+                        (available::CATEGORIES, available::INPUT_ACTIONS, available::OUTPUT_MODES)
+                    } else if model {
+                        (available::systemone::CATEGORIES, k.input_actions(), &[OutputMode::Off])
+                    } else {
+                        (&[], &[], &[])
+                    };
+                let ready = pattern || model;
                 json!({
                     "kind": k.as_str(),
                     "egress": k.egress().as_str(),
                     "available": ready,
-                    "categories": if ready { names(&available::CATEGORIES.iter().map(|c| c.as_str()).collect::<Vec<_>>()) } else { json!([]) },
-                    "input_actions": if ready { names(&available::INPUT_ACTIONS.iter().map(|a| a.as_str()).collect::<Vec<_>>()) } else { json!([]) },
-                    "output_modes": if ready { names(&available::OUTPUT_MODES.iter().map(|m| m.as_str()).collect::<Vec<_>>()) } else { json!([]) },
+                    "categories": names(&categories.iter().map(|c| c.as_str()).collect::<Vec<_>>()),
+                    "input_actions": names(&actions.iter().map(|a| a.as_str()).collect::<Vec<_>>()),
+                    "output_modes": names(&modes.iter().map(|m| m.as_str()).collect::<Vec<_>>()),
                     "workloads": if ready { names(&available::WORKLOADS.iter().map(|w| w.as_str()).collect::<Vec<_>>()) } else { json!([]) },
+                    "scopes": if model { names(&DetectorScope::ALL.iter().map(|s| s.as_str()).collect::<Vec<_>>()) } else { json!([]) },
                 })
             })
             .collect(),

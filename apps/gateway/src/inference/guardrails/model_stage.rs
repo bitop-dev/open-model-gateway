@@ -5,9 +5,11 @@
 use uuid::Uuid;
 
 use crate::auth::Principal;
-use crate::guardrails::enforce::{CompiledRule, Decision, ModelText, Policy, RefusalKind};
+use crate::guardrails::enforce::{
+    CompiledRule, Decision, ModelText, ModelTexts, Policy, RefusalKind,
+};
 use crate::guardrails::model::{Answers, Failure, ModelRule, failure};
-use crate::guardrails::policy::{Category, Workload};
+use crate::guardrails::policy::{Category, DetectorScope, Workload};
 use crate::inference::error::InferenceError;
 use crate::inference::workload::DetectError;
 
@@ -86,18 +88,26 @@ pub(super) struct ModelStage {
 /// categories.
 struct Asked<'p> {
     model: &'p ModelRule,
+    /// The scope its rules read ([`ModelTexts::of_rule`]) and its text.
+    scope: DetectorScope,
+    text: &'p str,
     rules: Vec<(&'p CompiledRule, &'p ModelRule)>,
     categories: Vec<Category>,
 }
 
+/// A rule the stage asks about: its scope ([`ModelTexts::of_rule`]) and text.
+type Read<'p> = (&'p CompiledRule, &'p ModelRule, DetectorScope, &'p str);
+
 /// The stage's calls: rules that name the same detector model with the same
-/// `timeout_ms` (and a detector that can share a call) are asked once.
-fn calls<'p>(rules: Vec<(&'p CompiledRule, &'p ModelRule)>) -> Vec<Asked<'p>> {
+/// `timeout_ms` and scope (and a detector that can share a call) are asked
+/// once.
+fn calls<'p>(rules: Vec<Read<'p>>) -> Vec<Asked<'p>> {
     let mut calls: Vec<Asked<'p>> = Vec::new();
-    for (r, m) in rules {
+    for (r, m, scope, text) in rules {
         let same = calls.iter_mut().find(|c| {
             c.model.model == m.model
                 && c.model.timeout_ms == m.timeout_ms
+                && c.scope == scope
                 && c.model.detector.same_call(m.detector)
         });
         let call = match same {
@@ -105,6 +115,8 @@ fn calls<'p>(rules: Vec<(&'p CompiledRule, &'p ModelRule)>) -> Vec<Asked<'p>> {
             None => {
                 calls.push(Asked {
                     model: m,
+                    scope,
+                    text,
                     rules: Vec::new(),
                     categories: Vec::new(),
                 });
@@ -124,7 +136,8 @@ fn calls<'p>(rules: Vec<(&'p CompiledRule, &'p ModelRule)>) -> Vec<Asked<'p>> {
 impl crate::inference::Engine {
     /// The model rules' stage (#843, design §3 and §4): after the pattern
     /// rules, and only when none of them refused, the model rules that apply
-    /// ask their detector models about `text` (the request's new content),
+    /// ask their detector models about their scope's text (`texts`: the
+    /// request's new content, or all of its user and tool text),
     /// one call per detector model ([`calls`], [`Self::ask`]), each within
     /// its `timeout_ms` and the request's deadline, less the time recording
     /// the decision takes. The calls run at once, but never more of them
@@ -143,25 +156,32 @@ impl crate::inference::Engine {
         principal: &Principal,
         policy: &Policy,
         stage: ModelStage,
-        text: Option<&ModelText>,
+        texts: Option<&ModelTexts>,
         decision: &mut Decision,
     ) -> Option<InferenceError> {
         if decision.refusal.is_some() {
             return None;
         }
-        let text = text?;
-        let (fits, too_large): (Vec<_>, Vec<_>) = policy
-            .model_rules(stage.workload)
-            .partition(|(_, m)| text.bytes() <= m.detector.max_input_bytes());
-        for (r, _) in too_large {
-            decision.model_verdict(r, Err(RefusalKind::InputTooLarge));
+        let texts = texts?;
+        // Each rule reads its scope's text; one with nothing to read is not
+        // asked, and one whose text is more than its detector reads fails as
+        // input too large.
+        let mut fits = Vec::new();
+        for (r, m) in policy.model_rules(stage.workload) {
+            let (scope, text) = texts.of_rule(r, m);
+            match text {
+                None => {}
+                Some(t) if t.bytes() > m.detector.max_input_bytes() => {
+                    decision.model_verdict(r, Err(RefusalKind::InputTooLarge));
+                }
+                Some(ModelText::Text(t)) => fits.push((r, m, scope, t.as_str())),
+                Some(ModelText::TooLarge(_)) => {
+                    decision.model_verdict(r, Err(RefusalKind::InputTooLarge));
+                }
+            }
         }
-        let ModelText::Text(text) = text else {
-            decision.model_refused();
-            return None;
-        };
         let (calls, answers) = self
-            .answers(principal, stage.parent, fits, text, stage.deadline, None)
+            .answers(principal, stage.parent, fits, stage.deadline, None)
             .await;
         let mut denial = None;
         for (c, answer) in calls.iter().zip(&answers) {
@@ -186,8 +206,7 @@ impl crate::inference::Engine {
         &self,
         principal: &Principal,
         parent: Uuid,
-        rules: Vec<(&'p CompiledRule, &'p ModelRule)>,
-        text: &str,
+        rules: Vec<Read<'p>>,
         deadline: tokio::time::Instant,
         audience: Option<&crate::inference::output_hold::Audience>,
     ) -> (Vec<Asked<'p>>, Vec<Result<Answers, DetectError>>) {
@@ -201,7 +220,6 @@ impl crate::inference::Engine {
                     principal,
                     DetectorParent::new(parent),
                     c,
-                    text,
                     deadline,
                     audience,
                 )
@@ -219,8 +237,7 @@ impl crate::inference::Engine {
                     // Boxed: a detector call's future contains a workload's
                     // guardrail step, which contains this stage.
                     let parent = DetectorParent::new(parent);
-                    *answer =
-                        Box::pin(self.ask(principal, parent, c, text, deadline, audience)).await;
+                    *answer = Box::pin(self.ask(principal, parent, c, deadline, audience)).await;
                 }
             }
         }
@@ -244,7 +261,6 @@ impl crate::inference::Engine {
         principal: &Principal,
         parent: DetectorParent,
         call: &Asked<'_>,
-        text: &str,
         deadline: tokio::time::Instant,
         audience: Option<&crate::inference::output_hold::Audience>,
     ) -> Result<Answers, DetectError> {
@@ -253,7 +269,7 @@ impl crate::inference::Engine {
                 + std::time::Duration::from_millis(u64::from(call.model.timeout_ms)),
         );
         let Some(audience) = audience else {
-            return self.call(principal, parent, call, text, until).await;
+            return self.call(principal, parent, call, until).await;
         };
         let mut wait = OUTPUT_WAIT;
         loop {
@@ -265,7 +281,7 @@ impl crate::inference::Engine {
             let last = tokio::time::Instant::now() + wait >= until;
             if room {
                 let asked = async {
-                    let answer = self.call(principal, parent, call, text, until).await;
+                    let answer = self.call(principal, parent, call, until).await;
                     (answer, ADMISSION_BUSY.with(std::cell::Cell::get))
                 };
                 let (answer, refused) = ADMISSION_BUSY
@@ -302,12 +318,11 @@ impl crate::inference::Engine {
         principal: &Principal,
         parent: DetectorParent,
         call: &Asked<'_>,
-        text: &str,
         until: tokio::time::Instant,
     ) -> Result<Answers, DetectError> {
         use crate::guardrails::{judge, model::ModelDetector, systemone};
         let started = std::time::Instant::now();
-        let model = call.model;
+        let (model, text) = (call.model, call.text);
         let answers = match model.detector {
             ModelDetector::Systemone { .. } => {
                 let request = systemone::request(&model.model, &call.categories, text);

@@ -318,10 +318,10 @@ impl Store {
             })
             .collect();
         sqlx::query(
-            "INSERT INTO guardrail_events(id,root_request_id,workspace_id,api_key_id,operation,model,streamed,stage,rule_set_id,rule_id,revision,layer,detector_kind,category,action,count,refused,tightened,omitted,kind,refuses)
-             SELECT id,$2,$3,$4,$5,$6,$16,$21,rule_set_id,rule_id,revision,layer,detector_kind,category,action,count,refused,tightened,omitted,kind,refuses
-             FROM unnest($1::uuid[],$7::uuid[],$8::uuid[],$9::bigint[],$10::text[],$11::text[],$12::text[],$13::text[],$14::int[],$15::boolean[],$17::boolean[],$18::int[],$19::text[],$20::boolean[])
-              AS t(id,rule_set_id,rule_id,revision,layer,detector_kind,category,action,count,refused,tightened,omitted,kind,refuses)",
+            "INSERT INTO guardrail_events(id,root_request_id,workspace_id,api_key_id,operation,model,streamed,stage,rule_set_id,rule_id,revision,layer,detector_kind,category,action,count,refused,tightened,omitted,kind,refuses,failure)
+             SELECT id,$2,$3,$4,$5,$6,$16,$21,rule_set_id,rule_id,revision,layer,detector_kind,category,action,count,refused,tightened,omitted,kind,refuses,failure
+             FROM unnest($1::uuid[],$7::uuid[],$8::uuid[],$9::bigint[],$10::text[],$11::text[],$12::text[],$13::text[],$14::int[],$15::boolean[],$17::boolean[],$18::int[],$19::text[],$20::boolean[],$22::text[])
+              AS t(id,rule_set_id,rule_id,revision,layer,detector_kind,category,action,count,refused,tightened,omitted,kind,refuses,failure)",
         )
         .bind(e.iter().map(|_| Uuid::now_v7()).collect::<Vec<_>>())
         .bind(record.root_request_id)
@@ -350,6 +350,8 @@ impl Store {
         // Each rule's own verdict (`Event::refuses`).
         .bind(e.iter().map(|v| v.refuses).collect::<Vec<_>>())
         .bind(record.stage)
+        // Why a detector failed (`Event::failure`), else null.
+        .bind(e.iter().map(|v| v.failure).collect::<Vec<_>>())
         .execute(&self.pool)
         .await
         .map_err(route_lookup_storage)?;
@@ -487,17 +489,15 @@ impl super::Engine {
             // either. A token count is never judged (`count_unjudged`).
             let counting = operation == COUNT_OPERATION;
             let local = counting && decision.count_unjudged(&policy, !request.has_images());
-            let text = policy
-                .model_input_cap(Workload::Generation)
-                .filter(|_| !counting)
-                .and_then(|cap| crate::guardrails::enforce::new_content(&request, cap));
+            let texts = (!counting)
+                .then(|| crate::guardrails::enforce::ModelTexts::of_chat(&policy, &request));
             let stage = ModelStage {
                 parent: request_id,
                 workload: Workload::Generation,
                 deadline,
             };
             let denial = self
-                .model_stage(principal, &policy, stage, text.as_ref(), &mut decision)
+                .model_stage(principal, &policy, stage, texts.as_ref(), &mut decision)
                 .await;
             let unadmitted = self.recorded(principal, facts, decision).await?;
             if let Some(denial) = denial {
@@ -525,10 +525,13 @@ impl super::Engine {
             return Ok(Unadmitted::new(None));
         };
         let input = input();
-        let text = policy
-            .model_input_cap(request.workload)
-            .zip(input.as_ref())
-            .and_then(|(cap, input)| crate::guardrails::enforce::inspected_text(input, cap));
+        let texts = policy.model_input_cap(request.workload).map(|cap| {
+            crate::guardrails::enforce::ModelTexts::same(
+                input
+                    .as_ref()
+                    .and_then(|input| crate::guardrails::enforce::inspected_text(input, cap)),
+            )
+        });
         let mut decision = self
             .decided(principal, &policy, request.workload, input)
             .await?;
@@ -538,7 +541,7 @@ impl super::Engine {
             deadline,
         };
         let denial = self
-            .model_stage(principal, &policy, stage, text.as_ref(), &mut decision)
+            .model_stage(principal, &policy, stage, texts.as_ref(), &mut decision)
             .await;
         let unadmitted = self.recorded(principal, request, decision).await?;
         match denial {

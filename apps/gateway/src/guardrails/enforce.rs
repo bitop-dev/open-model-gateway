@@ -249,6 +249,8 @@ pub struct Event {
     pub refuses: bool,
     /// The rule was a platform rule a local tightening made stricter.
     pub tightened: bool,
+    /// Why a detector failed (#843, `CompiledRule::failed_event`).
+    pub failure: Option<&'static str>,
 }
 
 /// Why a request is refused.
@@ -335,6 +337,7 @@ impl CompiledRule {
             refused: false,
             refuses: false,
             tightened: self.tightened,
+            failure: None,
         }
     }
     fn first(&self) -> Category {
@@ -375,7 +378,7 @@ fn refuse(d: &mut Decision, r: &CompiledRule, kind: RefusalKind, category: Categ
 /// refuses the request with a retryable error whatever its `on_error`: a
 /// request is never forwarded uninspected because the gateway was busy.
 fn failed(d: &mut Decision, r: &CompiledRule, category: Category, kind: RefusalKind) {
-    d.events.push(r.event(category, Action::DetectorFailed, 1));
+    d.events.push(r.failed_event(category, kind));
     if kind == RefusalKind::Unavailable || r.on_error == OnError::FailClosed {
         refuse(d, r, kind, category);
     }
@@ -793,7 +796,7 @@ mod output;
 mod refusal;
 use refusal::refusing_action;
 mod redact;
-pub use model_rules::{ModelText, inspected_text, new_content, output_content};
+pub use model_rules::{ModelText, ModelTexts, all_content, inspected_text, new_content};
 
 #[cfg(test)]
 #[path = "enforce_tests.rs"]

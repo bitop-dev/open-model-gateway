@@ -6570,6 +6570,7 @@
                   "logo_invalid_image",
                   "logo_too_large",
                   "logo_unsupported_type",
+                  "model_named_by_guardrail",
                   "model_request_queue_full",
                   "period_change_not_allowed",
                   "personal_alerts_built_in",
@@ -7008,7 +7009,7 @@
       },
       "GuardrailTighteningInput": {
         "additionalProperties": false,
-        "description": "A tightening entry (local layers only). Rules the schema cannot state: tightens names a rule of the workspace's current platform layer, once; at least one of input.action, output.mode, on_error and uninspectable is given; each is at least as strict as the platform rule's (guardrail_loosen_not_allowed). uninspectable is only ever deny: allow is the weaker value, so a tightening that names it is refused as a loosening (403 guardrail_loosen_not_allowed), whatever the platform rule says (#841).",
+        "description": "A tightening entry (local layers only). Rules the schema cannot state: tightens names a rule of the workspace's current platform layer, once; at least one of input.action, output.mode, on_error, threshold, uninspectable and scope is given; a model rule's tightening never names redact (400 guardrail_detector_unavailable); each is at least as strict as the platform rule's (guardrail_loosen_not_allowed). uninspectable is only ever deny: allow is the weaker value, so a tightening that names it is refused as a loosening (403 guardrail_loosen_not_allowed), whatever the platform rule says (#841). Of a model rule (#843) also: a lower threshold, scope all (new_content is the weaker value: 403 guardrail_loosen_not_allowed); never an action its detector does not take (redact: 400 guardrail_detector_unavailable). Rules the schema cannot state: threshold and scope tighten a model rule only.",
         "properties": {
           "id": {
             "$ref": "#/components/schemas/IdentityUuid"
@@ -7046,8 +7047,25 @@
             "required": [],
             "type": "object"
           },
+          "scope": {
+            "description": "#843: a model rule read in full (all is the stricter scope; new_content is refused as a loosening). Of a model rule only.",
+            "enum": [
+              "all"
+            ]
+          },
           "threshold": {
-            "type": "null"
+            "anyOf": [
+              {
+                "type": "null"
+              },
+              {
+                "description": "A lower threshold of a model rule.",
+                "maximum": 1,
+                "minimum": 0,
+                "type": "number"
+              }
+            ],
+            "description": "A lower threshold of a model rule, in thousandths (a finer value is refused)."
           },
           "tightens": {
             "$ref": "#/components/schemas/IdentityUuid"
@@ -46411,6 +46429,50 @@
                           "type": "array",
                           "uniqueItems": true
                         },
+                        "model": {
+                          "description": "#843: a model rule's detector model (a public model name); absent for a pattern rule.",
+                          "maxLength": 200,
+                          "minLength": 1,
+                          "type": "string"
+                        },
+                        "model_status": {
+                          "additionalProperties": false,
+                          "description": "#843: whether the workspace can use the rule's detector model now (a write checks only the catalog); a rule whose model it cannot use fails under its on_error.",
+                          "properties": {
+                            "providers": {
+                              "description": "The providers of the model's enabled routes: where the rule sends the text it reads.",
+                              "items": {
+                                "type": "string"
+                              },
+                              "type": "array"
+                            },
+                            "reason": {
+                              "anyOf": [
+                                {
+                                  "type": "null"
+                                },
+                                {
+                                  "enum": [
+                                    "missing",
+                                    "disabled",
+                                    "unsupported",
+                                    "not_available",
+                                    "no_route"
+                                  ]
+                                }
+                              ]
+                            },
+                            "usable": {
+                              "type": "boolean"
+                            }
+                          },
+                          "required": [
+                            "usable",
+                            "reason",
+                            "providers"
+                          ],
+                          "type": "object"
+                        },
                         "pattern_count": {
                           "maximum": 50,
                           "minimum": 0,
@@ -46521,6 +46583,13 @@
                     "rule_set_id": {
                       "$ref": "#/components/schemas/IdentityUuid"
                     },
+                    "scope": {
+                      "description": "#843: what a model rule's detector model reads of a generation request: new_content (after the last assistant turn; the client writes its own history, so text it places before an assistant turn of its own is not judged) or all (every user and tool text, at a cost that grows with the conversation); absent for a pattern rule.",
+                      "enum": [
+                        "new_content",
+                        "all"
+                      ]
+                    },
                     "source": {
                       "enum": [
                         "type_default",
@@ -46536,8 +46605,7 @@
                         {
                           "maximum": 1,
                           "minimum": 0,
-                          "type": "number",
-                          "x-omg-unobserved-branch": "Phase 1 (#840) stores only pattern rules through this API, and the pattern detector neither scores nor waits; a later detector's rules carry a threshold and a timeout."
+                          "type": "number"
                         }
                       ]
                     },
@@ -46559,7 +46627,7 @@
                           "maximum": 30000,
                           "minimum": 1,
                           "type": "integer",
-                          "x-omg-unobserved-branch": "Phase 1 (#840) stores only pattern rules through this API, and the pattern detector neither scores nor waits; a later detector's rules carry a threshold and a timeout."
+                          "x-omg-unobserved-branch": "#843: a model rule's timeout; the fixtures store no rule that names one."
                         }
                       ]
                     },
@@ -46712,6 +46780,12 @@
                                   "type": "array",
                                   "uniqueItems": true
                                 },
+                                "model": {
+                                  "description": "#843: a model rule's detector model (a public model name); absent for a pattern rule.",
+                                  "maxLength": 200,
+                                  "minLength": 1,
+                                  "type": "string"
+                                },
                                 "pattern_count": {
                                   "maximum": 50,
                                   "minimum": 0,
@@ -46801,6 +46875,13 @@
                                 "custom"
                               ]
                             },
+                            "scope": {
+                              "description": "#843: what a model rule's detector model reads of a generation request: new_content (after the last assistant turn; the client writes its own history, so text it places before an assistant turn of its own is not judged) or all (every user and tool text, at a cost that grows with the conversation); absent for a pattern rule.",
+                              "enum": [
+                                "new_content",
+                                "all"
+                              ]
+                            },
                             "threshold": {
                               "anyOf": [
                                 {
@@ -46810,7 +46891,7 @@
                                   "maximum": 1,
                                   "minimum": 0,
                                   "type": "number",
-                                  "x-omg-unobserved-branch": "Phase 1 (#840) stores only pattern rules through this API, and the pattern detector neither scores nor waits; a later detector's rules carry a threshold and a timeout."
+                                  "x-omg-unobserved-branch": "A workspace's own layer holds pattern rules only (a model rule is the platform's, #843), which never score."
                                 }
                               ]
                             },
@@ -46823,7 +46904,7 @@
                                   "maximum": 30000,
                                   "minimum": 1,
                                   "type": "integer",
-                                  "x-omg-unobserved-branch": "Phase 1 (#840) stores only pattern rules through this API, and the pattern detector neither scores nor waits; a later detector's rules carry a threshold and a timeout."
+                                  "x-omg-unobserved-branch": "#843: a model rule's timeout; the fixtures store no rule that names one."
                                 }
                               ]
                             },
@@ -46910,6 +46991,11 @@
                                 "mode"
                               ],
                               "type": "object"
+                            },
+                            "scope": {
+                              "enum": [
+                                "all"
+                              ]
                             },
                             "threshold": {
                               "maximum": 1,
@@ -47030,6 +47116,12 @@
                                   "type": "array",
                                   "uniqueItems": true
                                 },
+                                "model": {
+                                  "description": "#843: a model rule's detector model (a public model name); absent for a pattern rule.",
+                                  "maxLength": 200,
+                                  "minLength": 1,
+                                  "type": "string"
+                                },
                                 "pattern_count": {
                                   "maximum": 50,
                                   "minimum": 0,
@@ -47119,6 +47211,13 @@
                                 "custom"
                               ]
                             },
+                            "scope": {
+                              "description": "#843: what a model rule's detector model reads of a generation request: new_content (after the last assistant turn; the client writes its own history, so text it places before an assistant turn of its own is not judged) or all (every user and tool text, at a cost that grows with the conversation); absent for a pattern rule.",
+                              "enum": [
+                                "new_content",
+                                "all"
+                              ]
+                            },
                             "threshold": {
                               "anyOf": [
                                 {
@@ -47127,8 +47226,7 @@
                                 {
                                   "maximum": 1,
                                   "minimum": 0,
-                                  "type": "number",
-                                  "x-omg-unobserved-branch": "Phase 1 (#840) stores only pattern rules through this API, and the pattern detector neither scores nor waits; a later detector's rules carry a threshold and a timeout."
+                                  "type": "number"
                                 }
                               ]
                             },
@@ -47141,7 +47239,7 @@
                                   "maximum": 30000,
                                   "minimum": 1,
                                   "type": "integer",
-                                  "x-omg-unobserved-branch": "Phase 1 (#840) stores only pattern rules through this API, and the pattern detector neither scores nor waits; a later detector's rules carry a threshold and a timeout."
+                                  "x-omg-unobserved-branch": "#843: a model rule's timeout; the fixtures store no rule that names one."
                                 }
                               ]
                             },
@@ -47281,6 +47379,12 @@
                               "type": "array",
                               "uniqueItems": true
                             },
+                            "model": {
+                              "description": "#843: a model rule's detector model (a public model name); absent for a pattern rule.",
+                              "maxLength": 200,
+                              "minLength": 1,
+                              "type": "string"
+                            },
                             "pattern_count": {
                               "maximum": 50,
                               "minimum": 0,
@@ -47370,6 +47474,13 @@
                             "custom"
                           ]
                         },
+                        "scope": {
+                          "description": "#843: what a model rule's detector model reads of a generation request: new_content (after the last assistant turn; the client writes its own history, so text it places before an assistant turn of its own is not judged) or all (every user and tool text, at a cost that grows with the conversation); absent for a pattern rule.",
+                          "enum": [
+                            "new_content",
+                            "all"
+                          ]
+                        },
                         "threshold": {
                           "anyOf": [
                             {
@@ -47378,8 +47489,7 @@
                             {
                               "maximum": 1,
                               "minimum": 0,
-                              "type": "number",
-                              "x-omg-unobserved-branch": "Phase 1 (#840) stores only pattern rules through this API, and the pattern detector neither scores nor waits; a later detector's rules carry a threshold and a timeout."
+                              "type": "number"
                             }
                           ]
                         },
@@ -47392,7 +47502,7 @@
                               "maximum": 30000,
                               "minimum": 1,
                               "type": "integer",
-                              "x-omg-unobserved-branch": "Phase 1 (#840) stores only pattern rules through this API, and the pattern detector neither scores nor waits; a later detector's rules carry a threshold and a timeout."
+                              "x-omg-unobserved-branch": "#843: a model rule's timeout; the fixtures store no rule that names one."
                             }
                           ]
                         },
@@ -49725,6 +49835,16 @@
                   },
                   "type": "array"
                 },
+                "scopes": {
+                  "description": "#843: the scopes a model detector's rule may read; empty for the pattern detector.",
+                  "items": {
+                    "enum": [
+                      "new_content",
+                      "all"
+                    ]
+                  },
+                  "type": "array"
+                },
                 "workloads": {
                   "items": {
                     "enum": [
@@ -49748,7 +49868,8 @@
                 "categories",
                 "input_actions",
                 "output_modes",
-                "workloads"
+                "workloads",
+                "scopes"
               ],
               "type": "object"
             },
@@ -50588,6 +50709,12 @@
                               "type": "array",
                               "uniqueItems": true
                             },
+                            "model": {
+                              "description": "#843: a model rule's detector model (a public model name); absent for a pattern rule.",
+                              "maxLength": 200,
+                              "minLength": 1,
+                              "type": "string"
+                            },
                             "pattern_count": {
                               "maximum": 50,
                               "minimum": 0,
@@ -50677,6 +50804,13 @@
                             "custom"
                           ]
                         },
+                        "scope": {
+                          "description": "#843: what a model rule's detector model reads of a generation request: new_content (after the last assistant turn; the client writes its own history, so text it places before an assistant turn of its own is not judged) or all (every user and tool text, at a cost that grows with the conversation); absent for a pattern rule.",
+                          "enum": [
+                            "new_content",
+                            "all"
+                          ]
+                        },
                         "threshold": {
                           "anyOf": [
                             {
@@ -50685,8 +50819,7 @@
                             {
                               "maximum": 1,
                               "minimum": 0,
-                              "type": "number",
-                              "x-omg-unobserved-branch": "Phase 1 (#840) stores only pattern rules through this API, and the pattern detector neither scores nor waits; a later detector's rules carry a threshold and a timeout."
+                              "type": "number"
                             }
                           ]
                         },
@@ -50699,7 +50832,7 @@
                               "maximum": 30000,
                               "minimum": 1,
                               "type": "integer",
-                              "x-omg-unobserved-branch": "Phase 1 (#840) stores only pattern rules through this API, and the pattern detector neither scores nor waits; a later detector's rules carry a threshold and a timeout."
+                              "x-omg-unobserved-branch": "#843: a model rule's timeout; the fixtures store no rule that names one."
                             }
                           ]
                         },
@@ -50975,6 +51108,50 @@
                           "type": "array",
                           "uniqueItems": true
                         },
+                        "model": {
+                          "description": "#843: a model rule's detector model (a public model name); absent for a pattern rule.",
+                          "maxLength": 200,
+                          "minLength": 1,
+                          "type": "string"
+                        },
+                        "model_status": {
+                          "additionalProperties": false,
+                          "description": "#843: whether the workspace can use the rule's detector model now (a write checks only the catalog); a rule whose model it cannot use fails under its on_error.",
+                          "properties": {
+                            "providers": {
+                              "description": "The providers of the model's enabled routes: where the rule sends the text it reads.",
+                              "items": {
+                                "type": "string"
+                              },
+                              "type": "array"
+                            },
+                            "reason": {
+                              "anyOf": [
+                                {
+                                  "type": "null"
+                                },
+                                {
+                                  "enum": [
+                                    "missing",
+                                    "disabled",
+                                    "unsupported",
+                                    "not_available",
+                                    "no_route"
+                                  ]
+                                }
+                              ]
+                            },
+                            "usable": {
+                              "type": "boolean"
+                            }
+                          },
+                          "required": [
+                            "usable",
+                            "reason",
+                            "providers"
+                          ],
+                          "type": "object"
+                        },
                         "pattern_count": {
                           "maximum": 50,
                           "minimum": 0,
@@ -51085,6 +51262,13 @@
                     "rule_set_id": {
                       "$ref": "#/components/schemas/IdentityUuid"
                     },
+                    "scope": {
+                      "description": "#843: what a model rule's detector model reads of a generation request: new_content (after the last assistant turn; the client writes its own history, so text it places before an assistant turn of its own is not judged) or all (every user and tool text, at a cost that grows with the conversation); absent for a pattern rule.",
+                      "enum": [
+                        "new_content",
+                        "all"
+                      ]
+                    },
                     "source": {
                       "enum": [
                         "type_default",
@@ -51100,8 +51284,7 @@
                         {
                           "maximum": 1,
                           "minimum": 0,
-                          "type": "number",
-                          "x-omg-unobserved-branch": "Phase 1 (#840) stores only pattern rules through this API, and the pattern detector neither scores nor waits; a later detector's rules carry a threshold and a timeout."
+                          "type": "number"
                         }
                       ]
                     },
@@ -51123,7 +51306,7 @@
                           "maximum": 30000,
                           "minimum": 1,
                           "type": "integer",
-                          "x-omg-unobserved-branch": "Phase 1 (#840) stores only pattern rules through this API, and the pattern detector neither scores nor waits; a later detector's rules carry a threshold and a timeout."
+                          "x-omg-unobserved-branch": "#843: a model rule's timeout; the fixtures store no rule that names one."
                         }
                       ]
                     },
@@ -51276,6 +51459,12 @@
                                   "type": "array",
                                   "uniqueItems": true
                                 },
+                                "model": {
+                                  "description": "#843: a model rule's detector model (a public model name); absent for a pattern rule.",
+                                  "maxLength": 200,
+                                  "minLength": 1,
+                                  "type": "string"
+                                },
                                 "pattern_count": {
                                   "maximum": 50,
                                   "minimum": 0,
@@ -51365,6 +51554,13 @@
                                 "custom"
                               ]
                             },
+                            "scope": {
+                              "description": "#843: what a model rule's detector model reads of a generation request: new_content (after the last assistant turn; the client writes its own history, so text it places before an assistant turn of its own is not judged) or all (every user and tool text, at a cost that grows with the conversation); absent for a pattern rule.",
+                              "enum": [
+                                "new_content",
+                                "all"
+                              ]
+                            },
                             "threshold": {
                               "anyOf": [
                                 {
@@ -51374,7 +51570,7 @@
                                   "maximum": 1,
                                   "minimum": 0,
                                   "type": "number",
-                                  "x-omg-unobserved-branch": "Phase 1 (#840) stores only pattern rules through this API, and the pattern detector neither scores nor waits; a later detector's rules carry a threshold and a timeout."
+                                  "x-omg-unobserved-branch": "A workspace's own layer holds pattern rules only (a model rule is the platform's, #843), which never score."
                                 }
                               ]
                             },
@@ -51387,7 +51583,7 @@
                                   "maximum": 30000,
                                   "minimum": 1,
                                   "type": "integer",
-                                  "x-omg-unobserved-branch": "Phase 1 (#840) stores only pattern rules through this API, and the pattern detector neither scores nor waits; a later detector's rules carry a threshold and a timeout."
+                                  "x-omg-unobserved-branch": "#843: a model rule's timeout; the fixtures store no rule that names one."
                                 }
                               ]
                             },
@@ -51474,6 +51670,11 @@
                                 "mode"
                               ],
                               "type": "object"
+                            },
+                            "scope": {
+                              "enum": [
+                                "all"
+                              ]
                             },
                             "threshold": {
                               "maximum": 1,
@@ -51588,6 +51789,12 @@
                               "type": "array",
                               "uniqueItems": true
                             },
+                            "model": {
+                              "description": "#843: a model rule's detector model (a public model name); absent for a pattern rule.",
+                              "maxLength": 200,
+                              "minLength": 1,
+                              "type": "string"
+                            },
                             "pattern_count": {
                               "maximum": 50,
                               "minimum": 0,
@@ -51677,6 +51884,13 @@
                             "custom"
                           ]
                         },
+                        "scope": {
+                          "description": "#843: what a model rule's detector model reads of a generation request: new_content (after the last assistant turn; the client writes its own history, so text it places before an assistant turn of its own is not judged) or all (every user and tool text, at a cost that grows with the conversation); absent for a pattern rule.",
+                          "enum": [
+                            "new_content",
+                            "all"
+                          ]
+                        },
                         "threshold": {
                           "anyOf": [
                             {
@@ -51685,8 +51899,7 @@
                             {
                               "maximum": 1,
                               "minimum": 0,
-                              "type": "number",
-                              "x-omg-unobserved-branch": "Phase 1 (#840) stores only pattern rules through this API, and the pattern detector neither scores nor waits; a later detector's rules carry a threshold and a timeout."
+                              "type": "number"
                             }
                           ]
                         },
@@ -51699,7 +51912,7 @@
                               "maximum": 30000,
                               "minimum": 1,
                               "type": "integer",
-                              "x-omg-unobserved-branch": "Phase 1 (#840) stores only pattern rules through this API, and the pattern detector neither scores nor waits; a later detector's rules carry a threshold and a timeout."
+                              "x-omg-unobserved-branch": "#843: a model rule's timeout; the fixtures store no rule that names one."
                             }
                           ]
                         },
@@ -51835,6 +52048,12 @@
                                   "type": "array",
                                   "uniqueItems": true
                                 },
+                                "model": {
+                                  "description": "#843: a model rule's detector model (a public model name); absent for a pattern rule.",
+                                  "maxLength": 200,
+                                  "minLength": 1,
+                                  "type": "string"
+                                },
                                 "pattern_count": {
                                   "maximum": 50,
                                   "minimum": 0,
@@ -51924,6 +52143,13 @@
                                 "custom"
                               ]
                             },
+                            "scope": {
+                              "description": "#843: what a model rule's detector model reads of a generation request: new_content (after the last assistant turn; the client writes its own history, so text it places before an assistant turn of its own is not judged) or all (every user and tool text, at a cost that grows with the conversation); absent for a pattern rule.",
+                              "enum": [
+                                "new_content",
+                                "all"
+                              ]
+                            },
                             "threshold": {
                               "anyOf": [
                                 {
@@ -51932,8 +52158,7 @@
                                 {
                                   "maximum": 1,
                                   "minimum": 0,
-                                  "type": "number",
-                                  "x-omg-unobserved-branch": "Phase 1 (#840) stores only pattern rules through this API, and the pattern detector neither scores nor waits; a later detector's rules carry a threshold and a timeout."
+                                  "type": "number"
                                 }
                               ]
                             },
@@ -51946,7 +52171,7 @@
                                   "maximum": 30000,
                                   "minimum": 1,
                                   "type": "integer",
-                                  "x-omg-unobserved-branch": "Phase 1 (#840) stores only pattern rules through this API, and the pattern detector neither scores nor waits; a later detector's rules carry a threshold and a timeout."
+                                  "x-omg-unobserved-branch": "#843: a model rule's timeout; the fixtures store no rule that names one."
                                 }
                               ]
                             },
@@ -52089,6 +52314,12 @@
                               "type": "array",
                               "uniqueItems": true
                             },
+                            "model": {
+                              "description": "#843: a model rule's detector model (a public model name); absent for a pattern rule.",
+                              "maxLength": 200,
+                              "minLength": 1,
+                              "type": "string"
+                            },
                             "pattern_count": {
                               "maximum": 50,
                               "minimum": 0,
@@ -52178,6 +52409,13 @@
                             "custom"
                           ]
                         },
+                        "scope": {
+                          "description": "#843: what a model rule's detector model reads of a generation request: new_content (after the last assistant turn; the client writes its own history, so text it places before an assistant turn of its own is not judged) or all (every user and tool text, at a cost that grows with the conversation); absent for a pattern rule.",
+                          "enum": [
+                            "new_content",
+                            "all"
+                          ]
+                        },
                         "threshold": {
                           "anyOf": [
                             {
@@ -52186,8 +52424,7 @@
                             {
                               "maximum": 1,
                               "minimum": 0,
-                              "type": "number",
-                              "x-omg-unobserved-branch": "Phase 1 (#840) stores only pattern rules through this API, and the pattern detector neither scores nor waits; a later detector's rules carry a threshold and a timeout."
+                              "type": "number"
                             }
                           ]
                         },
@@ -52200,7 +52437,7 @@
                               "maximum": 30000,
                               "minimum": 1,
                               "type": "integer",
-                              "x-omg-unobserved-branch": "Phase 1 (#840) stores only pattern rules through this API, and the pattern detector neither scores nor waits; a later detector's rules carry a threshold and a timeout."
+                              "x-omg-unobserved-branch": "#843: a model rule's timeout; the fixtures store no rule that names one."
                             }
                           ]
                         },
@@ -52597,6 +52834,50 @@
                       "type": "array",
                       "uniqueItems": true
                     },
+                    "model": {
+                      "description": "#843: a model rule's detector model (a public model name); absent for a pattern rule.",
+                      "maxLength": 200,
+                      "minLength": 1,
+                      "type": "string"
+                    },
+                    "model_status": {
+                      "additionalProperties": false,
+                      "description": "#843: whether the workspace can use the rule's detector model now (a write checks only the catalog); a rule whose model it cannot use fails under its on_error.",
+                      "properties": {
+                        "providers": {
+                          "description": "The providers of the model's enabled routes: where the rule sends the text it reads.",
+                          "items": {
+                            "type": "string"
+                          },
+                          "type": "array"
+                        },
+                        "reason": {
+                          "anyOf": [
+                            {
+                              "type": "null"
+                            },
+                            {
+                              "enum": [
+                                "missing",
+                                "disabled",
+                                "unsupported",
+                                "not_available",
+                                "no_route"
+                              ]
+                            }
+                          ]
+                        },
+                        "usable": {
+                          "type": "boolean"
+                        }
+                      },
+                      "required": [
+                        "usable",
+                        "reason",
+                        "providers"
+                      ],
+                      "type": "object"
+                    },
                     "pattern_count": {
                       "maximum": 50,
                       "minimum": 0,
@@ -52707,6 +52988,13 @@
                 "rule_set_id": {
                   "$ref": "#/components/schemas/IdentityUuid"
                 },
+                "scope": {
+                  "description": "#843: what a model rule's detector model reads of a generation request: new_content (after the last assistant turn; the client writes its own history, so text it places before an assistant turn of its own is not judged) or all (every user and tool text, at a cost that grows with the conversation); absent for a pattern rule.",
+                  "enum": [
+                    "new_content",
+                    "all"
+                  ]
+                },
                 "source": {
                   "enum": [
                     "type_default",
@@ -52722,8 +53010,7 @@
                     {
                       "maximum": 1,
                       "minimum": 0,
-                      "type": "number",
-                      "x-omg-unobserved-branch": "Phase 1 (#840) stores only pattern rules through this API, and the pattern detector neither scores nor waits; a later detector's rules carry a threshold and a timeout."
+                      "type": "number"
                     }
                   ]
                 },
@@ -52745,7 +53032,7 @@
                       "maximum": 30000,
                       "minimum": 1,
                       "type": "integer",
-                      "x-omg-unobserved-branch": "Phase 1 (#840) stores only pattern rules through this API, and the pattern detector neither scores nor waits; a later detector's rules carry a threshold and a timeout."
+                      "x-omg-unobserved-branch": "#843: a model rule's timeout; the fixtures store no rule that names one."
                     }
                   ]
                 },
@@ -52896,6 +53183,12 @@
                                   "type": "array",
                                   "uniqueItems": true
                                 },
+                                "model": {
+                                  "description": "#843: a model rule's detector model (a public model name); absent for a pattern rule.",
+                                  "maxLength": 200,
+                                  "minLength": 1,
+                                  "type": "string"
+                                },
                                 "pattern_count": {
                                   "maximum": 50,
                                   "minimum": 0,
@@ -52985,6 +53278,13 @@
                                 "custom"
                               ]
                             },
+                            "scope": {
+                              "description": "#843: what a model rule's detector model reads of a generation request: new_content (after the last assistant turn; the client writes its own history, so text it places before an assistant turn of its own is not judged) or all (every user and tool text, at a cost that grows with the conversation); absent for a pattern rule.",
+                              "enum": [
+                                "new_content",
+                                "all"
+                              ]
+                            },
                             "threshold": {
                               "anyOf": [
                                 {
@@ -52994,7 +53294,7 @@
                                   "maximum": 1,
                                   "minimum": 0,
                                   "type": "number",
-                                  "x-omg-unobserved-branch": "Phase 1 (#840) stores only pattern rules through this API, and the pattern detector neither scores nor waits; a later detector's rules carry a threshold and a timeout."
+                                  "x-omg-unobserved-branch": "A workspace's own layer holds pattern rules only (a model rule is the platform's, #843), which never score."
                                 }
                               ]
                             },
@@ -53007,7 +53307,7 @@
                                   "maximum": 30000,
                                   "minimum": 1,
                                   "type": "integer",
-                                  "x-omg-unobserved-branch": "Phase 1 (#840) stores only pattern rules through this API, and the pattern detector neither scores nor waits; a later detector's rules carry a threshold and a timeout."
+                                  "x-omg-unobserved-branch": "#843: a model rule's timeout; the fixtures store no rule that names one."
                                 }
                               ]
                             },
@@ -53094,6 +53394,11 @@
                                 "mode"
                               ],
                               "type": "object"
+                            },
+                            "scope": {
+                              "enum": [
+                                "all"
+                              ]
                             },
                             "threshold": {
                               "maximum": 1,
@@ -53214,6 +53519,12 @@
                                   "type": "array",
                                   "uniqueItems": true
                                 },
+                                "model": {
+                                  "description": "#843: a model rule's detector model (a public model name); absent for a pattern rule.",
+                                  "maxLength": 200,
+                                  "minLength": 1,
+                                  "type": "string"
+                                },
                                 "pattern_count": {
                                   "maximum": 50,
                                   "minimum": 0,
@@ -53303,6 +53614,13 @@
                                 "custom"
                               ]
                             },
+                            "scope": {
+                              "description": "#843: what a model rule's detector model reads of a generation request: new_content (after the last assistant turn; the client writes its own history, so text it places before an assistant turn of its own is not judged) or all (every user and tool text, at a cost that grows with the conversation); absent for a pattern rule.",
+                              "enum": [
+                                "new_content",
+                                "all"
+                              ]
+                            },
                             "threshold": {
                               "anyOf": [
                                 {
@@ -53311,8 +53629,7 @@
                                 {
                                   "maximum": 1,
                                   "minimum": 0,
-                                  "type": "number",
-                                  "x-omg-unobserved-branch": "Phase 1 (#840) stores only pattern rules through this API, and the pattern detector neither scores nor waits; a later detector's rules carry a threshold and a timeout."
+                                  "type": "number"
                                 }
                               ]
                             },
@@ -53325,7 +53642,7 @@
                                   "maximum": 30000,
                                   "minimum": 1,
                                   "type": "integer",
-                                  "x-omg-unobserved-branch": "Phase 1 (#840) stores only pattern rules through this API, and the pattern detector neither scores nor waits; a later detector's rules carry a threshold and a timeout."
+                                  "x-omg-unobserved-branch": "#843: a model rule's timeout; the fixtures store no rule that names one."
                                 }
                               ]
                             },
@@ -59057,7 +59374,169 @@
           "rules": {
             "description": "The full set of the layer's rules (tightening entries belong to local layers: 400). A rule keeps its id by naming one of this layer's rules; other ids are refused (400). Unknown fields inside a rule are a plain 400.",
             "items": {
-              "$ref": "#/components/schemas/GuardrailRuleInput"
+              "oneOf": [
+                {
+                  "$ref": "#/components/schemas/GuardrailRuleInput"
+                },
+                {
+                  "additionalProperties": false,
+                  "description": "#843: a System One rule, of a platform layer only (a workspace's own layer may tighten one, never add one: 400 guardrail_detector_unavailable). It asks its detector model one fixed noul question per category. Rules the schema cannot state: the protection is one of the categories; detector.model is an enabled model in the catalog that serves systemone, checked at write (400 guardrail_detector_unavailable, the message naming detector.model); whether a workspace can use it is not checked (its view marks the rule: detector.model_status). llm_judge rules are not written through this API yet.",
+                  "properties": {
+                    "detector": {
+                      "additionalProperties": false,
+                      "properties": {
+                        "categories": {
+                          "description": "secret and custom are pattern categories: System One has no question for them (400 guardrail_detector_unavailable, the message naming detector.categories).",
+                          "items": {
+                            "enum": [
+                              "moderation",
+                              "prompt_injection",
+                              "personal_data"
+                            ]
+                          },
+                          "minItems": 1,
+                          "type": "array",
+                          "uniqueItems": true
+                        },
+                        "kind": {
+                          "const": "systemone"
+                        },
+                        "model": {
+                          "description": "The detector model's public name.",
+                          "maxLength": 200,
+                          "minLength": 1,
+                          "type": "string"
+                        }
+                      },
+                      "required": [
+                        "kind",
+                        "categories",
+                        "model"
+                      ],
+                      "type": "object"
+                    },
+                    "id": {
+                      "$ref": "#/components/schemas/IdentityUuid"
+                    },
+                    "input": {
+                      "additionalProperties": false,
+                      "properties": {
+                        "action": {
+                          "enum": [
+                            "off",
+                            "monitor",
+                            "block"
+                          ]
+                        }
+                      },
+                      "required": [
+                        "action"
+                      ],
+                      "type": "object"
+                    },
+                    "name": {
+                      "allOf": [
+                        {
+                          "pattern": "\\S"
+                        },
+                        {
+                          "pattern": "^[^\\x00-\\x1f\\x7f-\\x9f]+$"
+                        }
+                      ],
+                      "maxLength": 100,
+                      "minLength": 1,
+                      "type": "string"
+                    },
+                    "on_error": {
+                      "enum": [
+                        "fail_open",
+                        "fail_closed"
+                      ]
+                    },
+                    "output": {
+                      "additionalProperties": false,
+                      "properties": {
+                        "mode": {
+                          "enum": [
+                            "off"
+                          ]
+                        }
+                      },
+                      "required": [],
+                      "type": "object"
+                    },
+                    "protection": {
+                      "enum": [
+                        "moderation",
+                        "prompt_injection",
+                        "personal_data"
+                      ]
+                    },
+                    "scope": {
+                      "description": "#843: a model rule's scope (default new_content): what its detector model reads of a generation request. new_content is what follows the last assistant turn, and a client writes its own history: a Block rule with new_content does not stop a client that places text before an assistant turn of its own; all judges every user and tool text, at a cost that grows with the conversation.",
+                      "enum": [
+                        "new_content",
+                        "all"
+                      ]
+                    },
+                    "threshold": {
+                      "anyOf": [
+                        {
+                          "type": "null"
+                        },
+                        {
+                          "maximum": 1,
+                          "minimum": 0,
+                          "type": "number"
+                        }
+                      ],
+                      "description": "The probability at which a category is found, in thousandths (a finer value is refused; default 0.5, stored, so a workspace can lower it)."
+                    },
+                    "timeout_ms": {
+                      "anyOf": [
+                        {
+                          "type": "null"
+                        },
+                        {
+                          "maximum": 30000,
+                          "minimum": 1,
+                          "type": "integer"
+                        }
+                      ],
+                      "description": "Default 5000, never beyond the request's deadline."
+                    },
+                    "uninspectable": {
+                      "description": "What an enforcing rule does with content it cannot read: deny refuses the request (guardrail_not_supported); allow lets it through recorded as skipped. Under allow the text beside an image in a generation request is still checked; an image prompt, an audio file and a realtime session are not read at all (the images, transcription and realtime workloads are never read). A native batch is refused by an enforcing rule under either value: its lines are text a gateway-run batch reads (#841). Default deny.",
+                      "enum": [
+                        "allow",
+                        "deny"
+                      ]
+                    },
+                    "workloads": {
+                      "items": {
+                        "enum": [
+                          "generation",
+                          "embeddings",
+                          "images",
+                          "audio_transcriptions",
+                          "realtime"
+                        ]
+                      },
+                      "minItems": 1,
+                      "type": "array",
+                      "uniqueItems": true
+                    }
+                  },
+                  "required": [
+                    "name",
+                    "protection",
+                    "detector",
+                    "input"
+                  ],
+                  "type": "object",
+                  "x-omg-unprobed-location": "A platform layer's write vectors flip local_only, and under local_only a System One rule is the egress refusal, a 403 no vector can take as an input verdict; its fields are written and refused end to end in guardrails_tests::a_system_one_rule_is_written_to_a_platform_layer_and_its_model_is_checked, and their tightening is walked by the local vectors."
+                }
+              ]
             },
             "maxItems": 50,
             "type": "array"
@@ -59162,6 +59641,12 @@
                           "type": "array",
                           "uniqueItems": true
                         },
+                        "model": {
+                          "description": "#843: a model rule's detector model (a public model name); absent for a pattern rule.",
+                          "maxLength": 200,
+                          "minLength": 1,
+                          "type": "string"
+                        },
                         "pattern_count": {
                           "maximum": 50,
                           "minimum": 0,
@@ -59251,6 +59736,13 @@
                         "custom"
                       ]
                     },
+                    "scope": {
+                      "description": "#843: what a model rule's detector model reads of a generation request: new_content (after the last assistant turn; the client writes its own history, so text it places before an assistant turn of its own is not judged) or all (every user and tool text, at a cost that grows with the conversation); absent for a pattern rule.",
+                      "enum": [
+                        "new_content",
+                        "all"
+                      ]
+                    },
                     "threshold": {
                       "anyOf": [
                         {
@@ -59259,8 +59751,7 @@
                         {
                           "maximum": 1,
                           "minimum": 0,
-                          "type": "number",
-                          "x-omg-unobserved-branch": "Phase 1 (#840) stores only pattern rules through this API, and the pattern detector neither scores nor waits; a later detector's rules carry a threshold and a timeout."
+                          "type": "number"
                         }
                       ]
                     },
@@ -59273,7 +59764,7 @@
                           "maximum": 30000,
                           "minimum": 1,
                           "type": "integer",
-                          "x-omg-unobserved-branch": "Phase 1 (#840) stores only pattern rules through this API, and the pattern detector neither scores nor waits; a later detector's rules carry a threshold and a timeout."
+                          "x-omg-unobserved-branch": "#843: a model rule's timeout; the fixtures store no rule that names one."
                         }
                       ]
                     },
@@ -59759,7 +60250,169 @@
           "rules": {
             "description": "The full set of the layer's rules (tightening entries belong to local layers: 400). A rule keeps its id by naming one of this layer's rules; other ids are refused (400). Unknown fields inside a rule are a plain 400.",
             "items": {
-              "$ref": "#/components/schemas/GuardrailRuleInput"
+              "oneOf": [
+                {
+                  "$ref": "#/components/schemas/GuardrailRuleInput"
+                },
+                {
+                  "additionalProperties": false,
+                  "description": "#843: a System One rule, of a platform layer only (a workspace's own layer may tighten one, never add one: 400 guardrail_detector_unavailable). It asks its detector model one fixed noul question per category. Rules the schema cannot state: the protection is one of the categories; detector.model is an enabled model in the catalog that serves systemone, checked at write (400 guardrail_detector_unavailable, the message naming detector.model); whether a workspace can use it is not checked (its view marks the rule: detector.model_status). llm_judge rules are not written through this API yet.",
+                  "properties": {
+                    "detector": {
+                      "additionalProperties": false,
+                      "properties": {
+                        "categories": {
+                          "description": "secret and custom are pattern categories: System One has no question for them (400 guardrail_detector_unavailable, the message naming detector.categories).",
+                          "items": {
+                            "enum": [
+                              "moderation",
+                              "prompt_injection",
+                              "personal_data"
+                            ]
+                          },
+                          "minItems": 1,
+                          "type": "array",
+                          "uniqueItems": true
+                        },
+                        "kind": {
+                          "const": "systemone"
+                        },
+                        "model": {
+                          "description": "The detector model's public name.",
+                          "maxLength": 200,
+                          "minLength": 1,
+                          "type": "string"
+                        }
+                      },
+                      "required": [
+                        "kind",
+                        "categories",
+                        "model"
+                      ],
+                      "type": "object"
+                    },
+                    "id": {
+                      "$ref": "#/components/schemas/IdentityUuid"
+                    },
+                    "input": {
+                      "additionalProperties": false,
+                      "properties": {
+                        "action": {
+                          "enum": [
+                            "off",
+                            "monitor",
+                            "block"
+                          ]
+                        }
+                      },
+                      "required": [
+                        "action"
+                      ],
+                      "type": "object"
+                    },
+                    "name": {
+                      "allOf": [
+                        {
+                          "pattern": "\\S"
+                        },
+                        {
+                          "pattern": "^[^\\x00-\\x1f\\x7f-\\x9f]+$"
+                        }
+                      ],
+                      "maxLength": 100,
+                      "minLength": 1,
+                      "type": "string"
+                    },
+                    "on_error": {
+                      "enum": [
+                        "fail_open",
+                        "fail_closed"
+                      ]
+                    },
+                    "output": {
+                      "additionalProperties": false,
+                      "properties": {
+                        "mode": {
+                          "enum": [
+                            "off"
+                          ]
+                        }
+                      },
+                      "required": [],
+                      "type": "object"
+                    },
+                    "protection": {
+                      "enum": [
+                        "moderation",
+                        "prompt_injection",
+                        "personal_data"
+                      ]
+                    },
+                    "scope": {
+                      "description": "#843: a model rule's scope (default new_content): what its detector model reads of a generation request. new_content is what follows the last assistant turn, and a client writes its own history: a Block rule with new_content does not stop a client that places text before an assistant turn of its own; all judges every user and tool text, at a cost that grows with the conversation.",
+                      "enum": [
+                        "new_content",
+                        "all"
+                      ]
+                    },
+                    "threshold": {
+                      "anyOf": [
+                        {
+                          "type": "null"
+                        },
+                        {
+                          "maximum": 1,
+                          "minimum": 0,
+                          "type": "number"
+                        }
+                      ],
+                      "description": "The probability at which a category is found, in thousandths (a finer value is refused; default 0.5, stored, so a workspace can lower it)."
+                    },
+                    "timeout_ms": {
+                      "anyOf": [
+                        {
+                          "type": "null"
+                        },
+                        {
+                          "maximum": 30000,
+                          "minimum": 1,
+                          "type": "integer"
+                        }
+                      ],
+                      "description": "Default 5000, never beyond the request's deadline."
+                    },
+                    "uninspectable": {
+                      "description": "What an enforcing rule does with content it cannot read: deny refuses the request (guardrail_not_supported); allow lets it through recorded as skipped. Under allow the text beside an image in a generation request is still checked; an image prompt, an audio file and a realtime session are not read at all (the images, transcription and realtime workloads are never read). A native batch is refused by an enforcing rule under either value: its lines are text a gateway-run batch reads (#841). Default deny.",
+                      "enum": [
+                        "allow",
+                        "deny"
+                      ]
+                    },
+                    "workloads": {
+                      "items": {
+                        "enum": [
+                          "generation",
+                          "embeddings",
+                          "images",
+                          "audio_transcriptions",
+                          "realtime"
+                        ]
+                      },
+                      "minItems": 1,
+                      "type": "array",
+                      "uniqueItems": true
+                    }
+                  },
+                  "required": [
+                    "name",
+                    "protection",
+                    "detector",
+                    "input"
+                  ],
+                  "type": "object",
+                  "x-omg-unprobed-location": "A platform layer's write vectors flip local_only, and under local_only a System One rule is the egress refusal, a 403 no vector can take as an input verdict; its fields are written and refused end to end in guardrails_tests::a_system_one_rule_is_written_to_a_platform_layer_and_its_model_is_checked, and their tightening is walked by the local vectors."
+                }
+              ]
             },
             "maxItems": 50,
             "type": "array"
@@ -59919,6 +60572,50 @@
                           "type": "array",
                           "uniqueItems": true
                         },
+                        "model": {
+                          "description": "#843: a model rule's detector model (a public model name); absent for a pattern rule.",
+                          "maxLength": 200,
+                          "minLength": 1,
+                          "type": "string"
+                        },
+                        "model_status": {
+                          "additionalProperties": false,
+                          "description": "#843: whether the workspace can use the rule's detector model now (a write checks only the catalog); a rule whose model it cannot use fails under its on_error.",
+                          "properties": {
+                            "providers": {
+                              "description": "The providers of the model's enabled routes: where the rule sends the text it reads.",
+                              "items": {
+                                "type": "string"
+                              },
+                              "type": "array"
+                            },
+                            "reason": {
+                              "anyOf": [
+                                {
+                                  "type": "null"
+                                },
+                                {
+                                  "enum": [
+                                    "missing",
+                                    "disabled",
+                                    "unsupported",
+                                    "not_available",
+                                    "no_route"
+                                  ]
+                                }
+                              ]
+                            },
+                            "usable": {
+                              "type": "boolean"
+                            }
+                          },
+                          "required": [
+                            "usable",
+                            "reason",
+                            "providers"
+                          ],
+                          "type": "object"
+                        },
                         "pattern_count": {
                           "maximum": 50,
                           "minimum": 0,
@@ -60029,6 +60726,13 @@
                     "rule_set_id": {
                       "$ref": "#/components/schemas/IdentityUuid"
                     },
+                    "scope": {
+                      "description": "#843: what a model rule's detector model reads of a generation request: new_content (after the last assistant turn; the client writes its own history, so text it places before an assistant turn of its own is not judged) or all (every user and tool text, at a cost that grows with the conversation); absent for a pattern rule.",
+                      "enum": [
+                        "new_content",
+                        "all"
+                      ]
+                    },
                     "source": {
                       "enum": [
                         "type_default",
@@ -60044,8 +60748,7 @@
                         {
                           "maximum": 1,
                           "minimum": 0,
-                          "type": "number",
-                          "x-omg-unobserved-branch": "Phase 1 (#840) stores only pattern rules through this API, and the pattern detector neither scores nor waits; a later detector's rules carry a threshold and a timeout."
+                          "type": "number"
                         }
                       ]
                     },
@@ -60067,7 +60770,7 @@
                           "maximum": 30000,
                           "minimum": 1,
                           "type": "integer",
-                          "x-omg-unobserved-branch": "Phase 1 (#840) stores only pattern rules through this API, and the pattern detector neither scores nor waits; a later detector's rules carry a threshold and a timeout."
+                          "x-omg-unobserved-branch": "#843: a model rule's timeout; the fixtures store no rule that names one."
                         }
                       ]
                     },
@@ -60220,6 +60923,12 @@
                                   "type": "array",
                                   "uniqueItems": true
                                 },
+                                "model": {
+                                  "description": "#843: a model rule's detector model (a public model name); absent for a pattern rule.",
+                                  "maxLength": 200,
+                                  "minLength": 1,
+                                  "type": "string"
+                                },
                                 "pattern_count": {
                                   "maximum": 50,
                                   "minimum": 0,
@@ -60309,6 +61018,13 @@
                                 "custom"
                               ]
                             },
+                            "scope": {
+                              "description": "#843: what a model rule's detector model reads of a generation request: new_content (after the last assistant turn; the client writes its own history, so text it places before an assistant turn of its own is not judged) or all (every user and tool text, at a cost that grows with the conversation); absent for a pattern rule.",
+                              "enum": [
+                                "new_content",
+                                "all"
+                              ]
+                            },
                             "threshold": {
                               "anyOf": [
                                 {
@@ -60318,7 +61034,7 @@
                                   "maximum": 1,
                                   "minimum": 0,
                                   "type": "number",
-                                  "x-omg-unobserved-branch": "Phase 1 (#840) stores only pattern rules through this API, and the pattern detector neither scores nor waits; a later detector's rules carry a threshold and a timeout."
+                                  "x-omg-unobserved-branch": "A workspace's own layer holds pattern rules only (a model rule is the platform's, #843), which never score."
                                 }
                               ]
                             },
@@ -60331,7 +61047,7 @@
                                   "maximum": 30000,
                                   "minimum": 1,
                                   "type": "integer",
-                                  "x-omg-unobserved-branch": "Phase 1 (#840) stores only pattern rules through this API, and the pattern detector neither scores nor waits; a later detector's rules carry a threshold and a timeout."
+                                  "x-omg-unobserved-branch": "#843: a model rule's timeout; the fixtures store no rule that names one."
                                 }
                               ]
                             },
@@ -60418,6 +61134,11 @@
                                 "mode"
                               ],
                               "type": "object"
+                            },
+                            "scope": {
+                              "enum": [
+                                "all"
+                              ]
                             },
                             "threshold": {
                               "maximum": 1,
@@ -60527,6 +61248,12 @@
                           "type": "array",
                           "uniqueItems": true
                         },
+                        "model": {
+                          "description": "#843: a model rule's detector model (a public model name); absent for a pattern rule.",
+                          "maxLength": 200,
+                          "minLength": 1,
+                          "type": "string"
+                        },
                         "pattern_count": {
                           "maximum": 50,
                           "minimum": 0,
@@ -60616,6 +61343,13 @@
                         "custom"
                       ]
                     },
+                    "scope": {
+                      "description": "#843: what a model rule's detector model reads of a generation request: new_content (after the last assistant turn; the client writes its own history, so text it places before an assistant turn of its own is not judged) or all (every user and tool text, at a cost that grows with the conversation); absent for a pattern rule.",
+                      "enum": [
+                        "new_content",
+                        "all"
+                      ]
+                    },
                     "threshold": {
                       "anyOf": [
                         {
@@ -60624,8 +61358,7 @@
                         {
                           "maximum": 1,
                           "minimum": 0,
-                          "type": "number",
-                          "x-omg-unobserved-branch": "Phase 1 (#840) stores only pattern rules through this API, and the pattern detector neither scores nor waits; a later detector's rules carry a threshold and a timeout."
+                          "type": "number"
                         }
                       ]
                     },
@@ -60638,7 +61371,7 @@
                           "maximum": 30000,
                           "minimum": 1,
                           "type": "integer",
-                          "x-omg-unobserved-branch": "Phase 1 (#840) stores only pattern rules through this API, and the pattern detector neither scores nor waits; a later detector's rules carry a threshold and a timeout."
+                          "x-omg-unobserved-branch": "#843: a model rule's timeout; the fixtures store no rule that names one."
                         }
                       ]
                     },
@@ -60764,6 +61497,12 @@
                               "type": "array",
                               "uniqueItems": true
                             },
+                            "model": {
+                              "description": "#843: a model rule's detector model (a public model name); absent for a pattern rule.",
+                              "maxLength": 200,
+                              "minLength": 1,
+                              "type": "string"
+                            },
                             "pattern_count": {
                               "maximum": 50,
                               "minimum": 0,
@@ -60853,6 +61592,13 @@
                             "custom"
                           ]
                         },
+                        "scope": {
+                          "description": "#843: what a model rule's detector model reads of a generation request: new_content (after the last assistant turn; the client writes its own history, so text it places before an assistant turn of its own is not judged) or all (every user and tool text, at a cost that grows with the conversation); absent for a pattern rule.",
+                          "enum": [
+                            "new_content",
+                            "all"
+                          ]
+                        },
                         "threshold": {
                           "anyOf": [
                             {
@@ -60861,8 +61607,7 @@
                             {
                               "maximum": 1,
                               "minimum": 0,
-                              "type": "number",
-                              "x-omg-unobserved-branch": "Phase 1 (#840) stores only pattern rules through this API, and the pattern detector neither scores nor waits; a later detector's rules carry a threshold and a timeout."
+                              "type": "number"
                             }
                           ]
                         },
@@ -60875,7 +61620,7 @@
                               "maximum": 30000,
                               "minimum": 1,
                               "type": "integer",
-                              "x-omg-unobserved-branch": "Phase 1 (#840) stores only pattern rules through this API, and the pattern detector neither scores nor waits; a later detector's rules carry a threshold and a timeout."
+                              "x-omg-unobserved-branch": "#843: a model rule's timeout; the fixtures store no rule that names one."
                             }
                           ]
                         },
@@ -61013,6 +61758,12 @@
                               "type": "array",
                               "uniqueItems": true
                             },
+                            "model": {
+                              "description": "#843: a model rule's detector model (a public model name); absent for a pattern rule.",
+                              "maxLength": 200,
+                              "minLength": 1,
+                              "type": "string"
+                            },
                             "pattern_count": {
                               "maximum": 50,
                               "minimum": 0,
@@ -61102,6 +61853,13 @@
                             "custom"
                           ]
                         },
+                        "scope": {
+                          "description": "#843: what a model rule's detector model reads of a generation request: new_content (after the last assistant turn; the client writes its own history, so text it places before an assistant turn of its own is not judged) or all (every user and tool text, at a cost that grows with the conversation); absent for a pattern rule.",
+                          "enum": [
+                            "new_content",
+                            "all"
+                          ]
+                        },
                         "threshold": {
                           "anyOf": [
                             {
@@ -61110,8 +61868,7 @@
                             {
                               "maximum": 1,
                               "minimum": 0,
-                              "type": "number",
-                              "x-omg-unobserved-branch": "Phase 1 (#840) stores only pattern rules through this API, and the pattern detector neither scores nor waits; a later detector's rules carry a threshold and a timeout."
+                              "type": "number"
                             }
                           ]
                         },
@@ -61124,7 +61881,7 @@
                               "maximum": 30000,
                               "minimum": 1,
                               "type": "integer",
-                              "x-omg-unobserved-branch": "Phase 1 (#840) stores only pattern rules through this API, and the pattern detector neither scores nor waits; a later detector's rules carry a threshold and a timeout."
+                              "x-omg-unobserved-branch": "#843: a model rule's timeout; the fixtures store no rule that names one."
                             }
                           ]
                         },
@@ -61628,6 +62385,50 @@
                       "type": "array",
                       "uniqueItems": true
                     },
+                    "model": {
+                      "description": "#843: a model rule's detector model (a public model name); absent for a pattern rule.",
+                      "maxLength": 200,
+                      "minLength": 1,
+                      "type": "string"
+                    },
+                    "model_status": {
+                      "additionalProperties": false,
+                      "description": "#843: whether the workspace can use the rule's detector model now (a write checks only the catalog); a rule whose model it cannot use fails under its on_error.",
+                      "properties": {
+                        "providers": {
+                          "description": "The providers of the model's enabled routes: where the rule sends the text it reads.",
+                          "items": {
+                            "type": "string"
+                          },
+                          "type": "array"
+                        },
+                        "reason": {
+                          "anyOf": [
+                            {
+                              "type": "null"
+                            },
+                            {
+                              "enum": [
+                                "missing",
+                                "disabled",
+                                "unsupported",
+                                "not_available",
+                                "no_route"
+                              ]
+                            }
+                          ]
+                        },
+                        "usable": {
+                          "type": "boolean"
+                        }
+                      },
+                      "required": [
+                        "usable",
+                        "reason",
+                        "providers"
+                      ],
+                      "type": "object"
+                    },
                     "pattern_count": {
                       "maximum": 50,
                       "minimum": 0,
@@ -61739,6 +62540,13 @@
                 "rule_set_id": {
                   "$ref": "#/components/schemas/IdentityUuid"
                 },
+                "scope": {
+                  "description": "#843: what a model rule's detector model reads of a generation request: new_content (after the last assistant turn; the client writes its own history, so text it places before an assistant turn of its own is not judged) or all (every user and tool text, at a cost that grows with the conversation); absent for a pattern rule.",
+                  "enum": [
+                    "new_content",
+                    "all"
+                  ]
+                },
                 "source": {
                   "enum": [
                     "type_default",
@@ -61754,8 +62562,7 @@
                     {
                       "maximum": 1,
                       "minimum": 0,
-                      "type": "number",
-                      "x-omg-unobserved-branch": "Phase 1 (#840) stores only pattern rules through this API, and the pattern detector neither scores nor waits; a later detector's rules carry a threshold and a timeout."
+                      "type": "number"
                     }
                   ]
                 },
@@ -61777,7 +62584,7 @@
                       "maximum": 30000,
                       "minimum": 1,
                       "type": "integer",
-                      "x-omg-unobserved-branch": "Phase 1 (#840) stores only pattern rules through this API, and the pattern detector neither scores nor waits; a later detector's rules carry a threshold and a timeout."
+                      "x-omg-unobserved-branch": "#843: a model rule's timeout; the fixtures store no rule that names one."
                     }
                   ]
                 },
@@ -61923,6 +62730,12 @@
                               "type": "array",
                               "uniqueItems": true
                             },
+                            "model": {
+                              "description": "#843: a model rule's detector model (a public model name); absent for a pattern rule.",
+                              "maxLength": 200,
+                              "minLength": 1,
+                              "type": "string"
+                            },
                             "pattern_count": {
                               "maximum": 50,
                               "minimum": 0,
@@ -62012,6 +62825,13 @@
                             "custom"
                           ]
                         },
+                        "scope": {
+                          "description": "#843: what a model rule's detector model reads of a generation request: new_content (after the last assistant turn; the client writes its own history, so text it places before an assistant turn of its own is not judged) or all (every user and tool text, at a cost that grows with the conversation); absent for a pattern rule.",
+                          "enum": [
+                            "new_content",
+                            "all"
+                          ]
+                        },
                         "threshold": {
                           "anyOf": [
                             {
@@ -62021,7 +62841,7 @@
                               "maximum": 1,
                               "minimum": 0,
                               "type": "number",
-                              "x-omg-unobserved-branch": "Phase 1 (#840) stores only pattern rules through this API, and the pattern detector neither scores nor waits; a later detector's rules carry a threshold and a timeout."
+                              "x-omg-unobserved-branch": "A workspace's own layer holds pattern rules only (a model rule is the platform's, #843), which never score."
                             }
                           ]
                         },
@@ -62034,7 +62854,7 @@
                               "maximum": 30000,
                               "minimum": 1,
                               "type": "integer",
-                              "x-omg-unobserved-branch": "Phase 1 (#840) stores only pattern rules through this API, and the pattern detector neither scores nor waits; a later detector's rules carry a threshold and a timeout."
+                              "x-omg-unobserved-branch": "#843: a model rule's timeout; the fixtures store no rule that names one."
                             }
                           ]
                         },
@@ -62121,6 +62941,11 @@
                             "mode"
                           ],
                           "type": "object"
+                        },
+                        "scope": {
+                          "enum": [
+                            "all"
+                          ]
                         },
                         "threshold": {
                           "maximum": 1,
@@ -62239,6 +63064,12 @@
                                   "type": "array",
                                   "uniqueItems": true
                                 },
+                                "model": {
+                                  "description": "#843: a model rule's detector model (a public model name); absent for a pattern rule.",
+                                  "maxLength": 200,
+                                  "minLength": 1,
+                                  "type": "string"
+                                },
                                 "pattern_count": {
                                   "maximum": 50,
                                   "minimum": 0,
@@ -62328,6 +63159,13 @@
                                 "custom"
                               ]
                             },
+                            "scope": {
+                              "description": "#843: what a model rule's detector model reads of a generation request: new_content (after the last assistant turn; the client writes its own history, so text it places before an assistant turn of its own is not judged) or all (every user and tool text, at a cost that grows with the conversation); absent for a pattern rule.",
+                              "enum": [
+                                "new_content",
+                                "all"
+                              ]
+                            },
                             "threshold": {
                               "anyOf": [
                                 {
@@ -62336,8 +63174,7 @@
                                 {
                                   "maximum": 1,
                                   "minimum": 0,
-                                  "type": "number",
-                                  "x-omg-unobserved-branch": "Phase 1 (#840) stores only pattern rules through this API, and the pattern detector neither scores nor waits; a later detector's rules carry a threshold and a timeout."
+                                  "type": "number"
                                 }
                               ]
                             },
@@ -62350,7 +63187,7 @@
                                   "maximum": 30000,
                                   "minimum": 1,
                                   "type": "integer",
-                                  "x-omg-unobserved-branch": "Phase 1 (#840) stores only pattern rules through this API, and the pattern detector neither scores nor waits; a later detector's rules carry a threshold and a timeout."
+                                  "x-omg-unobserved-branch": "#843: a model rule's timeout; the fixtures store no rule that names one."
                                 }
                               ]
                             },

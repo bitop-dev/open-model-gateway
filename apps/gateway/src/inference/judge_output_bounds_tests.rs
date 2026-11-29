@@ -200,9 +200,11 @@ async fn a_monitored_call_is_made_after_its_attempt_is_settled(pool: PgPool) {
         .await;
     judge_output_rule(&w, "monitor", "fail_open").await;
     *w.up.judge.lock().unwrap() = Some(verdict(&[("moderation", true, 0.9)]));
-    for stream in [true, false] {
+    // One at a time: a monitor call counts toward the limit too.
+    for (n, stream) in [true, false].into_iter().enumerate() {
         let (status, body, _) = chat(&w, stream).await;
         assert_eq!(status, StatusCode::OK, "{body}");
+        recorded(&w, n + 1).await;
     }
     assert_eq!(
         recorded(&w, 2).await,

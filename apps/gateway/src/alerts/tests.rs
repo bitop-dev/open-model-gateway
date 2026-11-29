@@ -2831,3 +2831,76 @@ async fn the_error_rate_counts_client_attempts_only(pool: PgPool) {
         "four client attempts, all failed"
     );
 }
+
+/// A request refused on input because its detector failed (#843: its
+/// refusing `detector_failed` decision of failure `unavailable` or
+/// `detector_failed`; it has no execution row) is a failed, finished request
+/// of its workspace's error rate, so a broken detector under `fail_closed` is
+/// seen. Input too large for the detector and a detector call the request's
+/// own limits denied are the client's, an output refusal's request has its
+/// execution counted, and another workspace's refusals are its own; a
+/// decision that did not refuse, or outside the window, is not counted.
+#[dbtest::test]
+async fn requests_refused_by_a_failing_detector_count_in_the_error_rate(pool: PgPool) {
+    let s = seed(pool).await;
+    rule(
+        &s,
+        "scope,workspace_id,kind,window_minutes,error_rate_percent,min_requests",
+        &format!("'workspace','{}','error_rate',15,50,4", s.team),
+    )
+    .await;
+    let event = |workspace: Uuid,
+                 key: Uuid,
+                 stage: &'static str,
+                 failure: &'static str,
+                 refused: bool,
+                 minutes: i32| {
+        sqlx::query("INSERT INTO guardrail_events(id,root_request_id,workspace_id,api_key_id,rule_set_id,rule_id,revision,layer,stage,operation,model,streamed,detector_kind,category,action,count,refused,refuses,failure,created_at) VALUES($1,$2,$3,$4,$5,$6,1,'type_default',$7,'chat_completions','m',false,'systemone','moderation','detector_failed',1,$9,true,$8,now()-make_interval(mins=>$10))")
+            .bind(Uuid::now_v7())
+            .bind(Uuid::now_v7())
+            .bind(workspace)
+            .bind(key)
+            .bind(Uuid::now_v7())
+            .bind(Uuid::now_v7())
+            .bind(stage)
+            .bind(failure)
+            .bind(refused)
+            .bind(minutes)
+    };
+    let refused = |workspace, key, stage, failure| event(workspace, key, stage, failure, true, 1);
+    // None of these is the team's broken detector.
+    for (workspace, key, stage, failure) in [
+        (s.team, s.key, "input", "input_too_large"),
+        (s.team, s.key, "input", "denied"),
+        (s.team, s.key, "output", "detector_failed"),
+        (s.personal, s.personal_key, "input", "unavailable"),
+        (s.personal, s.personal_key, "input", "detector_failed"),
+        (s.personal, s.personal_key, "input", "detector_failed"),
+    ] {
+        refused(workspace, key, stage, failure)
+            .execute(&s.pool)
+            .await
+            .unwrap();
+    }
+    // Not refused (another rule decided), or outside the window.
+    for (refused, minutes) in [(false, 1), (true, 30)] {
+        event(s.team, s.key, "input", "detector_failed", refused, minutes)
+            .execute(&s.pool)
+            .await
+            .unwrap();
+    }
+    attempt(&s, s.team, s.key, "succeeded", None, "settled", Some(0), 1).await;
+    assert_eq!(
+        evaluate(&s).await.fired,
+        0,
+        "one finished request of the team's: under the minimum"
+    );
+    for failure in ["unavailable", "detector_failed", "detector_failed"] {
+        refused(s.team, s.key, "input", failure)
+            .execute(&s.pool)
+            .await
+            .unwrap();
+    }
+    // Three refused of four finished: over 50%.
+    assert_eq!(evaluate(&s).await.fired, 1);
+}

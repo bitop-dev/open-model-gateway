@@ -4,6 +4,24 @@
 //! (`inference/guardrails/model_stage.rs`).
 use super::*;
 use crate::guardrails::model::{DEFAULT_TIMEOUT_MS, ModelDetector, ModelRule};
+use crate::guardrails::policy::DetectorScope;
+
+impl CompiledRule {
+    /// A `detector_failed` decision, and why (`Event::failure`):
+    /// `unavailable`, `input_too_large`, or `detector_failed` for any other
+    /// failure (`denied`, the request's own limits, is set by
+    /// `Decision::model_denied`).
+    pub(super) fn failed_event(&self, category: Category, kind: RefusalKind) -> Event {
+        Event {
+            failure: Some(match kind {
+                RefusalKind::Unavailable => "unavailable",
+                RefusalKind::InputTooLarge => "input_too_large",
+                _ => "detector_failed",
+            }),
+            ..self.event(category, Action::DetectorFailed, 1)
+        }
+    }
+}
 
 /// What a stored model rule this release runs asks: `None` for a rule of
 /// another detector, or one that names no detector model.
@@ -27,6 +45,7 @@ pub(super) fn model_rule(rule: &crate::guardrails::policy::Rule) -> Option<Model
         model,
         timeout_ms: rule.timeout_ms.unwrap_or(DEFAULT_TIMEOUT_MS),
         detector,
+        scope: rule.detector.scope.unwrap_or(DetectorScope::NewContent),
         rubric: rule.detector.rubric.clone(),
     })
 }
@@ -72,6 +91,70 @@ impl Policy {
     }
 }
 
+/// The texts a generation request's model rules read: its new content, for
+/// the rules of scope `new_content` (and as the fallback of a fail-open rule
+/// of scope `all`, [`Self::of_rule`]), and every user and tool text, for
+/// those of scope `all`, built only when a rule reads it. A request of
+/// another workload has no turns: both are all of its content.
+pub struct ModelTexts {
+    new_content: Option<ModelText>,
+    all: Option<ModelText>,
+    same: bool,
+}
+impl ModelTexts {
+    /// The texts of `request` under `policy`'s generation model rules.
+    pub fn of_chat(policy: &Policy, request: &ChatRequest) -> Self {
+        let Some(cap) = policy.model_input_cap(Workload::Generation) else {
+            return Self::same(None);
+        };
+        let reads = |scope| {
+            policy
+                .model_rules(Workload::Generation)
+                .any(|(_, m)| m.scope == scope)
+        };
+        Self {
+            new_content: new_content(request, cap),
+            all: reads(DetectorScope::All)
+                .then(|| all_content(request, cap))
+                .flatten(),
+            same: false,
+        }
+    }
+    /// One text for every scope (a request without turns).
+    pub fn same(text: Option<ModelText>) -> Self {
+        Self {
+            new_content: text,
+            all: None,
+            same: true,
+        }
+    }
+    /// The scope and text model rule `r` (`m`) reads (`None`: nothing to
+    /// judge): its scope's, except that a fail-open rule of scope `all`
+    /// whose text is more than its detector reads reads the new content.
+    /// Failing open on the history would pass the new content unjudged, so
+    /// a scope of `all` (a workspace's tightening) never asks less than the
+    /// `new_content` rule it tightens; a fail-closed rule refuses instead.
+    /// When both scopes read the same text (no assistant turn), it is the
+    /// new content's, so rules of both scopes share one call.
+    pub fn of_rule(&self, r: &CompiledRule, m: &ModelRule) -> (DetectorScope, Option<&ModelText>) {
+        if self.same || m.scope == DetectorScope::NewContent {
+            return (DetectorScope::NewContent, self.new_content.as_ref());
+        }
+        match self.all.as_ref() {
+            Some(t)
+                if t.bytes() > m.detector.max_input_bytes()
+                    && r.on_error != OnError::FailClosed =>
+            {
+                (DetectorScope::NewContent, self.new_content.as_ref())
+            }
+            all if all == self.new_content.as_ref() => {
+                (DetectorScope::NewContent, self.new_content.as_ref())
+            }
+            all => (DetectorScope::All, all),
+        }
+    }
+}
+
 /// The text the model rules read, or its length when that is more than any
 /// of them reads (it is then never joined).
 #[derive(Debug, PartialEq, Eq)]
@@ -89,7 +172,7 @@ impl ModelText {
     }
     /// `pieces` joined by blank lines, unless longer than `cap`; `None` when
     /// no piece has text.
-    fn of(mut pieces: Vec<&str>, cap: usize) -> Option<Self> {
+    pub(crate) fn of(mut pieces: Vec<&str>, cap: usize) -> Option<Self> {
         pieces.retain(|t| !t.trim().is_empty());
         let separators = 2 * pieces.len().checked_sub(1)?;
         let len = pieces.iter().map(|t| t.len()).sum::<usize>() + separators;
@@ -167,8 +250,7 @@ impl Decision {
         let found = match verdict {
             Ok(found) => found,
             Err(kind) => {
-                self.events
-                    .push(r.event(r.first(), Action::DetectorFailed, 1));
+                self.events.push(r.failed_event(r.first(), kind));
                 if r.on_error == OnError::FailClosed {
                     refuse(self, r, kind, r.first());
                 }
@@ -196,6 +278,7 @@ impl Decision {
     /// unchanged, design §4, not a guardrail refusal).
     pub fn model_denied(&mut self, r: &CompiledRule) -> Option<usize> {
         let mut event = r.event(r.first(), Action::DetectorFailed, 1);
+        event.failure = Some("denied");
         event.refuses = r.on_error == OnError::FailClosed;
         self.events.push(event);
         event.refuses.then(|| self.events.len() - 1)
@@ -287,24 +370,6 @@ impl Decision {
     }
 }
 
-/// The text an output model rule judges (#844): what the client receives
-/// (`OutputText::judged`: the answer, the reasoning a client is shown, each
-/// tool call's id, name and arguments, the arguments once, decoded when they
-/// parse; a text seen twice kept once), joined by blank lines, or its length
-/// when that is more than `cap`; `None` when there is no text.
-pub fn output_content(
-    output: &crate::guardrails::output::OutputText,
-    cap: usize,
-) -> Option<ModelText> {
-    let inspection = output.judged();
-    let texts: Vec<&str> = inspection
-        .segments
-        .iter()
-        .map(|s| s.text.as_ref())
-        .collect();
-    ModelText::of(texts, cap)
-}
-
 /// The text a model rule judges in a generation request: its new content,
 /// what follows the last assistant turn (design §13.6; a trailing assistant
 /// prefill does not count), the user's and the
@@ -323,8 +388,21 @@ pub fn new_content(request: &ChatRequest, cap: usize) -> Option<ModelText> {
         .iter()
         .rposition(|m| m.role == Role::Assistant)
         .map_or(0, |i| i + 1);
+    ModelText::of(user_and_tool_text(&request.messages[start..end]), cap)
+}
+
+/// The text a model rule of scope `all` judges in a generation request: every
+/// user and tool text, history included (a client writes its own history, so
+/// text placed before an assistant turn of the client's is judged too); not
+/// the system prompt, assistant turns or tool calls.
+pub fn all_content(request: &ChatRequest, cap: usize) -> Option<ModelText> {
+    ModelText::of(user_and_tool_text(&request.messages), cap)
+}
+
+/// The text of `messages`' user and tool turns, in order.
+fn user_and_tool_text(messages: &[crate::inference::types::Message]) -> Vec<&str> {
     let mut texts: Vec<&str> = Vec::new();
-    for m in &request.messages[start..end] {
+    for m in messages {
         if !matches!(m.role, Role::User | Role::Tool) {
             continue;
         }
@@ -340,7 +418,7 @@ pub fn new_content(request: &ChatRequest, cap: usize) -> Option<ModelText> {
             None => {}
         }
     }
-    ModelText::of(texts, cap)
+    texts
 }
 
 /// The text a model rule judges in a request of another workload: every

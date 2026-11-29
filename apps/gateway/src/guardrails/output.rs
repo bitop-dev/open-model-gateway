@@ -286,6 +286,18 @@ impl OutputText {
         }
         input
     }
+    /// The text an output model rule judges (#844): [`Self::judged`] joined
+    /// by blank lines, or its length when that is more than `cap`; `None`
+    /// when there is no text.
+    pub fn judged_text(&self, cap: usize) -> Option<super::enforce::ModelText> {
+        let inspection = self.judged();
+        let texts: Vec<&str> = inspection
+            .segments
+            .iter()
+            .map(|s| s.text.as_ref())
+            .collect();
+        super::enforce::ModelText::of(texts, cap)
+    }
     /// The kept text a model detector judges: as [`Self::inspection`], but
     /// each tool call's arguments once, so a call never pays for two copies
     /// of one value: decoded ([`decoded_arguments`]) when they are one JSON

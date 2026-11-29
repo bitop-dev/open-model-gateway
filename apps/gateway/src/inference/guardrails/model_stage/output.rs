@@ -4,6 +4,10 @@
 //! ([`Engine::answers`], [`Engine::ask`]), grouped and bounded as on input.
 use super::*;
 use crate::guardrails::output::OutputText;
+
+/// The scope every output call is grouped under: output has one text (what
+/// was delivered), whichever text a rule reads on input.
+const OUTPUT_SCOPE: DetectorScope = DetectorScope::All;
 use crate::inference::output_hold::Audience;
 
 /// Which of the output model rules' calls a decision makes. Held output is
@@ -27,14 +31,19 @@ impl OutputCalls {
         if self == Self::All {
             return rules;
         }
-        calls(rules)
-            .into_iter()
-            .filter(|c| {
-                let enforced = c.rules.iter().any(|(r, _)| r.enforces_output());
-                enforced == (self == Self::Held)
-            })
-            .flat_map(|c| c.rules)
-            .collect()
+        calls(
+            rules
+                .iter()
+                .map(|&(r, m)| (r, m, OUTPUT_SCOPE, ""))
+                .collect(),
+        )
+        .into_iter()
+        .filter(|c| {
+            let enforced = c.rules.iter().any(|(r, _)| r.enforces_output());
+            enforced == (self == Self::Held)
+        })
+        .flat_map(|c| c.rules)
+        .collect()
     }
     /// Whether this part makes any call.
     pub(in crate::inference) fn any(self, policy: &Policy) -> bool {
@@ -56,7 +65,7 @@ impl OutputCalls {
 
 /// What the output model rules judge, made once from the collected output
 /// so the output itself (up to the per-attempt cap) is not kept while their
-/// calls wait: the judged text (`model_rules::output_content`, at most the
+/// calls wait: the judged text (`OutputText::judged_text`, at most the
 /// largest detector input), or that it is past it.
 pub(in crate::inference) struct Judged {
     /// The output was not all read (past the per-attempt cap).
@@ -74,7 +83,7 @@ impl Judged {
         let content = if overflowed {
             None
         } else {
-            crate::guardrails::enforce::output_content(output, cap)
+            output.judged_text(cap)
         };
         Some(Self {
             overflowed,
@@ -138,12 +147,15 @@ impl crate::inference::Engine {
             decision.model_refused();
             return;
         };
+        let fits = fits
+            .into_iter()
+            .map(|(r, m)| (r, m, OUTPUT_SCOPE, text.as_str()))
+            .collect();
         let (calls, answers) = self
             .answers(
                 stage.principal,
                 stage.parent,
                 fits,
-                text,
                 stage.deadline,
                 Some(stage.audience),
             )

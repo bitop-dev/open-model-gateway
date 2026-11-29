@@ -24,7 +24,7 @@ use crate::guardrails::{
     patterns,
     policy::{self, Entry, Layer, LayerIn, Refusal, RuleSet, StoredRule},
 };
-use std::collections::{BTreeSet, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 
 pub(super) const DETECTOR_UNAVAILABLE: &str = "This guardrail rule needs a detector, action, output mode or workload this gateway does not provide yet";
 pub(super) const EGRESS_NOT_ALLOWED: &str =
@@ -35,6 +35,14 @@ pub(super) const LOOSEN_NOT_ALLOWED: &str =
     "A workspace may tighten a platform guardrail rule, never weaken, replace or remove it";
 pub(super) const REDACT_GENERATION_ONLY: &str =
     "A redact rule rewrites the text of generation requests only: name no other workload";
+pub(super) const MODEL_UNAVAILABLE: &str = "detector.model must name an enabled model in the catalog that serves this detector's protocol (System One: systemone)";
+pub(super) const MODEL_CATEGORIES: &str = "detector.categories names a category this detector has no question for: a model rule looks for moderation, prompt_injection or personal_data";
+pub(super) const MODEL_RULE_LOCAL: &str = "detector.kind names a model detector, whose rules are the platform's: a workspace's own layer may tighten one, never add one";
+pub(super) const MODEL_ACTION: &str = "input.action names an action this rule's detector does not take (a model rule monitors or blocks)";
+pub(super) const RULE_UNWRITABLE: &str = "the layer holds a rule this API cannot write back (an LLM-judge rule, or a System One rule naming personal-data kinds), named by rule; a PUT replaces the whole layer and would drop it";
+pub(super) const MODEL_OUTPUT: &str = "output.mode names an output mode this rule's detector does not run (a model rule reads input only: off)";
+pub(super) const SCOPE_NOT_MODEL: &str =
+    "scope is a model rule's: what its detector model reads (new_content or all)";
 pub(super) const LAYER_CHANGED: &str =
     "This guardrail layer changed since it was read; read it again and retry";
 
@@ -79,10 +87,12 @@ impl ResetQuery {
     }
 }
 
-/// A management error, or the one refusal that names a rule.
+/// A management error, or a refusal that names a rule.
 pub(super) enum GuardrailError {
     Api(ApiError),
     Loosen(Uuid),
+    /// A stored rule this API cannot write back, which the PUT would drop.
+    Unwritable(Uuid),
 }
 impl<E: Into<ApiError>> From<E> for GuardrailError {
     fn from(e: E) -> Self {
@@ -93,23 +103,22 @@ impl IntoResponse for GuardrailError {
     fn into_response(self) -> Response {
         match self {
             Self::Api(e) => e.into_response(),
-            // The shared envelope (status, message, reason) plus the platform
-            // rule: its id only, never its content.
-            Self::Loosen(rule) => {
-                let mut body =
-                    json!({"error":{"code":"403","message":LOOSEN_NOT_ALLOWED,"rule":rule}});
-                if let Some((_, reason)) = super::errors::REASONS
-                    .iter()
-                    .find(|(m, _)| *m == LOOSEN_NOT_ALLOWED)
-                {
-                    body["error"]["reason"] = json!(reason);
-                }
-                (StatusCode::FORBIDDEN, Json(body)).into_response()
-            }
+            Self::Loosen(rule) => naming(StatusCode::FORBIDDEN, LOOSEN_NOT_ALLOWED, rule),
+            Self::Unwritable(rule) => naming(StatusCode::BAD_REQUEST, RULE_UNWRITABLE, rule),
         }
     }
 }
 type Result<T> = std::result::Result<T, GuardrailError>;
+
+/// The shared envelope (status, message, reason) plus the rule it names: its
+/// id only, never its content.
+fn naming(status: StatusCode, message: &'static str, rule: Uuid) -> Response {
+    let mut body = json!({"error":{"code":status.as_str(),"message":message,"rule":rule}});
+    if let Some((_, reason)) = super::errors::REASONS.iter().find(|(m, _)| *m == message) {
+        body["error"]["reason"] = json!(reason);
+    }
+    (status, Json(body)).into_response()
+}
 
 fn refused(r: Refusal) -> GuardrailError {
     match r {
@@ -127,7 +136,47 @@ fn refused(r: Refusal) -> GuardrailError {
             GuardrailError::Api(ApiError(StatusCode::BAD_REQUEST, REDACT_GENERATION_ONLY))
         }
         Refusal::LoosenNotAllowed(rule) => GuardrailError::Loosen(rule),
+        Refusal::Unwritable(rule) => GuardrailError::Unwritable(rule),
+        Refusal::DetectorField(field) => {
+            use policy::DetectorField as F;
+            let message = match field {
+                F::Model => MODEL_UNAVAILABLE,
+                F::Categories => MODEL_CATEGORIES,
+                F::Kind => MODEL_RULE_LOCAL,
+                F::InputAction => MODEL_ACTION,
+                F::OutputMode => MODEL_OUTPUT,
+                F::Scope => SCOPE_NOT_MODEL,
+            };
+            GuardrailError::Api(ApiError(StatusCode::BAD_REQUEST, message))
+        }
     }
+}
+
+/// The models a body's model rules name that a rule of each model detector
+/// may name (in the catalog, serving the detector's protocol), and whether
+/// each is enabled. Read in the write transaction, so a model disabled
+/// meanwhile is not newly written.
+async fn eligible_models(
+    tx: &mut Transaction<'_, Postgres>,
+    body: &LayerIn,
+) -> Result<HashMap<(String, policy::DetectorKind), bool>> {
+    let named: Vec<String> = body.models().into_iter().collect();
+    if named.is_empty() {
+        return Ok(HashMap::new());
+    }
+    let mut eligible = HashMap::new();
+    for kind in policy::available::MODEL_WRITES {
+        let Some(protocol) = kind.model_protocol() else {
+            continue;
+        };
+        let names: Vec<(String, bool)> = sqlx::query_as("SELECT public_name,enabled FROM models WHERE public_name=ANY($1) AND $2=ANY(supported_protocols)")
+            .bind(&named)
+            .bind(protocol)
+            .fetch_all(&mut **tx)
+            .await?;
+        eligible.extend(names.into_iter().map(|(n, on)| ((n, *kind), on)));
+    }
+    Ok(eligible)
 }
 
 pub(super) fn routes() -> Router<Store> {
@@ -149,7 +198,12 @@ pub(super) fn routes() -> Router<Store> {
         )
 }
 
+mod audit;
+mod models;
 mod store;
+use audit::audit;
+pub(super) use audit::audit_field;
+pub(super) use models::refuse_rename;
 use store::{Platform, Scope, foreign_ids, load, platform, store};
 
 use patterns::{LOCAL_COMPILES, PLATFORM_COMPILES};
@@ -207,6 +261,7 @@ async fn validated(
 ) -> Result<(Option<bool>, Vec<StoredRule>)> {
     let wanted: Vec<Uuid> = body.ids();
     let foreign = foreign_ids(tx, current, &wanted).await?;
+    let eligible = eligible_models(tx, &body).await?;
     policy::validate(
         body,
         &policy::WriteContext {
@@ -215,121 +270,10 @@ async fn validated(
             current,
             foreign_ids: &foreign,
             compile: &|p| compiled.contains(p),
+            model: &|name, kind| eligible.get(&(name.to_owned(), kind)).copied(),
         },
     )
     .map_err(refused)
-}
-
-// --- Audit -------------------------------------------------------------------
-
-/// `guardrail_policy.updated`: the layer, its revision, and each entry's id,
-/// action and output mode; custom patterns only as a count.
-async fn audit(
-    tx: &mut Transaction<'_, Postgres>,
-    u: &impl Actor,
-    ws: Option<Uuid>,
-    scope: Scope<'_>,
-    revision: Option<i64>,
-    local_only: Option<bool>,
-    rules: &[StoredRule],
-) -> std::result::Result<(), ApiError> {
-    let summary: Vec<Value> = rules
-        .iter()
-        .map(|r| match &r.entry {
-            // What a rule refuses: its actions, what it does with content it
-            // cannot read, and the workloads it covers (naming a never-read
-            // one with Block switches that workload off).
-            Entry::Rule(rule) => json!({"id": r.id, "action": rule.input_action.as_str(), "output_mode": rule.output_mode.as_str(),
-                "uninspectable": rule.uninspectable.as_str(), "workloads": rule.workloads.iter().map(|w| w.as_str()).collect::<Vec<_>>()}),
-            Entry::Tightens(target, t) => json!({"id": r.id, "tightens": target, "action": t.input_action.map(|a| a.as_str()), "output_mode": t.output_mode.map(|m| m.as_str()),
-                "uninspectable": t.uninspectable.map(|u| u.as_str())}),
-        })
-        .collect();
-    let patterns: usize = rules
-        .iter()
-        .map(|r| match &r.entry {
-            Entry::Rule(rule) => rule.detector.patterns.len(),
-            Entry::Tightens(..) => 0,
-        })
-        .sum();
-    let mut metadata = json!({
-        "layer": scope.layer().as_str(),
-        "revision": revision,
-        "rules": summary,
-        "custom_patterns": patterns,
-        "count": rules.len(),
-        "reset": revision.is_none(),
-    });
-    if let Some(l) = local_only {
-        metadata["local_only"] = json!(l);
-    }
-    if let Scope::Type(k) = scope {
-        metadata["kind"] = json!(k);
-    }
-    let (kind, id) = match scope {
-        Scope::Type(_) => ("workspace_type", None),
-        Scope::Override(w) | Scope::Local(w) => ("workspace", Some(w)),
-    };
-    resources::audit(tx, u, ws, "guardrail_policy.updated", kind, id, metadata).await
-}
-
-/// `guardrail_policy.updated` audit metadata, key by key: each entry's id, the
-/// platform rule a tightening entry names, and its closed action and output
-/// mode codes; the layer, revision and flags; a pattern count. Never a rule's
-/// name or a custom pattern.
-pub(super) fn audit_field(action: &str, k: &str, v: &Value) -> bool {
-    if action != "guardrail_policy.updated" {
-        return false;
-    }
-
-    let closed = |v: Option<&Value>, allowed: &[&str]| {
-        v.is_none_or(|v| v.is_null() || v.as_str().is_some_and(|s| allowed.contains(&s)))
-    };
-    let id = |v: Option<&Value>| {
-        v.and_then(Value::as_str)
-            .is_some_and(|id| Uuid::parse_str(id).is_ok())
-    };
-    match k {
-        "layer" => v.as_str().is_some_and(|s| {
-            matches!(s, "type_default" | "workspace_override" | "workspace_local")
-        }),
-        "revision" => v.is_null() || v.is_u64(),
-        "custom_patterns" => v.is_u64(),
-        "local_only" | "reset" => v.is_boolean(),
-        "rules" => v.as_array().is_some_and(|rules| {
-            rules.len() <= crate::guardrails::policy::MAX_RULES
-                && rules.iter().all(|r| {
-                    r.as_object().is_some_and(|o| {
-                        o.keys().all(|k| {
-                            matches!(
-                                k.as_str(),
-                                "id" | "tightens"
-                                    | "action"
-                                    | "output_mode"
-                                    | "uninspectable"
-                                    | "workloads"
-                            )
-                        }) && id(o.get("id"))
-                            && (o.get("tightens").is_none() || id(o.get("tightens")))
-                            && closed(o.get("action"), &["off", "monitor", "redact", "block"])
-                            && closed(o.get("output_mode"), &["off", "monitor", "stop", "block"])
-                            && closed(o.get("uninspectable"), &["allow", "deny"])
-                            && o.get("workloads").is_none_or(|w| {
-                                w.as_array().is_some_and(|w| {
-                                    w.len() <= 8
-                                        && w.iter().all(|w| {
-                                            w.as_str().is_some_and(|w| {
-                                                crate::guardrails::policy::Workload::parse(w)
-                                                    .is_some()
-                                            })
-                                        })
-                                })
-                            })
-                    })
-                })
-        }),
-        _ => false,
-    }
 }
 
 // --- Responses ---------------------------------------------------------------
@@ -543,6 +487,7 @@ async fn platform_view(tx: &mut Transaction<'_, Postgres>, ws: Uuid) -> Result<V
         None
     };
     let mut v = workspace_json(ws, &p, local.as_ref(), local_visible, true, true);
+    models::mark(tx, ws, &mut v).await?;
     v["type_default"] = set_json(p.type_default.as_ref(), true);
     v["override"] = set_json(p.workspace_override.as_ref(), true);
     Ok(v)
@@ -650,7 +595,7 @@ async fn workspace_view(
     // layer's writers, and platform staff for the platform layer (and for a
     // shared workspace's local layer). Everyone else sees a count.
     let shared = a.kind != "personal";
-    let v = workspace_json(
+    let mut v = workspace_json(
         ws,
         &p,
         local.as_ref(),
@@ -658,6 +603,7 @@ async fn workspace_view(
         a.platform_reader,
         a.admin || (a.platform_reader && shared),
     );
+    models::mark(tx, ws, &mut v).await?;
     Ok(v)
 }
 
