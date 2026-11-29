@@ -20,6 +20,7 @@ fn rule(categories: &[Category], kinds: &[Kind], patterns: &[&str]) -> Rule {
             patterns: patterns.iter().map(|p| (*p).to_owned()).collect(),
             kinds: kinds.iter().copied().collect(),
             reference: None,
+            rubric: None,
         },
         input_action: InputAction::Off,
         redact_scope: RedactScope::UserText,

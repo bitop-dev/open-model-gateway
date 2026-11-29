@@ -23,6 +23,7 @@ fn rule(categories: &[Category], patterns: &[&str], action: InputAction) -> Rule
             patterns: patterns.iter().map(|p| (*p).to_owned()).collect(),
             kinds: Default::default(),
             reference: None,
+            rubric: None,
         },
         input_action: action,
         redact_scope: RedactScope::UserText,

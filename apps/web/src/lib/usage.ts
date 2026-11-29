@@ -25,8 +25,10 @@ export type UsageOverview = {
   previous_period: { start_date: string; end_date: string };
   observed_at?: string;
   tiles: {
-    spend: Tile & { held_microusd: string | null; unresolved_attempts: string | null };
-    requests: Tile & { attempts: string | null };
+    /** `guardrail_spend`: the part of the spend that guardrail detector calls made (#843). */
+    spend: Tile & { held_microusd: string | null; unresolved_attempts: string | null; guardrail_spend?: string | null };
+    /** Client requests only; `guardrail_requests`: the detector calls they made (#843), counted in spend and tokens. */
+    requests: Tile & { attempts: string | null; guardrail_requests?: string | null };
     tokens: Tile & { input_tokens: string | null; output_tokens: string | null; unknown_token_attempts: string | null };
     cache_hit_rate: Tile;
     blended_microusd_per_million: Tile;
@@ -231,7 +233,7 @@ export function microUsdDecimal(value: string): string { const v = BigInt(value)
 
 export type ExploreMetric = "spend" | "requests" | "tokens" | "cache_hit_rate";
 export type ChartMetric = ExploreMetric | "blended";
-export type Dimension = "model" | "key" | "member" | "workspace" | "cost_center" | "provider" | "day";
+export type Dimension = "model" | "key" | "member" | "workspace" | "cost_center" | "provider" | "purpose" | "day";
 export const metricInfo: Record<ChartMetric, { label: string; unit: string; additive: boolean; increaseIs: "good" | "bad" | "neutral" }> = {
   spend: { label: "Spend", unit: "USD", additive: true, increaseIs: "bad" },
   requests: { label: "Requests", unit: "requests", additive: true, increaseIs: "neutral" },
@@ -247,7 +249,7 @@ export function usageContext(workspace?: { kind: string; capabilities: { view_al
   return { platform: !workspace, members: !workspace || (workspace.kind !== "personal" && workspace.capabilities.view_all_activity) };
 }
 export function dimensionOptions(ctx: UsageContext): { value: Dimension; label: string }[] {
-  return [{ value: "model", label: "Model" }, { value: "key", label: "API key" }, ...(ctx.members ? [{ value: "member" as const, label: "Member" }] : []), { value: "provider", label: "Provider" }, ...(ctx.platform ? [{ value: "workspace" as const, label: "Workspace" }, { value: "cost_center" as const, label: "Cost center" }] : []), { value: "day", label: "Day" }];
+  return [{ value: "model", label: "Model" }, { value: "key", label: "API key" }, ...(ctx.members ? [{ value: "member" as const, label: "Member" }] : []), { value: "provider", label: "Provider" }, { value: "purpose", label: "Purpose" }, ...(ctx.platform ? [{ value: "workspace" as const, label: "Workspace" }, { value: "cost_center" as const, label: "Cost center" }] : []), { value: "day", label: "Day" }];
 }
 /** A dimension label inside a sentence: lower-case, but acronyms keep their case ("model", "API key", "cost center"). */
 export const dimensionPhrase = (label: string) => label.split(" ").map(w => /^[A-Z]{2,}$/.test(w) ? w : w.toLowerCase()).join(" ");
@@ -264,6 +266,7 @@ export function formatMetric(metric: ChartMetric, value: string | null | undefin
 }
 /** Display name of a group: named rows as given; unnamed rows by dimension (never a bare UUID). */
 export function groupName(g: ExploreGroup | null | undefined, dimension: Dimension | null): string {
+  if (g?.name && dimension === "purpose") return g.name === "guardrail" ? "Guardrail detectors" : "Client requests";
   if (g?.name) return dimension === "day" ? longDate(g.name) : g.name;
   if (dimension === "cost_center") return "Unallocated";
   if (dimension === "member") return "Service accounts";

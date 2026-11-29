@@ -31,11 +31,11 @@ use std::{
     sync::{Arc, Mutex},
     time::Duration,
 };
-type SharedPermit = Arc<Mutex<Option<OwnedSemaphorePermit>>>;
+type SharedPermit = Arc<Mutex<Option<guardrail_share::Held>>>;
 
 use futures_util::StreamExt;
 use tokio::{
-    sync::{OwnedSemaphorePermit, Semaphore},
+    sync::Semaphore,
     time::{Instant, timeout, timeout_at},
 };
 use uuid::Uuid;
@@ -326,12 +326,7 @@ impl Engine {
         request_id: Uuid,
         protocol: ApiProtocol,
     ) -> Result<ProviderOutput, InferenceError> {
-        let permit = Arc::new(Mutex::new(Some(
-            self.capacity
-                .clone()
-                .try_acquire_owned()
-                .map_err(|_| crate::metrics::capacity_denied())?,
-        )));
+        let permit = guardrail_share::pooled(&self.capacity)?;
         let call = generation::Generation {
             permit,
             deadline: Instant::now() + self.limits.request_timeout,
@@ -665,6 +660,13 @@ impl Drop for ExecutionGuard {
         let record = self.record(Outcome::Cancelled, None);
         let telemetry = self.telemetry_now();
         let log_trace_id = self.log_trace_id.clone();
+        // A detector call's permit and workspace share stay held until its
+        // cancellation settles (`Engine::try_detect`); a client's go back now.
+        let held = self
+            ._permit
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take_if(|h| h.1.is_some());
         // Network work is dropped synchronously. Only best-effort accounting is detached.
         if let Ok(runtime) = tokio::runtime::Handle::try_current() {
             let execution_id = record.id;
@@ -684,6 +686,7 @@ impl Drop for ExecutionGuard {
                 settlement,
             );
             runtime.spawn(async move {
+                let _held = held;
                 let finished = settlement.await;
                 if finished.is_err() {
                     crate::metrics::METRICS.observe_settlement(crate::metrics::Settlement::Held);

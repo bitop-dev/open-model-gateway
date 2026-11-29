@@ -249,6 +249,28 @@ pub struct Detector {
     pub kinds: BTreeSet<Kind>,
     /// A later phase's detector model or service.
     pub reference: Option<String>,
+    /// An LLM-judge rule's own rubric (category `custom` only, 0105):
+    /// configuration, like custom patterns.
+    pub rubric: Option<String>,
+}
+impl Detector {
+    /// A detector as a write describes it: no model or rubric (the write
+    /// path names neither yet).
+    pub fn written(
+        kind: DetectorKind,
+        categories: BTreeSet<Category>,
+        patterns: Vec<String>,
+        kinds: BTreeSet<Kind>,
+    ) -> Self {
+        Self {
+            kind,
+            categories,
+            patterns,
+            kinds,
+            reference: None,
+            rubric: None,
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]

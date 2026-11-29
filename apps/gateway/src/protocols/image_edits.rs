@@ -20,8 +20,8 @@
 use axum::{
     Extension, Json,
     body::Bytes,
-    extract::rejection::BytesRejection,
-    http::{HeaderMap, StatusCode, header},
+    extract::FromRequest,
+    http::{StatusCode, header},
     response::{IntoResponse, Response},
 };
 
@@ -48,7 +48,7 @@ const MAX_FIELD_BYTES: usize = 256;
 const MAX_PROMPT_BYTES: usize = IMAGE_MAX_PROMPT_CHARS * 4;
 
 /// OpenAI edit options the gateway does not implement, refused by name.
-const UNSUPPORTED: [&str; 12] = [
+pub(super) const UNSUPPORTED: [&str; 12] = [
     "background",
     "input_fidelity",
     "output_format",
@@ -110,7 +110,7 @@ fn text(data: &[u8], max: usize, field: &'static str) -> Result<String> {
 }
 
 /// A canonical decimal `n` (no sign, no leading zero, no spaces).
-fn count(value: &str) -> Result<u32> {
+pub(super) fn count(value: &str) -> Result<u32> {
     let canonical = !value.is_empty()
         && value.len() <= 2
         && !value.starts_with('0')
@@ -232,31 +232,116 @@ pub(crate) fn parse_multipart(
 }
 
 pub async fn handle(
+    files_context: super::file_input::Context,
     Extension(engine): Extension<Engine>,
     Extension(principal): Extension<Principal>,
     Extension(request_id): Extension<RequestId>,
-    headers: HeaderMap,
-    body: std::result::Result<Bytes, BytesRejection>,
+    request: axum::extract::Request,
 ) -> Response {
-    let body = match body {
-        Ok(body) => body,
-        Err(e) if e.status() == StatusCode::PAYLOAD_TOO_LARGE => return super::payload_too_large(),
-        Err(_) => return error(InferenceError::InvalidRequest),
-    };
-    let Some(content_type) = headers
+    let Some(content_type) = request
+        .headers()
         .get(header::CONTENT_TYPE)
         .and_then(|v| v.to_str().ok())
+        .map(str::to_owned)
     else {
         return error(InferenceError::InvalidRequest);
     };
     let cap = engine.limits().workloads.images_response_bytes;
-    let request = match parse_multipart(content_type, &body, cap) {
-        Ok(request) => request,
+    // Both forms are read from the request itself, with its extensions,
+    // so the route's body limit (`DefaultBodyLimit`) is the one applied.
+    if !crate::http::json_content_type(request.headers()) {
+        let body = match Bytes::from_request(request, &()).await {
+            Ok(body) => body,
+            Err(e) if e.status() == StatusCode::PAYLOAD_TOO_LARGE => {
+                return super::payload_too_large();
+            }
+            Err(_) => return error(InferenceError::InvalidRequest),
+        };
+        let request = match parse_multipart(&content_type, &body, cap) {
+            Ok(request) => request,
+            Err(e) => return error(e),
+        };
+        // The request's images are slices of `body`; dropping this handle
+        // leaves them as the only references.
+        drop(body);
+        return respond(&engine, principal, request_id, request).await;
+    }
+    // The JSON form is read by the shared JSON body extractor, as every
+    // other inference body is, with its refusals: 413 past the body's
+    // bound, otherwise 400 for a body that is not JSON or not the shape.
+    let wire =
+        match crate::http::json_body::JsonBody::<json::Wire>::from_request(request, &()).await {
+            Ok(crate::http::json_body::JsonBody(wire)) => wire,
+            Err(rejection) if rejection.status() == StatusCode::PAYLOAD_TOO_LARGE => {
+                return super::payload_too_large();
+            }
+            Err(_) => return error(InferenceError::InvalidRequest),
+        };
+    let form = match json::parse(wire, cap) {
+        Ok(form) => form,
         Err(e) => return error(e),
     };
-    // The request's images are slices of `body`; dropping this handle
-    // leaves them as the only references.
-    drop(body);
+    // Referenced files are resolved before routing and become images the
+    // same checks take (`file_input`; images only: any other file is
+    // refused naming its field).
+    let fields = form
+        .images
+        .iter()
+        .map(|s| (s, "images"))
+        .chain(form.mask.iter().map(|s| (s, "mask")));
+    let references: Vec<super::file_input::Reference> = fields
+        .filter_map(|(source, field)| match source {
+            json::Source::File(id) => Some(super::file_input::Reference {
+                id: id.clone(),
+                field,
+                images_only: true,
+            }),
+            json::Source::Inline(_) => None,
+        })
+        .collect();
+    let files = match files_context.resolve(&principal, &references).await {
+        Ok(files) => files,
+        Err(refused) => return refused.response(),
+    };
+    let permit = files.permit;
+    let mut resolved = files.contents.into_iter();
+    let mut take = |source: json::Source, field: &'static str| -> Result<EditImage> {
+        match source {
+            json::Source::Inline(image) => Ok(image),
+            json::Source::File(_) => match resolved.next() {
+                Some(super::file_input::Resolved::Image(url)) => json::data_url(&url, field),
+                _ => Err(InferenceError::InvalidField(field)),
+            },
+        }
+    };
+    let json::Form {
+        mut request,
+        images,
+        mask,
+    } = form;
+    let built = images
+        .into_iter()
+        .map(|s| take(s, "images"))
+        .collect::<Result<Vec<_>>>()
+        .and_then(|images| {
+            request.images = images;
+            request.mask = mask.map(|m| take(m, "mask")).transpose()?;
+            request.validate()
+        });
+    let after = engine.limits().request_timeout + crate::inference::SETTLEMENT_DEADLINE;
+    let response = match built {
+        Ok(()) => respond(&engine, principal, request_id, request).await,
+        Err(e) => error(e),
+    };
+    super::file_input::holding(response, permit, after)
+}
+
+async fn respond(
+    engine: &Engine,
+    principal: Principal,
+    request_id: RequestId,
+    request: ImageEditRequest,
+) -> Response {
     match engine
         .execute_workload(principal, request, request_id.0)
         .await
@@ -269,6 +354,8 @@ pub async fn handle(
 fn error(e: InferenceError) -> Response {
     super::workload_error(e, StatusCode::BAD_REQUEST)
 }
+
+pub(crate) mod json;
 
 #[cfg(test)]
 mod tests;

@@ -143,7 +143,7 @@ fn clean() -> Value {
     )
 }
 fn asked(text: &str) -> ChatRequest {
-    judge::request("company/smart", &CATEGORIES, text, &judge::tag())
+    judge::request("company/smart", &CATEGORIES, text, &judge::tag(), None)
 }
 fn deadline() -> Instant {
     Instant::now() + Duration::from_secs(10)
@@ -182,7 +182,7 @@ async fn a_restricted_key_gets_its_judge_call_linked_billed_and_forced(pool: PgP
         )
         .await
         .unwrap();
-    let verdict = judge::verdict(&CATEGORIES, &response).expect("a valid verdict");
+    let verdict = judge::verdict(&CATEGORIES, false, &response).expect("a valid verdict");
     assert_eq!(verdict.found(500, &CATEGORIES), [Category::PromptInjection]);
     let rows = linked(f, parent).await;
     assert_eq!(rows.len(), 1, "one judge attempt, linked");
@@ -433,7 +433,10 @@ async fn a_verdict_steered_from_the_judged_text(pool: PgPool) {
             )
             .await
             .unwrap();
-        assert_eq!(judge::verdict(&CATEGORIES, &response).is_some(), valid);
+        assert_eq!(
+            judge::verdict(&CATEGORIES, false, &response).is_some(),
+            valid
+        );
         // The steering text reached the model only as the escaped data.
         let body = w.bodies.lock().unwrap()[0].clone();
         assert!(
@@ -477,7 +480,7 @@ async fn a_canary_in_a_judge_call_is_stored_logged_and_measured_nowhere(pool: Pg
         .await
         .unwrap();
     assert_eq!(
-        judge::verdict(&CATEGORIES, &response),
+        judge::verdict(&CATEGORIES, false, &response),
         None,
         "invalid, discarded"
     );

@@ -306,13 +306,7 @@ fn parse_rule(e: EntryIn) -> Result<Rule, Refusal> {
     Ok(Rule {
         name,
         protection,
-        detector: Detector {
-            kind,
-            categories,
-            patterns,
-            kinds,
-            reference: None,
-        },
+        detector: Detector::written(kind, categories, patterns, kinds),
         input_action,
         redact_scope,
         output_mode,
@@ -453,11 +447,12 @@ fn systemone_runnable(r: &Rule) -> Result<(), Refusal> {
 }
 
 /// Whether this release runs a stored LLM-judge rule: one naming its
-/// detector model, looking only for the categories its built-in rubrics
-/// cover, monitoring or blocking input. No write sends a detector model yet,
-/// so a judge rule written through the API is never runnable.
+/// detector model, monitoring or blocking input, and either looking only for
+/// the categories its built-in rubrics cover, or only for `custom` by a
+/// rubric of its own (0105). No write sends a detector model yet, so a judge
+/// rule written through the API is never runnable.
 fn judge_runnable(r: &Rule) -> Result<(), Refusal> {
-    use super::policy::{OutputMode, available::judge};
+    use super::policy::{Category, OutputMode, Protection, available::judge};
     if r.detector.reference.is_none()
         || r.detector.categories.is_empty()
         || !r.detector.patterns.is_empty()
@@ -465,13 +460,26 @@ fn judge_runnable(r: &Rule) -> Result<(), Refusal> {
     {
         return Err(Refusal::DetectorUnavailable);
     }
-    needs(judge::PROTECTIONS, &r.protection)?;
-    for c in &r.detector.categories {
-        needs(judge::CATEGORIES, c)?;
-    }
-    // The protection is one of the categories the rule asks about.
-    if !judge::category(r.protection).is_some_and(|c| r.detector.categories.contains(&c)) {
-        return Err(Refusal::DetectorUnavailable);
+    match &r.detector.rubric {
+        // Its own rubric: `custom` alone, the rubric one a rule may hold.
+        Some(rubric) => {
+            let custom_only = r.protection == Protection::Custom
+                && r.detector.categories.len() == 1
+                && r.detector.categories.contains(&Category::Custom);
+            if !custom_only || !super::judge::valid_rubric(rubric) {
+                return Err(Refusal::DetectorUnavailable);
+            }
+        }
+        None => {
+            needs(judge::PROTECTIONS, &r.protection)?;
+            for c in &r.detector.categories {
+                needs(judge::CATEGORIES, c)?;
+            }
+            // The protection is one of the categories the rule asks about.
+            if !judge::category(r.protection).is_some_and(|c| r.detector.categories.contains(&c)) {
+                return Err(Refusal::DetectorUnavailable);
+            }
+        }
     }
     needs(judge::INPUT_ACTIONS, &r.input_action)?;
     needs(&[OutputMode::Off], &r.output_mode)?;

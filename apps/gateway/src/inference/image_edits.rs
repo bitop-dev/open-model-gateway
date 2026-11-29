@@ -71,7 +71,7 @@ impl EditImage {
     /// (greyscale) and 2 (truecolour) cannot; 3 (palette) carries its
     /// transparency in a later chunk the header does not show, so it is
     /// left to the provider. `new` has read this header for the dimensions.
-    fn may_have_alpha(&self) -> bool {
+    pub(crate) fn may_have_alpha(&self) -> bool {
         self.media_type == ImageType::Png && matches!(self.bytes.get(25), Some(3 | 4 | 6))
     }
 }
@@ -91,15 +91,7 @@ pub struct ImageEditRequest {
 impl ImageEditRequest {
     /// Pure bounds. Each refusal that a client can fix names its field.
     pub fn validate(&self) -> Result<()> {
-        if self.model.trim().is_empty() || self.model.len() > 200 {
-            return Err(InferenceError::InvalidField("model"));
-        }
-        if self.prompt.trim().is_empty() || self.prompt.chars().count() > IMAGE_MAX_PROMPT_CHARS {
-            return Err(InferenceError::InvalidField("prompt"));
-        }
-        if !(1..=IMAGE_MAX_N).contains(&self.n) {
-            return Err(InferenceError::InvalidField("n"));
-        }
+        self.validate_fields()?;
         if self.images.is_empty() || self.images.len() > EDIT_MAX_IMAGES {
             return Err(InferenceError::InvalidField("image"));
         }
@@ -108,6 +100,21 @@ impl ImageEditRequest {
             if !mask.may_have_alpha() || mask.dimensions != first {
                 return Err(InferenceError::InvalidField("mask"));
             }
+        }
+        Ok(())
+    }
+    /// The bounds of everything but the images: what a request whose stored
+    /// files are still to be read is checked against first, so a request
+    /// refused anyway reads none.
+    pub fn validate_fields(&self) -> Result<()> {
+        if self.model.trim().is_empty() || self.model.len() > 200 {
+            return Err(InferenceError::InvalidField("model"));
+        }
+        if self.prompt.trim().is_empty() || self.prompt.chars().count() > IMAGE_MAX_PROMPT_CHARS {
+            return Err(InferenceError::InvalidField("prompt"));
+        }
+        if !(1..=IMAGE_MAX_N).contains(&self.n) {
+            return Err(InferenceError::InvalidField("n"));
         }
         if self.max_response_bytes < 1024 {
             return Err(InferenceError::InvalidRequest);

@@ -21,19 +21,24 @@ async fn scheduled_reports_snapshot_exact_live_parity_rollups_privacy_and_attrib
         .execute(&pool)
         .await
         .unwrap();
-    for (p, model, state, actual, held) in [
+    // The last is a guardrail detector call (#843) of the shared request:
+    // spend, never an attempt of the workspace's own.
+    let shared = Uuid::new_v4();
+    for (p, model, state, actual, held, parent) in [
         (
             &f.principal,
             "PRIVATE_PERSONAL_MODEL",
             "settled",
             Some(9_007_199_254_740_993i64),
             None,
+            None,
         ),
-        (&f.team, "Shared", "unknown", None, Some(17)),
-        (&f.team, "Shared", "pending", None, Some(23)),
+        (&f.team, "Shared", "unknown", None, Some(17), None),
+        (&f.team, "Shared", "pending", None, Some(23), None),
+        (&f.team, "Guard", "settled", Some(0), None, Some(shared)),
     ] {
         let id = Uuid::new_v4();
-        sqlx::query("INSERT INTO inference_executions(id,workspace_id,api_key_id,deployment_id,public_model,provider,streamed,state,root_request_id,started_at,cost_center_id,cost_center_name) VALUES($1,$2,$3,$4,$5,'openai',false,'succeeded',$1,$6,$7,'Historical allocation')").bind(id).bind(p.workspace_id).bind(p.key_id).bind(f.deployment).bind(model).bind(lo+TimeDelta::hours(1)).bind(cc).execute(&pool).await.unwrap();
+        sqlx::query("INSERT INTO inference_executions(id,workspace_id,api_key_id,deployment_id,public_model,provider,streamed,state,root_request_id,started_at,cost_center_id,cost_center_name,guardrail_parent_request_id) VALUES($1,$2,$3,$4,$5,'openai',false,'succeeded',$1,$6,$7,'Historical allocation',$8)").bind(id).bind(p.workspace_id).bind(p.key_id).bind(f.deployment).bind(model).bind(lo+TimeDelta::hours(1)).bind(cc).bind(parent).execute(&pool).await.unwrap();
         sqlx::query("INSERT INTO governance_reservations(execution_id,workspace_id,api_key_id,deployment_id,admitted_at,minute_start,month_start,lease_expires_at,state,actual_microusd,held_microusd,unbounded_cost,input_tokens,output_tokens) VALUES($1,$2,$3,$4,$5,$5,$6,$5,$7,$8,$9,false,0,0)").bind(id).bind(p.workspace_id).bind(p.key_id).bind(f.deployment).bind(lo+TimeDelta::hours(1)).bind(lo).bind(state).bind(actual).bind(held).execute(&pool).await.unwrap();
     }
     sqlx::query("UPDATE cost_centers SET archived_at=now(),name='Renamed allocation' WHERE id=$1")
@@ -63,6 +68,9 @@ async fn scheduled_reports_snapshot_exact_live_parity_rollups_privacy_and_attrib
     assert_eq!(raw["totals"]["known_cost_microusd"], "9007199254740993");
     assert_eq!(raw["totals"]["held_microusd"], "40");
     assert_eq!(raw["totals"]["unresolved_attempts"], "2");
+    assert_eq!(raw["totals"]["attempts"], "3", "client attempts");
+    assert_eq!(raw["coverage"]["total_attempts"], "3");
+    assert_eq!(raw["coverage"]["settled_attempts"], "1");
     let text = raw.to_string();
     assert!(!text.contains("PRIVATE_PERSONAL_MODEL"));
     assert!(!text.contains(&f.principal.workspace_id.to_string()));

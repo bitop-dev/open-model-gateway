@@ -613,6 +613,8 @@ async fn the_request_s_own_limit_on_requests_at_once_serializes_its_calls(pool: 
 #[dbtest::test]
 async fn a_detector_call_over_the_request_s_rate_is_answered_with_its_429(pool: PgPool) {
     let w = world(pool).await;
+    // Every call in one requests-per-minute window, whenever the test runs.
+    w.f.store.freeze_admission_clock().await.unwrap();
     w.f.policy("workspace_local_policies", Some(1), None, None, None)
         .await;
     systemone(&w, "block", "fail_closed", "0.5").await;

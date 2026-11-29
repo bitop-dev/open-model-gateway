@@ -7,7 +7,7 @@ import { abortRequests } from "../lib/api";
 import { ActionProvider } from "./ui";
 import { DashboardNavigationProvider } from "./navigation-link";
 import { AdminGuardrails, WorkspaceGuardrailsAdmin, WorkspaceGuardrailsTab } from "../pages/guardrails";
-import { GuardrailDecisions } from "../pages/request-detail";
+import { GuardrailDecisions, GuardrailRequests } from "../pages/request-detail";
 import {
   guardrailsPath, inspectedSentence, inspectionSentence, platformGuardrailsPath, refusesWhole, ruleInput, stricterActions, stricterPart, toInput, typeDefaultPath,
   type EffectiveEntry, type Kind, type Workload, type PlatformWorkspaceGuardrails, type RuleSet, type StoredRule, type TypeDefault, type WorkspaceGuardrails,
@@ -379,6 +379,16 @@ describe("Personal data (#841)", () => {
     await user.click(screen.getByRole("button", { name: "Add rule" }));
     await waitFor(() => expect(writes(fetch)).toHaveLength(1));
     expect(writes(fetch)[0]![2].rules[1]).toEqual({ name: "No cards", protection: "personal_data", detector: { kind: "pattern", categories: ["personal_data"], kinds: ["card"] }, input: { action: "block" }, workloads: ["generation", "embeddings"] });
+  });
+  it("lists a request's guardrail detector calls with their cost, linked to their own pages", () => {
+    const html = markup(<GuardrailRequests link={id => <a href={`#${id}`}>{id.slice(0, 8)}</a>} requests={[
+      { root_request_id: "aaaaaaaa-2222-4333-8444-555555555555", started_at: "2026-11-26T00:00:00Z", model: "company/guard", status: "succeeded", attempts: 1, cost_microusd: "3000", held_microusd: "0" },
+      { root_request_id: "bbbbbbbb-2222-4333-8444-555555555555", started_at: "2026-11-26T00:00:01Z", model: "company/guard2", status: "in_progress", attempts: 1, cost_microusd: null, held_microusd: "250" },
+    ]} />);
+    expect(html).toContain("Guardrail detector calls");
+    expect(html).toContain("company/guard2");
+    expect(html).toContain("href=\"#aaaaaaaa-2222-4333-8444-555555555555\"");
+    expect(html).toContain("on hold");
   });
   it("shows a decision's kind", () => {
     const html = markup(<GuardrailDecisions decisions={[{ rule_set_id: "set-p", rule_id: "11111111-2222-4333-8444-555555555555", revision: 3, layer: "type_default", stage: "input", detector: "pattern", category: "personal_data", kind: "card", action: "blocked", count: 1, refused: true, created_at: "2026-11-26T00:00:00Z" }]} />);

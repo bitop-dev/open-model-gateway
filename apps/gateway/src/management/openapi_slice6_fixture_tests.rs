@@ -1161,6 +1161,75 @@ async fn slice6_fixtures(pool: PgPool, shard: usize) -> (PositiveFixtures, Vec<S
         },
     )
     .await;
+    // Guardrail detector calls (#843) of `a` and of the personal request:
+    // each its own root, linked, priced, with no client labels.
+    // One is in flight: its cost is not known yet.
+    let (detector_root, private_detector) = (Uuid::new_v4(), Uuid::new_v4());
+    let pending_detector = Uuid::new_v4();
+    for (parent, root, ws, key, res) in [
+        (
+            a,
+            detector_root,
+            f.team,
+            log_key,
+            Res::Settled {
+                actual: 2,
+                price: priced,
+            },
+        ),
+        (
+            a,
+            pending_detector,
+            f.team,
+            log_key,
+            Res::Pending {
+                held: 3,
+                price: priced,
+            },
+        ),
+        (
+            private_root,
+            private_detector,
+            f.personal,
+            private_key,
+            Res::Settled {
+                actual: 2,
+                price: priced,
+            },
+        ),
+        (
+            private_root,
+            Uuid::new_v4(),
+            f.personal,
+            private_key,
+            Res::Pending {
+                held: 3,
+                price: priced,
+            },
+        ),
+    ] {
+        exec(
+            &pool,
+            Ex {
+                session: None,
+                app: None,
+                state: if matches!(res, Res::Pending { .. }) {
+                    "started"
+                } else {
+                    "succeeded"
+                },
+                res,
+                ..Ex::rich(ws, key, deployment, root, 7)
+            },
+        )
+        .await;
+        sqlx::query("UPDATE inference_executions SET guardrail_parent_request_id=$1 WHERE root_request_id=$2")
+            .bind(parent)
+            .bind(root)
+            .execute(&pool)
+            .await
+            .unwrap();
+    }
     let member_root = b_root;
     // Async jobs: a finished gateway batch, a running one waiting on capacity,
     // native batches (priced at the batch tier and at standard), a legacy
@@ -1898,6 +1967,7 @@ async fn slice6_fixtures(pool: PgPool, shard: usize) -> (PositiveFixtures, Vec<S
     fresh_waits(&pool).await;
     // Every request's detail, to its owner and to the platform reader.
     for r in [
+        detector_root,
         a,
         b_root,
         c,
@@ -1960,7 +2030,7 @@ async fn slice6_fixtures(pool: PgPool, shard: usize) -> (PositiveFixtures, Vec<S
         )
         .await;
     assert!(private["trace_id"].is_null());
-    for r in [pb, pc, jp1r, jp2r, jp3r, jp4r] {
+    for r in [pb, pc, jp1r, jp2r, jp3r, jp4r, private_detector] {
         let v = w
             .json(&owner, "GET", &format!("{personal}/requests/{r}"), None)
             .await;
