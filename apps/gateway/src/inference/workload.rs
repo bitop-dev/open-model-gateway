@@ -401,10 +401,10 @@ impl Engine {
     /// guardrails itself. It returns by `deadline` at the latest, settlement
     /// included. [`DetectError::NotMade`] when the pool or the workspace's
     /// share is full: no call was made, nothing reserved or sent.
-    pub(crate) async fn try_detect<W: Workload>(
+    pub(super) async fn try_detect<W: Workload>(
         &self,
         principal: Principal,
-        parent: Uuid,
+        parent: super::guardrails::DetectorParent,
         request: W,
         deadline: Instant,
     ) -> Result<W::Response, DetectError> {
@@ -459,13 +459,14 @@ impl Engine {
     }
     /// [`Engine::try_detect`] with a call not made answered as `Busy`.
     #[cfg(all(test, feature = "integration-tests"))]
-    pub(crate) async fn detect<W: Workload>(
+    pub(super) async fn detect<W: Workload>(
         &self,
         principal: Principal,
         parent: Uuid,
         request: W,
         deadline: Instant,
     ) -> Result<W::Response, InferenceError> {
+        let parent = super::guardrails::DetectorParent::for_test(parent);
         self.try_detect(principal, parent, request, deadline)
             .await
             .map_err(|e| match e {
@@ -774,7 +775,7 @@ pub(crate) enum DetectError {
 /// deadline.
 struct Call {
     capacity: Capacity,
-    guardrail_parent: Option<Uuid>,
+    guardrail_parent: Option<super::guardrails::DetectorParent>,
     deadline: Instant,
 }
 
