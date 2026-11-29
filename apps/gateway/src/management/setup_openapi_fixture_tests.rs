@@ -69,7 +69,7 @@ fn full_price(tier: usize, positional: bool, values: bool) -> Value {
         (3_600_000, "/hour"),
     ][tier];
     let tokens = (1_000_000_u64, "/M tokens");
-    let meters: [(&str, (u64, &str)); 16] = [
+    let meters: [(&str, (u64, &str)); 17] = [
         ("input_tokens", tokens),
         ("output_tokens", tokens),
         ("cache_read_tokens", tokens),
@@ -86,17 +86,19 @@ fn full_price(tier: usize, positional: bool, values: bool) -> Value {
         ("cache_read_audio_tokens", tokens),
         ("output_audio_tokens", tokens),
         ("output_video_seconds_ms", time),
+        ("input_image_tokens", tokens),
     ];
     let lines: Vec<Value> = meters
         .iter()
         .map(|(meter, (batch, unit))| {
             // The optional members explicitly: null (and false), or a value where the
-            // arm takes one (a tier on every meter but the audio-token meters, a
+            // arm takes one (a tier on every meter but the audio- and image-token meters, a
             // variant on the image and video meters).
             let variant = (values
                 && matches!(*meter, "output_video_seconds_ms" | "output_images"))
             .then_some("standard");
-            let tier = (values && !meter.ends_with("audio_tokens")).then_some(1000);
+            let tier = (values && !meter.ends_with("audio_tokens") && *meter != "input_image_tokens")
+                .then_some(1000);
             if positional {
                 json!([meter, "1", batch, unit, "Rate", variant, tier, false, false])
             } else {
@@ -1500,6 +1502,7 @@ async fn slice3_fixtures(pool: PgPool, shard: usize) -> PositiveFixtures {
             line("input_audio_tokens", 1_000_000, 100),
             line("cache_read_audio_tokens", 1_000_000, 10),
             line("output_audio_tokens", 1_000_000, 200),
+            line("input_image_tokens", 1_000_000, 300),
             varied(line("output_video_seconds_ms", 1000, 9), "720p"),
             varied(line("output_video_seconds_ms", 60_000, 500), "1080p"),
             varied(line("output_video_seconds_ms", 3_600_000, 30_000), "4k"),

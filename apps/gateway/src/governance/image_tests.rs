@@ -384,4 +384,99 @@ async fn an_edit_is_admitted_only_on_a_pinned_price_that_rates_image_tokens(pool
         ("settled", Some(9 + 582 + 600), Some(291))
     );
     assert_eq!(components["input_image_tokens_microusd"], "582");
+    // The audit event records the count supplied, and a replay naming
+    // another count is the conflict any differing replay is.
+    let metadata: Value = sqlx::query_scalar(
+        "SELECT metadata FROM audit_events WHERE action='usage.reconciled' AND resource_id=$1",
+    )
+    .bind(start.id)
+    .fetch_one(&f.store.pool)
+    .await
+    .unwrap();
+    assert_eq!(metadata, json!({"input_image_tokens":"291"}));
+    resolve_usage(
+        &f.store,
+        f.principal.workspace_id,
+        start.id,
+        resolved,
+        "receipt:1",
+        f.owner,
+    )
+    .await
+    .unwrap();
+    let other = Usage {
+        input_image_tokens: Some(290),
+        ..u
+    };
+    assert!(
+        resolve_usage(
+            &f.store,
+            f.principal.workspace_id,
+            start.id,
+            other,
+            "receipt:1",
+            f.owner
+        )
+        .await
+        .is_err(),
+        "a replay with another count"
+    );
+    // A settled edit's count never changes (the 0088 guard, as 0104 has it).
+    let changed = sqlx::query(
+        "UPDATE governance_reservations SET input_image_tokens=1 WHERE execution_id=$1",
+    )
+    .bind(start.id)
+    .execute(&f.store.pool)
+    .await;
+    assert!(
+        changed
+            .unwrap_err()
+            .to_string()
+            .contains("a settled reservation cannot change")
+    );
+}
+
+/// Every edit has an image: a reported count of zero contradicts it, so the
+/// cost stays unknown (never all text), and an operator cannot supply zero.
+#[dbtest::test]
+async fn a_zero_image_count_on_an_edit_is_unknown(pool: PgPool) {
+    let f = fixture(pool).await;
+    let deployment = images_model(&f).await;
+    price(&f, edit_lines(true), 1000, 1000).await;
+    let start = f.start();
+    admit_workload_for_deployment(&f.store, &start, &edit_admission(), 30, &deployment)
+        .await
+        .unwrap();
+    let mut u = usage(300, 600, 1, "1024x1024");
+    u.provider_cost_microusd = None;
+    u.input_image_tokens = Some(0);
+    finish(&f.store, &finished(start.id, u)).await.unwrap();
+    assert_eq!(amounts(&f, start.id).await.0, "unknown");
+    assert!(
+        resolve_usage(
+            &f.store,
+            f.principal.workspace_id,
+            start.id,
+            u,
+            "receipt:1",
+            f.owner
+        )
+        .await
+        .is_err(),
+        "zero refused on reconciliation"
+    );
+    let resolved = Usage {
+        input_image_tokens: Some(291),
+        ..u
+    };
+    resolve_usage(
+        &f.store,
+        f.principal.workspace_id,
+        start.id,
+        resolved,
+        "receipt:1",
+        f.owner,
+    )
+    .await
+    .unwrap();
 }

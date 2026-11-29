@@ -62,8 +62,10 @@ describe("enterprise financial rendering", () => {
     const components = { uncached_input_microusd: "9", cache_read_microusd: zero, cache_write_default_microusd: zero, cache_write_5m_microusd: zero, cache_write_1h_microusd: zero, output_microusd: "600" };
     const plain = markup(<CacheAccounting billing={billing} components={components} />);
     expect(plain).toContain("No prompt caching"); expect(plain).not.toContain("Image input tokens");
-    const edit = markup(<CacheAccounting billing={billing} components={{ ...components, input_image_tokens_microusd: "582" }} />);
+    const edit = markup(<CacheAccounting billing={billing} components={{ ...components, input_image_tokens_microusd: "582" }} imageTokens="291" />);
     expect(edit).toContain("Image input tokens"); expect(edit).toContain("$0.000582"); expect(edit).not.toContain("No prompt caching");
+    // The input row counts the text part (300 - 291), the image row the image tokens.
+    expect(edit).toMatch(/Uncached input<\/th><td[^>]*>9</); expect(edit).toMatch(/Image input tokens<\/th><td[^>]*>291</);
   });
   it("never charges the overlapping cache-write aggregate and never treats missing counts as zero", () => { const html = markup(<CacheAccounting billing={null} components={null} />); expect(html).not.toContain("Cache writes"); for (const label of ["Uncached input", "Cache read", "Cache write · default", "Cache write · 5-minute", "Cache write · 1-hour", "Output"]) expect(html).toContain(label); expect(html).toContain("Unknown"); expect(html).not.toContain("$0.00"); expect(html).not.toContain("No prompt caching"); expect(markup(<CacheAccounting billing={null} components={null} attempts="0" />)).toContain("—"); });
 });
