@@ -760,7 +760,7 @@ impl Vx<'_> {
         // both wire forms, including null; cross-field 400 refusals are decided
         // only when the original body actually violates token coherence (#408).
         let meter = json!({"output_images":"1","input_characters":"2","input_audio_seconds_ms":"3","output_audio_seconds_ms":"4","search_units":"5","requests":"6","output_video_seconds_ms":"7"});
-        let reconcile = |meter: Value, billing: Value| json!({"input_tokens":"1","output_tokens":"1","billing_usage":billing,"evidence":"vector:receipt","meter_usage":meter,"output_image_variant":"1024x1024","provider_cost_microusd":"5"});
+        let reconcile = |meter: Value, billing: Value| json!({"input_tokens":"1","output_tokens":"1","billing_usage":billing,"evidence":"vector:receipt","meter_usage":meter,"output_image_variant":"1024x1024","provider_cost_microusd":"5","input_image_tokens":"1"});
         // Nonzero seeds let the pattern walker derive canonical 19-digit
         // boundary strings (repeating a zero seed would only make leading zeros).
         let billing = json!({"total_input_tokens":"6","uncached_input_tokens":"1","cache_read_input_tokens":"1","cache_write_input_tokens":"4","cache_write_default_input_tokens":"1","cache_write_5m_input_tokens":"1","cache_write_1h_input_tokens":"2"});
@@ -981,6 +981,7 @@ const RECONCILE: &[&str] = &[
     "meter_usage",
     "output_image_variant",
     "provider_cost_microusd",
+    "input_image_tokens",
 ];
 const BILLING: &[&str] = &[
     "total_input_tokens",

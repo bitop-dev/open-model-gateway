@@ -34,12 +34,12 @@ fn inference_openapi_vocabulary_covers_every_variant_and_renderer() {
         strings(&doc, "OpenAiErrorType"),
     );
     let anthropic_types = strings(&doc, "AnthropicErrorType");
-    // 18 plain variants, 4 scoped ones in both scopes, 2 guardrail variants,
+    // 19 plain variants, 4 scoped ones in both scopes, 2 guardrail variants,
     // 9 guardrail refusals (5 on input, 4 on output) and 2 drains (with and
     // without an end).
     assert_eq!(
         e::all().len(),
-        18 + 2 * 4 + 2 + 9 + 2,
+        19 + 2 * 4 + 2 + 9 + 2,
         "variant list is not exhaustive"
     );
     // `guard` is exhaustive over InferenceError (a new variant does not compile);
@@ -47,7 +47,7 @@ fn inference_openapi_vocabulary_covers_every_variant_and_renderer() {
     let reached: BTreeSet<usize> = e::all().into_iter().map(e::guard).collect();
     assert_eq!(
         reached,
-        (0..=25).collect::<BTreeSet<_>>(),
+        (0..=26).collect::<BTreeSet<_>>(),
         "all() misses an InferenceError variant that guard() knows"
     );
     for error in e::all() {

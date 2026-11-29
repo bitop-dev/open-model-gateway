@@ -8,8 +8,8 @@ import type { CatalogType } from "./permissions";
 // Readiness (contract §2). The server returns counts; this derivation is UI-only.
 // Missing readiness is unknown, never "not ready" or "ready".
 // ---------------------------------------------------------------------------
-export type ReadinessWarning = "disabled" | "no_route" | "unsupported_route" | "video_not_set_up" | "unpriced" | "not_offered" | "token_ceiling" | "free_blocked" | "provider_retired";
-export const readinessLabels: Record<ReadinessWarning, string> = { disabled: "Disabled", no_route: "No enabled route", unsupported_route: "A route's connection can't serve this model", video_not_set_up: "A video route has no video options, no video rate, or a price that charges tokens", unpriced: "Unpriced route", not_offered: "Not offered", token_ceiling: "Token ceilings exceed a tokens-per-minute default", free_blocked: "Free OpenRouter route blocked by the data-collection policy", provider_retired: "Provider API retired" };
+export type ReadinessWarning = "disabled" | "no_route" | "unsupported_route" | "video_not_set_up" | "unpriced" | "not_offered" | "token_ceiling" | "free_blocked" | "provider_retired" | "image_edit_not_priced";
+export const readinessLabels: Record<ReadinessWarning, string> = { disabled: "Disabled", no_route: "No enabled route", unsupported_route: "A route's connection can't serve this model", video_not_set_up: "A video route has no video options, no video rate, or a price that charges tokens", unpriced: "Unpriced route", not_offered: "Not offered", token_ceiling: "Token ceilings exceed a tokens-per-minute default", free_blocked: "Free OpenRouter route blocked by the data-collection policy", provider_retired: "Provider API retired", image_edit_not_priced: "Image edits refused: a route's price has no image input token rate. Its input token limit must also cover the images, which the hold does not grow with" };
 export type Readiness = { state: "ready" | "needs_attention" | "needs_setup" | "not_serving" | "retired" | "unknown"; warnings: ReadinessWarning[] };
 /**
  * Workloads whose provider API no longer exists, with the reason. None today: video generation, which OpenAI's
@@ -45,6 +45,8 @@ export function modelReadiness(model: Pick<Model, "enabled"> & { supported_proto
   if ((r.unsupported_routes ?? 0) > 0) warnings.push("unsupported_route");
   // A video route serves only with video options and a video-seconds rate (not counted as serving until then).
   if ((r.video_routes_not_set_up ?? 0) > 0) warnings.push("video_not_set_up");
+  // Informational: such a route still generates, so the state is unchanged.
+  if ((r.image_edit_routes_not_priced ?? 0) > 0) warnings.push("image_edit_not_priced");
   const offered = r.catalogs > 0 || r.direct_workspaces > 0;
   if (!offered) warnings.push("not_offered");
   if ((r.routes_over_token_limit ?? 0) > 0) warnings.push("token_ceiling");

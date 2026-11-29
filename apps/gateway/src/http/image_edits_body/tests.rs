@@ -50,6 +50,8 @@ struct Upstream {
     /// `(path, body)` of each upstream request.
     requests: Mutex<Vec<(String, Bytes)>>,
     hold: std::sync::atomic::AtomicBool,
+    /// Answer without `input_tokens_details` (image tokens unknown).
+    no_details: std::sync::atomic::AtomicBool,
     dropped: tokio::sync::Notify,
 }
 
@@ -79,12 +81,19 @@ fn upstream(state: Arc<Upstream>) -> Router {
                     };
                     return Body::from_stream(stream).into_response();
                 }
+                let mut usage = json!({"input_tokens": 300,
+                          "input_tokens_details": {"image_tokens": 291, "text_tokens": 9},
+                          "output_tokens": 600, "total_tokens": 900});
+                if state.no_details.load(Ordering::SeqCst) {
+                    usage
+                        .as_object_mut()
+                        .unwrap()
+                        .remove("input_tokens_details");
+                }
                 axum::Json(json!({
                     "created": 1, "output_format": "png", "size": "1024x1024",
                     "data": [{"b64_json": PNG_1X1}],
-                    "usage": {"input_tokens": 300,
-                              "input_tokens_details": {"image_tokens": 291, "text_tokens": 9},
-                              "output_tokens": 600, "total_tokens": 900}
+                    "usage": usage
                 }))
                 .into_response()
             }
@@ -103,6 +112,18 @@ struct World {
 
 /// A world whose routes are OpenAI `upstream_models` in order, all priced.
 async fn world(pool: PgPool, input: ImageInputLimits, cap: usize, models: &[&str]) -> World {
+    world_priced(pool, input, cap, models, Some(true)).await
+}
+
+/// [`world`] whose routes also get a v3 price ([`image_price`]) with or
+/// without the image line, or (`None`) keep only their v1 price.
+async fn world_priced(
+    pool: PgPool,
+    input: ImageInputLimits,
+    cap: usize,
+    models: &[&str],
+    v3: Option<bool>,
+) -> World {
     let counters = crate::inference::image_buffer::ROUTER_TESTS.lock().await;
     let mut f = fixture(pool).await;
     let token = issue_key(&mut f).await;
@@ -116,7 +137,7 @@ async fn world(pool: PgPool, input: ImageInputLimits, cap: usize, models: &[&str
         .await
         .unwrap();
     for (order, model) in models.iter().enumerate() {
-        add_deployment(
+        let deployment = add_deployment(
             &f,
             "openai",
             "env:OMG_EDIT_TEST_KEY",
@@ -125,6 +146,9 @@ async fn world(pool: PgPool, input: ImageInputLimits, cap: usize, models: &[&str
             order as i64,
         )
         .await;
+        if let Some(image_line) = v3 {
+            image_price(&f, deployment, image_line).await;
+        }
     }
     let state = Arc::new(Upstream::default());
     let (base, mock) = serve(upstream(state.clone())).await;
@@ -154,6 +178,34 @@ async fn world(pool: PgPool, input: ImageInputLimits, cap: usize, models: &[&str
         _servers: vec![mock],
         _counters: counters,
     }
+}
+
+/// A v3 images price, published after the route's v1 price (so it is the
+/// latest): $1/M text input, $2/M image input (with `image_line`), $1/M
+/// output, free images and requests, cache categories not applicable;
+/// input and output limits 1000 tokens.
+async fn image_price(f: &Fixture, deployment: Uuid, image_line: bool) {
+    let mut lines = vec![
+        json!({"meter":"input_tokens","microusd_per_batch":"1000000","batch":1000000,"unit_label":"/M tokens","sku_label":"Text input"}),
+        json!({"meter":"output_tokens","microusd_per_batch":"1000000","batch":1000000,"unit_label":"/M tokens","sku_label":"Output"}),
+        json!({"meter":"cache_read_tokens","not_applicable":true}),
+        json!({"meter":"cache_write_tokens","not_applicable":true}),
+        json!({"meter":"cache_write_5m_tokens","not_applicable":true}),
+        json!({"meter":"cache_write_1h_tokens","not_applicable":true}),
+        json!({"meter":"output_images","microusd_per_batch":"0","batch":1,"unit_label":"/image","sku_label":"Image"}),
+        json!({"meter":"requests","microusd_per_batch":"0","batch":1,"unit_label":"/request","sku_label":"Request"}),
+    ];
+    if image_line {
+        lines.push(json!({"meter":"input_image_tokens","microusd_per_batch":"2000000","batch":1000000,"unit_label":"/M tokens","sku_label":"Image input"}));
+    }
+    // Later than every earlier price of the route, so it is the latest.
+    sqlx::query("INSERT INTO deployment_prices(id,deployment_id,input_token_limit,output_token_limit,pricing_version,price_lines,max_units,created_at) SELECT $1,$2,1000,1000,3,$3,'{}',greatest(clock_timestamp(),max(created_at)+interval '1 second') FROM deployment_prices WHERE deployment_id=$2")
+        .bind(Uuid::new_v4())
+        .bind(deployment)
+        .bind(json!(lines))
+        .execute(&f.store.pool)
+        .await
+        .unwrap();
 }
 
 async fn default_world(pool: PgPool) -> World {
@@ -332,21 +384,38 @@ async fn an_edit_is_sent_settled_and_leaves_no_trace_of_its_content(pool: PgPool
         assert!(upstream.windows(image.len()).any(|w| w == image.as_slice()));
         assert_eq!(in_use(), 0, "the share is back once the response ended");
     }
-    // Settled from the reported usage at the price's rates (1 USD per
-    // million tokens each way): 300 input (image tokens included) + 600.
-    let rows: Vec<(String, String, i64, Option<i64>)> = sqlx::query_as(
-        "SELECT e.workload_kind,r.state,r.held_microusd,r.actual_microusd FROM inference_executions e JOIN governance_reservations r ON r.execution_id=e.id ORDER BY e.started_at",
+    // Settled from the reported usage at the price's rates: 9 text tokens
+    // at $1/M, 291 image tokens at $2/M, 600 output at $1/M. The hold is
+    // both input rates on the 1000-token input limit plus the output limit.
+    type Row = (
+        String,
+        String,
+        i64,
+        Option<i64>,
+        bool,
+        Option<i64>,
+        Option<Value>,
+    );
+    let rows: Vec<Row> = sqlx::query_as(
+        "SELECT e.workload_kind,r.state,r.held_microusd,r.actual_microusd,r.image_edit,r.input_image_tokens,r.cost_components FROM inference_executions e JOIN governance_reservations r ON r.execution_id=e.id ORDER BY e.started_at",
     )
     .fetch_all(&w.f.store.pool)
     .await
     .unwrap();
     assert_eq!(rows.len(), 2);
-    for (kind, state, held, actual) in rows {
+    for (kind, state, held, actual, edit, image, components) in rows {
         assert_eq!(
-            (kind.as_str(), state.as_str(), actual),
-            ("images", "settled", Some(900))
+            (kind.as_str(), state.as_str(), actual, edit, image),
+            ("images", "settled", Some(9 + 582 + 600), true, Some(291))
         );
-        assert!(held >= 900, "the hold covered the charge");
+        let components = components.unwrap();
+        assert_eq!(components["input_image_tokens_microusd"], "582");
+        assert_eq!(components["uncached_input_microusd"], "9");
+        assert_eq!(
+            held,
+            1000 + 2000 + 1000,
+            "the hold covers an all-image input"
+        );
     }
     // Neither the image, the prompt nor the filename is in any table, the
     // metrics or the log.
@@ -692,4 +761,106 @@ async fn the_official_sdk_edits_through_the_gateway(pool: PgPool) {
     }
     assert_eq!(executions(&w).await, 2);
     assert_eq!(in_use(), 0);
+}
+
+/// A route whose latest price does not rate image input tokens (its price
+/// written before the meter, then a new one without the line) still serves
+/// image generation exactly as before, and refuses an edit by name before
+/// admission; once a price with the line is the latest, the edit is taken.
+#[dbtest::test]
+async fn an_old_price_serves_generation_and_refuses_edits_by_name(pool: PgPool) {
+    let w = world_priced(
+        pool,
+        ImageInputLimits::default(),
+        ImageEditLimits::default().body_bytes,
+        &["gpt-image-1.5"],
+        None,
+    )
+    .await;
+    let deployment: Uuid = sqlx::query_scalar(
+        "SELECT id FROM deployments WHERE enabled AND upstream_model='gpt-image-1.5'",
+    )
+    .fetch_one(&w.f.store.pool)
+    .await
+    .unwrap();
+    let generate = |w: &World| {
+        let request = Request::post("/v1/images/generations")
+            .header(header::CONTENT_TYPE, "application/json")
+            .header(header::AUTHORIZATION, format!("Bearer {}", w.token))
+            .body(Body::from(
+                json!({"model":"company/smart","prompt":"a red dot"}).to_string(),
+            ))
+            .unwrap();
+        w.router.clone().oneshot(request)
+    };
+    let latest = |w: &World| {
+        let pool = w.f.store.pool.clone();
+        async move {
+            sqlx::query_as::<_, (bool, Option<i64>, String, i64, Option<i64>)>(
+                "SELECT r.image_edit,r.input_image_tokens,r.state,r.held_microusd,r.actual_microusd FROM governance_reservations r JOIN inference_executions e ON e.id=r.execution_id ORDER BY e.started_at DESC LIMIT 1",
+            )
+            .fetch_one(&pool)
+            .await
+            .unwrap()
+        }
+    };
+    for step in 0..2 {
+        if step == 1 {
+            // A newer v3 price without the line.
+            image_price(&w.f, deployment, false).await;
+        }
+        let before = (executions(&w).await, sent(&w));
+        let (status, _, value, _) = send(&w, edit("p", &[&png(4096, "o")])).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{value}");
+        assert_eq!(value["error"]["code"], "image_edit_not_priced");
+        assert!(
+            value["error"]["message"]
+                .as_str()
+                .unwrap()
+                .contains("input_image_tokens"),
+            "names the remedy: {value}"
+        );
+        assert_eq!(
+            (executions(&w).await, sent(&w)),
+            before,
+            "nothing admitted or sent"
+        );
+        // Generation on the same route: admitted and settled as before the
+        // meter, with no image edit recorded.
+        assert_eq!(generate(&w).await.unwrap().status(), StatusCode::OK);
+        let (edit, image, state, held, actual) = latest(&w).await;
+        assert_eq!((edit, image, state.as_str()), (false, None, "settled"));
+        // 300 + 600 tokens at $1/M on a hold of the 1000 + 1000 token
+        // limits, on the v1 price as before and on the v3 price, every input
+        // token at the text rate.
+        assert_eq!((held, actual), (2000, Some(900)), "step {step}");
+    }
+    // With a newer price that rates them, the edit is taken.
+    image_price(&w.f, deployment, true).await;
+    let (status, _, value, _) = send(&w, edit("p", &[&png(4096, "o")])).await;
+    assert_eq!(status, StatusCode::OK, "{value}");
+    let (edit, image, state, _, actual) = latest(&w).await;
+    assert_eq!(
+        (edit, image, state.as_str(), actual),
+        (true, Some(291), "settled", Some(9 + 582 + 600))
+    );
+}
+
+#[dbtest::test]
+async fn an_edit_with_an_unknown_image_count_keeps_its_hold(pool: PgPool) {
+    let w = default_world(pool).await;
+    w.upstream.no_details.store(true, Ordering::SeqCst);
+    let (status, _, value, _) = send(&w, edit("p", &[&png(4096, "k")])).await;
+    assert_eq!(status, StatusCode::OK, "{value}");
+    let (state, held, actual, image): (String, i64, Option<i64>, Option<i64>) = sqlx::query_as(
+        "SELECT state,held_microusd,actual_microusd,input_image_tokens FROM governance_reservations",
+    )
+    .fetch_one(&w.f.store.pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        (state.as_str(), held, actual, image),
+        ("unknown", 4000, None, None),
+        "an edit whose image tokens are unknown is never valued as all text"
+    );
 }

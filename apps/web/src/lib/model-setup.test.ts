@@ -44,6 +44,10 @@ describe("model readiness derivation (contract §2)", () => {
     expect(notServingReason(unset)).toMatch(/^Not serving: no route is set up for video/);
     const one = { ...unset, readiness: { ...unset.readiness, enabled_routes: 2, priced_enabled_routes: 2, serving_routes: 1 } };
     expect(modelReadiness(one)).toEqual({ state: "needs_attention", warnings: ["video_not_set_up"] });
+    // A route that refuses image edits still generates: noted, state unchanged.
+    const images = { enabled: true, supported_protocols: ["images"], readiness: { ...counts, image_edit_routes_not_priced: 1 } };
+    expect(modelReadiness(images).warnings).toContain("image_edit_not_priced");
+    expect(modelReadiness(images).state).toBe(modelReadiness({ ...images, readiness: { ...counts } }).state);
     expect(modelReadiness({ enabled: true, supported_protocols: ["batches"], readiness: counts }).state).toBe("ready");
   });
   it("never infers readiness from a missing server value", () => { expect(modelReadiness({ enabled: true })).toEqual({ state: "unknown", warnings: [] }); expect(modelReadiness({ enabled: true, readiness: null })).toEqual({ state: "unknown", warnings: [] }); });

@@ -679,6 +679,10 @@
             "output_video_microusd": {
               "type": "string",
               "pattern": "^(0|[1-9][0-9]*)$"
+            },
+            "input_image_tokens_microusd": {
+              "type": "string",
+              "pattern": "^(0|[1-9][0-9]*)$"
             }
           },
           "required": [
@@ -888,6 +892,18 @@
             }
           ]
         },
+        "image_edit": {
+          "type": "boolean",
+          "description": "An image edit (0104): its image input tokens are valued at the price's input_image_tokens line. false for every other request and for an attempt without a reservation."
+        },
+        "input_image_tokens": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "pattern": "^(0|[1-9][0-9]*)$",
+          "description": "An image edit's image input tokens (inside input_tokens), canonical decimal digits; null when not reported or not an edit."
+        },
         "cost_components": {
           "anyOf": [
             {
@@ -1040,6 +1056,8 @@
         "meter_usage",
         "output_image_variant",
         "provider_cost_microusd",
+        "image_edit",
+        "input_image_tokens",
         "cost_components",
         "price_id",
         "pricing_version",
@@ -6945,6 +6963,15 @@
               "maxLength": 19,
               "pattern": "^(?:0|[1-9][0-9]{0,17}|[1-8][0-9]{18}|9[0-1][0-9]{17}|92[0-1][0-9]{16}|922[0-2][0-9]{15}|9223[0-2][0-9]{14}|92233[0-6][0-9]{13}|922337[0-1][0-9]{12}|92233720[0-2][0-9]{10}|922337203[0-5][0-9]{9}|9223372036[0-7][0-9]{8}|92233720368[0-4][0-9]{7}|922337203685[0-3][0-9]{6}|9223372036854[0-6][0-9]{5}|92233720368547[0-6][0-9]{4}|922337203685477[0-4][0-9]{3}|9223372036854775[0-7][0-9]{2}|922337203685477580[0-6]|9223372036854775807)$",
               "description": "Canonical decimal digits only (no leading zeros, at most 9223372036854775807). The handler's money()/counter parsing is more lenient and also accepts zero-padded forms such as \"007\" up to 19 characters (governance.rs:98, billing.rs counter); that leniency is not part of the contract. Optional; a stored value may be repeated but never changed or erased."
+            },
+            "input_image_tokens": {
+              "type": [
+                "string",
+                "null"
+              ],
+              "maxLength": 19,
+              "pattern": "^(?:0|[1-9][0-9]{0,17}|[1-8][0-9]{18}|9[0-1][0-9]{17}|92[0-1][0-9]{16}|922[0-2][0-9]{15}|9223[0-2][0-9]{14}|92233[0-6][0-9]{13}|922337[0-1][0-9]{12}|92233720[0-2][0-9]{10}|922337203[0-5][0-9]{9}|9223372036[0-7][0-9]{8}|92233720368[0-4][0-9]{7}|922337203685[0-3][0-9]{6}|9223372036854[0-6][0-9]{5}|92233720368547[0-6][0-9]{4}|922337203685477[0-4][0-9]{3}|9223372036854775[0-7][0-9]{2}|922337203685477580[0-6]|9223372036854775807)$",
+              "description": "An image edit's image input tokens (inside input_tokens), canonical decimal digits (no zero padding). On an edit's hold: at most its uncached input, equal to any count already recorded, and required to value an edit whose provider reported none. On any other hold it is ignored: neither checked, stored nor valued."
             }
           },
           "required": [
@@ -7009,11 +7036,20 @@
               ],
               "maxLength": 19,
               "pattern": "^(?:0|[1-9][0-9]{0,17}|[1-8][0-9]{18}|9[0-1][0-9]{17}|92[0-1][0-9]{16}|922[0-2][0-9]{15}|9223[0-2][0-9]{14}|92233[0-6][0-9]{13}|922337[0-1][0-9]{12}|92233720[0-2][0-9]{10}|922337203[0-5][0-9]{9}|9223372036[0-7][0-9]{8}|92233720368[0-4][0-9]{7}|922337203685[0-3][0-9]{6}|9223372036854[0-6][0-9]{5}|92233720368547[0-6][0-9]{4}|922337203685477[0-4][0-9]{3}|9223372036854775[0-7][0-9]{2}|922337203685477580[0-6]|9223372036854775807)$"
+            },
+            {
+              "type": [
+                "string",
+                "null"
+              ],
+              "maxLength": 19,
+              "pattern": "^(?:0|[1-9][0-9]{0,17}|[1-8][0-9]{18}|9[0-1][0-9]{17}|92[0-1][0-9]{16}|922[0-2][0-9]{15}|9223[0-2][0-9]{14}|92233[0-6][0-9]{13}|922337[0-1][0-9]{12}|92233720[0-2][0-9]{10}|922337203[0-5][0-9]{9}|9223372036[0-7][0-9]{8}|92233720368[0-4][0-9]{7}|922337203685[0-3][0-9]{6}|9223372036854[0-6][0-9]{5}|92233720368547[0-6][0-9]{4}|922337203685477[0-4][0-9]{3}|9223372036854775[0-7][0-9]{2}|922337203685477580[0-6]|9223372036854775807)$",
+              "description": "An image edit's image input tokens (inside input_tokens), canonical decimal digits (no zero padding). On an edit's hold: at most its uncached input, equal to any count already recorded, and required to value an edit whose provider reported none. On any other hold it is ignored: neither checked, stored nor valued."
             }
           ],
           "items": false,
           "minItems": 4,
-          "maxItems": 7
+          "maxItems": 8
         }
       ]
     },
@@ -9969,6 +10005,10 @@
               "type": "string",
               "pattern": "^(0|[1-9][0-9]*)$"
             },
+            "input_image_tokens_microusd": {
+              "type": "string",
+              "pattern": "^(0|[1-9][0-9]*)$"
+            },
             "legacy_microusd": {
               "type": "string",
               "pattern": "^(0|[1-9][0-9]*)$"
@@ -9988,12 +10028,21 @@
             "search_units_microusd",
             "requests_microusd",
             "output_video_microusd",
+            "input_image_tokens_microusd",
             "legacy_microusd"
           ],
           "additionalProperties": false
         },
         "billing_usage": {
           "$ref": "#/components/schemas/MoneyBillingUsage"
+        },
+        "input_image_tokens": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "pattern": "^(0|[1-9][0-9]*)$",
+          "description": "Sum of the image input tokens recorded for image edits in the period (inside billing_usage's input counts); null when none was recorded."
         },
         "meter_usage": {
           "type": "object",
@@ -10202,6 +10251,7 @@
         "coverage",
         "cost_components",
         "billing_usage",
+        "input_image_tokens",
         "meter_usage",
         "meter_relevant_attempts",
         "meter_unknown_attempts",
@@ -10476,6 +10526,10 @@
               "type": "string",
               "pattern": "^(0|[1-9][0-9]*)$"
             },
+            "input_image_tokens_microusd": {
+              "type": "string",
+              "pattern": "^(0|[1-9][0-9]*)$"
+            },
             "legacy_microusd": {
               "type": "string",
               "pattern": "^(0|[1-9][0-9]*)$"
@@ -10495,12 +10549,21 @@
             "search_units_microusd",
             "requests_microusd",
             "output_video_microusd",
+            "input_image_tokens_microusd",
             "legacy_microusd"
           ],
           "additionalProperties": false
         },
         "billing_usage": {
           "$ref": "#/components/schemas/MoneyBillingUsage"
+        },
+        "input_image_tokens": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "pattern": "^(0|[1-9][0-9]*)$",
+          "description": "Sum of the image input tokens recorded for image edits in the period (inside billing_usage's input counts); null when none was recorded."
         },
         "meter_usage": {
           "type": "object",
@@ -10709,6 +10772,7 @@
         "coverage",
         "cost_components",
         "billing_usage",
+        "input_image_tokens",
         "meter_usage",
         "meter_relevant_attempts",
         "meter_unknown_attempts",

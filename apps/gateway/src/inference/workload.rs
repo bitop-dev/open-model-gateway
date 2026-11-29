@@ -65,6 +65,10 @@ pub struct WorkloadAdmission {
     pub kind: WorkloadKind,
     pub output: OutputReservation,
     pub unit_ceilings: MeterUsage,
+    /// An image edit: its input includes image tokens, which the hold and
+    /// the settlement value at the price's `input_image_tokens` rate (the
+    /// reservation records it, `image_edit`). `false` for everything else.
+    pub image_input: bool,
 }
 
 /// Inbound HTTP body caps per workload route (bytes). Generation/embeddings
@@ -266,6 +270,7 @@ impl Workload for EmbeddingRequest {
             kind: WorkloadKind::Embeddings,
             output: OutputReservation::None,
             unit_ceilings: MeterUsage::default(),
+            image_input: false,
         }
     }
     fn supported_by(&self, adapter: &dyn ProviderAdapter, target: &Deployment) -> bool {
@@ -303,6 +308,7 @@ impl Workload for RerankRequest {
             kind: WorkloadKind::Rerank,
             output: OutputReservation::None,
             unit_ceilings: requests_once(),
+            image_input: false,
         }
     }
     async fn dispatch(
@@ -339,6 +345,7 @@ impl Workload for SystemoneRequest {
             kind: WorkloadKind::Systemone,
             output: OutputReservation::PriceCeiling,
             unit_ceilings: requests_once(),
+            image_input: false,
         }
     }
     async fn dispatch(
@@ -522,6 +529,25 @@ impl Engine {
         if candidates.is_empty() {
             return Err(InferenceError::Unsupported);
         }
+        // An image edit goes only to routes whose latest price rates its
+        // image input tokens; with none, it is refused before anything is
+        // held or sent, naming the remedy.
+        let candidates = if admission.image_input {
+            let ids: Vec<Uuid> = candidates.iter().map(|d| d.id).collect();
+            let priced = timeout_at(deadline, self.repository.image_input_priced(&ids))
+                .await
+                .map_err(|_| InferenceError::Timeout)??;
+            let candidates: Vec<_> = candidates
+                .into_iter()
+                .filter(|d| priced.contains(&d.id))
+                .collect();
+            if candidates.is_empty() {
+                return Err(InferenceError::ImageEditNotPriced);
+            }
+            candidates
+        } else {
+            candidates
+        };
         // Guardrails, before the route plan and any admission (as for
         // generation): a refused input reserves nothing. A detector call runs
         // none: it is the guardrails' own work.

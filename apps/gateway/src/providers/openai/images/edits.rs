@@ -10,8 +10,9 @@
 //!   is a stream of shared slices plus a few small headers, so no image is
 //!   copied for the upstream call, and its length is declared exactly.
 //! - Sizes, qualities, the fixed origin, response handling and usage are
-//!   generation's (`super`): `input_tokens` includes the image input tokens
-//!   and is charged at the price's input rate.
+//!   generation's (`super`): `input_tokens` includes the image input tokens,
+//!   reported as `input_tokens_details.image_tokens`, which an edit's
+//!   settlement values at the price's `input_image_tokens` rate.
 use axum::body::Bytes;
 use reqwest::header;
 

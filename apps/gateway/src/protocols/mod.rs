@@ -69,6 +69,7 @@ fn http_status(error: InferenceError) -> StatusCode {
         | InferenceError::InvalidField(_)
         | InferenceError::UnknownField(_)
         | InferenceError::ContextLength
+        | InferenceError::ImageEditNotPriced
         | InferenceError::UpstreamRejected => StatusCode::BAD_REQUEST,
         InferenceError::Unauthenticated => StatusCode::UNAUTHORIZED,
         InferenceError::ModelUnavailable => StatusCode::NOT_FOUND,

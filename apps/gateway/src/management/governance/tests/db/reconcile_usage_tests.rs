@@ -142,6 +142,7 @@ async fn input_only_operator_output_is_invalid_and_retains_hold(pool: PgPool) {
                 kind,
                 output: OutputReservation::None,
                 unit_ceilings: Default::default(),
+                image_input: false,
             },
             30,
             &deployment,
