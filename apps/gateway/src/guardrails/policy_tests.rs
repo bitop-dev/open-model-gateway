@@ -1594,10 +1594,12 @@ fn a_tightening_never_makes_a_model_rule_unrunnable() {
 /// The API writes a model rule with output `off` only for now, though a
 /// stored one runs `monitor` and `block` too (pinned by
 /// `a_model_rule_runs_on_output_in_monitor_or_block_never_stop`): a write
-/// with another output mode is refused by its field.
+/// with either is refused by its field; `stop`, which no model rule runs,
+/// as a rule this release cannot run
+/// (`rules_that_need_a_later_phase_are_refused_not_stored`).
 #[test]
 fn a_model_rule_is_written_with_output_off_only() {
-    for mode in ["monitor", "block", "stop"] {
+    for mode in ["monitor", "block"] {
         let rule = systemone(json!({"output":{"mode":mode}}));
         assert_eq!(
             write(

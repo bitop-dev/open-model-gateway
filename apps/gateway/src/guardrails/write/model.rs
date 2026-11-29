@@ -176,8 +176,10 @@ pub(super) fn model_rule_fits(
         return Err(Refusal::DetectorField(DetectorField::Kind));
     }
     needs(available::MODEL_WRITES, &rule.detector.kind)?;
-    // A stored model rule runs on output (`MODEL_OUTPUT_MODES`); the API
-    // writes one with output `off` only, until it takes the output modes.
+    // A model rule never runs `stop` (`MODEL_OUTPUT_MODES`): a rule this
+    // release cannot run. It runs `monitor` and `block` when stored, but the
+    // API writes one with output `off` only, until it takes those modes.
+    needs(MODEL_OUTPUT_MODES, &rule.output_mode)?;
     if !available::MODEL_WRITE_OUTPUT_MODES.contains(&rule.output_mode) {
         return Err(Refusal::DetectorField(DetectorField::OutputMode));
     }
