@@ -156,22 +156,78 @@ async fn a_native_batch_under_an_output_block_rule_is_refused(pool: PgPool) {
     assert!(job.is_ok());
 }
 
-/// A type-default output block rule (input off) with one custom pattern;
-/// returns its rule set.
+/// A type-default output block rule (input off, fail-open) with one custom
+/// pattern; returns its rule set.
 async fn output_block_rule(f: &crate::governance::tests::db::Fixture, pattern: &str) -> Uuid {
+    output_block_rule_with(f, pattern, "fail_open").await.0
+}
+/// As [`output_block_rule`], with `on_error`; returns its rule set and rule.
+async fn output_block_rule_with(
+    f: &crate::governance::tests::db::Fixture,
+    pattern: &str,
+    on_error: &str,
+) -> (Uuid, Uuid) {
     let kind: String = sqlx::query_scalar("SELECT kind FROM workspaces WHERE id=$1")
         .bind(f.principal.workspace_id)
         .fetch_one(&f.store.pool)
         .await
         .unwrap();
-    let set = Uuid::now_v7();
+    let (set, rule) = (Uuid::now_v7(), Uuid::now_v7());
     let mut tx = f.store.pool.begin().await.unwrap();
     sqlx::query("INSERT INTO guardrail_rule_sets(id,layer,kind,local_only,updated_by) VALUES($1,'type_default',$2,false,$3)")
         .bind(set).bind(&kind).bind(f.owner).execute(&mut *tx).await.unwrap();
-    sqlx::query("INSERT INTO guardrail_rules(id,rule_set_id,position,name,protection,detector_kind,categories,input_action,redact_scope,output_mode,on_error,workloads,uninspectable,patterns) VALUES($1,$2,0,'Hold','custom','pattern','{custom}','off','user_text','block','fail_open','{generation}','deny',$3)")
-        .bind(Uuid::now_v7()).bind(set).bind(vec![pattern.to_owned()]).execute(&mut *tx).await.unwrap();
+    sqlx::query("INSERT INTO guardrail_rules(id,rule_set_id,position,name,protection,detector_kind,categories,input_action,redact_scope,output_mode,on_error,workloads,uninspectable,patterns) VALUES($1,$2,0,'Hold','custom','pattern','{custom}','off','user_text','block',$3,'{generation}','deny',$4)")
+        .bind(rule).bind(set).bind(on_error).bind(vec![pattern.to_owned()]).execute(&mut *tx).await.unwrap();
     tx.commit().await.unwrap();
-    set
+    (set, rule)
+}
+
+/// #845: a gateway-run line whose output could not be checked under a
+/// fail-closed block rule (its custom patterns ran out of budget) answers
+/// `guardrail_unavailable` after the attempt was settled: it is charged once
+/// and never run again (the response was generated; a retry would generate
+/// it again).
+#[dbtest::test]
+async fn a_line_whose_output_could_not_be_checked_is_charged_once(pool: PgPool) {
+    let w = world_with(pool, false, false, 1, None).await;
+    let f = &w.f;
+    let (_, rule) = output_block_rule_with(f, "[A-Za-z]", "fail_closed").await;
+    crate::guardrails::enforce::SPEND_BUDGET
+        .lock()
+        .unwrap()
+        .insert(rule, [true, true, true, true].into());
+    let file = w
+        .upload(&f.principal, &[chat_line("a", "company/smart", "hello")])
+        .await;
+    let job = w
+        .create(f.principal, &file, BatchEndpoint::ChatCompletions, None)
+        .await
+        .unwrap();
+    let _ = Runner::new(w.jobs.clone()).run_next().await;
+    let job = w.reload(&job).await;
+    let errors = w.read(f.principal.workspace_id, job.error_file_id).await;
+    let line: Vec<&Value> = errors.iter().filter(|l| l["custom_id"] == "a").collect();
+    assert_eq!(line.len(), 1, "{errors:?}");
+    assert_eq!(
+        line[0]["response"]["body"]["error"]["code"],
+        "guardrail_unavailable"
+    );
+    assert_eq!(
+        line[0]["response"]["body"]["error"]["guardrail"]["stage"],
+        "output"
+    );
+    let attempts: Vec<String> = sqlx::query_scalar(
+        "SELECT e.state FROM batch_lines b JOIN inference_executions e ON e.root_request_id=b.execution_id OR e.id=b.execution_id WHERE b.job_id=$1",
+    )
+    .bind(job.id)
+    .fetch_all(&f.store.pool)
+    .await
+    .unwrap();
+    assert_eq!(attempts, ["succeeded"], "charged once, never run again");
+    crate::guardrails::enforce::SPEND_BUDGET
+        .lock()
+        .unwrap()
+        .remove(&rule);
 }
 
 /// A native batch's lines go to the provider's batch API, which this release

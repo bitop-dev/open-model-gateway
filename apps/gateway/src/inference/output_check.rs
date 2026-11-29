@@ -57,6 +57,9 @@ use crate::guardrails::output::OutputText;
 
 /// The longest an output check's insert may take.
 const RECORD_DEADLINE: Duration = Duration::from_secs(3);
+/// The longest a check after the response may take: a rule's largest
+/// `timeout_ms` (`guardrails::write`).
+const MONITOR_BOUND: Duration = Duration::from_secs(30);
 /// How long after the request's deadline a stream's check is handed off if
 /// the stream has not ended: the deadline watchdog (`deadline_stream`) has
 /// taken the upstream by then, so no event is forwarded unread.
@@ -226,9 +229,18 @@ pub(super) fn lock(
 /// output through records `skipped`.
 async fn check(facts: Facts, text: OutputText, released: bool) {
     let overflowed = text.overflowed();
+    // After the response: bounded like a rule's longest timeout, so a hung
+    // detector never keeps a pending check.
+    let bound = tokio::time::Instant::now() + MONITOR_BOUND;
     let mut decision = facts
         .engine
-        .decide_output(&facts.policy, facts.principal.workspace_id, Arc::new(text))
+        .decide_output(
+            &facts.policy,
+            facts.principal.workspace_id,
+            Arc::new(text),
+            bound,
+            &super::output_hold::Audience::default(),
+        )
         .await;
     if facts.policy.holds_output() {
         decision = decision.undelivered();
@@ -254,12 +266,27 @@ async fn check(facts: Facts, text: OutputText, released: bool) {
 impl super::Engine {
     /// The output rules' decision on what one attempt delivered: the one
     /// call through which output is decided, after the response (monitor) or
-    /// before it is released (block). Pattern rules run inline when the scan
-    /// is small, else in an output scan slot (never an input slot), waiting
-    /// at most `limits::WAIT`; without one the decision is
-    /// `Policy::output_skipped` (a fail-closed block rule refuses with the
-    /// retryable `guardrail_unavailable`).
+    /// before it is released (block), within `deadline` (past it, as without
+    /// a slot). Pattern rules run inline when the scan is small, else in an
+    /// output scan slot (never an input slot), waiting at most
+    /// `limits::WAIT`; without one the decision is `Policy::output_skipped`
+    /// (a fail-closed block rule refuses). `audience` says whether the
+    /// client is still there: once it left, no work that costs money (a
+    /// detector model's call) may start.
     pub(super) async fn decide_output(
+        &self,
+        policy: &Arc<Policy>,
+        workspace: Uuid,
+        text: Arc<OutputText>,
+        deadline: tokio::time::Instant,
+        // Pattern rules cost nothing to run; a model rule's call checks it.
+        _audience: &super::output_hold::Audience,
+    ) -> Decision {
+        tokio::time::timeout_at(deadline, self.decide_patterns(policy, workspace, text))
+            .await
+            .unwrap_or_else(|_| policy.output_skipped())
+    }
+    async fn decide_patterns(
         &self,
         policy: &Arc<Policy>,
         workspace: Uuid,
@@ -385,8 +412,15 @@ impl super::Engine {
             return Ok(());
         }
         crate::metrics::METRICS.guardrail_unscanned("held_full");
+        // Before anything is sent: a refusal of the request (stage `input`,
+        // retryable), not of output, which was never generated.
         if let Some(refusal) = watch.policy.output_skipped().refusal {
-            return Err(InferenceError::Guardrail(refusal));
+            return Err(InferenceError::Guardrail(
+                crate::guardrails::enforce::Refusal {
+                    output: false,
+                    ..refusal
+                },
+            ));
         }
         watch.released = true;
         Ok(())
@@ -423,7 +457,8 @@ impl super::Engine {
             collected,
             (scope.streamed && held.is_none()).then_some(scope.deadline),
         );
-        check.hold = held.map(super::output_hold::Hold::new);
+        let fallback = watch.policy.output_skipped().refusal;
+        check.hold = held.map(|held| super::output_hold::Hold::new(held, watch.cap, fallback));
         Some(check)
     }
 }

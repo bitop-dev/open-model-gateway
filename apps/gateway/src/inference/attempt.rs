@@ -580,9 +580,28 @@ fn track_stream(
         // when it is dropped: at `Done`, at the first error, or with this
         // stream (a client drop), never holding the upstream or the permit.
         let mut check = check;
+        // Events released from a hold, forwarded before anything else; then
+        // `Done` when the attempt is already settled (`settled_done`).
+        let mut pending: Option<super::output_hold::Released> = None;
+        let mut settled_done = false;
         let mut finished_choice = false;
         let mut reported_usage = false;
         loop {
+            if let Some(released) = pending.as_mut() {
+                match released.next() {
+                    Ok(Some(event)) => { yield Ok(event); continue; }
+                    Ok(None) if settled_done => { yield Ok(ChatEvent::Done); break; }
+                    Ok(None) => pending = None,
+                    // Past the deadline: what the client had not read is gone.
+                    Err(late) if settled_done => { yield Err(late); break; }
+                    Err(late) => {
+                        upstream.close();
+                        let span = AttemptSpan { number, wall_start, id, provider: &streaming_provider, streamed };
+                        yield Err(span.fail(&mut telemetry, &mut guard, late).await);
+                        break;
+                    }
+                }
+            }
             let (polled, invalid_body_usage) = evidence::capture(timeout_at(deadline, upstream.next())).await;
             if let Some(observed) = invalid_body_usage.filter(|u| !reported_usage && valid_usage(*u)) {
                 guard.usage = observed;
@@ -617,22 +636,24 @@ fn track_stream(
                     // key's requests at once), then released or refused.
                     let mut held = check.take_if(|c| c.holding());
                     drop(check.take());
+                    // The upstream ended: its transport goes now, held or not.
+                    upstream.close();
                     let settled = AttemptSpan { number, wall_start, id, provider: &streaming_provider, streamed }.settle(&mut telemetry, &mut guard, Outcome::Succeeded, None).await;
-                    let (released, _reserved) = super::output_hold::conclude_settled(&settled, held.as_mut(), deadline).await;
+                    let released = super::output_hold::conclude_settled(&settled, held.as_mut(), deadline).await;
                     drop(held);
-                    // The held bytes (`_reserved`) stay reserved until the
-                    // released queue is forwarded.
                     match settled {
                         Ok(()) => match released {
                             Some(Err(refused)) => {
                                 telemetry.finish(telemetry::Outcome::Error, Some(refused));
                                 yield Err(refused);
                             }
-                            queued => {
+                            // The released events (their held bytes kept until
+                            // they are sent, or the deadline), then `Done`.
+                            released => {
                                 telemetry.finish(telemetry::Outcome::Completed, None);
-                                for event in queued.and_then(Result::ok).unwrap_or_default() {
-                                    yield Ok(event);
-                                }
+                                pending = released.and_then(Result::ok);
+                                settled_done = true;
+                                if pending.is_some() { continue; }
                                 yield Ok(ChatEvent::Done);
                             }
                         },
@@ -644,13 +665,9 @@ fn track_stream(
                     break;
                 }
                 Ok(event) => match check.as_mut() {
-                    Some(hold) if hold.holding() => match hold.hold(event) {
+                    Some(hold) if hold.holding() => match hold.hold(event, deadline) {
                         super::output_hold::Step::Kept => {}
-                        super::output_hold::Step::Release(events) => {
-                            for event in events {
-                                yield Ok(event);
-                            }
-                        }
+                        super::output_hold::Step::Release(released) => pending = Some(released),
                         // Cut like a cancelled stream: the upstream is
                         // dropped and the attempt settles with what the
                         // provider reported (the rest unknown, its hold kept).

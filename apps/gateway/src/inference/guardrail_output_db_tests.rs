@@ -159,6 +159,11 @@ struct Hang {
     /// The next streamed answer's first piece is one text delta this many
     /// bytes long (Chat Completions), instead of the usual one.
     big: std::sync::atomic::AtomicUsize,
+    /// The next streamed answer fails (a reset) after its first piece.
+    fail: AtomicBool,
+    /// The next streamed answer (Messages) is this many one-character
+    /// thinking deltas, then the usual end.
+    tiny: std::sync::atomic::AtomicUsize,
 }
 struct Closed(Arc<Hang>);
 impl Drop for Closed {
@@ -180,16 +185,30 @@ fn mock(wire: Wire, hang: Arc<Hang>) -> Router {
             }
             let (mut first, rest) = stream(wire);
             let big = hang.big.swap(0, Ordering::SeqCst);
-            if big > 0 {
-                first = vec![sse(&[chat_chunk(
-                    json!({"role":"assistant","content":"x".repeat(big)}),
-                    Value::Null,
-                )])];
+            let tiny = hang.tiny.swap(0, Ordering::SeqCst);
+            let mut rest = rest;
+            if tiny > 0 {
+                first = vec![sse(&[
+                    json!({"type":"message_start","message":{"id":"x","type":"message","role":"assistant","model":"m","content":[],"stop_reason":null,"usage":{"input_tokens":4,"output_tokens":0}}}),
+                    json!({"type":"content_block_start","index":0,"content_block":{"type":"thinking","thinking":"","signature":""}}),
+                ])];
+                rest = vec![sse(&vec![json!({"type":"content_block_delta","index":0,"delta":{"type":"thinking_delta","thinking":"a"}}); tiny])];
             }
+            // After the first piece: one text delta past the cap.
+            let oversized = (big > 0).then(|| sse(&[chat_chunk(json!({"content":"x".repeat(big)}), Value::Null)]));
+            let failing = hang.fail.swap(false, Ordering::SeqCst);
             let hanging = hang.on.swap(false, Ordering::SeqCst);
             let body = async_stream::stream! {
                 for piece in first {
                     yield Ok::<_, std::io::Error>(axum::body::Bytes::from(piece));
+                }
+                if let Some(piece) = oversized {
+                    yield Ok(axum::body::Bytes::from(piece));
+                }
+                if failing {
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                    yield Err(std::io::Error::other("reset"));
+                    return;
                 }
                 if hanging {
                     let _closed = Closed(hang);
@@ -964,4 +983,93 @@ async fn a_stream_past_the_cap_is_stopped_and_settled_as_a_cancelled_one(pool: P
         rows.iter().map(|r| (r.0.as_str(), r.4)).collect::<Vec<_>>(),
         [("skipped", true)]
     );
+}
+
+/// An upstream that fails while its output is held: the client gets only
+/// the error (nothing of what was held), and what arrived is recorded as
+/// found, not enforced.
+#[dbtest::test]
+async fn an_upstream_error_while_held_reaches_the_client_alone(pool: PgPool) {
+    let w = world(pool, Wire::Chat).await;
+    w.block_rule(&["ana\\.lima@acme-corp\\.io"], "fail_closed")
+        .await;
+    w.hang.fail.store(true, Ordering::SeqCst);
+    let (status, id, body) = w.raw(Wire::Chat, true).await;
+    assert_eq!(status, 200);
+    assert!(body.contains("upstream_unavailable"));
+    assert!(
+        !body.contains("ana.lima") && !body.contains(r#""content""#),
+        "nothing of the held output"
+    );
+    assert_eq!(
+        w.output_rows(id, 1).await,
+        vec![("monitored".into(), "custom".into(), None, 1, false, false)]
+    );
+}
+
+/// The request's deadline while its output is held: the stream ends with
+/// the timeout error and nothing of what was held; what arrived is recorded
+/// as found.
+#[dbtest::test]
+async fn the_deadline_while_held_ends_the_stream_with_nothing_held(pool: PgPool) {
+    let mut limits = crate::inference::EngineLimits::default();
+    limits.request_timeout = Duration::from_secs(1);
+    let w = world_with(pool, Wire::Chat, limits).await;
+    w.block_rule(&["ana\\.lima@acme-corp\\.io"], "fail_closed")
+        .await;
+    w.hang.on.store(true, Ordering::SeqCst);
+    let (status, id, body) = w.raw(Wire::Chat, true).await;
+    assert_eq!(status, 200);
+    assert!(body.contains("timeout_error"));
+    assert!(!body.contains("ana.lima") && !body.contains("[DONE]"));
+    assert_eq!(
+        w.output_rows(id, 1).await,
+        vec![("monitored".into(), "custom".into(), None, 1, false, false)]
+    );
+}
+
+/// One-character native thinking deltas carry almost no text but weigh
+/// their JSON: the queue's own bound stops the stream long before the text
+/// would reach the cap (`QUEUE_FACTOR`).
+#[dbtest::test]
+async fn a_queue_of_tiny_events_is_stopped_at_its_bound(pool: PgPool) {
+    let mut limits = crate::inference::EngineLimits::default();
+    limits.guardrail_output.max_output_bytes = crate::guardrails::output::MIN_MAX_OUTPUT_BYTES;
+    let w = world_with(pool, Wire::Messages, limits).await;
+    w.block_rule(&["NEVER-[0-9]{9}"], "fail_closed").await;
+    // 4,000 bytes of thinking text, far below the 64 KiB cap.
+    w.hang.tiny.store(4_000, Ordering::SeqCst);
+    let (status, _, body) = w.raw(Wire::Messages, true).await;
+    assert_eq!(status, 200);
+    // The Anthropic shape names no code: the stage and the message do.
+    assert!(
+        body.contains(r#""stage":"output""#)
+            && body.contains("larger than")
+            && body.contains("event: error"),
+        "stopped"
+    );
+    assert!(!body.contains("thinking_delta") && !body.contains("message_stop"));
+}
+
+/// Fail-open, past the cap: what was held is forwarded first, in order, then
+/// the rest as it comes; the client receives byte for byte what it would
+/// without the rule.
+#[dbtest::test]
+async fn a_fail_open_release_forwards_the_held_events_first_and_in_order(pool: PgPool) {
+    let mut limits = crate::inference::EngineLimits::default();
+    limits.guardrail_output.max_output_bytes = crate::guardrails::output::MIN_MAX_OUTPUT_BYTES;
+    let w = world_with(pool, Wire::Chat, limits).await;
+    let big = crate::guardrails::output::MIN_MAX_OUTPUT_BYTES + 1;
+    w.hang.big.store(big, Ordering::SeqCst);
+    let (off_id, off) = w.call(Wire::Chat, true).await;
+    w.block_rule(&["NEVER-[0-9]{9}"], "fail_open").await;
+    w.hang.big.store(big, Ordering::SeqCst);
+    let (on_id, on) = w.call(Wire::Chat, true).await;
+    same(
+        &normalized(&off, off_id),
+        &normalized(&on, on_id),
+        "fail-open release",
+    );
+    let rows = w.output_rows(on_id, 1).await;
+    assert!(rows.iter().any(|r| r.0 == "skipped" && !r.4), "{rows:?}");
 }

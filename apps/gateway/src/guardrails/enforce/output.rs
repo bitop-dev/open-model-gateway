@@ -58,6 +58,17 @@ impl Policy {
     /// a pattern that no longer compiles `guardrail_detector_failed`); a
     /// fail-open one records and lets it through. Monitor rules never refuse.
     pub fn decide_output(&self, output: &OutputText) -> Decision {
+        #[cfg(test)]
+        if self.output.iter().any(|r| {
+            super::SPEND_BUDGET
+                .lock()
+                .unwrap()
+                .get_mut(&r.id)
+                .and_then(std::collections::VecDeque::pop_front)
+                .unwrap_or(false)
+        }) {
+            return self.decide_output_with(output, &Budget::steps(0));
+        }
         self.decide_output_with(output, &Budget::time(CUSTOM_BUDGET))
     }
     /// As [`Policy::decide_output`], within `budget`.
