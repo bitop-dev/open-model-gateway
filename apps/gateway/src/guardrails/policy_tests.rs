@@ -136,7 +136,6 @@ fn personal_data_rules_name_their_kinds_each_once() {
 fn rules_that_need_a_later_phase_are_refused_not_stored() {
     let variants = [
         json!({"detector":{"kind":"external","categories":["secret"]}}),
-        json!({"detector":{"kind":"systemone","categories":["moderation"]},"protection":"moderation","output":{"mode":"stop"}}),
         json!({"workloads":["audio_speech"]}),
         json!({"workloads":["generation","rerank"]}),
     ];
@@ -158,6 +157,20 @@ fn rules_that_need_a_later_phase_are_refused_not_stored() {
             );
         }
     }
+    // A model rule does not cut a stream: `stop` is a pattern rule's mode.
+    assert_eq!(
+        write(
+            Layer::TypeDefault,
+            None,
+            None,
+            body(
+                Some(false),
+                json!([systemone(json!({"output":{"mode":"stop"}}))])
+            )
+        )
+        .unwrap_err(),
+        Refusal::DetectorUnavailable
+    );
 }
 
 #[test]
