@@ -397,7 +397,7 @@ impl Engine {
     pub(super) async fn try_detect<W: Workload>(
         &self,
         principal: Principal,
-        parent: Uuid,
+        parent: super::guardrails::DetectorParent,
         request: W,
         deadline: Instant,
     ) -> Result<W::Response, DetectError> {
@@ -461,6 +461,7 @@ impl Engine {
         request: W,
         deadline: Instant,
     ) -> Result<W::Response, InferenceError> {
+        let parent = super::guardrails::DetectorParent::for_test(parent);
         self.try_detect(principal, parent, request, deadline)
             .await
             .map_err(|e| match e {
@@ -738,7 +739,7 @@ pub(crate) enum DetectError {
 /// deadline.
 struct Call {
     capacity: Capacity,
-    guardrail_parent: Option<Uuid>,
+    guardrail_parent: Option<super::guardrails::DetectorParent>,
     deadline: Instant,
 }
 

@@ -25,12 +25,13 @@ pub struct ExecutionStart {
     /// its route no longer carries it. Admission input only, never stored.
     pub route_residency: Option<String>,
     /// The client request a guardrail detector call inspects (its
-    /// `root_request_id`): `Some` only for a call the engine makes itself
-    /// (`Engine::detect`), never from a client's request. Such an attempt is
+    /// `root_request_id`): `Some` only for a call the guardrails' model stage
+    /// makes (only it can make a `DetectorParent`), never from a client's
+    /// request. Such an attempt is
     /// admitted without the key's model restriction (an administrator chose
     /// the detector model), with every other check and limit, and the link is
     /// recorded on its execution (`guardrail_parent_request_id`, 0103).
-    pub guardrail_parent: Option<Uuid>,
+    pub guardrail_parent: Option<crate::inference::guardrails::DetectorParent>,
 }
 
 /// Who a candidate lookup is for.
@@ -758,7 +759,7 @@ impl Store {
             .bind(record.id).bind(record.principal.workspace_id)
             .bind(record.principal.key_id).bind(record.deployment_id).bind(&record.model)
             .bind(&record.provider).bind(record.streamed).bind(record.root_request_id).bind(record.attempt_number)
-            .bind(&record.upstream_model).bind(&record.client.session_id).bind(&record.client.app).bind(record.guardrail_parent).execute(&self.pool).await
+            .bind(&record.upstream_model).bind(&record.client.session_id).bind(&record.client.app).bind(record.guardrail_parent.map(crate::inference::guardrails::DetectorParent::id)).execute(&self.pool).await
             .map_err(|error| {
                 // A single statement on the pool (#389).
                 crate::db::accounting_failure::pool_statement_error(&error);

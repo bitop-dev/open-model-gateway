@@ -19,7 +19,7 @@ impl Engine {
     pub(super) async fn try_judge(
         &self,
         principal: Principal,
-        parent: Uuid,
+        parent: super::guardrails::DetectorParent,
         request: ChatRequest,
         deadline: Instant,
     ) -> Result<types::ChatResponse, DetectError> {

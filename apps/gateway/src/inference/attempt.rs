@@ -358,7 +358,7 @@ pub(super) struct RequestScope<'a> {
     pub(super) operation: &'static str,
     /// The client request a detector call judges for (`Engine::try_judge`), set
     /// only by `Engine::generate`; `None` for a client's request.
-    pub(super) guardrail_parent: Option<Uuid>,
+    pub(super) guardrail_parent: Option<super::guardrails::DetectorParent>,
 }
 
 /// How one attempt ended: failed with a failover allowed (the request's

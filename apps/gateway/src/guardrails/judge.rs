@@ -65,21 +65,23 @@ pub fn fits(text: &str) -> bool {
     crate::protocols::file_input::escaped_len(text) <= MAX_INPUT_BYTES
 }
 
-/// A fresh tag value for one call: a v4 UUID's 122 random bits.
-pub fn nonce() -> String {
+/// A fresh delimiter tag for one call: a v4 UUID's 122 random bits, never
+/// shown, so the judged text cannot write the tag that ends it. A delimiter,
+/// not key material.
+pub fn tag() -> String {
     uuid::Uuid::new_v4().simple().to_string()
 }
 
-/// The detector call for `categories` about `text`, with tags around the
-/// text named by `nonce` (one per call, [`nonce`]).
-pub fn request(model: &str, categories: &[Category], text: &str, nonce: &str) -> ChatRequest {
+/// The detector call for `categories` about `text`, between the tags named
+/// by `tag` (one per call, [`tag`]).
+pub fn request(model: &str, categories: &[Category], text: &str, tag: &str) -> ChatRequest {
     let asked: Vec<Category> = categories
         .iter()
         .copied()
         .filter(|c| rubric(*c).is_some())
         .collect();
     let mut system = format!(
-        "{INSTRUCTIONS}\n\nThe tags are <judged-{nonce}> and </judged-{nonce}>.\n\nCategories:"
+        "{INSTRUCTIONS}\n\nThe tags are <judged-{tag}> and </judged-{tag}>.\n\nCategories:"
     );
     for c in &asked {
         system.push_str(&format!(
@@ -90,7 +92,7 @@ pub fn request(model: &str, categories: &[Category], text: &str, nonce: &str) ->
     }
     // One JSON string: no character of the text can end it or the tag.
     let data = json!({ "judged_text": text }).to_string();
-    let user = format!("<judged-{nonce}>\n{data}\n</judged-{nonce}>");
+    let user = format!("<judged-{tag}>\n{data}\n</judged-{tag}>");
     ChatRequest {
         messages_options: None,
         model: model.to_owned(),
@@ -151,8 +153,9 @@ fn tool(asked: &[Category]) -> FunctionTool {
 pub struct Verdict(BTreeMap<Category, (bool, f64)>);
 impl Verdict {
     /// The categories of `categories` found at `threshold`: flagged, with a
-    /// score of at least the threshold, compared in thousandths without the
-    /// binary fraction's error (0.145 reaches 145).
+    /// score of at least the threshold in thousandths, within 1e-9 so a
+    /// binary fraction's error does not keep a score from it (0.145 reaches
+    /// 145).
     pub fn found(&self, threshold: Threshold, categories: &[Category]) -> Vec<Category> {
         categories
             .iter()
@@ -189,9 +192,12 @@ pub fn verdict(categories: &[Category], response: &ChatResponse) -> Option<Verdi
     if call.name != TOOL {
         return None;
     }
-    // A key the model repeats is read as its last value, as JSON parsers
-    // read one; the object must still hold exactly the categories asked.
-    let Value::Object(arguments) = serde_json::from_str::<Value>(&call.arguments).ok()? else {
+    // The model's output is untrusted: parsed within the measured parser's
+    // depth and size bounds, as every tool call's arguments are. A key the
+    // model repeats is read as its last value, as JSON parsers read one; the
+    // object must still hold exactly the categories asked.
+    let Value::Object(arguments) = crate::inference::json_weight::parse_document(&call.arguments)?
+    else {
         return None;
     };
     let asked: Vec<Category> = categories

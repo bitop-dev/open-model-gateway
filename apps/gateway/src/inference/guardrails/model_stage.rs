@@ -11,6 +11,31 @@ use crate::guardrails::policy::{Category, Workload};
 use crate::inference::error::InferenceError;
 use crate::inference::workload::DetectError;
 
+/// The client request a detector call is made for: what takes the
+/// gateway's one authorization exception (a detector call is admitted
+/// without the key's model restriction). Only this module makes one, for
+/// the request whose model stage runs ([`Engine::model_stage`]); every
+/// other request carries `None` where it would go. `try_detect` and
+/// `try_judge` take one, so no other module can make a detector call.
+/// The type is public (it is the type of a public field); its value is
+/// made only here.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DetectorParent(Uuid);
+impl DetectorParent {
+    fn new(parent: Uuid) -> Self {
+        Self(parent)
+    }
+    /// The client request's id (`guardrail_parent_request_id`).
+    pub(crate) fn id(self) -> Uuid {
+        self.0
+    }
+    /// A parent for tests of the detector calls themselves.
+    #[cfg(all(test, feature = "integration-tests"))]
+    pub(crate) fn for_test(parent: Uuid) -> Self {
+        Self(parent)
+    }
+}
+
 /// What the model rules' stage leaves of a request's deadline for recording
 /// its decisions: a detector call that runs out of time is recorded as
 /// `detector_failed` before the request's own deadline drops the stage.
@@ -112,7 +137,15 @@ impl crate::inference::Engine {
         let calls = calls(fits);
         let asking: Vec<_> = calls
             .iter()
-            .map(|c| self.ask(principal, stage.parent, c, text, deadline))
+            .map(|c| {
+                self.ask(
+                    principal,
+                    DetectorParent::new(stage.parent),
+                    c,
+                    text,
+                    deadline,
+                )
+            })
             .collect();
         let mut answers: Vec<_> = futures_util::stream::iter(asking)
             .buffered(self.guardrail_shares.share())
@@ -123,7 +156,8 @@ impl crate::inference::Engine {
                 if matches!(answer, Err(DetectError::Failed(InferenceError::Busy))) {
                     // Boxed: a detector call's future contains a workload's
                     // guardrail step, which contains this stage.
-                    *answer = Box::pin(self.ask(principal, stage.parent, c, text, deadline)).await;
+                    let parent = DetectorParent::new(stage.parent);
+                    *answer = Box::pin(self.ask(principal, parent, c, text, deadline)).await;
                 }
             }
         }
@@ -145,7 +179,7 @@ impl crate::inference::Engine {
     async fn ask(
         &self,
         principal: &Principal,
-        parent: Uuid,
+        parent: DetectorParent,
         call: &Asked<'_>,
         text: &str,
         deadline: tokio::time::Instant,
@@ -169,7 +203,7 @@ impl crate::inference::Engine {
                 Err(DetectError::Failed(InferenceError::ContextLength))
             }
             ModelDetector::Judge { .. } => {
-                let request = judge::request(&model.model, &call.categories, text, &judge::nonce());
+                let request = judge::request(&model.model, &call.categories, text, &judge::tag());
                 // The verdict is read for the call's categories; the
                 // response, and anything else the model wrote, goes no
                 // further.

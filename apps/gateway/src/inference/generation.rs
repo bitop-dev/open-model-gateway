@@ -12,7 +12,7 @@ pub(super) struct Generation {
     pub(super) permit: SharedPermit,
     pub(super) deadline: Instant,
     /// The client request a detector call judges for; `None` for a client's.
-    pub(super) guardrail_parent: Option<Uuid>,
+    pub(super) guardrail_parent: Option<super::guardrails::DetectorParent>,
 }
 
 impl Engine {

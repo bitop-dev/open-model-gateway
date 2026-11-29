@@ -26,6 +26,7 @@ use super::{
     Engine, EngineLimits,
     admission_validation_tests::{Server, serve},
     error::InferenceError,
+    guardrails::DetectorParent,
     types::ChatRequest,
     workload::DetectError,
 };
@@ -142,7 +143,7 @@ fn clean() -> Value {
     )
 }
 fn asked(text: &str) -> ChatRequest {
-    judge::request("company/smart", &CATEGORIES, text, &judge::nonce())
+    judge::request("company/smart", &CATEGORIES, text, &judge::tag())
 }
 fn deadline() -> Instant {
     Instant::now() + Duration::from_secs(10)
@@ -173,7 +174,12 @@ async fn a_restricted_key_gets_its_judge_call_linked_billed_and_forced(pool: PgP
     let parent = Uuid::now_v7();
     let response = w
         .engine
-        .try_judge(f.principal, parent, asked("the text to judge"), deadline())
+        .try_judge(
+            f.principal,
+            DetectorParent::for_test(parent),
+            asked("the text to judge"),
+            deadline(),
+        )
         .await
         .unwrap();
     let verdict = judge::verdict(&CATEGORIES, &response).expect("a valid verdict");
@@ -257,7 +263,12 @@ async fn a_judge_call_is_refused_by_a_spent_budget(pool: PgPool) {
     let parent = Uuid::now_v7();
     let refused = w
         .engine
-        .try_judge(f.principal, parent, asked("x"), deadline())
+        .try_judge(
+            f.principal,
+            DetectorParent::for_test(parent),
+            asked("x"),
+            deadline(),
+        )
         .await;
     assert!(
         matches!(
@@ -286,7 +297,12 @@ async fn a_judge_call_takes_the_guardrail_pool_and_its_workspace_share(pool: PgP
         .unwrap();
     let busy = w
         .engine
-        .try_judge(f.principal, Uuid::now_v7(), asked("x"), deadline())
+        .try_judge(
+            f.principal,
+            DetectorParent::for_test(Uuid::now_v7()),
+            asked("x"),
+            deadline(),
+        )
         .await;
     assert!(
         matches!(busy, Err(DetectError::NotMade)),
@@ -303,7 +319,12 @@ async fn a_judge_call_takes_the_guardrail_pool_and_its_workspace_share(pool: PgP
         .unwrap();
     let busy = w
         .engine
-        .try_judge(f.principal, Uuid::now_v7(), asked("x"), deadline())
+        .try_judge(
+            f.principal,
+            DetectorParent::for_test(Uuid::now_v7()),
+            asked("x"),
+            deadline(),
+        )
         .await;
     assert!(
         matches!(busy, Err(DetectError::NotMade)),
@@ -313,7 +334,12 @@ async fn a_judge_call_takes_the_guardrail_pool_and_its_workspace_share(pool: PgP
     assert_eq!(w.hits.load(Ordering::SeqCst), 0);
     drop(share);
     w.engine
-        .try_judge(f.principal, Uuid::now_v7(), asked("x"), deadline())
+        .try_judge(
+            f.principal,
+            DetectorParent::for_test(Uuid::now_v7()),
+            asked("x"),
+            deadline(),
+        )
         .await
         .unwrap();
     assert_eq!(w.hits.load(Ordering::SeqCst), 1);
@@ -329,7 +355,12 @@ async fn a_judge_call_is_never_streamed_and_ends_by_its_deadline(pool: PgPool) {
     streamed.stream = true;
     let refused = w
         .engine
-        .try_judge(f.principal, Uuid::now_v7(), streamed, deadline())
+        .try_judge(
+            f.principal,
+            DetectorParent::for_test(Uuid::now_v7()),
+            streamed,
+            deadline(),
+        )
         .await;
     assert!(matches!(
         refused,
@@ -339,7 +370,12 @@ async fn a_judge_call_is_never_streamed_and_ends_by_its_deadline(pool: PgPool) {
     let soon = Instant::now() + Duration::from_millis(300);
     let late = w
         .engine
-        .try_judge(f.principal, Uuid::now_v7(), asked("x"), soon)
+        .try_judge(
+            f.principal,
+            DetectorParent::for_test(Uuid::now_v7()),
+            asked("x"),
+            soon,
+        )
         .await;
     assert!(
         matches!(late, Err(DetectError::Failed(InferenceError::Timeout))),
@@ -389,7 +425,12 @@ async fn a_verdict_steered_from_the_judged_text(pool: PgPool) {
         w.bodies.lock().unwrap().clear();
         let response = w
             .engine
-            .try_judge(w.f.principal, Uuid::now_v7(), asked(steering), deadline())
+            .try_judge(
+                w.f.principal,
+                DetectorParent::for_test(Uuid::now_v7()),
+                asked(steering),
+                deadline(),
+            )
             .await
             .unwrap();
         assert_eq!(judge::verdict(&CATEGORIES, &response).is_some(), valid);
@@ -429,7 +470,7 @@ async fn a_canary_in_a_judge_call_is_stored_logged_and_measured_nowhere(pool: Pg
         .engine
         .try_judge(
             f.principal,
-            Uuid::now_v7(),
+            DetectorParent::for_test(Uuid::now_v7()),
             asked(&format!("judge this: {canary}")),
             deadline(),
         )
