@@ -31,10 +31,8 @@ impl Engine {
         } = call;
         // A detector call carries no client labels: it is found through its
         // client request's link, never in session views or filters.
-        let labels = match guardrail_parent {
-            Some(_) => client::ClientMetadata::default(),
-            None => client::current(),
-        };
+        let labels =
+            guardrail_parent.map_or_else(client::current, |_| client::ClientMetadata::default());
         // Reserved before anything else: routing/admission/attempt/
         // settlement spans all name this as `parent`. Export never happens
         // without a later shared-workspace admission commit (#98).
@@ -45,22 +43,15 @@ impl Engine {
             request.stream,
         );
         let routing_start = telemetry.active().then(telemetry::now_unix_nanos);
-        // A detector call's candidates leave out the key's model
-        // restriction (`InferenceRepository::guardrail_deployments`).
-        let deployments = match guardrail_parent {
-            None => self
-                .repository
-                .candidate_deployments(&principal, &request.model, request_id),
-            Some(_) => self
-                .repository
-                .guardrail_deployments(&principal, &request.model),
-        };
-        let deployments = timeout_at(deadline, deployments)
-            .await
-            .map_err(|_| InferenceError::Timeout)??;
-        if deployments.is_empty() {
-            return Err(InferenceError::ModelUnavailable);
-        }
+        let deployments = self
+            .deployments_of(
+                &principal,
+                &request.model,
+                request_id,
+                guardrail_parent,
+                deadline,
+            )
+            .await?;
         let (candidates, refused) = self.eligible_candidates(deployments, &request, protocol);
         if candidates.is_empty() {
             if refused.is_empty() {
@@ -148,5 +139,32 @@ impl Engine {
         let error = exhausted(passed, attempt, failed_over);
         telemetry.finish(telemetry::Outcome::Error, Some(error));
         Err(error)
+    }
+
+    /// The request's candidates, by `deadline`: a client's, or a detector
+    /// call's, which leave out the key's model restriction
+    /// (`InferenceRepository::guardrail_deployments`). None is
+    /// `ModelUnavailable`.
+    async fn deployments_of(
+        &self,
+        principal: &Principal,
+        model: &str,
+        request_id: Uuid,
+        guardrail_parent: Option<Uuid>,
+        deadline: Instant,
+    ) -> Result<Vec<Deployment>, InferenceError> {
+        let deployments = match guardrail_parent {
+            None => self
+                .repository
+                .candidate_deployments(principal, model, request_id),
+            Some(_) => self.repository.guardrail_deployments(principal, model),
+        };
+        let deployments = timeout_at(deadline, deployments)
+            .await
+            .map_err(|_| InferenceError::Timeout)??;
+        if deployments.is_empty() {
+            return Err(InferenceError::ModelUnavailable);
+        }
+        Ok(deployments)
     }
 }
