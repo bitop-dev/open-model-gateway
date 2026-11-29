@@ -582,6 +582,8 @@ async fn a_detector_call_runs_no_guardrails(pool: PgPool) {
 async fn a_detector_call_counts_against_rates_and_snapshots_the_cost_center(pool: PgPool) {
     let w = world(pool, 4, answered()).await;
     let f = &w.f;
+    // Both calls in one requests-per-minute window, whenever the test runs.
+    f.store.freeze_admission_clock().await.unwrap();
     let center = Uuid::now_v7();
     sqlx::query("INSERT INTO cost_centers(id,name,code) VALUES($1,'Research','R-1')")
         .bind(center)
@@ -720,7 +722,8 @@ async fn a_workspace_at_its_share_is_busy_while_another_s_call_runs(pool: PgPool
 
 /// A detector call's hold is leased until its own deadline (plus the
 /// settlement margin), never a whole request timeout: one cancelled while its
-/// admission commits is released by lease reconciliation that soon.
+/// admission commits stops counting toward requests at once that soon (its
+/// hold, if its cost is unknown, is kept by lease reconciliation).
 #[dbtest::test]
 async fn a_detector_call_s_lease_ends_with_its_deadline(pool: PgPool) {
     let w = world(pool, 4, answered()).await;
@@ -742,4 +745,45 @@ async fn a_detector_call_s_lease_ends_with_its_deadline(pool: PgPool) {
         .unwrap();
     assert!(leased <= 8.0, "leased {leased} s for a 2 s detector call");
     assert!(leased >= 5.0, "the settlement margin: {leased} s");
+}
+
+/// A detector call's workspace share is given back with its pool permit: a
+/// call whose settlement outlives its deadline keeps both until it is
+/// settled, so its workspace cannot start another call beyond its share
+/// meanwhile.
+#[dbtest::test]
+async fn a_timed_out_call_s_share_is_held_until_it_is_settled(pool: PgPool) {
+    // The detector model never answers in time.
+    let w = world_on(pool, 4, answered(), false, Duration::from_secs(5)).await;
+    let f = &w.f;
+    // The timed-out call's settlement takes a while (a slow reservation write).
+    sqlx::raw_sql("CREATE FUNCTION slow_settle() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN IF NEW.state<>OLD.state THEN PERFORM pg_sleep(1.5); END IF; RETURN NEW; END $$; CREATE TRIGGER slow_settle BEFORE UPDATE ON governance_reservations FOR EACH ROW EXECUTE FUNCTION slow_settle();")
+        .execute(&f.store.pool)
+        .await
+        .unwrap();
+    let soon = || Instant::now() + Duration::from_millis(500);
+    let first = w
+        .engine
+        .detect(f.principal, Uuid::now_v7(), request(), soon())
+        .await;
+    assert!(
+        matches!(first, Err(InferenceError::Timeout)),
+        "{:?}",
+        first.err()
+    );
+    // Its settlement is still running, with the workspace's share (one).
+    let second = w
+        .engine
+        .detect(f.principal, Uuid::now_v7(), request(), soon())
+        .await;
+    assert!(
+        matches!(second, Err(InferenceError::Busy)),
+        "{:?}",
+        second.err()
+    );
+    assert_eq!(
+        w.hits.load(Ordering::SeqCst),
+        1,
+        "the second call was not made"
+    );
 }

@@ -737,6 +737,15 @@ async fn slice4_money_fixtures(pool: PgPool, shard: usize) -> PositiveFixtures {
     )
     .await;
     let own = seed_attempt(&pool, f.team, id(&member_key), deployment, price, true, 2).await;
+    // A guardrail detector call (#843) of `own`, on another key: a cost row
+    // that names its parent.
+    let detector = seed_attempt(&pool, f.team, id(&team_key), deployment, price, true, 2).await;
+    sqlx::query("UPDATE inference_executions SET guardrail_parent_request_id=$1 WHERE id=$2")
+        .bind(own)
+        .bind(detector)
+        .execute(&pool)
+        .await
+        .unwrap();
     for (ws, key) in [(f.team, &team_key), (f.personal, &private_key)] {
         seed(
             &pool,

@@ -7718,6 +7718,9 @@
           "error_code": {
             "$ref": "#/components/schemas/IdentityNullableString"
           },
+          "guardrail_parent_request_id": {
+            "$ref": "#/components/schemas/IdentityNullableUuid"
+          },
           "id": {
             "$ref": "#/components/schemas/IdentityUuid"
           },
@@ -7767,6 +7770,7 @@
           "output_tokens",
           "client_app",
           "client_session_id",
+          "guardrail_parent_request_id",
           "cost_microusd"
         ],
         "type": "object"
@@ -9296,6 +9300,9 @@
               }
             ]
           },
+          "guardrail_parent_request_id": {
+            "$ref": "#/components/schemas/IdentityNullableUuid"
+          },
           "id": {
             "format": "uuid",
             "type": "string"
@@ -9464,7 +9471,8 @@
           "cost_center_id",
           "cost_center_name",
           "cost_center_code",
-          "details_redacted_at"
+          "details_redacted_at",
+          "guardrail_parent_request_id"
         ],
         "type": "object"
       },

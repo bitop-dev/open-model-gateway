@@ -573,12 +573,13 @@ impl Engine {
         if model.trim().is_empty() || model.len() > 200 {
             return Err(InferenceError::InvalidRequest);
         }
-        let permit = Arc::new(Mutex::new(Some(
+        let permit = Arc::new(Mutex::new(Some((
             self.capacity
                 .clone()
                 .try_acquire_owned()
                 .map_err(|_| crate::metrics::capacity_denied())?,
-        )));
+            None,
+        ))));
         let limits = self.realtime;
         let deadline = Instant::now() + self.limits.request_timeout;
         let labels = super::client::current();

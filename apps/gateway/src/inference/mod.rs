@@ -28,11 +28,11 @@ use std::{
     sync::{Arc, Mutex},
     time::Duration,
 };
-type SharedPermit = Arc<Mutex<Option<OwnedSemaphorePermit>>>;
+type SharedPermit = Arc<Mutex<Option<guardrail_share::Held>>>;
 
 use futures_util::StreamExt;
 use tokio::{
-    sync::{OwnedSemaphorePermit, Semaphore},
+    sync::Semaphore,
     time::{Instant, timeout, timeout_at},
 };
 use uuid::Uuid;
@@ -324,12 +324,13 @@ impl Engine {
         request_id: Uuid,
         protocol: ApiProtocol,
     ) -> Result<ProviderOutput, InferenceError> {
-        let permit = Arc::new(Mutex::new(Some(
+        let permit = Arc::new(Mutex::new(Some((
             self.capacity
                 .clone()
                 .try_acquire_owned()
                 .map_err(|_| crate::metrics::capacity_denied())?,
-        )));
+            None,
+        ))));
         let started = Instant::now();
         let deadline = started + self.limits.request_timeout;
         let labels = client::current();

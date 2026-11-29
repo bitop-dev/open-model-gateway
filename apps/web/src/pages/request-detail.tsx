@@ -221,10 +221,11 @@ function RequestDetail({ session, scope, id }: { session: Session; scope: LogsSc
         ...(r!.cost_center ? [{ label: "Cost center", value: `${r!.cost_center.name} · ${r!.cost_center.code}` }] : []),
       ]} /></Card>
       <Card title="Attempts" titleAs="h2" description="In order. A fallback runs only if an earlier attempt failed before any output.">
-        <Timeline label="Upstream attempts" items={r!.attempts.map(a => attemptItem(a, r!.attempts, r!.workload_kind))} showDurationBars showTotal empty={r!.status === "blocked" ? "Refused by guardrails before any attempt: nothing was sent or charged." : "No attempts are visible for this request."} />
+        <Timeline label="Upstream attempts" items={r!.attempts.map(a => attemptItem(a, r!.attempts, r!.workload_kind))} showDurationBars showTotal empty={r!.status === "blocked" ? `Refused by guardrails before any attempt: nothing of this request was sent to its model or charged${r!.guardrail_requests?.length ? "; the guardrail detector calls below were" : ""}.` : "No attempts are visible for this request."} />
       </Card>
       {!!r!.guardrail_decisions?.length && <GuardrailDecisions decisions={r!.guardrail_decisions} />}
-      {!!r!.guardrail_requests?.length && <GuardrailRequests requests={r!.guardrail_requests} link={other => <ResourceLink search={requestTarget(scope, other, filters, view)}>{shortId(other)}</ResourceLink>} />}
+      {/* A detector call's own page is a workspace-wide view's (a member sees it here only). */}
+      {!!r!.guardrail_requests?.length && <GuardrailRequests requests={r!.guardrail_requests} link={other => scope.kind === "platform" || scope.workspace.capabilities.view_all_activity ? <ResourceLink search={requestTarget(scope, other, filters, view)}>{shortId(other)}</ResourceLink> : <code title={other}>{shortId(other)}</code>} />}
       {r!.job && <JobCard job={r!.job} />}
       {served?.realtime_responses && <Card title="Realtime responses" titleAs="h2" description="One realtime session is one attempt. Each response reserved a bounded budget window and was valued from its own usage; responses without usage keep their window on hold." actions={canSettleRealtimeSession(session, served) && <Button size="sm" variant="secondary" onClick={e => ask({ ...realtimeSessionAction(r!.workspace_id, served.execution_id), returnFocus: e.currentTarget })}>Settle session</Button>}>
         <Timeline label="Realtime responses" items={served.realtime_responses.map(x => realtimeResponseItem(x, cachedSum, canResolveRealtime(session, served, x) ? (resp, opener) => ask({ ...realtimeResolveAction(r!.workspace_id, served.execution_id, resp), returnFocus: opener }) : undefined))} showDurationBars empty="No responses were created in this session." />

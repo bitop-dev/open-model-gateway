@@ -24,6 +24,7 @@ async fn detector_calls_are_reached_from_their_parent_and_never_counted_as_reque
     let guard = route(&pool, "guard-model", "openrouter").await;
     let (_, owner_key) = key(&f, &f.owner, f.team, Value::Null).await;
     let (_, member_key) = key(&f, &f.member, f.team, Value::Null).await;
+    let (_, project_key) = key(&f, &f.owner, f.project, Value::Null).await;
     let today = UtcInstant::now().date_naive();
     let range = format!(
         "start_date={}&end_date={}",
@@ -33,30 +34,16 @@ async fn detector_calls_are_reached_from_their_parent_and_never_counted_as_reque
     // The member's request, judged by two detector calls: one on the
     // member's key (as a detector call is), one on the owner's key (a row
     // the member may not see, linked to the member's request).
-    let parent = simple(
-        f.team,
-        id(&member_key),
-        "chat-model",
-        "now()-interval '1 minute'",
-        12,
-    );
+    let parent = simple(f.team, id(&member_key), "chat-model", "now()", 12);
     attempt(&pool, &chat, parent).await;
-    let own = simple(
-        f.team,
-        id(&member_key),
-        "guard-model",
-        "now()-interval '1 minute'",
-        3,
-    );
+    let own = simple(f.team, id(&member_key), "guard-model", "now()", 3);
     detector(&pool, &guard, own, parent.root).await;
-    let other = simple(
-        f.team,
-        id(&owner_key),
-        "guard-model",
-        "now()-interval '1 minute'",
-        4,
-    );
+    let other = simple(f.team, id(&owner_key), "guard-model", "now()", 4);
     detector(&pool, &guard, other, parent.root).await;
+    // A link across workspaces (never written by the engine, which uses the
+    // client's own principal) attaches nothing, even for a platform reader.
+    let stray = simple(f.project, id(&project_key), "guard-model", "now()", 5);
+    detector(&pool, &guard, stray, parent.root).await;
     let ws = format!("/api/v1/workspaces/{}", f.team);
     for u in [&f.owner, &f.member] {
         let (status, page) = get(&f, u, &format!("{ws}/requests")).await;
@@ -91,12 +78,30 @@ async fn detector_calls_are_reached_from_their_parent_and_never_counted_as_reque
     assert!(d["guardrail_parent_request_id"].is_null());
     let (_, d) = detail(&f.owner).await;
     assert_eq!(d["guardrail_requests"].as_array().unwrap().len(), 2, "{d}");
-    // A detector call's own detail names its parent.
-    let (status, d) = get(&f, &f.member, &format!("{ws}/requests/{}", own.root)).await;
+    let platform = format!("/api/v1/platform/logs/requests/{}", parent.root);
+    let (_, d) = get(&f, &f.auditor, &platform).await;
+    assert_eq!(
+        d["guardrail_requests"].as_array().unwrap().len(),
+        2,
+        "not the other workspace's: {d}"
+    );
+    // A detector call is never a member's own request (its model may be one
+    // the member's key is barred from): only a workspace-wide view opens it,
+    // and it names its parent within its own workspace only.
+    for r in [own.root, other.root] {
+        let (status, _) = get(&f, &f.member, &format!("{ws}/requests/{r}")).await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "{r}");
+    }
+    let (status, d) = get(&f, &f.owner, &format!("{ws}/requests/{}", own.root)).await;
     assert_eq!(status, StatusCode::OK, "{d}");
     assert_eq!(d["guardrail_parent_request_id"], json!(parent.root));
-    let (status, _) = get(&f, &f.member, &format!("{ws}/requests/{}", other.root)).await;
-    assert_eq!(status, StatusCode::NOT_FOUND, "another key's detector call");
+    let project = format!("/api/v1/workspaces/{}/requests/{}", f.project, stray.root);
+    let (status, d) = get(&f, &f.owner, &project).await;
+    assert_eq!(status, StatusCode::OK, "{d}");
+    assert!(
+        d["guardrail_parent_request_id"].is_null(),
+        "another workspace's parent: {d}"
+    );
     // Usage: spend and tokens include detector calls; requests count client
     // roots only; the purpose breakdown splits the spend.
     let (status, v) = get(&f, &f.owner, &format!("{ws}/usage/overview?{range}")).await;
@@ -105,6 +110,7 @@ async fn detector_calls_are_reached_from_their_parent_and_never_counted_as_reque
     assert_eq!(v["tiles"]["spend"]["guardrail_spend"], "7");
     assert_eq!(v["tiles"]["requests"]["value"], "1");
     assert_eq!(v["tiles"]["requests"]["guardrail_requests"], "2");
+    assert_eq!(v["tiles"]["requests"]["attempts"], "1", "client attempts");
     let (status, e) = get(
         &f,
         &f.owner,
@@ -138,9 +144,18 @@ async fn detector_calls_are_reached_from_their_parent_and_never_counted_as_reque
         .map(|r| (r["group"]["name"].clone(), r["value"].clone()))
         .collect();
     assert!(rows.contains(&(json!("chat-model"), json!("1"))), "{e}");
+    assert!(
+        rows.contains(&(json!("guard-model"), json!("0"))),
+        "a detector call is no request: {e}"
+    );
+    assert_eq!(e["total"]["value"], "1", "{e}");
     // Home, key stats and the cost report count client requests too.
     let (_, home) = get(&f, &f.member, "/api/v1/me/summary").await;
     assert_eq!(home["totals"]["current"]["requests"], "1", "{home}");
+    assert_eq!(
+        home["totals"]["current"]["attempts"], "1",
+        "client attempts: {home}"
+    );
     assert_eq!(home["totals"]["current"]["known_cost_microusd"], "15");
     let (_, stats) = get(
         &f,
@@ -149,7 +164,24 @@ async fn detector_calls_are_reached_from_their_parent_and_never_counted_as_reque
     )
     .await;
     assert_eq!(stats["totals"]["today"]["requests"], "1", "{stats}");
+    assert_eq!(
+        stats["totals"]["today"]["attempts"], "1",
+        "client attempts: {stats}"
+    );
     let (_, report) = get(&f, &f.owner, &format!("{ws}/cost-report?{range}")).await;
     assert_eq!(report["totals"]["root_requests"], "1", "{report}");
-    assert_eq!(report["totals"]["attempts"], "3");
+    assert_eq!(report["totals"]["attempts"], "1", "client attempts");
+    let (_, summary) = get(&f, &f.owner, &format!("{ws}/cost-summary")).await;
+    assert_eq!(summary["requests"], "1", "{summary}");
+    let (_, legacy) = get(&f, &f.owner, &format!("{ws}/usage")).await;
+    assert_eq!(legacy["requests"], "1", "{legacy}");
+    // Cost records keep one row per attempt; a detector call's names its parent.
+    let (_, costs) = get(&f, &f.owner, &format!("{ws}/costs?{range}")).await;
+    let linked = costs["data"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|c| c["guardrail_parent_request_id"] == json!(parent.root))
+        .count();
+    assert_eq!(linked, 2, "{costs}");
 }

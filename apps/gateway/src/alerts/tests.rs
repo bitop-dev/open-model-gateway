@@ -2765,3 +2765,69 @@ fn lock_wait_p95_is_the_largest_bound_five_percent_reached() {
     assert_eq!(p95_at_least_ms(&[1; 8], 0), None);
     assert_eq!(p95_at_least_ms(&[1; 8], 20), Some(2500));
 }
+
+/// The error rate is the workspace's own requests': guardrail detector calls
+/// (#843) that fail count toward their connection's health only.
+#[dbtest::test]
+async fn the_error_rate_counts_client_attempts_only(pool: PgPool) {
+    let s = seed(pool).await;
+    rule(
+        &s,
+        "scope,kind,window_minutes,error_rate_percent,min_requests",
+        "'installation','error_rate',15,50,4",
+    )
+    .await;
+    for minutes in [4, 3, 2, 1] {
+        attempt(
+            &s,
+            s.team,
+            s.key,
+            "failed",
+            Some("upstream_unavailable"),
+            "settled",
+            Some(0),
+            minutes,
+        )
+        .await;
+    }
+    sqlx::query("UPDATE inference_executions SET guardrail_parent_request_id=gen_random_uuid()")
+        .execute(&s.pool)
+        .await
+        .unwrap();
+    for minutes in [2, 1] {
+        attempt(
+            &s,
+            s.team,
+            s.key,
+            "failed",
+            Some("upstream_unavailable"),
+            "settled",
+            Some(0),
+            minutes,
+        )
+        .await;
+    }
+    let report = evaluate(&s).await;
+    assert_eq!(
+        report.fired, 0,
+        "two client attempts are under the minimum: {report:?}"
+    );
+    for minutes in [2, 1] {
+        attempt(
+            &s,
+            s.team,
+            s.key,
+            "failed",
+            Some("upstream_unavailable"),
+            "settled",
+            Some(0),
+            minutes,
+        )
+        .await;
+    }
+    assert_eq!(
+        evaluate(&s).await.fired,
+        1,
+        "four client attempts, all failed"
+    );
+}

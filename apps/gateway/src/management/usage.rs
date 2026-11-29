@@ -138,6 +138,9 @@ const ROLLUP_BASE: &str = "WITH rows AS (SELECT u.hour_start started_at,u.public
 fn rolled_metric(name: &str) -> Option<&'static str> {
     Some(match name {
         "spend" => "coalesce(sum(m_cost),0)::numeric",
+        // Every attempt, detector calls included: rollups keep no purpose, so
+        // unlike `metric("attempts")` (client attempts) this is never read
+        // where the two must agree (explore offers no attempts metric).
         "attempts" => "coalesce(sum(m_attempts),0)::numeric",
         "tokens" => "coalesce(sum(m_tokens),0)::numeric",
         "input_tokens" => "coalesce(sum(m_input),0)::numeric",

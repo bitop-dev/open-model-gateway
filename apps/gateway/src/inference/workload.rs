@@ -414,7 +414,7 @@ impl Engine {
             crate::metrics::guardrail_capacity_denied();
             DetectError::NotMade
         };
-        let _share = self
+        let share = self
             .guardrail_shares
             .take(principal.workspace_id)
             .ok_or(())
@@ -426,18 +426,16 @@ impl Engine {
             .map_err(|_| ())
             .map_err(not_made)?;
         let call = Call {
-            capacity: Capacity::Taken(permit),
+            capacity: Capacity::Taken((permit, Some(share))),
             guardrail_parent: Some(parent),
             deadline,
         };
-        // The whole call, settlement included, ends by the deadline: a
-        // dropped attempt is settled in the background as cancelled
-        // (`ExecutionGuard`), its hold kept when its cost is unknown. That
-        // settlement no longer holds the guardrail permit, so a detector
-        // model that always times out can have more settlements in flight
-        // than the pool has permits: they are bounded by the settlement gate
-        // and each one's own deadline (`SETTLEMENT_DEADLINE`), not by the
-        // pool.
+        // The call returns by the deadline: a dropped attempt is settled in
+        // the background as cancelled (`ExecutionGuard`), its hold kept when
+        // its cost is unknown. That settlement keeps the guardrail permit and
+        // the workspace's share with it until it ends (bounded by
+        // `SETTLEMENT_DEADLINE`), so a detector model that always times out
+        // never lets a workspace hold more than its share of the pool.
         // Through the interactive repository, whichever engine asks (a
         // gateway-run batch line's engine has its own for the line itself).
         let engine = Engine {
@@ -484,10 +482,12 @@ impl Engine {
         }
         let input_only = admission.output == OutputReservation::None;
         let permit = Arc::new(Mutex::new(Some(match call.capacity {
-            Capacity::Pool(pool) => pool
-                .try_acquire_owned()
-                .map_err(|_| crate::metrics::capacity_denied())?,
-            Capacity::Taken(permit) => permit,
+            Capacity::Pool(pool) => (
+                pool.try_acquire_owned()
+                    .map_err(|_| crate::metrics::capacity_denied())?,
+                None,
+            ),
+            Capacity::Taken(held) => held,
         })));
         let deadline = call.deadline;
         // A detector call carries no client labels: it is found through its
@@ -560,19 +560,6 @@ impl Engine {
         if !(1..=3).contains(&plan.max_attempts) {
             return Err(InferenceError::Configuration);
         }
-        // A detector call ends by its own deadline (`Engine::try_detect`), so its
-        // hold's lease does too: one cancelled while its admission commits is
-        // released by lease reconciliation soon after that deadline, not a
-        // whole request timeout later.
-        let bound = match call.guardrail_parent {
-            // Rounded up to a whole second.
-            Some(_) => {
-                deadline.saturating_duration_since(Instant::now())
-                    + std::time::Duration::from_secs(1)
-            }
-            None => self.limits.request_timeout,
-        };
-        let lease_seconds = bound.as_secs().min(i64::MAX as u64 - 5) as i64 + 5;
         let (mut attempt, mut passed, mut failed_over) = (0usize, super::Passed::default(), None);
         for id in &plan.deployment_ids {
             if attempt == plan.max_attempts {
@@ -598,6 +585,21 @@ impl Engine {
                 continue;
             };
             let started = Instant::now();
+            // Taken just before each admission: a detector call ends by its own
+            // deadline (`Engine::try_detect`), so its lease does too: what is
+            // left of the deadline now, rounded up to a whole second, plus the
+            // settlement margin, never a whole request timeout. One cancelled
+            // while its admission commits stops counting toward requests at
+            // once 5 to 6 seconds after the deadline (plus the time its
+            // admission took); lease reconciliation marks its hold unknown
+            // and keeps it, as for every expired lease.
+            let bound = match call.guardrail_parent {
+                Some(_) => {
+                    deadline.saturating_duration_since(started) + std::time::Duration::from_secs(1)
+                }
+                None => self.limits.request_timeout,
+            };
+            let lease_seconds = bound.as_secs().min(i64::MAX as u64 - 5) as i64 + 5;
             let admitted = timeout_at(
                 deadline,
                 self.repository.admit_workload(
@@ -724,10 +726,11 @@ impl Engine {
 }
 
 /// The permit a workload request runs with: one it takes of a pool, or one
-/// a detector call took before it started (`Engine::try_detect`).
+/// a detector call took before it started, with its workspace's share
+/// (`Engine::try_detect`).
 enum Capacity {
     Pool(Arc<tokio::sync::Semaphore>),
-    Taken(tokio::sync::OwnedSemaphorePermit),
+    Taken(super::guardrail_share::Held),
 }
 
 /// Why a detector call did not answer.

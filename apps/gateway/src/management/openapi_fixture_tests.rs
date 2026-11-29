@@ -249,6 +249,8 @@ async fn management_openapi_completed_area_fixtures(pool: PgPool) {
     sqlx::query("INSERT INTO inference_executions(id,workspace_id,api_key_id,deployment_id,public_model,provider,streamed,state,root_request_id,input_tokens,output_tokens,completed_at,client_app,client_session_id,elapsed_ms) VALUES($1,$2,$3,$4,'contract-serving','openai',false,'succeeded',$1,100,20,now(),'contract-cli','session-contract',120)").bind(settled).bind(f.team).bind(own_key).bind(deployment).execute(&pool).await.unwrap();
     sqlx::query("INSERT INTO governance_reservations(execution_id,workspace_id,api_key_id,deployment_id,admitted_at,minute_start,month_start,lease_expires_at,state,actual_microusd,held_microusd,input_tokens,output_tokens) SELECT e.id,e.workspace_id,e.api_key_id,e.deployment_id,e.started_at,date_trunc('minute',e.started_at,'UTC'),date_trunc('month',e.started_at,'UTC'),now()-interval '1 day','settled',70,0,100,20 FROM inference_executions e WHERE e.id=$1").bind(settled).execute(&pool).await.unwrap();
     sqlx::query("INSERT INTO inference_executions(id,workspace_id,api_key_id,deployment_id,public_model,provider,streamed,state,error_code,root_request_id,completed_at) VALUES($1,$2,$3,$4,'contract-serving','openai',false,'failed','timeout_error',$1,now())").bind(Uuid::new_v4()).bind(f.team).bind(own_key).bind(deployment).execute(&pool).await.unwrap();
+    // A guardrail detector call (#843) of `settled`: exported naming its parent.
+    sqlx::query("INSERT INTO inference_executions(id,workspace_id,api_key_id,deployment_id,public_model,provider,streamed,state,root_request_id,input_tokens,output_tokens,guardrail_parent_request_id) VALUES($1,$2,$3,$4,'contract-serving','openai',false,'succeeded',$1,3,0,$5)").bind(Uuid::new_v4()).bind(f.team).bind(own_key).bind(deployment).bind(settled).execute(&pool).await.unwrap();
     // Stacked platform budgets for Team workspaces, one for Projects.
     let (status, _) = call(&f.s, &f.admin, "PUT", "/api/v1/platform/workspace-types/team/policy", json!({"requests_per_minute":null,"tokens_per_minute":null,"concurrent_requests":null,"budgets":[{"period":"month","amount_microusd":"9007199254740993"},{"period":"day","amount_microusd":"1000000"},{"period":"lifetime","amount_microusd":"9007199254740993"}]})).await;
     assert!(status == StatusCode::OK, "unexpected value: status");
@@ -1143,8 +1145,10 @@ async fn management_openapi_completed_area_fixtures(pool: PgPool) {
             }
             "/api/v1/me/notifications/summary" => assert!(value["unread"].as_u64().unwrap() > 0),
             "/api/v1/me/export" => {
+                // The owner's three requests and the detector call of one
+                // of them (#843): their own data, the call naming its parent.
                 assert!(
-                    value["requests"]["items"].as_array().unwrap().len() == 3,
+                    value["requests"]["items"].as_array().unwrap().len() == 4,
                     "unexpected value: value[\"requests\"][\"items\"].as_array().unwrap().len()"
                 );
                 assert!(value["requests"]["items"].to_string().contains("\"70\""));
