@@ -725,6 +725,8 @@ mod guardrail_unread_db_tests;
 #[cfg(all(test, feature = "integration-tests"))]
 mod judge_call_tests;
 #[cfg(all(test, feature = "integration-tests"))]
+mod judge_guard_tests;
+#[cfg(all(test, feature = "integration-tests"))]
 mod residency_race_tests;
 mod route_use;
 #[cfg(all(test, feature = "integration-tests"))]

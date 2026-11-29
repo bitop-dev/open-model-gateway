@@ -208,6 +208,27 @@ pub mod available {
             })
         }
     }
+    /// What an LLM-judge rule may be, with the built-in rubrics
+    /// (`guardrails::judge::rubric`).
+    pub mod judge {
+        use super::super::*;
+        pub const PROTECTIONS: &[Protection] = &[
+            Protection::Moderation,
+            Protection::PromptInjection,
+            Protection::PersonalData,
+        ];
+        pub const CATEGORIES: &[Category] = &[
+            Category::Moderation,
+            Category::PromptInjection,
+            Category::PersonalData,
+        ];
+        pub const INPUT_ACTIONS: &[InputAction] =
+            &[InputAction::Off, InputAction::Monitor, InputAction::Block];
+        /// The category a judge protection is about.
+        pub fn category(protection: Protection) -> Option<Category> {
+            super::systemone::category(protection)
+        }
+    }
 }
 
 /// A threshold in thousandths (0..=1000), for detectors that score.

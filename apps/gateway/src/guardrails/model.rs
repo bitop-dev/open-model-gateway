@@ -1,7 +1,6 @@
 //! What a model detector's rule runs with, and how its detector call's
-//! failures are answered (#843, design §4). System One is the first model
-//! detector; another (the LLM judge, #844) adds its own [`ModelDetector`]
-//! variant and its arm in `Engine::ask`.
+//! failures are answered (#843, design §4): System One and the LLM judge
+//! (#844), each a [`ModelDetector`] variant with its arm in `Engine::ask`.
 use super::policy::{Category, Threshold};
 use crate::inference::{error::InferenceError, workload_types::SystemoneResponse};
 
@@ -24,18 +23,24 @@ pub enum ModelDetector {
     /// One `noul` question per category (`guardrails::systemone`); a
     /// category is found at `threshold` (thousandths).
     Systemone { threshold: Threshold },
+    /// A chat model asked by a rubric per category, answering with the
+    /// `report` tool (`guardrails::judge`); a category is found flagged at
+    /// `threshold` (thousandths).
+    Judge { threshold: Threshold },
 }
 impl ModelDetector {
     /// The most new content one detector call sends, in bytes of UTF-8.
     pub fn max_input_bytes(self) -> usize {
         match self {
             Self::Systemone { .. } => super::systemone::MAX_INPUT_BYTES,
+            Self::Judge { .. } => super::judge::MAX_INPUT_BYTES,
         }
     }
     /// The detector's name (the metrics' `detector` label).
     pub fn label(self) -> &'static str {
         match self {
             Self::Systemone { .. } => "systemone",
+            Self::Judge { .. } => "llm_judge",
         }
     }
     /// Whether two rules of this detector that name the same model (and
@@ -43,7 +48,10 @@ impl ModelDetector {
     /// with its own settings.
     pub fn same_call(self, other: Self) -> bool {
         match (self, other) {
-            (Self::Systemone { .. }, Self::Systemone { .. }) => true,
+            (Self::Systemone { .. }, Self::Systemone { .. })
+            | (Self::Judge { .. }, Self::Judge { .. }) => true,
+            (Self::Systemone { .. }, Self::Judge { .. })
+            | (Self::Judge { .. }, Self::Systemone { .. }) => false,
         }
     }
     /// The categories of `categories` this rule finds in a call's answers,
@@ -53,6 +61,12 @@ impl ModelDetector {
             (Self::Systemone { threshold }, Answers::Systemone(r)) => {
                 super::systemone::found(threshold, categories, r)
             }
+            (Self::Judge { threshold }, Answers::Judge(verdict)) => {
+                verdict.as_ref().map(|v| v.found(threshold, categories))
+            }
+            // A call's answer is of the detector that made it.
+            (Self::Systemone { .. }, Answers::Judge(_))
+            | (Self::Judge { .. }, Answers::Systemone(_)) => None,
         }
     }
 }
@@ -60,6 +74,9 @@ impl ModelDetector {
 /// What one detector call answered.
 pub enum Answers {
     Systemone(SystemoneResponse),
+    /// The judge's verdict for the call's categories; `None` when its answer
+    /// was not exactly the `report` call (an invalid verdict).
+    Judge(Option<super::judge::Verdict>),
 }
 
 /// How a detector call's failure is answered under a fail-closed rule.

@@ -1,51 +1,53 @@
 //! The LLM judge's detector call (#844): a chat request through the
 //! generation path (`Engine::generate`) under the guardrail purpose, as
-//! `Engine::detect` is for the other workloads.
+//! `Engine::try_detect` is for the other workloads.
 use super::*;
+use workload::DetectError;
 
 impl Engine {
     /// A judge's detector call for the client request `parent`: one chat
     /// request of its own root request (a fresh `root_request_id`), billed
     /// to the same principal and counted against every limit that applies
-    /// to it. It differs from a client's request as `Engine::detect` does:
-    /// it takes a permit of the guardrail pool, never the engine's; its
-    /// candidates and admission
-    /// leave out the key's model restriction; it carries no client labels;
-    /// and it runs no guardrails itself. It is never streamed, and it
-    /// returns by `deadline` at the latest, settlement included.
-    #[cfg_attr(
-        not(all(test, feature = "integration-tests")),
-        expect(
-            dead_code,
-            reason = "the judge's model stage (#844, after #913) is its first caller"
-        )
-    )]
-    pub(crate) async fn judge(
+    /// to it. It differs from a client's request as `Engine::try_detect`'s
+    /// call does: it takes a permit of the guardrail pool, never the
+    /// engine's, within its workspace's share of that pool; its candidates
+    /// and admission leave out the key's model restriction; it carries no
+    /// client labels; and it runs no guardrails itself. It is never
+    /// streamed, and it returns by `deadline` at the latest, settlement
+    /// included. [`DetectError::NotMade`] when the pool or the workspace's
+    /// share is full: no call was made, nothing reserved or sent.
+    pub(crate) async fn try_judge(
         &self,
         principal: Principal,
         parent: Uuid,
         request: ChatRequest,
         deadline: Instant,
-    ) -> Result<types::ChatResponse, InferenceError> {
+    ) -> Result<types::ChatResponse, DetectError> {
         // One bounded answer: a stream would hold a guardrail permit for its
         // life.
         if request.stream {
-            return Err(InferenceError::Configuration);
+            return Err(DetectError::Failed(InferenceError::Configuration));
         }
         let deadline = deadline.min(Instant::now() + self.limits.request_timeout);
-        let permit = Arc::new(Mutex::new(Some(
-            self.guardrail_capacity
-                .clone()
-                .try_acquire_owned()
-                .map_err(|_| crate::metrics::guardrail_capacity_denied())?,
-        )));
+        // At most its workspace's share of the pool (`guardrail_share`),
+        // counted under `scope="guardrail_capacity"` either way.
+        let not_made = || {
+            crate::metrics::guardrail_capacity_denied();
+            DetectError::NotMade
+        };
+        let Some(_share) = self.guardrail_shares.take(principal.workspace_id) else {
+            return Err(not_made());
+        };
+        let Ok(permit) = self.guardrail_capacity.clone().try_acquire_owned() else {
+            return Err(not_made());
+        };
         let call = generation::Generation {
-            permit,
+            permit: Arc::new(Mutex::new(Some(permit))),
             deadline,
             guardrail_parent: Some(parent),
         };
         // Through the interactive repository, whichever engine asks (as
-        // `Engine::detect`).
+        // `Engine::try_detect`).
         let engine = Engine {
             repository: self.detector_repository.clone(),
             ..self.clone()
@@ -62,9 +64,11 @@ impl Engine {
             Ok(Ok(ProviderOutput::Complete(response))) => Ok(response),
             // Not streamed, so never a stream; a provider that answers one
             // anyway is not a judge.
-            Ok(Ok(ProviderOutput::Stream(_))) => Err(InferenceError::InvalidUpstream),
-            Ok(Err(error)) => Err(error),
-            Err(_) => Err(InferenceError::Timeout),
+            Ok(Ok(ProviderOutput::Stream(_))) => {
+                Err(DetectError::Failed(InferenceError::InvalidUpstream))
+            }
+            Ok(Err(error)) => Err(DetectError::Failed(error)),
+            Err(_) => Err(DetectError::Failed(InferenceError::Timeout)),
         }
     }
 }

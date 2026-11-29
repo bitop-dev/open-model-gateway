@@ -390,6 +390,7 @@ pub(crate) fn availability(r: &Rule) -> Result<(), Refusal> {
 pub(crate) fn runnable(r: &Rule) -> Result<(), Refusal> {
     match r.detector.kind {
         super::policy::DetectorKind::Systemone => systemone_runnable(r),
+        super::policy::DetectorKind::LlmJudge => judge_runnable(r),
         _ => pattern_runnable(r),
     }
 }
@@ -432,6 +433,35 @@ fn systemone_runnable(r: &Rule) -> Result<(), Refusal> {
         return Err(Refusal::DetectorUnavailable);
     }
     needs(systemone::INPUT_ACTIONS, &r.input_action)?;
+    needs(&[OutputMode::Off], &r.output_mode)?;
+    for w in &r.workloads {
+        needs(available::WORKLOADS, w)?;
+    }
+    needs(available::UNINSPECTABLE, &r.uninspectable)
+}
+
+/// Whether this release runs a stored LLM-judge rule: one naming its
+/// detector model, looking only for the categories its built-in rubrics
+/// cover, monitoring or blocking input. No write sends a detector model yet,
+/// so a judge rule written through the API is never runnable.
+fn judge_runnable(r: &Rule) -> Result<(), Refusal> {
+    use super::policy::{OutputMode, available::judge};
+    if r.detector.reference.is_none()
+        || r.detector.categories.is_empty()
+        || !r.detector.patterns.is_empty()
+        || !r.detector.kinds.is_empty()
+    {
+        return Err(Refusal::DetectorUnavailable);
+    }
+    needs(judge::PROTECTIONS, &r.protection)?;
+    for c in &r.detector.categories {
+        needs(judge::CATEGORIES, c)?;
+    }
+    // The protection is one of the categories the rule asks about.
+    if !judge::category(r.protection).is_some_and(|c| r.detector.categories.contains(&c)) {
+        return Err(Refusal::DetectorUnavailable);
+    }
+    needs(judge::INPUT_ACTIONS, &r.input_action)?;
     needs(&[OutputMode::Off], &r.output_mode)?;
     for w in &r.workloads {
         needs(available::WORKLOADS, w)?;

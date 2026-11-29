@@ -141,8 +141,7 @@ impl crate::inference::Engine {
     }
 
     /// One detector call about `text`, by `deadline` and its own
-    /// `timeout_ms` (from when it starts). A second model detector adds its
-    /// arm.
+    /// `timeout_ms` (from when it starts), one arm per model detector.
     async fn ask(
         &self,
         principal: &Principal,
@@ -151,7 +150,7 @@ impl crate::inference::Engine {
         text: &str,
         deadline: tokio::time::Instant,
     ) -> Result<Answers, DetectError> {
-        use crate::guardrails::{model::ModelDetector, systemone};
+        use crate::guardrails::{judge, model::ModelDetector, systemone};
         let started = std::time::Instant::now();
         let model = call.model;
         let until = deadline.min(
@@ -164,6 +163,15 @@ impl crate::inference::Engine {
                 self.try_detect(*principal, parent, request, until)
                     .await
                     .map(Answers::Systemone)
+            }
+            ModelDetector::Judge { .. } => {
+                let request = judge::request(&model.model, &call.categories, text, &judge::nonce());
+                // The verdict is read for the call's categories; the
+                // response, and anything else the model wrote, goes no
+                // further.
+                self.try_judge(*principal, parent, request, until)
+                    .await
+                    .map(|response| Answers::Judge(judge::verdict(&call.categories, &response)))
             }
         };
         if !matches!(answers, Err(DetectError::NotMade)) {
