@@ -340,7 +340,7 @@ fn error(e: InferenceError) -> Response {
     super::workload_error(e, StatusCode::BAD_REQUEST)
 }
 
-mod json;
+pub(crate) mod json;
 
 #[cfg(test)]
 mod tests;

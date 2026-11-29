@@ -6116,14 +6116,17 @@
         "properties": {
           "images": {
             "items": {
-              "description": "Exactly one of image_url (an inline data URL) or file_id (a stored image).",
+              "description": "Exactly one of image_url (an inline image) or file_id (a stored image).",
               "oneOf": [
                 {
                   "additionalProperties": false,
                   "properties": {
                     "image_url": {
-                      "description": "A base64 data URL (data:image/png|jpeg|webp;base64,...) whose bytes are that type, a header that states its dimensions and no side over 16384 pixels; any other URL or content is refused with 400 naming the field (the gateway never fetches a caller's URL). At most 5 MiB decoded each (the image input bound). Checked by the handler, not by this schema.",
-                      "type": "string"
+                      "description": "A base64 data URL of a PNG, JPEG or WebP image whose bytes are that type and whose header states its dimensions, no side over 16384 pixels; at most 5 MiB decoded (the image input bound). Any other URL is refused naming the field: the gateway never fetches a caller's URL. The handler checks the bytes; any violation is 400 naming the field.",
+                      "pattern": "^data:image/(png|jpeg|webp);base64,([A-Za-z0-9+/]{4})*([A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=|[A-Za-z0-9+/]{4})$",
+                      "type": "string",
+                      "x-omg-max-decoded-bytes": 5242880,
+                      "x-omg-max-encoded-bytes": 6990508
                     }
                   },
                   "required": [
@@ -6135,14 +6138,15 @@
                   "additionalProperties": false,
                   "properties": {
                     "file_id": {
-                      "description": "A file uploaded through the Files API (purpose user_data, vision or assistants, at most 5 MiB), in the key's own workspace and visible to it; only an image answers it. Any file the key may not have is 400 file_not_found; a file that is not an image is 400 unsupported_file_type naming the field.",
+                      "description": "An image uploaded through the Files API (purpose user_data, vision or assistants, at most 5 MiB) in the key's workspace and visible to it. A file the key may not have is 400 file_not_found; a file that is not an image is 400 unsupported_file_type; both name the field.",
                       "type": "string"
                     }
                   },
                   "required": [
                     "file_id"
                   ],
-                  "type": "object"
+                  "type": "object",
+                  "x-omg-unprobed-location": "A file_id names a file in the Files API store, which this contract's gateway does not have; stored images (taken, and every refusal before admission) are tested on the real router in http::image_edits_body tests."
                 }
               ]
             },
@@ -6151,33 +6155,44 @@
             "type": "array"
           },
           "mask": {
-            "description": "Exactly one of image_url (an inline data URL) or file_id (a stored image).",
-            "oneOf": [
+            "anyOf": [
               {
-                "additionalProperties": false,
-                "properties": {
-                  "image_url": {
-                    "description": "A base64 data URL (data:image/png|jpeg|webp;base64,...) whose bytes are that type, a header that states its dimensions and no side over 16384 pixels; any other URL or content is refused with 400 naming the field (the gateway never fetches a caller's URL). At most 5 MiB decoded each (the image input bound). Checked by the handler, not by this schema.",
-                    "type": "string"
+                "description": "Exactly one of image_url (an inline image) or file_id (a stored image).",
+                "oneOf": [
+                  {
+                    "additionalProperties": false,
+                    "properties": {
+                      "image_url": {
+                        "description": "A base64 data URL of a PNG, JPEG or WebP image whose bytes are that type and whose header states its dimensions, no side over 16384 pixels; at most 5 MiB decoded (the image input bound). Any other URL is refused naming the field: the gateway never fetches a caller's URL. The handler checks the bytes; any violation is 400 naming the field.",
+                        "pattern": "^data:image/(png|jpeg|webp);base64,([A-Za-z0-9+/]{4})*([A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=|[A-Za-z0-9+/]{4})$",
+                        "type": "string",
+                        "x-omg-max-decoded-bytes": 5242880,
+                        "x-omg-max-encoded-bytes": 6990508
+                      }
+                    },
+                    "required": [
+                      "image_url"
+                    ],
+                    "type": "object"
+                  },
+                  {
+                    "additionalProperties": false,
+                    "properties": {
+                      "file_id": {
+                        "description": "An image uploaded through the Files API (purpose user_data, vision or assistants, at most 5 MiB) in the key's workspace and visible to it. A file the key may not have is 400 file_not_found; a file that is not an image is 400 unsupported_file_type; both name the field.",
+                        "type": "string"
+                      }
+                    },
+                    "required": [
+                      "file_id"
+                    ],
+                    "type": "object",
+                    "x-omg-unprobed-location": "A file_id names a file in the Files API store, which this contract's gateway does not have; stored images (taken, and every refusal before admission) are tested on the real router in http::image_edits_body tests."
                   }
-                },
-                "required": [
-                  "image_url"
-                ],
-                "type": "object"
+                ]
               },
               {
-                "additionalProperties": false,
-                "properties": {
-                  "file_id": {
-                    "description": "A file uploaded through the Files API (purpose user_data, vision or assistants, at most 5 MiB), in the key's own workspace and visible to it; only an image answers it. Any file the key may not have is 400 file_not_found; a file that is not an image is 400 unsupported_file_type naming the field.",
-                    "type": "string"
-                  }
-                },
-                "required": [
-                  "file_id"
-                ],
-                "type": "object"
+                "type": "null"
               }
             ]
           },
@@ -6189,9 +6204,13 @@
             "x-omg-max-bytes": 200
           },
           "n": {
+            "description": "Images to generate, 1 to 4 (default 1); exactly this many are returned.",
             "maximum": 4,
             "minimum": 1,
-            "type": "integer"
+            "type": [
+              "integer",
+              "null"
+            ]
           },
           "prompt": {
             "description": "Non-blank, at most 32000 Unicode scalar values (inference/images.rs IMAGE_MAX_PROMPT_CHARS). Never logged.",
@@ -6205,24 +6224,39 @@
               "auto",
               "low",
               "medium",
-              "high"
+              "high",
+              null
             ],
-            "type": "string"
+            "type": [
+              "string",
+              "null"
+            ]
           },
           "response_format": {
-            "description": "Only b64_json exists; url is 400 unsupported_capability.",
+            "description": "Only b64_json exists. `url` is refused as 400 unsupported_capability because the gateway never hosts files; any other value is a 400 invalid_request_error.",
             "enum": [
-              "b64_json"
+              "b64_json",
+              null
             ],
-            "type": "string"
+            "type": [
+              "string",
+              "null"
+            ]
           },
           "size": {
             "description": "auto, a tier (512, 768, 1K, 1.5K, 2K, 4K; K case-insensitive) or WxH with each side 1 to 16384 and no leading zero (inference/images.rs ImageSize::parse). Whether a deployment serves it is decided per deployment.",
             "pattern": "^(auto|512|768|1[kK]|1\\.5[kK]|2[kK]|4[kK]|([1-9][0-9]{0,3}|1[0-5][0-9]{3}|16[0-2][0-9]{2}|163[0-7][0-9]|1638[0-4])x([1-9][0-9]{0,3}|1[0-5][0-9]{3}|16[0-2][0-9]{2}|163[0-7][0-9]|1638[0-4]))$",
-            "type": "string"
+            "type": [
+              "string",
+              "null"
+            ]
           },
           "stream": {
-            "const": false
+            "description": "Only false (or null): streaming partial images is refused naming the field.",
+            "enum": [
+              false,
+              null
+            ]
           }
         },
         "required": [

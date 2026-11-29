@@ -740,8 +740,16 @@ async fn inference_openapi_completed_area_fixtures(pool: PgPool) {
         fixtures.observe(&captured);
     }
     // The JSON form, with an inline data URL.
+    // The 1×1 PNG, padded well past its header: the harness derives longer
+    // and shorter base64 from it, and every one keeps an image's header.
+    let mut padded = crate::inference::images::decode_base64(PNG_1X1).unwrap();
+    padded.resize(240, 0);
+    let edit_url = format!(
+        "data:image/png;base64,{}",
+        crate::inference::images::fixtures::encode_base64(&padded)
+    );
     let body = json!({"model":"company/smart","prompt":"add a hat",
-        "images":[{"image_url":format!("data:image/png;base64,{PNG_1X1}")}],"n":1,"size":"1024x1024","quality":"low","response_format":"b64_json","stream":false});
+        "images":[{"image_url":edit_url}],"n":1,"size":"1024x1024","quality":"low","response_format":"b64_json","stream":false});
     let response = app
         .clone()
         .oneshot(
@@ -758,22 +766,97 @@ async fn inference_openapi_completed_area_fixtures(pool: PgPool) {
     let captured = capture("POST", "/v1/images/edits", response).await;
     assert_eq!(captured.status, StatusCode::OK, "JSON image edit status");
     fixtures.observe(&captured);
+    let send_edit = async |body: Value| {
+        let response = app
+            .clone()
+            .oneshot(request("POST", "/v1/images/edits", Some(&key), Some(&body)))
+            .await
+            .unwrap();
+        let captured = capture("POST", "/v1/images/edits", response).await;
+        // A data URL the pattern takes can still be bytes that are
+        // no image (lowercased base64, say), which the handler alone
+        // decides: the gateway's own check says which.
+        let not_an_image = body["images"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .chain(Some(&body["mask"]))
+            .filter_map(|i| i["image_url"].as_str())
+            .any(|url| {
+                // What the schema's pattern takes: a PNG, JPEG or
+                // WebP prefix over strict padded base64.
+                let pattern = ["png", "jpeg", "webp"].into_iter().any(|t| {
+                    url.strip_prefix(&format!("data:image/{t};base64,"))
+                        .and_then(crate::inference::images::decode_base64)
+                        .is_some()
+                });
+                pattern && crate::protocols::image_edits::json::data_url(url, "images").is_err()
+            });
+        if not_an_image && captured.status == StatusCode::BAD_REQUEST {
+            return crate::management::openapi::http_vectors::Probe::decided(captured, true);
+        }
+        probe(captured)
+    };
+    let candidates = |at: &str, url: &str| -> Vec<(String, Value)> {
+        // An image's data URL has no length bound to derive: a real image,
+        // the URLs one character either side of it (the pattern takes whole
+        // base64 quads), a remote URL and an empty payload.
+        [
+            json!(url),
+            json!(url[..url.len() - 1].to_owned()),
+            json!(format!("{url}A")),
+            json!("https://example.invalid/a.png"),
+            json!("data:image/png;base64,"),
+        ]
+        .into_iter()
+        .map(|v| (at.to_owned(), v))
+        .chain(
+            ["16384x16384", "163840x16384", "16385x16384", "1x1", "0x1"]
+                .into_iter()
+                .map(|v| ("/size".to_owned(), json!(v))),
+        )
+        .collect()
+    };
+    let owned = candidates("/images/0/image_url", &edit_url);
+    let borrowed: Vec<(&str, Value)> = owned.iter().map(|(a, v)| (a.as_str(), v.clone())).collect();
     fixtures
         .body_vectors(
             "POST",
             "/v1/images/edits",
-            body,
+            body.clone(),
             &[],
-            &[
-                ("/size", json!("16384x16384")),
-                ("/size", json!("163840x16384")),
-                ("/size", json!("16385x16384")),
-                ("/size", json!("1x1")),
-                ("/size", json!("0x1")),
-            ],
-            send("/v1/images/edits"),
+            &borrowed,
+            &send_edit,
         )
         .await;
+    // With a mask: an alpha PNG of the first image's size, and null.
+    let mut mask = crate::inference::image_edits::fixtures::mask_png().to_vec();
+    mask.resize(240, 0);
+    let mask_url = format!(
+        "data:image/png;base64,{}",
+        crate::inference::images::fixtures::encode_base64(&mask)
+    );
+    let mut owned = candidates("/mask/image_url", &mask_url);
+    owned.extend(candidates("/images/0/image_url", &edit_url));
+    let with_mask: Vec<(&str, Value)> =
+        owned.iter().map(|(a, v)| (a.as_str(), v.clone())).collect();
+    for (mask, candidates) in [
+        (json!({"image_url": mask_url}), with_mask.as_slice()),
+        (Value::Null, borrowed.as_slice()),
+    ] {
+        let mut valid = body.clone();
+        valid["mask"] = mask;
+        fixtures
+            .body_vectors(
+                "POST",
+                "/v1/images/edits",
+                valid,
+                &[],
+                candidates,
+                &send_edit,
+            )
+            .await;
+    }
 
     // Every operation of every completed area earned positive credit, and
     // coverage and boundary vectors hold.
