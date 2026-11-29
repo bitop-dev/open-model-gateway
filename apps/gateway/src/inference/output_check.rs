@@ -87,6 +87,9 @@ pub(super) struct Facts {
     operation: &'static str,
     model: String,
     streamed: bool,
+    /// Stop rules that let a window go unread (`skipped`, once each),
+    /// recorded with whatever this attempt's output records.
+    pub(super) skipped: Vec<crate::guardrails::enforce::Event>,
 }
 
 /// What is handed off: the copy and the facts.
@@ -212,6 +215,44 @@ pub(super) fn lock(
         .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
+/// The rules that do not enforce on output (monitor rules) on what arrived
+/// before another rule stopped the stream, as after a monitored response;
+/// held to one of the replica's pending output checks (none free: counted).
+pub(super) async fn check_unenforced(facts: Facts, mut text: OutputText) {
+    // Only those rules are read; without any, nothing is (no pending place,
+    // no scan slot).
+    let Some(monitors) = facts
+        .policy
+        .unenforced_output()
+        .filter(|_| !text.is_empty())
+    else {
+        return;
+    };
+    let monitors = Arc::new(monitors);
+    let Some(_pending) = OUTPUT_CHECKS.try_enter(facts.principal.workspace_id) else {
+        crate::metrics::METRICS.guardrail_output_unrecorded("busy");
+        return;
+    };
+    text.shrink();
+    let bound = tokio::time::Instant::now() + MONITOR_BOUND;
+    let decision = facts
+        .engine
+        .decide_output(
+            &monitors,
+            facts.principal.workspace_id,
+            Arc::new(text),
+            bound,
+            &super::output_hold::Audience::default(),
+        )
+        .await
+        .unenforced(&monitors);
+    let facts = Facts {
+        skipped: Vec::new(),
+        ..facts
+    };
+    record(&facts, &decision).await;
+}
+
 /// Scan `text` under the output rules and record what they found, after
 /// the response: what a block rule finds here was not withheld (the client
 /// left, the upstream failed, or the rule let it through fail-open), so it is
@@ -334,6 +375,27 @@ pub(super) async fn record_now(facts: &Facts, decision: &Decision) {
 }
 
 async fn record(facts: &Facts, decision: &Decision) {
+    // With the windows a stop rule let go unread (unless the decision has
+    // the rule's own `skipped`).
+    let merged;
+    let decision = if facts.skipped.is_empty() {
+        decision
+    } else {
+        let mut events = decision.events.clone();
+        events.extend(facts.skipped.iter().copied().filter(|s| {
+            !decision
+                .events
+                .iter()
+                .any(|e| e.rule_id == s.rule_id && e.action == s.action)
+        }));
+        merged = Decision {
+            events,
+            refusal: decision.refusal,
+            redact: decision.redact,
+            output: decision.output,
+        };
+        &merged
+    };
     let (events, omitted) = rows(decision, "output");
     if events.is_empty() {
         return;
@@ -433,6 +495,7 @@ impl super::Engine {
                 engine: self.clone(),
                 policy: Arc::clone(&watch.policy),
                 principal: scope.principal,
+                skipped: Vec::new(),
                 request_id: scope.request_id,
                 operation: scope.operation,
                 model: scope.request.model.clone(),
@@ -446,7 +509,15 @@ impl super::Engine {
             .flatten();
         let mut check = OutputCheck::new(collected, scope.streamed.then_some(scope.deadline));
         let fallback = watch.policy.output_skipped().refusal;
-        check.hold = held.map(|held| super::output_hold::Hold::new(held, watch.cap, fallback));
+        // Under `stop` rules alone the hold is released as their windows
+        // read it; a `block` rule holds the whole response.
+        let holdback = self.limits.guardrail_output.holdback;
+        let workspace = scope.principal.workspace_id;
+        let stop = || super::output_hold::stop::Stopping::new(holdback, reasoning, workspace);
+        check.hold = held.map(|held| {
+            let stop = watch.policy.stops_output().then(stop);
+            super::output_hold::Hold::new(held, watch.cap, fallback, stop)
+        });
         Some(check)
     }
 }

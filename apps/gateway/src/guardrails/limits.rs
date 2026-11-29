@@ -37,12 +37,17 @@ pub const WAITERS: usize = 4;
 pub const WAIT: Duration = Duration::from_secs(1);
 
 /// A pool of scan slots with per-workspace shares.
+/// One workspace in a pool's step: its bounded requests, its stream window
+/// reads (`acquire_for_stream`, never counted against `waiters`), and its
+/// share.
+type InStep = (usize, usize, Arc<Semaphore>);
+
 pub struct ScanSlots {
     pool: Arc<Semaphore>,
     share: usize,
     waiters: usize,
     wait: Duration,
-    workspaces: Mutex<HashMap<Uuid, (usize, Arc<Semaphore>)>>,
+    workspaces: Mutex<HashMap<Uuid, InStep>>,
 }
 
 /// No slot now: the scan cannot run (retryable).
@@ -61,6 +66,7 @@ pub struct ScanSlot {
 struct Entered {
     slots: Arc<ScanSlots>,
     workspace: Uuid,
+    stream: bool,
 }
 impl Drop for Entered {
     fn drop(&mut self) {
@@ -70,8 +76,13 @@ impl Drop for Entered {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         if let Some(entry) = map.get_mut(&self.workspace) {
-            entry.0 -= 1;
-            if entry.0 == 0 {
+            if self.stream {
+                entry.1 -= 1;
+            } else {
+                entry.0 -= 1;
+            }
+            // Removed only when nothing of the workspace holds its share.
+            if entry.0 + entry.1 == 0 {
                 map.remove(&self.workspace);
             }
         }
@@ -92,6 +103,28 @@ impl ScanSlots {
     /// already has its bound of requests in the step, and after `wait` when
     /// no slot came free.
     pub async fn acquire(self: &Arc<Self>, workspace: Uuid) -> Result<ScanSlot, NoSlot> {
+        let until = tokio::time::Instant::now() + self.wait;
+        self.acquire_until(workspace, until, true).await
+    }
+    /// A slot for a stream's window read (`inference::output_stop`): within
+    /// the workspace's share and the pool, waited for until `until` at the
+    /// latest (the pool's `wait`, or less), never refused at once for the
+    /// workspace's requests in the step (a stream reads one window at a time,
+    /// and the share still bounds what it holds).
+    pub async fn acquire_for_stream(
+        self: &Arc<Self>,
+        workspace: Uuid,
+        until: tokio::time::Instant,
+    ) -> Result<ScanSlot, NoSlot> {
+        let until = until.min(tokio::time::Instant::now() + self.wait);
+        self.acquire_until(workspace, until, false).await
+    }
+    async fn acquire_until(
+        self: &Arc<Self>,
+        workspace: Uuid,
+        deadline: tokio::time::Instant,
+        bounded: bool,
+    ) -> Result<ScanSlot, NoSlot> {
         let share = {
             let mut map = self
                 .workspaces
@@ -99,18 +132,22 @@ impl ScanSlots {
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             let entry = map
                 .entry(workspace)
-                .or_insert_with(|| (0, Arc::new(Semaphore::new(self.share))));
-            if entry.0 >= self.waiters {
+                .or_insert_with(|| (0, 0, Arc::new(Semaphore::new(self.share))));
+            if bounded && entry.0 >= self.waiters {
                 return Err(NoSlot);
             }
-            entry.0 += 1;
-            Arc::clone(&entry.1)
+            if bounded {
+                entry.0 += 1;
+            } else {
+                entry.1 += 1;
+            }
+            Arc::clone(&entry.2)
         };
         let entered = Entered {
             slots: Arc::clone(self),
             workspace,
+            stream: !bounded,
         };
-        let deadline = tokio::time::Instant::now() + self.wait;
         let share = tokio::time::timeout_at(deadline, share.acquire_owned())
             .await
             .map_err(|_| NoSlot)?

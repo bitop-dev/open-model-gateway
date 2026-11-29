@@ -98,6 +98,21 @@ static SECRETS: LazyLock<Builtin> = LazyLock::new(|| Builtin {
         .collect(),
 });
 
+/// The one built-in shape whose sensitive part comes at its end (an AWS
+/// secret key's label, then any whitespace, then its value), as the text
+/// ends while it may still become one: the label and what follows it up to
+/// the text's end, with no more than whitespace, a separator and part of a
+/// value after the label. A `stop` window holds such a candidate back from
+/// its start (`enforce::stopping`).
+static OPEN_LABEL: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r#"(?i:[a-z0-9_-]*secret[_-]?access[_-]?key)["']?\s*(?:(?:=>|[:=])\s*["']?[A-Za-z0-9/+]{0,39})?\z"#)
+        .expect("open label pattern")
+});
+/// The start of an open AWS secret key label at the end of `text`.
+pub fn open_label(text: &str) -> Option<usize> {
+    OPEN_LABEL.find(text).map(|m| m.start())
+}
+
 /// At most this many matches are kept per scan (the count saturates there),
 /// so a pattern that matches everywhere costs bounded memory.
 pub const MAX_FINDINGS: usize = 10_000;
@@ -205,6 +220,8 @@ pub struct PatternDetector {
     secrets: bool,
     kinds: Vec<Kind>,
     custom: Vec<Regex>,
+    /// The longest match of the custom patterns (`None`: unbounded).
+    reach: Option<usize>,
 }
 
 /// A rule's custom-pattern matches, and whether its scan ran out of budget
@@ -219,7 +236,7 @@ pub struct Custom {
 /// within `OVERLAP` of the window's end is searched again up to `EXTEND`
 /// bytes from its start.
 const WINDOW: usize = 4096;
-const OVERLAP: usize = 1024;
+pub(crate) const OVERLAP: usize = 1024;
 const EXTEND: usize = 8192;
 
 /// The char boundary at or before `i`.
@@ -254,6 +271,9 @@ impl PatternDetector {
             .iter()
             .map(|p| super::patterns::compile_within(p, limit))
             .collect::<Option<Vec<_>>>()?;
+        let reach = patterns.iter().try_fold(0, |longest, p| {
+            Some(super::patterns::reach(p)?.max(longest))
+        });
         Some(Self {
             categories: categories.to_vec(),
             secrets: categories.contains(&Category::Secret),
@@ -263,6 +283,7 @@ impl PatternDetector {
                 Vec::new()
             },
             custom,
+            reach,
         })
     }
     /// Whether the rule has custom patterns.
@@ -363,36 +384,32 @@ impl Detector for PatternDetector {
     fn categories(&self) -> &[Category] {
         &self.categories
     }
+    fn reach(&self) -> Option<usize> {
+        self.reach
+    }
     /// Every occurrence of the rule's categories and kinds, with its span,
     /// or why a scan stopped first (the budget, or its cap of `MAX_FINDINGS`
     /// occurrences): what came after would be left in clear.
     fn spans(&self, input: &Inspection<'_>, budget: &Budget) -> Result<Spans, DetectorError> {
-        let mut found = Vec::new();
-        if self.secrets {
-            let secrets = builtin(input).0;
-            if secrets.len() >= MAX_FINDINGS {
-                return Ok(Spans::Capped);
-            }
-            found.extend(secrets);
-        }
-        for &kind in &self.kinds {
-            match super::personal::spans_of(input, kind, budget) {
-                Spans::Found(findings) => found.extend(findings.0),
-                stopped => return Ok(stopped),
-            }
-        }
-        if self.has_custom() {
-            let custom = self.custom_findings(input, budget);
-            if custom.spent {
-                return Ok(Spans::Spent);
-            }
-            if custom.findings.0.len() >= MAX_FINDINGS {
-                return Ok(Spans::Capped);
-            }
-            found.extend(custom.findings.0);
-        }
-        Ok(Spans::Found(Findings(found)))
+        Ok(self.spans_of(input, budget, [true, true, true]))
     }
+    fn cheap_spans(
+        &self,
+        input: &Inspection<'_>,
+        budget: &Budget,
+        personal: bool,
+    ) -> Result<Spans, DetectorError> {
+        Ok(self.spans_of(input, budget, [true, personal, false]))
+    }
+    fn costly_spans(
+        &self,
+        input: &Inspection<'_>,
+        budget: &Budget,
+        personal: bool,
+    ) -> Result<Spans, DetectorError> {
+        Ok(self.spans_of(input, budget, [false, personal, true]))
+    }
+
     /// Distinct values per category: the shared built-in findings for
     /// `secret`, the shared personal-data findings for `personal_data` (one
     /// count per kind the rule names), the rule's custom patterns for
@@ -436,6 +453,44 @@ impl Detector for PatternDetector {
             counts.push((category, None, n));
         }
         Ok(Inspected { counts, spent })
+    }
+}
+
+impl PatternDetector {
+    /// Every occurrence of what `[secrets, personal, custom]` names of the
+    /// rule's: its built-in shapes, its personal-data kinds, its custom
+    /// patterns.
+    fn spans_of(
+        &self,
+        input: &Inspection<'_>,
+        budget: &Budget,
+        [secrets, personal, custom]: [bool; 3],
+    ) -> Spans {
+        let mut found = Vec::new();
+        if secrets && self.secrets {
+            let secrets = builtin(input).0;
+            if secrets.len() >= MAX_FINDINGS {
+                return Spans::Capped;
+            }
+            found.extend(secrets);
+        }
+        for &kind in self.kinds.iter().filter(|_| personal) {
+            match super::personal::spans_of(input, kind, budget) {
+                Spans::Found(findings) => found.extend(findings.0),
+                stopped => return stopped,
+            }
+        }
+        if custom && self.has_custom() {
+            let custom = self.custom_findings(input, budget);
+            if custom.spent {
+                return Spans::Spent;
+            }
+            if custom.findings.0.len() >= MAX_FINDINGS {
+                return Spans::Capped;
+            }
+            found.extend(custom.findings.0);
+        }
+        Spans::Found(Findings(found))
     }
 }
 

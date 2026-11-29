@@ -164,6 +164,27 @@ struct Hang {
     /// The next streamed answer (Messages) is this many one-character
     /// thinking deltas, then the usual end.
     tiny: std::sync::atomic::AtomicUsize,
+    /// The next streamed answer sends this many 64-byte text deltas of
+    /// filler before its second piece (and, but on Messages, after it).
+    lead: std::sync::atomic::AtomicUsize,
+}
+
+/// 64 bytes of text no rule finds anything in.
+fn filler() -> String {
+    "plain words, nothing to find in them, just going on and on now. ".to_owned()
+}
+/// `n` filler deltas on `wire` (its answer's text block on Messages).
+fn fillers(wire: Wire, n: usize) -> Vec<Vec<u8>> {
+    let piece = match wire {
+        Wire::Chat => chat_chunk(json!({"content": filler()}), Value::Null),
+        Wire::Responses => {
+            json!({"type":"response.output_text.delta","output_index":0,"item_id":"m","content_index":0,"delta":filler()})
+        }
+        Wire::Messages => {
+            json!({"type":"content_block_delta","index":1,"delta":{"type":"text_delta","text":filler()}})
+        }
+    };
+    vec![sse(&vec![piece; n])]
 }
 struct Closed(Arc<Hang>);
 impl Drop for Closed {
@@ -187,6 +208,16 @@ fn mock(wire: Wire, hang: Arc<Hang>) -> Router {
             let big = hang.big.swap(0, Ordering::SeqCst);
             let tiny = hang.tiny.swap(0, Ordering::SeqCst);
             let mut rest = rest;
+            let lead = hang.lead.swap(0, Ordering::SeqCst);
+            if lead > 0 {
+                // Messages' second piece is its answer's first text.
+                let at = usize::from(wire == Wire::Messages);
+                rest.splice(at..at, fillers(wire, lead));
+                // After the second piece too (where it is a piece of its own).
+                if wire != Wire::Messages {
+                    rest.splice(at + 2..at + 2, fillers(wire, lead));
+                }
+            }
             if tiny > 0 {
                 first = vec![sse(&[
                     json!({"type":"message_start","message":{"id":"x","type":"message","role":"assistant","model":"m","content":[],"stop_reason":null,"usage":{"input_tokens":4,"output_tokens":0}}}),
@@ -693,6 +724,10 @@ impl World {
     /// A platform block rule: built-in secret shapes, or the custom
     /// `patterns`, with `on_error`.
     async fn block_rule(&self, patterns: &[&str], on_error: &str) -> Uuid {
+        self.held_rule(patterns, on_error, "block").await
+    }
+    /// A platform output rule in `mode` (`block` or `stop`).
+    async fn held_rule(&self, patterns: &[&str], on_error: &str, mode: &str) -> Uuid {
         let pool = &self.f.store.pool;
         let kind: String = sqlx::query_scalar("SELECT kind FROM workspaces WHERE id=$1")
             .bind(self.f.principal.workspace_id)
@@ -709,9 +744,10 @@ impl World {
         let mut tx = pool.begin().await.unwrap();
         sqlx::query("INSERT INTO guardrail_rule_sets(id,layer,kind,local_only,updated_by) VALUES($1,'type_default',$2,false,$3)")
             .bind(set).bind(&kind).bind(self.f.owner).execute(&mut *tx).await.unwrap();
-        sqlx::query("INSERT INTO guardrail_rules(id,rule_set_id,position,name,protection,detector_kind,categories,input_action,redact_scope,output_mode,on_error,workloads,uninspectable,patterns,kinds) VALUES($1,$2,0,'Hold',$3,'pattern',$4::text[],'off','user_text','block',$5,'{generation}','deny',$6,'{}')")
+        sqlx::query("INSERT INTO guardrail_rules(id,rule_set_id,position,name,protection,detector_kind,categories,input_action,redact_scope,output_mode,on_error,workloads,uninspectable,patterns,kinds) VALUES($1,$2,0,'Hold',$3,'pattern',$4::text[],'off','user_text',$7,$5,'{generation}','deny',$6,'{}')")
             .bind(rule).bind(set).bind(protection).bind(categories).bind(on_error)
             .bind(patterns.iter().map(|p| (*p).to_owned()).collect::<Vec<_>>())
+            .bind(mode)
             .execute(&mut *tx).await.unwrap();
         tx.commit().await.unwrap();
         rule
@@ -912,33 +948,6 @@ async fn a_stream_past_the_cap_is_stopped_and_settled_as_a_cancelled_one(pool: P
     limits.guardrail_output.max_output_bytes = crate::guardrails::output::MIN_MAX_OUTPUT_BYTES;
     let w = world_with(pool, Wire::Chat, limits).await;
     w.block_rule(&["NEVER-[0-9]{9}"], "fail_closed").await;
-    // Cancelled: the client leaves a held stream.
-    w.hang.on.store(true, Ordering::SeqCst);
-    let response = w.request(Wire::Chat, true).send().await.unwrap();
-    let cancelled: Uuid = response.headers()["x-request-id"]
-        .to_str()
-        .unwrap()
-        .parse()
-        .unwrap();
-    tokio::time::sleep(Duration::from_millis(200)).await;
-    drop(response);
-    tokio::time::timeout(Duration::from_secs(5), w.hang.closed.notified())
-        .await
-        .unwrap();
-    // Stopped: the first piece is past the cap; the upstream stays open
-    // until the gateway drops it.
-    w.hang.on.store(true, Ordering::SeqCst);
-    w.hang.big.store(
-        crate::guardrails::output::MIN_MAX_OUTPUT_BYTES + 1,
-        Ordering::SeqCst,
-    );
-    let (status, stopped, body) = w.raw(Wire::Chat, true).await;
-    assert_eq!(status, 200);
-    assert!(body.contains("guardrail_output_too_large") && !body.contains("[DONE]"));
-    assert!(!body.contains("xxxx"), "nothing of the held output");
-    tokio::time::timeout(Duration::from_secs(5), w.hang.closed.notified())
-        .await
-        .expect("the upstream is dropped");
     let settled = |id: Uuid| {
         let pool = w.f.store.pool.clone();
         async move {
@@ -958,7 +967,42 @@ async fn a_stream_past_the_cap_is_stopped_and_settled_as_a_cancelled_one(pool: P
             panic!("{id} was not settled");
         }
     };
+
+    // Cancelled: the client leaves a held stream.
+    w.hang.on.store(true, Ordering::SeqCst);
+    let response = w.request(Wire::Chat, true).send().await.unwrap();
+    let cancelled: Uuid = response.headers()["x-request-id"]
+        .to_str()
+        .unwrap()
+        .parse()
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    drop(response);
+    tokio::time::timeout(Duration::from_secs(5), w.hang.closed.notified())
+        .await
+        .unwrap();
+    // Settled before the next request: a cancelled stream settles in a task
+    // of its own, holding its key's scope rows, and an admission that waits
+    // for them past its bound (`ADMISSION_LOCK_WAIT`, which a loaded run
+    // can pass) is shed with `scope_busy` (503).
     assert_eq!(settled(cancelled).await, ("cancelled".into(), None));
+    // Stopped: the first piece is past the cap; the upstream stays open
+    // until the gateway drops it.
+    w.hang.on.store(true, Ordering::SeqCst);
+    w.hang.big.store(
+        crate::guardrails::output::MIN_MAX_OUTPUT_BYTES + 1,
+        Ordering::SeqCst,
+    );
+    let (status, stopped, body) = w.raw(Wire::Chat, true).await;
+    let code = serde_json::from_str::<Value>(&body)
+        .ok()
+        .map(|v| v["error"]["code"].clone());
+    assert_eq!(status, 200, "{code:?}");
+    assert!(body.contains("guardrail_output_too_large") && !body.contains("[DONE]"));
+    assert!(!body.contains("xxxx"), "nothing of the held output");
+    tokio::time::timeout(Duration::from_secs(5), w.hang.closed.notified())
+        .await
+        .expect("the upstream is dropped");
     assert_eq!(
         settled(stopped).await,
         ("failed".into(), Some("guardrail_output_too_large".into()))
@@ -1012,8 +1056,11 @@ async fn an_upstream_error_while_held_reaches_the_client_alone(pool: PgPool) {
 /// as found.
 #[dbtest::test]
 async fn the_deadline_while_held_ends_the_stream_with_nothing_held(pool: PgPool) {
+    // Long enough that a loaded run opens the stream well within it (the
+    // guardrail step, admission and the upstream's first piece), short
+    // enough to wait out.
     let limits = crate::inference::EngineLimits {
-        request_timeout: Duration::from_secs(1),
+        request_timeout: Duration::from_secs(5),
         ..Default::default()
     };
     let w = world_with(pool, Wire::Chat, limits).await;
@@ -1075,4 +1122,154 @@ async fn a_fail_open_release_forwards_the_held_events_first_and_in_order(pool: P
     );
     let rows = w.output_rows(on_id, 1).await;
     assert!(rows.iter().any(|r| r.0 == "skipped" && !r.4), "{rows:?}");
+}
+
+// ---- #845: stop mode ----
+
+impl World {
+    /// A platform stop rule with one custom pattern and `on_error`.
+    async fn stop_rule(&self, pattern: &str, on_error: &str) -> Uuid {
+        self.held_rule(&[pattern], on_error, "stop").await
+    }
+}
+
+per_wire! {
+    a_chat_stream_under_a_stop_rule_is_cut_before_its_finding: Wire::Chat => stopped;
+    a_responses_stream_under_a_stop_rule_is_cut_before_its_finding: Wire::Responses => stopped;
+    a_messages_stream_under_a_stop_rule_is_cut_before_its_finding: Wire::Messages => stopped;
+    a_clean_chat_stream_under_a_stop_rule_is_released_unchanged: Wire::Chat => released_by_stop;
+    a_clean_responses_stream_under_a_stop_rule_is_released_unchanged: Wire::Responses => released_by_stop;
+    a_clean_messages_stream_under_a_stop_rule_is_released_unchanged: Wire::Messages => released_by_stop;
+}
+
+/// A stop rule forwards the text its window has read and cuts the stream
+/// before its finding: the client receives what came a holdback before it,
+/// never the finding, and the terminal error (`stage: "output"`), no
+/// successful end; `stopped` is recorded, refused.
+async fn stopped(pool: PgPool, wire: Wire) {
+    let w = world(pool, wire).await;
+    let rule = w.stop_rule("keep it\\.", "fail_closed").await;
+    w.hang.lead.store(40, Ordering::SeqCst);
+    let (status, id, body) = w.raw(wire, true).await;
+    assert_eq!(status, 200);
+    assert!(
+        body.contains("Mail ana.lima"),
+        "{wire:?}: the text before it left"
+    );
+    assert!(!body.contains("keep it"), "{wire:?}: the finding never");
+    assert!(body.contains(r#""stage":"output""#) && body.contains(&rule.to_string()));
+    match wire {
+        Wire::Chat => {
+            assert!(body.contains("guardrail_output_blocked") && !body.contains("[DONE]"))
+        }
+        Wire::Responses => {
+            assert!(body.contains("event: error") && !body.contains("response.completed"))
+        }
+        Wire::Messages => assert!(body.contains("event: error") && !body.contains("message_stop")),
+    }
+    let rows = w.output_rows(id, 1).await;
+    assert_eq!(
+        rows,
+        vec![("stopped".into(), "custom".into(), None, 1, true, true)],
+        "{wire:?}"
+    );
+}
+
+/// Output a stop rule finds nothing in is released as it came, in order:
+/// the client receives byte for byte what it would without the rule.
+async fn released_by_stop(pool: PgPool, wire: Wire) {
+    let w = world(pool, wire).await;
+    // Short, and on Chat Completions long enough to leave in pieces.
+    let leads: &[usize] = if wire == Wire::Chat { &[0, 40] } else { &[0] };
+    let mut off = Vec::new();
+    for &lead in leads {
+        w.hang.lead.store(lead, Ordering::SeqCst);
+        off.push(w.call(wire, true).await);
+    }
+    w.stop_rule("NEVER-[0-9]{9}", "fail_closed").await;
+    for (&lead, (off_id, off_body)) in leads.iter().zip(off) {
+        w.hang.lead.store(lead, Ordering::SeqCst);
+        let (on_id, on) = w.call(wire, true).await;
+        same(
+            &normalized(&off_body, off_id),
+            &normalized(&on, on_id),
+            &format!("{wire:?} lead={lead}"),
+        );
+    }
+}
+
+/// Cut in its window, the attempt is stopped like a cancelled stream: the
+/// upstream is dropped and the execution is `failed`.
+#[dbtest::test]
+async fn a_stream_cut_in_its_window_drops_the_upstream(pool: PgPool) {
+    let w = world(pool, Wire::Chat).await;
+    w.stop_rule("keep it\\.", "fail_closed").await;
+    w.hang.lead.store(40, Ordering::SeqCst);
+    let (_, id, body) = w.raw(Wire::Chat, true).await;
+    // The filler after the finding never left.
+    let fillers = body.matches("just going on").count();
+    assert!(fillers > 20 && fillers < 40, "{fillers} filler deltas");
+    let (state, ..) = w.accounting(id).await;
+    assert_eq!(state, "failed");
+}
+
+/// A cut keeps what the other rules found in the text that arrived before
+/// it: the rules that do not enforce check that text after the cut, as
+/// after a monitored response (here, a monitor rule's address beside the
+/// stop rule's finding).
+#[dbtest::test]
+async fn a_cut_keeps_the_monitor_rules_findings(pool: PgPool) {
+    let w = world(pool, Wire::Chat).await;
+    let db = &w.f.store.pool;
+    let kind: String = sqlx::query_scalar("SELECT kind FROM workspaces WHERE id=$1")
+        .bind(w.f.principal.workspace_id)
+        .fetch_one(db)
+        .await
+        .unwrap();
+    let set = Uuid::now_v7();
+    let mut tx = db.begin().await.unwrap();
+    sqlx::query("INSERT INTO guardrail_rule_sets(id,layer,kind,local_only,updated_by) VALUES($1,'type_default',$2,false,$3)")
+        .bind(set).bind(&kind).bind(w.f.owner).execute(&mut *tx).await.unwrap();
+    sqlx::query("INSERT INTO guardrail_rules(id,rule_set_id,position,name,protection,detector_kind,categories,input_action,redact_scope,output_mode,on_error,workloads,uninspectable,patterns,kinds) VALUES($1,$2,0,'Cut','custom','pattern','{custom}','off','user_text','stop','fail_closed','{generation}','deny',$3,'{}')")
+        .bind(Uuid::now_v7()).bind(set).bind(vec!["keep it\\.".to_owned()]).execute(&mut *tx).await.unwrap();
+    sqlx::query("INSERT INTO guardrail_rules(id,rule_set_id,position,name,protection,detector_kind,categories,input_action,redact_scope,output_mode,on_error,workloads,uninspectable,patterns,kinds) VALUES($1,$2,1,'Watch','personal_data','pattern','{personal_data}','off','user_text','monitor','fail_open','{generation}','deny','{}','{email}')")
+        .bind(Uuid::now_v7()).bind(set).execute(&mut *tx).await.unwrap();
+    tx.commit().await.unwrap();
+    w.hang.lead.store(40, Ordering::SeqCst);
+    let (status, id, body) = w.raw(Wire::Chat, true).await;
+    assert_eq!(status, 200);
+    assert!(!body.contains("keep it") && body.contains("guardrail_output_blocked"));
+    let mut rows = w.output_rows(id, 2).await;
+    rows.sort();
+    assert_eq!(
+        rows,
+        vec![
+            (
+                "monitored".into(),
+                "personal_data".into(),
+                Some("email".into()),
+                1,
+                false,
+                false
+            ),
+            ("stopped".into(), "custom".into(), None, 1, true, true),
+        ]
+    );
+}
+
+/// A fail-open stop rule whose pattern this replica's window cannot hold
+/// (written before a smaller holdback, or around the write check) lets the
+/// stream go unread by it and records `skipped` once.
+#[dbtest::test]
+async fn a_fail_open_stop_rule_that_cannot_read_records_skipped_once(pool: PgPool) {
+    let w = world(pool, Wire::Chat).await;
+    w.stop_rule("NEVER-[0-9]+", "fail_open").await;
+    w.hang.lead.store(40, Ordering::SeqCst);
+    let (status, id, body) = w.raw(Wire::Chat, true).await;
+    assert_eq!(status, 200);
+    assert!(body.contains("[DONE]"), "released unread by it");
+    assert_eq!(
+        w.output_rows(id, 1).await,
+        vec![("skipped".into(), "custom".into(), None, 1, false, false)]
+    );
 }

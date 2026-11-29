@@ -657,7 +657,7 @@ fn track_stream(
                     break;
                 }
                 Ok(event) => match check.as_mut() {
-                    Some(hold) if hold.holding() => match hold.hold(event, deadline) {
+                    Some(hold) if hold.holding() => match hold.hold(event, deadline).await {
                         super::output_hold::Step::Kept => {}
                         super::output_hold::Step::Release(released) => pending = Some(released),
                         // Cut like a cancelled stream: the upstream is

@@ -136,7 +136,6 @@ fn personal_data_rules_name_their_kinds_each_once() {
 fn rules_that_need_a_later_phase_are_refused_not_stored() {
     let variants = [
         json!({"detector":{"kind":"external","categories":["secret"]}}),
-        json!({"output":{"mode":"stop"}}),
         json!({"workloads":["audio_speech"]}),
         json!({"workloads":["generation","rerank"]}),
     ];
@@ -158,6 +157,20 @@ fn rules_that_need_a_later_phase_are_refused_not_stored() {
             );
         }
     }
+    // A model rule does not cut a stream: `stop` is a pattern rule's mode.
+    assert_eq!(
+        write(
+            Layer::TypeDefault,
+            None,
+            None,
+            body(
+                Some(false),
+                json!([systemone(json!({"output":{"mode":"stop"}}))])
+            )
+        )
+        .unwrap_err(),
+        Refusal::DetectorUnavailable
+    );
 }
 
 #[test]
@@ -985,6 +998,70 @@ fn output_monitor_is_accepted_and_never_loosened() {
         )
         .is_ok()
     );
+}
+
+/// A stop rule's custom patterns must fit its window: a pattern whose
+/// longest match (with its context) passes the holdback is
+/// `guardrail_pattern_unbounded`, as rule and as a tightening to `stop` of a
+/// platform rule with one; a bounded one is stored.
+#[test]
+fn a_stop_rule_needs_patterns_its_window_holds() {
+    let custom = |pattern: &str, mode: &str| json!({"name":"C","protection":"custom","detector":{"kind":"pattern","categories":["custom"],"patterns":[pattern]},"input":{"action":"off"},"output":{"mode":mode}});
+    for layer in [Layer::TypeDefault, Layer::WorkspaceLocal] {
+        let lo = (layer != Layer::WorkspaceLocal).then_some(false);
+        assert_eq!(
+            write(
+                layer,
+                None,
+                None,
+                body(lo, json!([custom("NEVER-[0-9]+", "stop")]))
+            )
+            .unwrap_err(),
+            Refusal::PatternUnbounded,
+            "{layer:?}"
+        );
+        assert!(
+            write(
+                layer,
+                None,
+                None,
+                body(lo, json!([custom("NEVER-[0-9]{9}", "stop")]))
+            )
+            .is_ok()
+        );
+        // Block holds the whole response: no window to fit.
+        assert!(
+            write(
+                layer,
+                None,
+                None,
+                body(lo, json!([custom("NEVER-[0-9]+", "block")]))
+            )
+            .is_ok()
+        );
+    }
+    let (_, rules) = write(
+        Layer::TypeDefault,
+        None,
+        None,
+        body(Some(false), json!([custom("NEVER-[0-9]+", "monitor")])),
+    )
+    .unwrap();
+    let platform = set(Layer::TypeDefault, Some(false), rules);
+    let (target, _) = only_rule(&platform);
+    let tighten = |mode: &str| {
+        write(
+            Layer::WorkspaceLocal,
+            Some(&platform),
+            None,
+            body(
+                None,
+                json!([{"tightens": target, "output": {"mode": mode}}]),
+            ),
+        )
+    };
+    assert_eq!(tighten("stop").unwrap_err(), Refusal::PatternUnbounded);
+    assert!(tighten("block").is_ok());
 }
 
 fn systemone(extra: Value) -> Value {

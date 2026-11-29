@@ -135,6 +135,11 @@ async fn build_engine(
     for adapter in served_adapters(Arc::new(provider_secrets), openrouter, approvals)? {
         registry.register(adapter)?;
     }
+    // The write path checks a `stop` rule's patterns against this replica's
+    // holdback.
+    open_model_gateway::guardrails::stop::publish(
+        config.inference_limits.guardrail_output.holdback,
+    );
     let engine = Engine::new(Arc::new(store.clone()), registry, config.inference_limits)?
         .with_realtime_limits(
             open_model_gateway::inference::realtime::RealtimeLimits::from_lookup(|name| {

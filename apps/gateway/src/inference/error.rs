@@ -304,6 +304,11 @@ impl InferenceError {
                 crate::guardrails::enforce::RefusalKind::OutputTooLarge => {
                     "The response is larger than a fail-closed guardrail rule checks; it was not delivered in full (the provider's work is charged); error.guardrail names the rule"
                 }
+                // Refused before anything was sent (a native batch, whose
+                // results this release never reads): nothing was generated.
+                crate::guardrails::enforce::RefusalKind::NotSupported => {
+                    "A guardrail rule holds this request's output until it is checked, but this release never reads it (a native batch's results); nothing was sent. Run the batch in the gateway (metadata.omg_mode=gateway); error.guardrail names the rule"
+                }
                 _ => {
                     "The response was blocked by a guardrail policy (the provider's work is charged); error.guardrail names the rule and the category"
                 }
