@@ -437,7 +437,7 @@ async fn usage(
     Path(ws): Path<Uuid>,
 ) -> ApiResult {
     let (mut tx, a) = activity_tx(&s, &u, ws).await?;
-    let v:Value=sqlx::query_scalar("SELECT jsonb_build_object('requests',count(DISTINCT e.root_request_id) FILTER(WHERE e.guardrail_parent_request_id IS NULL)::text,'input_tokens',CASE WHEN count(*) FILTER(WHERE e.input_tokens IS NULL)=0 THEN coalesce(sum(e.input_tokens),0)::text ELSE NULL END,'output_tokens',CASE WHEN count(*) FILTER(WHERE e.output_tokens IS NULL)=0 THEN coalesce(sum(e.output_tokens),0)::text ELSE NULL END,'unknown_usage_requests',(count(*) FILTER(WHERE e.input_tokens IS NULL OR e.output_tokens IS NULL))::text) FROM inference_executions e JOIN api_keys k ON k.id=e.api_key_id WHERE e.workspace_id=$1 AND ($2 OR k.issued_to_user_id=$3) AND e.started_at>=now()-interval '30 days'").bind(ws).bind(a.view_all_activity).bind(u.user_id).fetch_one(&mut *tx).await?;
+    let v:Value=sqlx::query_scalar("SELECT jsonb_build_object('requests',count(*) FILTER(WHERE e.guardrail_parent_request_id IS NULL)::text,'input_tokens',CASE WHEN count(*) FILTER(WHERE e.input_tokens IS NULL)=0 THEN coalesce(sum(e.input_tokens),0)::text ELSE NULL END,'output_tokens',CASE WHEN count(*) FILTER(WHERE e.output_tokens IS NULL)=0 THEN coalesce(sum(e.output_tokens),0)::text ELSE NULL END,'unknown_usage_requests',(count(*) FILTER(WHERE e.guardrail_parent_request_id IS NULL AND (e.input_tokens IS NULL OR e.output_tokens IS NULL)))::text) FROM inference_executions e JOIN api_keys k ON k.id=e.api_key_id WHERE e.workspace_id=$1 AND ($2 OR k.issued_to_user_id=$3) AND e.started_at>=now()-interval '30 days'").bind(ws).bind(a.view_all_activity).bind(u.user_id).fetch_one(&mut *tx).await?;
     tx.commit().await?;
     Ok(Json(v))
 }

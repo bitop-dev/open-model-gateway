@@ -337,6 +337,15 @@ fn listed_filter(scope: &LogScope, sessions_only: bool) -> String {
         }
     )
 }
+/// SQL: whether the client request `parent` of a guardrail detector call
+/// (#843) that started at `at` in workspace `ws` has a detail of its own (an
+/// execution, or a refusing decision, within its deadline either side of the
+/// call); one its own admission denied after its detectors ran has neither.
+pub(crate) fn parent_has_detail(parent: &str, ws: &str, at: &str) -> String {
+    format!(
+        "(EXISTS(SELECT 1 FROM inference_executions x WHERE x.root_request_id={parent} AND x.workspace_id={ws} AND x.started_at>={at}-interval '70 minutes' AND x.started_at<{at}+interval '70 minutes') OR EXISTS(SELECT 1 FROM guardrail_events g WHERE g.root_request_id={parent} AND g.workspace_id={ws} AND g.refused AND g.created_at>={at}-interval '70 minutes' AND g.created_at<{at}+interval '70 minutes'))"
+    )
+}
 pub(super) fn roots(scope: &LogScope, filter: &str) -> String {
     ROOTS
         .replace("{REFUSED}", "")

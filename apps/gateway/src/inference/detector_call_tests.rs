@@ -756,11 +756,8 @@ async fn a_timed_out_call_s_share_is_held_until_it_is_settled(pool: PgPool) {
     // The detector model never answers in time.
     let w = world_on(pool, 4, answered(), false, Duration::from_secs(5)).await;
     let f = &w.f;
-    // The timed-out call's settlement takes a while (a slow reservation write).
-    sqlx::raw_sql("CREATE FUNCTION slow_settle() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN IF NEW.state<>OLD.state THEN PERFORM pg_sleep(1.5); END IF; RETURN NEW; END $$; CREATE TRIGGER slow_settle BEFORE UPDATE ON governance_reservations FOR EACH ROW EXECUTE FUNCTION slow_settle();")
-        .execute(&f.store.pool)
-        .await
-        .unwrap();
+    // The timed-out call's settlement takes a while.
+    slow_settlements(&f.store.pool).await;
     let soon = || Instant::now() + Duration::from_millis(500);
     let first = w
         .engine
@@ -775,6 +772,50 @@ async fn a_timed_out_call_s_share_is_held_until_it_is_settled(pool: PgPool) {
     let second = w
         .engine
         .detect(f.principal, Uuid::now_v7(), request(), soon())
+        .await;
+    assert!(
+        matches!(second, Err(InferenceError::Busy)),
+        "{:?}",
+        second.err()
+    );
+    assert_eq!(
+        w.hits.load(Ordering::SeqCst),
+        1,
+        "the second call was not made"
+    );
+}
+
+/// Every reservation settlement takes 1.5 s (a slow write).
+async fn slow_settlements(pool: &PgPool) {
+    sqlx::raw_sql("CREATE FUNCTION slow_settle() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN IF NEW.state<>OLD.state THEN PERFORM pg_sleep(1.5); END IF; RETURN NEW; END $$; CREATE TRIGGER slow_settle BEFORE UPDATE ON governance_reservations FOR EACH ROW EXECUTE FUNCTION slow_settle();")
+        .execute(pool)
+        .await
+        .unwrap();
+}
+
+/// A detector call dropped mid-attempt (its client went away) is settled in
+/// the background as cancelled: that settlement keeps the call's pool permit
+/// and its workspace's share until it ends, as a timed-out call's does.
+#[dbtest::test]
+async fn a_dropped_call_s_share_is_held_until_it_is_settled(pool: PgPool) {
+    let w = world_on(pool, 4, answered(), false, Duration::from_secs(5)).await;
+    let f = &w.f;
+    slow_settlements(&f.store.pool).await;
+    let (engine, principal) = (w.engine.clone(), f.principal);
+    let call = tokio::spawn(async move {
+        engine
+            .detect(principal, Uuid::now_v7(), request(), deadline())
+            .await
+    });
+    while w.hits.load(Ordering::SeqCst) == 0 {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    call.abort();
+    let _ = call.await;
+    let soon = Instant::now() + Duration::from_millis(500);
+    let second = w
+        .engine
+        .detect(f.principal, Uuid::now_v7(), request(), soon)
         .await;
     assert!(
         matches!(second, Err(InferenceError::Busy)),

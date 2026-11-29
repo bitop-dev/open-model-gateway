@@ -171,10 +171,14 @@ async fn detector_calls_are_reached_from_their_parent_and_never_counted_as_reque
     let (_, report) = get(&f, &f.owner, &format!("{ws}/cost-report?{range}")).await;
     assert_eq!(report["totals"]["root_requests"], "1", "{report}");
     assert_eq!(report["totals"]["attempts"], "1", "client attempts");
+    // The older endpoints count client attempts, as they always counted
+    // attempts.
     let (_, summary) = get(&f, &f.owner, &format!("{ws}/cost-summary")).await;
     assert_eq!(summary["requests"], "1", "{summary}");
+    assert_eq!(summary["unknown_cost_requests"], "0", "{summary}");
     let (_, legacy) = get(&f, &f.owner, &format!("{ws}/usage")).await;
     assert_eq!(legacy["requests"], "1", "{legacy}");
+    assert_eq!(legacy["unknown_usage_requests"], "0", "{legacy}");
     // Cost records keep one row per attempt; a detector call's names its parent.
     let (_, costs) = get(&f, &f.owner, &format!("{ws}/costs?{range}")).await;
     let linked = costs["data"]

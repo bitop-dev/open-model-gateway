@@ -128,7 +128,8 @@ pub(super) async fn detail(
         .bind(started)
         .fetch_one(&mut *tx)
         .await?;
-    let detectors = guardrail_requests(&mut tx, &scope, root, started, ws).await?;
+    let (detectors, more_detectors) =
+        guardrail_requests(&mut tx, &scope, root, started, ws).await?;
     let prev: Option<(Uuid,)> = bind_filters(
         sqlx::query_as(&format!("{all} AND (started_at,root_request_id)>($13,$14) ORDER BY started_at,root_request_id LIMIT 1")),
         &scope,
@@ -156,6 +157,7 @@ pub(super) async fn detail(
         o.insert("job".into(), job.map_or(Value::Null, |j| j.0));
         o.insert("guardrail_decisions".into(), decisions);
         o.insert("guardrail_requests".into(), detectors);
+        o.insert("more_guardrail_requests".into(), json!(more_detectors));
         // A detector call names the client request it inspected (#843); a
         // list never shows one, so only the detail carries the link.
         o.insert("guardrail_parent_request_id".into(), json!(parent));
@@ -168,17 +170,18 @@ pub(super) async fn detail(
 /// The guardrail detector calls request `root` made (#843): their own roots,
 /// linked by `guardrail_parent_request_id`, in the request's workspace `ws`
 /// and each under `scope`'s visibility on its own (the link is never proof
-/// that the caller may see a row). A detector call runs within its parent's
-/// deadline: from 10 minutes before the parent's start to 70 after.
+/// that the caller may see a row), the first 50 with the number of the rest.
+/// A detector call runs within its parent's deadline: from 10 minutes before
+/// the parent's start to 70 after.
 async fn guardrail_requests(
     tx: &mut Transaction<'_, Postgres>,
     scope: &LogScope,
     root: Uuid,
     started: UtcInstant,
     ws: Uuid,
-) -> Result<Value, ApiError> {
-    let (detectors,): (Value,) = sqlx::query_as(&format!(
-        "{} SELECT coalesce(jsonb_agg(jsonb_build_object('root_request_id',root_request_id,'started_at',started_at,'model',model,'status',status,'attempts',attempts,'cost_microusd',cost_microusd::text,'held_microusd',held_microusd::text) ORDER BY started_at,root_request_id),'[]'::jsonb) FROM roots",
+) -> Result<(Value, i64), ApiError> {
+    let (detectors, more): (Value, i64) = sqlx::query_as(&format!(
+        "{}, listed AS (SELECT *,count(*) OVER() total FROM roots ORDER BY started_at,root_request_id LIMIT 50) SELECT coalesce(jsonb_agg(jsonb_build_object('root_request_id',root_request_id,'started_at',started_at,'model',model,'status',status,'attempts',attempts,'cost_microusd',cost_microusd::text,'held_microusd',held_microusd::text) ORDER BY started_at,root_request_id),'[]'::jsonb),coalesce(max(total)-count(*),0) FROM listed",
         logs::roots(
             scope,
             "e.guardrail_parent_request_id=$4 AND e.workspace_id=$6 AND e.started_at>=$5-interval '10 minutes' AND e.started_at<$5+interval '70 minutes'"
@@ -192,23 +195,27 @@ async fn guardrail_requests(
     .bind(ws)
     .fetch_one(&mut **tx)
     .await?;
-    Ok(detectors)
+    Ok((detectors, more))
 }
 
 /// The parent a detector call started at `started` names, when that
-/// request is of the call's own workspace `ws` (an execution or a refusing
-/// decision of it, within the parent's deadline).
+/// request is of the call's own workspace `ws` and has a detail of its own
+/// (an execution, or a refusing decision, within the parent's deadline).
+/// A parent its own admission denied after its detectors ran has neither.
 async fn named_parent(
     tx: &mut Transaction<'_, Postgres>,
     parent: Uuid,
     ws: Uuid,
     started: UtcInstant,
 ) -> Result<Option<Uuid>, ApiError> {
-    let same: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM inference_executions x WHERE x.root_request_id=$1 AND x.workspace_id=$2 AND x.started_at>=$3-interval '70 minutes' AND x.started_at<$3+interval '10 minutes') OR EXISTS(SELECT 1 FROM guardrail_events g WHERE g.root_request_id=$1 AND g.workspace_id=$2 AND g.created_at>=$3-interval '70 minutes' AND g.created_at<$3+interval '10 minutes')")
-        .bind(parent)
-        .bind(ws)
-        .bind(started)
-        .fetch_one(&mut **tx)
-        .await?;
+    let same: bool = sqlx::query_scalar(&format!(
+        "SELECT {}",
+        logs::parent_has_detail("$1", "$2", "$3")
+    ))
+    .bind(parent)
+    .bind(ws)
+    .bind(started)
+    .fetch_one(&mut **tx)
+    .await?;
     Ok(same.then_some(parent))
 }

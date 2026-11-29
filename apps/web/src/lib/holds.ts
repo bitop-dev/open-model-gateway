@@ -9,12 +9,14 @@
 import { ApiError, platformPath, wsPath, type Session, type Workspace } from "./api";
 import { formatMicroUsd } from "./governance";
 import { canView, inWorkspacePortal, type DashboardSearch } from "./permissions";
+import { attemptRecord } from "./requests";
 
 export type HoldWorkspace = { id: string; name: string; kind: "personal" | "team" | "project" };
 export type HoldRow = {
   execution_id: string; root_request_id: string; workspace: HoldWorkspace; public_model: string; provider: string; workload_kind: string;
   unknown_since: string; /** Whole hours; at least 24. */ age_hours: number; /** A retained floor: decimal micro-USD, or null when unknown. */ held_microusd: string | null; unbounded_cost: boolean;
   /** The `/costs` unresolved-reason vocabulary. */ unresolved_reason: string | null; /** Server-derived (live Platform Admin authority, enabled workspace, pinned price, terminal non-realtime execution). */ can_reconcile: boolean;
+  /** A guardrail detector call (#843): the request it inspected, and whether that has a page. */ guardrail_parent_request_id?: string | null; guardrail_parent_has_detail?: boolean | null;
 };
 /** Counts and money are decimal strings; ages are whole hours, null when there are no rows. */
 export type HoldTotals = { count: string; known_floor_microusd: string | null; unbounded_count: string; oldest_age_hours: number | null };
@@ -55,7 +57,8 @@ export function mergeHoldPages(pages: HoldsPage[]) {
 /** The request behind a hold, only where the existing request page is open to this viewer; Admin never opens a personal workspace's request. */
 export function holdRequestLink(session: Session, row: HoldRow, workspace?: Workspace): DashboardSearch | undefined {
   if (!workspace) return session.capabilities.platform_read && row.workspace.kind !== "personal" ? { page: "platform-log-detail", record: row.root_request_id } : undefined;
-  return canView("request-detail", session, workspace) ? { page: "request-detail", ws: workspace.id, record: row.root_request_id } : undefined;
+  const record = attemptRecord(row, workspace.capabilities.view_all_activity);
+  return record && canView("request-detail", session, workspace) ? { page: "request-detail", ws: workspace.id, record } : undefined;
 }
 /** The existing reconcile action is Platform Admin only; the server's `can_reconcile` says whether this row can take it. */
 export const canReconcileHold = (session: Session, row: HoldRow) => row.can_reconcile && session.capabilities.platform_write;

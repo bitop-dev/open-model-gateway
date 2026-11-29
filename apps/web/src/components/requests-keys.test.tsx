@@ -131,7 +131,7 @@ describe("Key page", () => {
     expect(html).not.toContain("Key limits"); expect(html).not.toContain("Effective access");
     expect(html).toContain("This week");
     expect(html).toContain("$0.00010 on hold");
-    expect(html).toContain("1 cost unknown");
+    expect(html).toContain("1 call with cost unknown");
     expect(html).toContain("Spending, last 30 days");
     const limits = render("key2", team, "limits");
     expect(limits).toContain("Key limits");

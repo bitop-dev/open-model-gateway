@@ -65,7 +65,7 @@ export function UsageOverviewTab({ workspace, ctx, period, nav, workspaceFilter,
       <StatTileGrid label="Usage summary" columns={3}>
         <SpendTile overview={o} workspace={workspace} nav={nav} period={period} render={chart("spend")} />
         <StatTile label="Requests" value={t.requests.value == null ? null : formatCount(t.requests.value)} hint={[retries > 0n ? `including ${formatCount(retries.toString())} retr${retries === 1n ? "y" : "ies"}` : null, positive(t.requests.guardrail_requests) ? `plus ${countLabel(t.requests.guardrail_requests!, "guardrail detector call")}` : null].filter(Boolean).join(" · ") || undefined} series={series("requests", t.requests)} formatSeriesValue={labels("requests", t.requests)} delta={tileDelta(t.requests.value, t.requests.previous, "neutral", period.days)} render={chart("requests")} />
-        <StatTile label="Tokens" value={t.tokens.value == null ? null : `${unknownTokens ? "At least " : ""}${formatCount(t.tokens.value)}`} hint={unknownTokens ? `${countLabel(t.tokens.unknown_token_attempts, "request")} didn't report tokens` : t.tokens.input_tokens != null && t.tokens.output_tokens != null ? `${formatCount(t.tokens.input_tokens)} in · ${formatCount(t.tokens.output_tokens)} out` : undefined} series={series("tokens", t.tokens)} formatSeriesValue={labels("tokens", t.tokens)} delta={tileDelta(t.tokens.value, t.tokens.previous, "neutral", period.days)} render={chart("tokens")} />
+        <StatTile label="Tokens" value={t.tokens.value == null ? null : `${unknownTokens ? "At least " : ""}${formatCount(t.tokens.value)}`} hint={unknownTokens ? `${countLabel(t.tokens.unknown_token_attempts, "call")} didn't report tokens` : t.tokens.input_tokens != null && t.tokens.output_tokens != null ? `${formatCount(t.tokens.input_tokens)} in · ${formatCount(t.tokens.output_tokens)} out` : undefined} series={series("tokens", t.tokens)} formatSeriesValue={labels("tokens", t.tokens)} delta={tileDelta(t.tokens.value, t.tokens.previous, "neutral", period.days)} render={chart("tokens")} />
       </StatTileGrid>
     </Stack>
     {workspace && <WorkspaceBudgetRow workspace={workspace} />}
@@ -86,11 +86,13 @@ export function UsageOverviewTab({ workspace, ctx, period, nav, workspaceFilter,
 
 /**
  * Spend, with what isn't final yet as its secondary line: "+$x on hold" (one-sentence explanation as tooltip and for
- * screen readers) or "N requests with unknown cost", and a "View unresolved" link to the records. No banner.
+ * screen readers) or "N calls with unknown cost" (upstream calls, guardrail detector calls included), and a "View
+ * unresolved" link to the records. No banner.
  */
 function SpendTile({ overview: o, workspace, nav, period, render }: { overview: UsageOverview; workspace?: Workspace; nav: UsageNav; period: UsagePeriod; render: ReactElement }) {
   const t = o.tiles.spend, held = positive(t.held_microusd), unknown = positive(t.unresolved_attempts);
-  const requests = countLabel(t.unresolved_attempts, "request");
+  // Upstream calls (guardrail detector calls included, #843), not client requests.
+  const requests = countLabel(t.unresolved_attempts, "call");
   const why = `${formatMicroUsd(t.held_microusd)} is on hold for ${requests} whose final cost isn't known yet; it counts toward budgets until resolved, and the final cost may be higher.`;
   const pending = held ? <span title={why}>+{formatUsd(t.held_microusd)} on hold<span className="sr-only">. {why}</span></span>
     : unknown ? <span title="Their final cost isn't known yet, so Spend is a lower bound.">{requests} with unknown cost</span> : undefined;

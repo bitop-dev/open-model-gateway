@@ -9300,6 +9300,13 @@
               }
             ]
           },
+          "guardrail_parent_has_detail": {
+            "description": "A guardrail detector call (#843): whether the request it inspected has a detail of its own; null otherwise.",
+            "type": [
+              "boolean",
+              "null"
+            ]
+          },
           "guardrail_parent_request_id": {
             "$ref": "#/components/schemas/IdentityNullableUuid"
           },
@@ -9472,7 +9479,8 @@
           "cost_center_name",
           "cost_center_code",
           "details_redacted_at",
-          "guardrail_parent_request_id"
+          "guardrail_parent_request_id",
+          "guardrail_parent_has_detail"
         ],
         "type": "object"
       },
@@ -10467,6 +10475,16 @@
                   "format": "uuid",
                   "type": "string"
                 },
+                "guardrail_parent_has_detail": {
+                  "description": "A guardrail detector call (#843): whether the request it inspected has a detail of its own; null otherwise.",
+                  "type": [
+                    "boolean",
+                    "null"
+                  ]
+                },
+                "guardrail_parent_request_id": {
+                  "$ref": "#/components/schemas/IdentityNullableUuid"
+                },
                 "held_microusd": {
                   "anyOf": [
                     {
@@ -10547,7 +10565,9 @@
                 "held_microusd",
                 "unbounded_cost",
                 "unresolved_reason",
-                "can_reconcile"
+                "can_reconcile",
+                "guardrail_parent_request_id",
+                "guardrail_parent_has_detail"
               ],
               "type": "object"
             },
@@ -17764,6 +17784,16 @@
                   "format": "uuid",
                   "type": "string"
                 },
+                "guardrail_parent_has_detail": {
+                  "description": "A guardrail detector call (#843): whether the request it inspected has a detail of its own; null otherwise.",
+                  "type": [
+                    "boolean",
+                    "null"
+                  ]
+                },
+                "guardrail_parent_request_id": {
+                  "$ref": "#/components/schemas/IdentityNullableUuid"
+                },
                 "held_microusd": {
                   "anyOf": [
                     {
@@ -17845,7 +17875,9 @@
                 "held_microusd",
                 "unbounded_cost",
                 "unresolved_reason",
-                "can_reconcile"
+                "can_reconcile",
+                "guardrail_parent_request_id",
+                "guardrail_parent_has_detail"
               ],
               "type": "object"
             },
@@ -24447,6 +24479,11 @@
           "model": {
             "type": "string"
           },
+          "more_guardrail_requests": {
+            "description": "Detector calls beyond the 50 listed.",
+            "minimum": 0,
+            "type": "integer"
+          },
           "next_id": {
             "$ref": "#/components/schemas/IdentityNullableUuid"
           },
@@ -24600,6 +24637,7 @@
           "guardrail",
           "guardrail_decisions",
           "guardrail_requests",
+          "more_guardrail_requests",
           "guardrail_parent_request_id"
         ],
         "type": "object"
@@ -26004,6 +26042,11 @@
           "model": {
             "type": "string"
           },
+          "more_guardrail_requests": {
+            "description": "Detector calls beyond the 50 listed.",
+            "minimum": 0,
+            "type": "integer"
+          },
           "next_id": {
             "$ref": "#/components/schemas/IdentityNullableUuid"
           },
@@ -26161,6 +26204,7 @@
           "guardrail",
           "guardrail_decisions",
           "guardrail_requests",
+          "more_guardrail_requests",
           "guardrail_parent_request_id"
         ],
         "type": "object"
