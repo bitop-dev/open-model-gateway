@@ -20,8 +20,8 @@
 use axum::{
     Extension, Json,
     body::Bytes,
-    extract::rejection::BytesRejection,
-    http::{HeaderMap, StatusCode, header},
+    extract::FromRequest,
+    http::{StatusCode, header},
     response::{IntoResponse, Response},
 };
 
@@ -236,23 +236,28 @@ pub async fn handle(
     Extension(engine): Extension<Engine>,
     Extension(principal): Extension<Principal>,
     Extension(request_id): Extension<RequestId>,
-    headers: HeaderMap,
-    body: std::result::Result<Bytes, BytesRejection>,
+    request: axum::extract::Request,
 ) -> Response {
-    let body = match body {
-        Ok(body) => body,
-        Err(e) if e.status() == StatusCode::PAYLOAD_TOO_LARGE => return super::payload_too_large(),
-        Err(_) => return error(InferenceError::InvalidRequest),
-    };
-    let Some(content_type) = headers
+    let Some(content_type) = request
+        .headers()
         .get(header::CONTENT_TYPE)
         .and_then(|v| v.to_str().ok())
+        .map(str::to_owned)
     else {
         return error(InferenceError::InvalidRequest);
     };
     let cap = engine.limits().workloads.images_response_bytes;
-    if !crate::http::json_content_type(&headers) {
-        let request = match parse_multipart(content_type, &body, cap) {
+    // Both forms are read from the request itself, with its extensions,
+    // so the route's body limit (`DefaultBodyLimit`) is the one applied.
+    if !crate::http::json_content_type(request.headers()) {
+        let body = match Bytes::from_request(request, &()).await {
+            Ok(body) => body,
+            Err(e) if e.status() == StatusCode::PAYLOAD_TOO_LARGE => {
+                return super::payload_too_large();
+            }
+            Err(_) => return error(InferenceError::InvalidRequest),
+        };
+        let request = match parse_multipart(&content_type, &body, cap) {
             Ok(request) => request,
             Err(e) => return error(e),
         };
@@ -264,19 +269,14 @@ pub async fn handle(
     // The JSON form is read by the shared JSON body extractor, as every
     // other inference body is, with its refusals: 413 past the body's
     // bound, otherwise 400 for a body that is not JSON or not the shape.
-    let mut json_request = axum::http::Request::new(axum::body::Body::from(body));
-    *json_request.headers_mut() = headers.clone();
-    let wire = match <crate::http::json_body::JsonBody<json::Wire> as axum::extract::FromRequest<
-        (),
-    >>::from_request(json_request, &())
-    .await
-    {
-        Ok(crate::http::json_body::JsonBody(wire)) => wire,
-        Err(rejection) if rejection.status() == StatusCode::PAYLOAD_TOO_LARGE => {
-            return super::payload_too_large();
-        }
-        Err(_) => return error(InferenceError::InvalidRequest),
-    };
+    let wire =
+        match crate::http::json_body::JsonBody::<json::Wire>::from_request(request, &()).await {
+            Ok(crate::http::json_body::JsonBody(wire)) => wire,
+            Err(rejection) if rejection.status() == StatusCode::PAYLOAD_TOO_LARGE => {
+                return super::payload_too_large();
+            }
+            Err(_) => return error(InferenceError::InvalidRequest),
+        };
     let form = match json::parse(wire, cap) {
         Ok(form) => form,
         Err(e) => return error(e),

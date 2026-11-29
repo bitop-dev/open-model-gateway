@@ -1046,3 +1046,33 @@ async fn the_json_form_is_held_to_the_edits_cap(pool: PgPool) {
     );
     assert_eq!((executions(&w).await, sent(&w), in_use()), (0, 0, 0));
 }
+
+/// A JSON edit over axum's default body limit (2 MiB) is served: the
+/// route's own limit applies to the extractor, not the default. An inline
+/// image that makes the body about 3 MiB, alone and beside a stored one,
+/// reaches the upstream form.
+#[dbtest::test]
+async fn a_json_edit_over_two_mib_is_served(pool: PgPool) {
+    let w = files_world(pool).await;
+    let large = png(2 * MIB + MIB / 4, "large");
+    let stored = png(3000, "beside");
+    let id = upload(&w, "beside.png", &stored).await;
+    for (images, expected) in [
+        (json!([{"image_url":data_url(&large)}]), vec![&large]),
+        (
+            json!([{"image_url":data_url(&large)},{"file_id":id}]),
+            vec![&large, &stored],
+        ),
+    ] {
+        let body = json!({"model":"company/smart","prompt":"add a hat","images":images});
+        assert!(serde_json::to_vec(&body).unwrap().len() > 3 * MIB - MIB / 8);
+        let (status, _, value, _) = send_json(&w, body).await;
+        assert_eq!(status, StatusCode::OK, "{value}");
+        let (_, upstream) = w.upstream.requests.lock().unwrap().last().unwrap().clone();
+        for image in expected {
+            assert!(upstream.windows(image.len()).any(|w| w == image.as_slice()));
+        }
+    }
+    assert_eq!(executions(&w).await, 2);
+    assert_eq!(in_use(), 0);
+}
