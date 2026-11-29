@@ -238,10 +238,11 @@ test("a platform admin adds a System One rule and the workspace sees where its t
     await add.getByRole("combobox", { name: "Detector", exact: true }).selectOption("systemone");
     await expect(add.getByRole("combobox", { name: "Looks for" })).toHaveCount(0);
     await add.getByRole("combobox", { name: /^Detector model/ }).fill(unique);
-    await expect(add.getByRole("option", { name: `Guard ${unique} · ${model}` })).toBeVisible();
-    await expect(add.getByRole("option", { name: new RegExp(chat) })).toHaveCount(0);
-    await add.getByRole("option", { name: `Guard ${unique} · ${model}` }).click();
-    await expect(add.getByText(/through its route's provider\. Each check is a detector call billed to the requesting key, also when the request is then refused\./)).toBeVisible();
+    // The choices are a listbox beside the dialog.
+    await expect(operator.page.getByRole("option", { name: `Guard ${unique} · ${model}` })).toBeVisible();
+    await expect(operator.page.getByRole("option", { name: new RegExp(chat) })).toHaveCount(0);
+    await operator.page.getByRole("option", { name: `Guard ${unique} · ${model}` }).click();
+    await expect(add.getByText(/through its route's provider\. Each check is a detector call billed to the requesting key \(rules asking one model about the same text share one\), also when the request is then refused\./)).toBeVisible();
     await add.getByRole("checkbox", { name: /^Moderation:/ }).check();
     await expect(add.getByText(/No scope reads system or developer text, assistant text/).first()).toBeVisible();
     await add.getByRole("combobox", { name: "If the rule can't run" }).selectOption("fail_open");

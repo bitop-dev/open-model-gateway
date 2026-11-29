@@ -9,12 +9,12 @@
  */
 import { api, ApiError, platformPath, type Model } from "../lib/api";
 import {
-  actionHelp, actionLabels, billedNote, failOpenNote, inactiveLabels, inspectionSentence, isModelRule, isTightening, kindMatches, kinds, modelCategoryLabels, modelCategoryNouns, modelStatusReasons, neverRead, personalKindLabels, looksFor, looksForLabels, onErrorHelp, outputHelp, redactScopeLabels, refusalMessages, refusesWhole, ruleInput, scopeNouns, sourceLabels, stricterActions, systemoneCategories, thresholdError, toInput,
+  actionHelp, actionLabels, billedNote, unwritable, failOpenNote, inactiveLabels, inspectionSentence, isModelRule, isTightening, kindMatches, kinds, modelCategoryLabels, modelCategoryNouns, modelStatusReasons, neverRead, personalKindLabels, looksFor, looksForLabels, onErrorHelp, outputHelp, redactScopeLabels, refusalMessages, refusesWhole, ruleInput, scopeNouns, sourceLabels, stricterActions, systemoneCategories, thresholdError, toInput,
   type EffectiveEntry, type Entry, type InputAction, type RuleSet, type StoredRule, type Tightening, type Workload,
 } from "../lib/guardrails";
 import { modelOptionLabel } from "../lib/model-options";
 import { parseCheckboxValues, type Field } from "../lib/forms";
-import { Button, Inline, useAction } from "./ui";
+import { Alert, Button, Inline, useAction } from "./ui";
 import { Badge } from "./ui/badge/badge";
 import { Card } from "./ui/card/card";
 import { EmptyState } from "./ui/empty-state/empty-state";
@@ -86,7 +86,7 @@ const checksResponses = (e: Partial<StoredRule>) => (e.output?.mode ?? "off") !=
 /** A platform rule in effect that a local entry can still make stricter: a stricter input action, refusing what it can't read, or checking responses. */
 const canTighten = (e: EffectiveEntry) => e.source !== "workspace_local" && e.active && (e.input?.action !== "block" || e.uninspectable === "allow"
   // A model rule reads input only (no responses to check), and may be read in full or with a lower threshold (#843).
-  || (isModelRule(e) ? (e.scope ?? "new_content") === "new_content" || (e.threshold ?? 0) > 0 : coversGeneration(e) && (e.output?.mode ?? "off") === "off"));
+  || (isModelRule(e) ? (e.scope ?? "new_content") === "new_content" || (e.threshold ?? 0) > 0 || e.on_error === "fail_open" : coversGeneration(e) && (e.output?.mode ?? "off") === "off"));
 
 /** The server's `on_error` for a rule that names none: block and redact rules, and output stop or hold, fail closed. */
 const defaultOnError = (rule: StoredRule) => rule.input.action === "block" || rule.input.action === "redact" || !["off", "monitor"].includes(rule.output?.mode ?? "off") ? "fail_closed" : "fail_open";
@@ -142,7 +142,7 @@ const ruleFields = (rule: StoredRule | undefined, others: number, actions: Input
       options: (["user_text", "latest_user_turn", "all"] as const).map(s => ({ value: s, label: redactScopeLabels[s] })) },
     { name: "uninspectable", label: "What it can't read", type: "select", value: rule?.uninspectable ?? "deny", help: unreadableHelp, options: [{ value: "deny", label: "Refuse the request (Block and Redact rules)" }, { value: "allow", label: "Let it through unread and record it" }] },
     { name: "workloads", label: "Requests", type: "checkboxes", required: true, value: JSON.stringify(rule?.workloads ?? ["generation", "embeddings"]),
-      helpFor: v => { try { return refusesWhole({ action: v.action, uninspectable: v.uninspectable, workloads: parseCheckboxValues(v.workloads ?? "[]") as Workload[] }, audience); } catch { return undefined; } },
+      helpFor: v => { try { return refusesWhole({ action: model(v) ? v.model_action : v.action, uninspectable: v.uninspectable, workloads: parseCheckboxValues(v.workloads ?? "[]") as Workload[] }, audience); } catch { return undefined; } },
       validate: (w, all) => { try { return pattern(all) && all.action === "redact" && parseCheckboxValues(w).some(x => x !== "generation") ? "A redact rule covers generation requests only: untick the others." : undefined; } catch { return undefined; } },
       options: [{ value: "generation", label: "Generation (chat, responses, messages)" }, { value: "embeddings", label: "Embeddings" }, { value: "images", label: "Image generation (never read)" }, { value: "audio_transcriptions", label: "Transcription (never read)" }, { value: "realtime", label: "Realtime sessions (never read)" }] },
   ];
@@ -158,24 +158,26 @@ const servesSystemone = (m: Model) => m.supported_protocols.includes("systemone"
  */
 const modelFields = (rule: StoredRule | undefined, model: (v: Record<string, string | undefined>) => boolean): Field[] => [
   { name: "model", label: "Detector model", type: "search", value: rule?.detector.model ?? "", visibleWhen: model, requiredWhen: model, placeholder: "Search System One models",
-    help: `The text the rule reads is sent to this model, through its route's provider. ${billedNote}`,
+    help: `The text the rule reads is sent to this model, through its route's provider. ${billedNote} A model with no enabled route can be chosen, but the rule can't check until it has one: a workspace's rules in effect then show it as unavailable.`,
     search: { path: `${platformPath}/models?type=systemone&enabled=true`, emptyText: "No enabled model serves System One.", initialLabel: rule?.detector.model, option: ((m: Model) => servesSystemone(m) ? { value: m.public_name, label: modelOptionLabel(m) } : undefined) as never } },
   { name: "categories", label: "Asks about", type: "checkboxes", value: JSON.stringify(rule?.detector.categories ?? []), visibleWhen: model, requiredWhen: model,
     validate: (v, all) => model(all) && parseCheckboxValues(v).length === 0 ? "Choose at least one: the model is asked about each." : undefined,
     options: systemoneCategories.map(c => ({ value: c, label: `${modelCategoryLabels[c]}: ${modelCategoryNouns[c]}` })) },
   { name: "model_action", label: "On input", type: "select", required: true, value: rule && rule.input.action !== "redact" ? rule.input.action : "monitor", visibleWhen: model,
-    options: [...(rule?.input.action === "off" ? [{ value: "off", label: `${actionLabels.off}: ${actionHelp.off}` }] : []), { value: "monitor", label: `${actionLabels.monitor}: ${actionHelp.monitor}` }, { value: "block", label: `${actionLabels.block}: ${actionHelp.block}` }] },
+    options: [...(rule?.input.action === "off" ? [{ value: "off", label: `${actionLabels.off}: ${actionHelp.off}` }] : []), { value: "monitor", label: `${actionLabels.monitor}: ${actionHelp.monitor}` }, { value: "block", label: `${actionLabels.block}: the request is refused before it reaches its provider (the text the rule reads has gone to the detector model)` }] },
   { name: "threshold", label: "Threshold", inputMode: "decimal", value: String(rule?.threshold ?? 0.5), visibleWhen: model, requiredWhen: model, validate: (v, all) => model(all) ? thresholdError(v) : undefined,
     help: "A category is found when the model's probability reaches this, from 0 to 1 in thousandths. Lower finds more; a workspace can lower it, never raise it." },
   { name: "timeout_ms", label: "Timeout (ms)", type: "number", min: 1, max: 30000, value: String(rule?.timeout_ms ?? 5000), visibleWhen: model, requiredWhen: model,
     help: "How long one check may take: at most 30 s, and never past the request's own deadline. A check that runs out of time fails under “If the rule can't run”." },
   { name: "scope", label: "Reads", type: "select", required: true, value: rule?.scope ?? "new_content", visibleWhen: model,
-    help: `${neverRead} Text past 64 KiB is more than the model reads: a rule that refuses then refuses the request; one that lets it go on asks about the new content instead.`,
+    help: `${neverRead} Text past 64 KiB is more than the model reads: a rule that refuses then refuses the request, and one that lets it go on checks nothing, except that All turns then asks about the new content (when that fits).`,
     options: [
       { value: "new_content", label: `New content: ${scopeNouns.new_content} (the default: one short check per request; a client can place its own text before an assistant turn of its own, where this doesn't read it)` },
-      { value: "all", label: `All turns: ${scopeNouns.all} (each check reads the whole conversation, so its cost grows with it)` },
+      { value: "all", label: `All turns: ${scopeNouns.all} (each check reads every user and tool text so far, so its cost grows with the conversation)` },
     ] },
 ];
+
+const list = (items: string[]) => items.length <= 1 ? items.join("") : `${items.slice(0, -1).join(", ")} and ${items[items.length - 1]}`;
 
 /** How far a platform layer's change reaches, stated in its dialogs. */
 export type Reach = { change: string; remove: string };
@@ -184,7 +186,7 @@ export type Reach = { change: string; remove: string };
  * One layer's own entries. `save` receives the layer's full entry list.
  * Platform layers also carry `local_only` (kept text inside the gateway).
  */
-export function LayerEditor({ title, description, set, writable, save, localOnly, onLocalOnly, empty, marks, reach, names, audience, models }: {
+export function LayerEditor({ title, description, set, writable: may, save, localOnly, onLocalOnly, empty, marks, reach, names, audience, models }: {
   title: string; description?: string; set: RuleSet | null; writable: boolean; save: (rules: Record<string, unknown>[], signal: AbortSignal) => Promise<unknown>;
   /** Platform layers: whether rules must keep text inside the gateway. */ localOnly?: boolean; onLocalOnly?: (value: boolean, signal: AbortSignal) => Promise<unknown>; empty?: string;
   /** Local layers: tightenings that no longer apply in full, with what the next save does to them. */ marks?: ReadonlyMap<string, string>;
@@ -194,6 +196,8 @@ export function LayerEditor({ title, description, set, writable, save, localOnly
   /** Platform layers: a new rule may be a System One rule (#843). */ models?: boolean;
 }) {
   const ask = useAction(), entries = set?.rules ?? [], all = () => entries.map(toInput);
+  // A layer holding a rule this dashboard can't write back is read-only here: any save would drop or change that rule.
+  const held = entries.filter(unwritable), writable = may && held.length === 0;
   const others = (id?: string) => entries.filter(e => e.id !== id).reduce((n, e) => n + patternCount(e), 0);
   // The layer's own rule names too: a refusal of a save that would drop one names it.
   const own = Object.fromEntries(entries.filter((e): e is StoredRule => !isTightening(e)).map(r => [r.id, r.name]));
@@ -201,13 +205,16 @@ export function LayerEditor({ title, description, set, writable, save, localOnly
   const add = () => ask({ title: `Add a rule to ${title.toLowerCase()}`, description: reach?.change, fields: ruleFields(undefined, others(), ["off", "monitor", "redact", "block"], audience, models && !localOnly), submitLabel: "Add rule", successNotice: "Rule added.", run: (v, signal) => write(() => save([...all(), ruleInput(v)], signal)) });
   const edit = (rule: StoredRule) => ask({ title: `Edit ${rule.name}`, description: reach?.change, fields: ruleFields(rule, others(rule.id), rule.input.action === "off" ? ["off", "monitor", "redact", "block"] : ["monitor", "redact", "block"], audience, models), submitLabel: "Save rule", successNotice: "Rule saved.", run: (v, signal) => write(() => save(entries.map(e => e.id === rule.id ? ruleInput(v, toInput(rule)) : toInput(e)), signal)) });
   const remove = (e: Entry) => ask({ title: isTightening(e) ? "Remove this tightening?" : `Remove ${(e as StoredRule).name}?`, description: isTightening(e) ? "The platform rule runs as the platform set it." : `Requests are no longer checked by this rule.${reach ? ` ${reach.remove}` : ""}`, danger: true, submitLabel: "Remove", successNotice: "Rule removed.", run: (_, signal) => write(() => save(entries.filter(x => x.id !== e.id).map(toInput), signal)) });
-  const local = () => ask({ title: "Keep text inside the gateway?", description: `When on, no rule of this layer or of a workspace's own rules may send text out of the gateway to be checked. Pattern rules check text inside the gateway; a System One rule sends the text it reads to its detector model, so it stops applying while this is on.${reach ? ` ${reach.change}` : ""}`, fields: [{ name: "local_only", label: "Keep text inside the gateway", type: "switch", value: String(!!localOnly) }], submitLabel: "Save", run: (v, signal) => write(() => onLocalOnly!(v.local_only === "true", signal)) });
-  return <Card title={title} titleAs="h2" description={description} flush={entries.length > 0}
+  // A layer that holds a model rule can't keep text inside: the server refuses that (403) until the rule is removed.
+  const sendsOut = entries.some(e => !isTightening(e) && isModelRule(e));
+  const local = () => ask({ title: "Keep text inside the gateway?", description: `When on, no rule of this layer or of a workspace's own rules may send text out of the gateway to be checked. Pattern rules check text inside the gateway.${sendsOut && !localOnly ? " This layer holds a System One rule, which sends the text it reads to its detector model: remove it before turning this on." : ""}${reach ? ` ${reach.change}` : ""}`, fields: [{ name: "local_only", label: "Keep text inside the gateway", type: "switch", value: String(!!localOnly) }], submitLabel: "Save", run: (v, signal) => write(() => onLocalOnly!(v.local_only === "true", signal)) });
+  return <Card title={title} titleAs="h2" description={description} flush={entries.length > 0 && !(may && held.length)}
     actions={writable && <Inline gap={2}>{onLocalOnly && <Button size="sm" variant="ghost" onClick={local}>Text stays inside: {localOnly ? "On" : "Off"}</Button>}<Button size="sm" variant="secondary" onClick={add}>Add rule</Button></Inline>}>
+    {may && held.length > 0 && <Alert tone="warning" title="Read-only here">{`This layer holds ${list(held.map(r => `“${(r as StoredRule).name}”`))}, which this release can't write back (a model judge rule, or a System One rule naming personal-data kinds): saving the layer would drop or change it, so it can't be edited here.`}</Alert>}
     {entries.length === 0 ? <EmptyState size="compact" icon={<ShieldCheck />} title={empty ?? "No rules."} description={writable ? "Add a rule to check requests." : undefined} /> :
       <Table caption={title} stack columns={["Rule", "On input", ...(writable ? [""] : [])]}>{entries.map(e => isTightening(e)
         ? <Tr key={e.id}><Td><span className={s.primary}>{marks?.has(e.id) ? "Tightening that no longer applies in full" : "Tightens a platform rule"}</span><span className={s.secondary}>{marks?.get(e.id) ?? tighteningSentence(e)}</span></Td><Td><ActionBadge action={e.input?.action} /></Td>{writable && <Td><Button size="sm" variant="ghost" aria-label="Remove tightening" onClick={() => remove(e)}>Remove</Button></Td>}</Tr>
-        : <Tr key={e.id}><Td><span className={s.primary}>{e.name}</span><span className={s.secondary}>{isModelRule(e) ? "System One" : looksForLabels[looksFor(e)]} · {inspectionSentence(e)}</span></Td><Td><ActionBadge action={e.input.action} /></Td>{writable && <Td><Inline gap={1}>{e.detector.kind !== "llm_judge" && <Button size="sm" variant="ghost" aria-label={`Edit ${e.name}`} onClick={() => edit(e)}>Edit</Button>}<Button size="sm" variant="ghost" aria-label={`Remove ${e.name}`} onClick={() => remove(e)}>Remove</Button></Inline></Td>}</Tr>)}
+        : <Tr key={e.id}><Td><span className={s.primary}>{e.name}</span><span className={s.secondary}>{isModelRule(e) ? "System One" : looksForLabels[looksFor(e)]} · {inspectionSentence(e)}</span></Td><Td><ActionBadge action={e.input.action} /></Td>{writable && <Td><Inline gap={1}><Button size="sm" variant="ghost" aria-label={`Edit ${e.name}`} onClick={() => edit(e)}>Edit</Button><Button size="sm" variant="ghost" aria-label={`Remove ${e.name}`} onClick={() => remove(e)}>Remove</Button></Inline></Td>}</Tr>)}
       </Table>}
   </Card>;
 }
@@ -232,16 +239,20 @@ export function tightenRule(ask: ReturnType<typeof useAction>, rule: EffectiveEn
   const outputs = !model && coversGeneration(rule) && (rule.output?.mode ?? "off") === "off";
   // A model rule may be read in full, or find more with a lower threshold.
   const widen = model && (rule.scope ?? "new_content") === "new_content", base = typeof rule.threshold === "number" ? rule.threshold : undefined;
-  const lower = model && base !== undefined && base > 0, more = outputs || widen || lower;
-  // A model rule's tightening must change something: an action, refusing what it can't read, the scope or the threshold.
-  const unchanged = (all: Record<string, string | undefined>) => model && !all.action && !all.scope && !all.threshold?.trim() && !((current === "block" || all.action === "block") && all.uninspectable);
+  // A fail-open model rule is advisory under load: a workspace may make it refuse instead.
+  const lower = model && base !== undefined && base > 0, closes = model && rule.on_error === "fail_open", more = outputs || widen || lower || closes;
+  // A model rule's tightening must change something: an action, refusing what it can't read, the scope, the threshold or the failure mode.
+  const unchanged = (all: Record<string, string | undefined>) => model && !all.action && !all.scope && !all.threshold?.trim() && !all.on_error && !((current === "block" || all.action === "block") && all.uninspectable);
+  // The first model setting offered says a choice is needed while none is made.
+  const first = [options.length ? "action" : "", widen ? "scope" : "", lower ? "threshold" : "", closes ? "on_error" : ""].find(Boolean);
+  const needed = (name: string) => (all: Record<string, string | undefined>) => first === name && unchanged(all);
   // A rule that names a workload this release never reads refuses all of it once it blocks and refuses what it can't read.
   const warning = (v: Record<string, string | undefined>) => refusesWhole({ action: v.action || current, uninspectable: v.uninspectable || rule.uninspectable, workloads: rule.workloads }, "this workspace");
-  ask({ title: `Tighten ${rule.name}`, description: `This workspace can make a platform rule stricter, never weaker.${model ? " Choose at least one: a stricter action, reading all turns, or a lower threshold. Redaction and checks of responses don't apply to a System One rule." : ""}`, fields: [
+  ask({ title: `Tighten ${rule.name}`, description: `This workspace can make a platform rule stricter, never weaker.${model ? " Choose at least one: a stricter action, reading all turns, a lower threshold or refusing when the detector can't answer. Redaction and checks of responses don't apply to a System One rule." : ""}`, fields: [
     // A rule that does not block has nothing else to tighten: its action is always chosen (only Block refuses what it can't read).
     // With responses to check as well, the input action may be kept.
     ...(options.length ? [{ name: "action", label: "On input", type: "select" as const, required: !more, value: more && model ? "" : options[options.length - 1] ?? "block", helpFor: warning,
-      requiredWhen: unchanged,
+      requiredWhen: needed("action"),
       options: [...(more ? [{ value: "", label: `Keep: ${actionLabels[current]}` }] : []), ...options.map(a => ({ value: a, label: `${actionLabels[a]}: ${actionHelp[a]}` }))] }] : []),
     // Only a Block rule refuses: offered when the rule blocks, or is made to. A rule that already blocks has only this to tighten.
     // With responses to check as well, a rule that already blocks may keep letting unreadable content through.
@@ -249,12 +260,14 @@ export function tightenRule(ask: ReturnType<typeof useAction>, rule: EffectiveEn
       visibleWhen: (all: Record<string, string | undefined>) => current === "block" || all.action === "block",
       options: [...(current === "block" && !more ? [] : [{ value: "", label: "Keep: let it through unread" }]), { value: "deny", label: "Refuse the request" }] }] : []),
     ...(widen ? [{ name: "scope", label: "Reads", type: "select" as const, value: "",
-      requiredWhen: (all: Record<string, string | undefined>) => !options.length && unchanged(all), help: `${neverRead} All turns costs more: each check reads the whole conversation.`,
+      requiredWhen: needed("scope"), help: `${neverRead} All turns costs more: each check reads the whole conversation.`,
       options: [{ value: "", label: `Keep: ${scopeNouns.new_content}` }, { value: "all", label: `All turns: ${scopeNouns.all}` }] }] : []),
     ...(lower ? [{ name: "threshold", label: "Threshold", inputMode: "decimal" as const, value: "", hint: `Now ${base}`,
       help: `Lower finds more: from 0 up to the platform's ${base}, in thousandths. Leave it empty to keep ${base}.`,
-      requiredWhen: (all: Record<string, string | undefined>) => !options.length && !widen && unchanged(all),
-      validate: (v: string) => thresholdError(v) ?? (Number(v) > base! ? `The platform's threshold is ${base}: a workspace can lower it, never raise it.` : undefined) }] : []),
+      requiredWhen: needed("threshold"),
+      validate: (v: string) => thresholdError(v) ?? (Number(v) >= base! ? `Enter a threshold lower than the platform's ${base}: a workspace can only lower it.` : undefined) }] : []),
+    ...(closes ? [{ name: "on_error", label: "If the detector can't answer", type: "select" as const, value: "", requiredWhen: needed("on_error"), help: failOpenNote,
+      options: [{ value: "", label: "Keep: the request goes on unjudged, recorded" }, { value: "fail_closed", label: "Refuse the request (also when the gateway's guardrail capacity is full)" }] }] : []),
     ...(outputs ? [{ name: "output", label: "On responses", type: "select" as const, value: options.length || unread ? "" : "monitor", help: outputHelp, required: !options.length && !unread,
       // A tightening that keeps everything would change nothing: then responses must be chosen.
       // A hidden "What it can't read" (shown only for a rule that blocks or is made to) counts for nothing.
@@ -270,7 +283,8 @@ export function tightenRule(ask: ReturnType<typeof useAction>, rule: EffectiveEn
       const action = v.action ? { input: { action: v.action } } : existing?.input?.action ? { input: { action: existing.input.action } } : {};
       const blocks = current === "block" || v.action === "block";
       const deny = (blocks && v.uninspectable === "deny") || existing?.uninspectable === "deny" ? { uninspectable: "deny" } : {};
-      return guardrailWrite(() => save([...others.map(toInput), { ...kept, tightens: rule.id, ...action, ...deny, ...output, ...scope, ...threshold }], signal), names);
+      const onError = v.on_error ? { on_error: v.on_error } : {};
+      return guardrailWrite(() => save([...others.map(toInput), { ...kept, tightens: rule.id, ...action, ...deny, ...output, ...scope, ...threshold, ...onError }], signal), names);
     } });
 }
 /** What a tightening entry changes, in a few words. */

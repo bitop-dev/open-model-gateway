@@ -64,6 +64,13 @@ export const detectorsPath = `${API}/platform/guardrails/detectors`;
 export const isTightening = (e: Entry | EffectiveEntry): e is Tightening => "tightens" in e && !!e.tightens && !("protection" in e && e.protection);
 /** #843: a rule a detector model decides (System One, the LLM judge): it sends the text it reads to that model. */
 export const isModelRule = (e: Partial<StoredRule>) => e.detector?.kind === "systemone" || e.detector?.kind === "llm_judge";
+/**
+ * A stored rule this dashboard can't write back as it is (#843): a judge
+ * rule (#844 writes them) and a System One rule naming personal-data kinds
+ * (stored before 0106). A save of its layer would drop or change it, so the
+ * layer is shown read-only.
+ */
+export const unwritable = (e: Entry) => !isTightening(e) && (e.detector.kind === "llm_judge" || (e.detector.kind === "systemone" && (e.detector.kinds?.length ?? 0) > 0));
 
 export const actionLabels: Record<InputAction, string> = { off: "Off", monitor: "Monitor", redact: "Redact", block: "Block" };
 export const actionHelp: Record<InputAction, string> = { off: "Not checked on input.", monitor: "Recorded; the request goes on.", redact: "Matches are replaced before sending.", block: "The request is refused before anything is sent." };
@@ -130,7 +137,7 @@ export const scopeNouns: Record<DetectorScope, string> = { new_content: "the use
 /** What neither scope reads, in plain words: a client that writes its own history can put text there. */
 export const neverRead = "No scope reads system or developer text, assistant text, an assistant turn's tool-call arguments, tool definitions or a trailing prefill: a client that writes its own history can place text where no rule of this kind reads it.";
 /** Detector calls are billed (design "Billing"). */
-export const billedNote = "Each check is a detector call billed to the requesting key, also when the request is then refused.";
+export const billedNote = "Each check is a detector call billed to the requesting key (rules asking one model about the same text share one), also when the request is then refused.";
 /** A fail-open model rule is advisory under load (design "A fail-open model rule is advisory under load"). */
 export const failOpenNote = "When the detector can't answer, or the gateway's guardrail capacity or this workspace's share of it is full, the request goes on unjudged and that is recorded: under load the rule only advises, and a client can fill its own share to pass unjudged. Refusing the request is the setting that enforces.";
 /** Why a workspace can't use a model rule's detector model now (`model_status.reason`). */
@@ -154,7 +161,7 @@ function modelSentence(e: Partial<StoredRule>): string {
   const how = e.input?.action === "block" ? "and refuses a request where it finds one" : "and records what it finds; the request goes on";
   const threshold = typeof e.threshold === "number" ? ` (found at a probability of ${e.threshold} or more)` : "";
   const asks = read.length ? `Asks ${e.detector?.model ?? "its detector model"} whether ${list(read)} contain ${list(cats)}${threshold}, ${how}.` : "";
-  const cost = scope === "all" ? " It reads the whole conversation on every request, so its cost grows with the conversation." : " A client can place its own text before an assistant turn of its own, where this scope doesn't read it; All turns reads that too.";
+  const cost = scope === "all" ? " It reads every user and tool text of the conversation on every request, so its cost grows with the conversation." : " A client can place its own text before an assistant turn of its own, where this scope doesn't read it; All turns reads that too.";
   const failure = e.on_error === "fail_closed" ? " If the detector can't answer, the request is refused." : ` ${failOpenNote}`;
   // Content it can't read is decided by `uninspectable`, as for every rule.
   const unreadable = e.input?.action === "block" && e.uninspectable !== "allow" ? " It also refuses a request it can't read (one with an image, audio or a document that isn't plain text)." : "";
