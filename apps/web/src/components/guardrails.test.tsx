@@ -776,6 +776,34 @@ describe("Output blocking and stopping (#845)", () => {
     await waitFor(() => expect(writes(fetch)).toHaveLength(1));
     expect(writes(fetch)[0]![2].rules).toEqual([{ tightens: "r-watch", output: { mode: "block" }, on_error: "fail_closed" }]);
   });
+  it("closes a rule that already blocks responses and fails open, the one thing left to tighten", async () => {
+    const held: StoredRule = { ...codes, id: "r-held", name: "Held", output: { mode: "block" }, on_error: "fail_open" };
+    const fetch = serve({ [guardrailsPath(team.id)]: () => view({ platform: { source: "type_default", rule_set: { ...platformSet, rules: [held] } }, local: { ...localSet, rules: [] }, effective: [effective(held, "type_default", "set-p")] }) });
+    const user = mount(<WorkspaceGuardrailsTab workspace={team} />);
+    await user.click(await screen.findByRole("button", { name: "Tighten Held" }));
+    expect(screen.queryByLabelText("On input")).toBeNull();
+    expect(screen.queryByLabelText("On responses")).toBeNull();
+    const close = screen.getByLabelText("If the rule can't check a response") as HTMLSelectElement;
+    expect(close.required).toBe(true);
+    await user.click(screen.getByRole("button", { name: "Tighten" }));
+    expect(writes(fetch)).toHaveLength(0);
+    await user.selectOptions(close, "fail_closed");
+    await user.click(screen.getByRole("button", { name: "Tighten" }));
+    await waitFor(() => expect(writes(fetch)).toHaveLength(1));
+    expect(writes(fetch)[0]![2].rules).toEqual([{ tightens: "r-held", on_error: "fail_closed" }]);
+  });
+  it("closes a rule that stops responses and fails open, keeping Stop", async () => {
+    const cut: StoredRule = { ...secrets, id: "r-cut", name: "Cut", input: { action: "monitor", redact_scope: "user_text" }, output: { mode: "stop" }, on_error: "fail_open" };
+    const fetch = serve({ [guardrailsPath(team.id)]: () => view({ platform: { source: "type_default", rule_set: { ...platformSet, rules: [cut] } }, local: { ...localSet, rules: [] }, effective: [effective(cut, "type_default", "set-p")] }) });
+    const user = mount(<WorkspaceGuardrailsTab workspace={team} />);
+    await user.click(await screen.findByRole("button", { name: "Tighten Cut" }));
+    await user.selectOptions(screen.getByLabelText("On input"), "");
+    expect((screen.getByLabelText("On responses") as HTMLSelectElement).value).toBe("");
+    await user.selectOptions(screen.getByLabelText("If the rule can't check a response"), "fail_closed");
+    await user.click(screen.getByRole("button", { name: "Tighten" }));
+    await waitFor(() => expect(writes(fetch)).toHaveLength(1));
+    expect(writes(fetch)[0]![2].rules).toEqual([{ tightens: "r-cut", on_error: "fail_closed" }]);
+  });
   it("sends a failure mode chosen for held responses only while responses are held", async () => {
     const watch: StoredRule = { ...secrets, id: "r-watch", name: "Watch", input: { action: "monitor", redact_scope: "user_text" }, output: { mode: "monitor" }, on_error: "fail_open" };
     const fetch = serve({ [guardrailsPath(team.id)]: () => view({ platform: { source: "type_default", rule_set: { ...platformSet, rules: [watch] } }, local: { ...localSet, rules: [] }, effective: [effective(watch, "type_default", "set-p")] }) });

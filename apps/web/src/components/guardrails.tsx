@@ -87,7 +87,9 @@ const checksResponses = (e: Partial<StoredRule>) => (e.output?.mode ?? "off") !=
 /** A platform rule in effect that a local entry can still make stricter: a stricter input action, refusing what it can't read, or checking responses. */
 const canTighten = (e: EffectiveEntry) => e.source !== "workspace_local" && e.active && (e.input?.action !== "block" || e.uninspectable === "allow"
   // A model rule reads input only (no responses to check), and may be read in full or with a lower threshold (#843).
-  || (isModelRule(e) ? (e.scope ?? "new_content") === "new_content" || (e.threshold ?? 0) > 0 || e.on_error === "fail_open" : coversGeneration(e) && (e.output?.mode ?? "off") !== "block"));
+  || (isModelRule(e) ? (e.scope ?? "new_content") === "new_content" || (e.threshold ?? 0) > 0 || e.on_error === "fail_open"
+    // A pattern rule that may check responses more strictly, or that stops or holds them and lets one it can't check go on.
+    : coversGeneration(e) && ((e.output?.mode ?? "off") !== "block" || (e.on_error === "fail_open" && enforcesOutput(e.output?.mode)))));
 
 /** The output modes, weakest first (a tightening may only move up). */
 const outputModes: OutputMode[] = ["off", "monitor", "stop", "block"];
@@ -246,13 +248,16 @@ export function tightenRule(ask: ReturnType<typeof useAction>, rule: EffectiveEn
   const mode = (rule.output?.mode ?? "off") as OutputMode, modes = outputModes.slice(outputModes.indexOf(mode) + 1);
   const outputs = !model && coversGeneration(rule) && modes.length > 0;
   // A tightening keeps the platform rule's failure mode: a fail-open rule
-  // made to stop or block responses sends what it can't check unchecked,
-  // unless the tightening also makes it refuse (offered in the same step).
-  const opens = !model && rule.on_error === "fail_open";
+  // that stops or holds responses (already, or made to here) sends one it
+  // can't check unchecked, unless the tightening makes it refuse, offered
+  // in the same step; when nothing else is left to tighten, that is the
+  // choice to make.
+  const closesOutput = !model && coversGeneration(rule) && rule.on_error === "fail_open" && (enforcesOutput(mode) || modes.some(enforcesOutput));
+  const enforced = (all: Record<string, string | undefined>) => enforcesOutput(all.output || mode);
   // A model rule may be read in full, or find more with a lower threshold.
   const widen = model && (rule.scope ?? "new_content") === "new_content", base = typeof rule.threshold === "number" ? rule.threshold : undefined;
   // A fail-open model rule is advisory under load: a workspace may make it refuse instead.
-  const lower = model && base !== undefined && base > 0, closes = model && rule.on_error === "fail_open", more = outputs || widen || lower || closes;
+  const lower = model && base !== undefined && base > 0, closes = model && rule.on_error === "fail_open", more = outputs || widen || lower || closes || closesOutput;
   // A model rule's tightening must change something: an action, refusing what it can't read, the scope, the threshold or the failure mode.
   const unchanged = (all: Record<string, string | undefined>) => model && !all.action && !all.scope && !all.threshold?.trim() && !all.on_error && !((current === "block" || all.action === "block") && all.uninspectable);
   // The first model setting offered says a choice is needed while none is made.
@@ -280,13 +285,15 @@ export function tightenRule(ask: ReturnType<typeof useAction>, rule: EffectiveEn
       validate: (v: string) => thresholdError(v) ?? (Number(v) >= base! ? `Enter a threshold lower than the platform's ${base}: a workspace can only lower it.` : undefined) }] : []),
     ...(closes ? [{ name: "on_error", label: "If the detector can't answer", type: "select" as const, value: "", requiredWhen: needed("on_error"), help: failOpenNote,
       options: [{ value: "", label: "Keep: the request goes on unjudged, recorded" }, { value: "fail_closed", label: "Refuse the request (also when the gateway's guardrail capacity is full)" }] }] : []),
-    ...(outputs ? [{ name: "output", label: "On responses", type: "select" as const, value: options.length || unread ? "" : modes[0], help: outputHelp, required: !options.length && !unread,
-      // A tightening that keeps everything would change nothing: then responses must be chosen.
+    ...(outputs ? [{ name: "output", label: "On responses", type: "select" as const, value: options.length || unread || closesOutput ? "" : modes[0], help: outputHelp, required: !options.length && !unread && !closesOutput,
+      // A tightening that keeps everything would change nothing: then responses (or the failure mode) must be chosen.
       // A hidden "What it can't read" (shown only for a rule that blocks or is made to) counts for nothing.
-      requiredWhen: (all: Record<string, string | undefined>) => !all.action && !((current === "block" || all.action === "block") && all.uninspectable),
-      options: [...(options.length || unread ? [{ value: "", label: mode === "off" ? "Keep: responses are not checked" : `Keep: ${outputModeLabels[mode].split(":")[0]}` }] : []), ...modes.map(m => ({ value: m, label: outputModeLabels[m] }))] }] : []),
-    ...(outputs && opens ? [{ name: "on_error", label: "If the rule can't check a response", type: "select" as const, value: "",
-      visibleWhen: (all: Record<string, string | undefined>) => enforcesOutput(all.output),
+      requiredWhen: (all: Record<string, string | undefined>) => !all.action && !all.on_error && !((current === "block" || all.action === "block") && all.uninspectable),
+      options: [...(options.length || unread || closesOutput ? [{ value: "", label: mode === "off" ? "Keep: responses are not checked" : `Keep: ${outputModeLabels[mode].split(":")[0]}` }] : []), ...modes.map(m => ({ value: m, label: outputModeLabels[m] }))] }] : []),
+    ...(closesOutput ? [{ name: "on_error", label: "If the rule can't check a response", type: "select" as const, value: "",
+      visibleWhen: enforced,
+      // The one change left: required while nothing else is chosen.
+      requiredWhen: (all: Record<string, string | undefined>) => enforced(all) && !all.action && !all.output && !((current === "block" || all.action === "block") && all.uninspectable),
       help: "The platform rule lets a response it can't check go on (its failure mode stays unless this tightening changes it): past the size checked, the gateway busy, or a pattern too long for the stop window, the response is sent unchecked and recorded.",
       options: [{ value: "", label: "Keep: the response goes on unchecked, recorded" }, { value: "fail_closed", label: "Refuse: withhold or cut a response the rule can't check (it is still charged)" }] }] : []),
   ],
@@ -300,7 +307,7 @@ export function tightenRule(ask: ReturnType<typeof useAction>, rule: EffectiveEn
       const blocks = current === "block" || v.action === "block";
       const deny = (blocks && v.uninspectable === "deny") || existing?.uninspectable === "deny" ? { uninspectable: "deny" } : {};
       // A failure mode chosen for stopped or held responses is sent only while one is chosen.
-      const onError = v.on_error && (model || enforcesOutput(v.output)) ? { on_error: v.on_error } : {};
+      const onError = v.on_error && (model || enforcesOutput(v.output || mode)) ? { on_error: v.on_error } : {};
       return guardrailWrite(() => save([...others.map(toInput), { ...kept, tightens: rule.id, ...action, ...deny, ...output, ...scope, ...threshold, ...onError }], signal), names);
     } });
 }
@@ -309,10 +316,10 @@ const tighteningSentence = (e: Tightening) => [
   ...(e.input?.action ? [`On input: ${actionLabels[e.input.action]}`] : []),
   ...(e.uninspectable === "deny" ? ["Refuses what it can't read"] : []),
   ...(e.output?.mode && e.output.mode !== "off" ? [`On responses: ${outputModeLabels[e.output.mode as OutputMode]?.split(":")[0] ?? e.output.mode}`] : []),
-  ...(e.on_error === "fail_closed" ? ["Refuses the request if the rule can't run"] : []),
+  ...(e.on_error === "fail_closed" ? ["Refuses the request, or withholds the response, if the rule can't check it"] : []),
   ...(e.scope === "all" ? ["Reads all turns"] : []),
   ...(typeof e.threshold === "number" ? [`Threshold: ${e.threshold}`] : []),
-].join(" · ") || "Refuses the request if the rule can't run";
+].join(" · ") || "Refuses the request, or withholds the response, if the rule can't check it";
 
 /** PUT a platform layer (type default or override) built from `from`: `local_only` is stated every time. */
 export const putPlatformLayer = (path: string, from: RuleSet | null | undefined, localOnly: boolean, rules: Record<string, unknown>[], signal: AbortSignal) => api(path, { method: "PUT", body: { local_only: localOnly, expected: expectedOf(from), rules }, signal });
