@@ -1008,6 +1008,20 @@
                       }
                     ]
                   },
+                  "output_inactive_reason": {
+                    "anyOf": [
+                      {
+                        "type": "null"
+                      },
+                      {
+                        "enum": [
+                          "pattern_unbounded"
+                        ],
+                        "x-omg-unobserved-branch": "#845: a stop rule whose custom pattern this replica's stop window can't hold arises only when its platform rule gains an unbounded pattern after a tightening to stop; the fixtures store no such rule (a management test covers it)."
+                      }
+                    ],
+                    "description": "#845: pattern_unbounded when the entry stops responses (output.mode stop, its own or a tightening's) but a custom pattern can match more than this replica's stop window holds (GATEWAY_GUARDRAIL_OUTPUT_HOLDBACK_BYTES less 33 bytes, at most 1,024 bytes): it then fails under its on_error instead of stopping the stream; null otherwise."
+                  },
                   "input": {
                     "additionalProperties": false,
                     "properties": {
@@ -1156,7 +1170,8 @@
                   "revision",
                   "tightened_by",
                   "active",
-                  "inactive_reason"
+                  "inactive_reason",
+                  "output_inactive_reason"
                 ],
                 "type": "object"
               },
@@ -2713,6 +2728,20 @@
                       }
                     ]
                   },
+                  "output_inactive_reason": {
+                    "anyOf": [
+                      {
+                        "type": "null"
+                      },
+                      {
+                        "enum": [
+                          "pattern_unbounded"
+                        ],
+                        "x-omg-unobserved-branch": "#845: a stop rule whose custom pattern this replica's stop window can't hold arises only when its platform rule gains an unbounded pattern after a tightening to stop; the fixtures store no such rule (a management test covers it)."
+                      }
+                    ],
+                    "description": "#845: pattern_unbounded when the entry stops responses (output.mode stop, its own or a tightening's) but a custom pattern can match more than this replica's stop window holds (GATEWAY_GUARDRAIL_OUTPUT_HOLDBACK_BYTES less 33 bytes, at most 1,024 bytes): it then fails under its on_error instead of stopping the stream; null otherwise."
+                  },
                   "input": {
                     "additionalProperties": false,
                     "properties": {
@@ -2861,7 +2890,8 @@
                   "revision",
                   "tightened_by",
                   "active",
-                  "inactive_reason"
+                  "inactive_reason",
+                  "output_inactive_reason"
                 ],
                 "type": "object"
               },
@@ -4182,6 +4212,20 @@
                   }
                 ]
               },
+              "output_inactive_reason": {
+                "anyOf": [
+                  {
+                    "type": "null"
+                  },
+                  {
+                    "enum": [
+                      "pattern_unbounded"
+                    ],
+                    "x-omg-unobserved-branch": "#845: a stop rule whose custom pattern this replica's stop window can't hold arises only when its platform rule gains an unbounded pattern after a tightening to stop; the fixtures store no such rule (a management test covers it)."
+                  }
+                ],
+                "description": "#845: pattern_unbounded when the entry stops responses (output.mode stop, its own or a tightening's) but a custom pattern can match more than this replica's stop window holds (GATEWAY_GUARDRAIL_OUTPUT_HOLDBACK_BYTES less 33 bytes, at most 1,024 bytes): it then fails under its on_error instead of stopping the stream; null otherwise."
+              },
               "input": {
                 "additionalProperties": false,
                 "properties": {
@@ -4330,7 +4374,8 @@
               "revision",
               "tightened_by",
               "active",
-              "inactive_reason"
+              "inactive_reason",
+              "output_inactive_reason"
             ],
             "type": "object"
           },
@@ -5915,6 +5960,20 @@
                       }
                     ]
                   },
+                  "output_inactive_reason": {
+                    "anyOf": [
+                      {
+                        "type": "null"
+                      },
+                      {
+                        "enum": [
+                          "pattern_unbounded"
+                        ],
+                        "x-omg-unobserved-branch": "#845: a stop rule whose custom pattern this replica's stop window can't hold arises only when its platform rule gains an unbounded pattern after a tightening to stop; the fixtures store no such rule (a management test covers it)."
+                      }
+                    ],
+                    "description": "#845: pattern_unbounded when the entry stops responses (output.mode stop, its own or a tightening's) but a custom pattern can match more than this replica's stop window holds (GATEWAY_GUARDRAIL_OUTPUT_HOLDBACK_BYTES less 33 bytes, at most 1,024 bytes): it then fails under its on_error instead of stopping the stream; null otherwise."
+                  },
                   "input": {
                     "additionalProperties": false,
                     "properties": {
@@ -6063,7 +6122,8 @@
                   "revision",
                   "tightened_by",
                   "active",
-                  "inactive_reason"
+                  "inactive_reason",
+                  "output_inactive_reason"
                 ],
                 "type": "object"
               },
@@ -7410,6 +7470,20 @@
                   }
                 ]
               },
+              "output_inactive_reason": {
+                "anyOf": [
+                  {
+                    "type": "null"
+                  },
+                  {
+                    "enum": [
+                      "pattern_unbounded"
+                    ],
+                    "x-omg-unobserved-branch": "#845: a stop rule whose custom pattern this replica's stop window can't hold arises only when its platform rule gains an unbounded pattern after a tightening to stop; the fixtures store no such rule (a management test covers it)."
+                  }
+                ],
+                "description": "#845: pattern_unbounded when the entry stops responses (output.mode stop, its own or a tightening's) but a custom pattern can match more than this replica's stop window holds (GATEWAY_GUARDRAIL_OUTPUT_HOLDBACK_BYTES less 33 bytes, at most 1,024 bytes): it then fails under its on_error instead of stopping the stream; null otherwise."
+              },
               "input": {
                 "additionalProperties": false,
                 "properties": {
@@ -7558,7 +7632,8 @@
               "revision",
               "tightened_by",
               "active",
-              "inactive_reason"
+              "inactive_reason",
+              "output_inactive_reason"
             ],
             "type": "object"
           },

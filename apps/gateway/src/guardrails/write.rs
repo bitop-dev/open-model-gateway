@@ -609,7 +609,7 @@ pub fn validate(
 /// `guardrail_pattern_invalid`). Replicas may differ: the engine checks
 /// again when it reads a window, and a rule that does not fit fails under
 /// its `on_error`.
-fn stops_within(r: &Rule) -> bool {
+pub(crate) fn stops_within(r: &Rule) -> bool {
     let holdback = super::stop::holdback();
     r.detector
         .patterns

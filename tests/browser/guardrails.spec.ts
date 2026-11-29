@@ -284,3 +284,62 @@ test("a platform admin adds a System One rule and the workspace sees where its t
     for (const session of [alex, operator]) await session.context.close();
   }
 });
+
+/*
+ * Output blocking (#845): a Team admin adds a rule that holds responses
+ * (Block on responses, input off) through the rule dialog, which offers Stop
+ * and Block and says a withheld response is still charged. A response the
+ * rule finds something in is withheld: a complete one is refused with
+ * `guardrail_output_blocked`, a streamed one ends with the terminal error and
+ * none of the reply, and the request page shows the response's decision.
+ * The mock provider's reply is fixed text; nothing of it is matched text a
+ * test reads.
+ */
+test("a workspace rule withholds a response and the request page shows it", async ({ browser }) => {
+  const ws = readFixture().product!, unique = Date.now().toString(36);
+  const rule = `Hold replies ${unique}`, local = `/workspaces/${ws}/guardrails`;
+  const alex = await signIn(browser, "alex");
+  try {
+    await alex.page.goto(`/workspaces/${ws}/settings?tab=guardrails`);
+    await alex.page.getByRole("button", { name: "Add rule" }).click();
+    const add = alex.page.getByRole("dialog", { name: "Add a rule to this workspace's rules" });
+    await add.getByRole("textbox", { name: "Name" }).fill(rule);
+    await add.getByRole("combobox", { name: "Looks for" }).selectOption("custom");
+    await add.getByRole("textbox", { name: "Patterns" }).fill("upstream reply");
+    await add.getByRole("combobox", { name: "On input" }).selectOption("off");
+    const responses = add.getByRole("combobox", { name: /^On responses/ });
+    await expect(responses.locator("option", { hasText: /^Stop:/ })).toHaveCount(1);
+    await responses.selectOption("block");
+    await expect(add.getByText(/a cut or withheld response is still charged/)).toBeVisible();
+    await add.getByRole("button", { name: "Add rule" }).click();
+    await expect(add).toBeHidden();
+    const effective = alex.page.getByRole("table", { name: /^Guardrails in effect for / });
+    await expect(effective.getByText(/holds each response until it ended and was checked/)).toBeVisible();
+    await expectAccessible(alex.page, "workspace guardrails with an output block rule");
+
+    const created = await api(alex.page, "POST", `/workspaces/${ws}/keys`, { name: `output-${unique}`, expires_in_days: 1, model_ids: null });
+    expect(created.status()).toBe(200);
+    const key = await created.json();
+    const send = (stream: boolean) => fetch(`${BASE_URL}/v1/chat/completions`, { method: "POST", headers: { authorization: `Bearer ${key.token}`, "content-type": "application/json" }, body: JSON.stringify({ model: "mock/chat", messages: [{ role: "user", content: "Say hello" }], max_completion_tokens: 16, stream }) });
+    const complete = await send(false);
+    expect(complete.status).toBe(400);
+    const body = JSON.stringify(await complete.json());
+    expect(body).toContain("guardrail_output_blocked");
+    expect(body).not.toContain("upstream reply");
+    const streamed = await send(true);
+    expect(streamed.status).toBe(200);
+    const events = await streamed.text();
+    expect(events).toContain("guardrail_output_blocked");
+    expect(events).not.toContain("upstream reply");
+    expect(events).not.toContain("[DONE]");
+    const id = complete.headers.get("x-request-id");
+    await alex.page.goto(`/workspaces/${ws}/requests/${id}`);
+    const decisions = alex.page.getByRole("table", { name: "Guardrail decisions" });
+    await expect(decisions.getByText("Blocked")).toBeVisible();
+    await expect(decisions.getByText("Response")).toBeVisible();
+    await expectAccessible(alex.page, "request whose response was withheld");
+  } finally {
+    expect((await api(alex.page, "PUT", local, { expected: await built(alex.page, local, "local"), rules: [] })).status()).toBe(200);
+    await alex.context.close();
+  }
+});
