@@ -670,6 +670,9 @@ fn inference_limits_from_env() -> Result<crate::inference::EngineLimits> {
         guardrail_output: crate::guardrails::output::OutputLimits::from_lookup(|name| {
             std::env::var(name).ok()
         })?,
+        guardrail_concurrency: crate::inference::guardrail_concurrency(|name| {
+            std::env::var(name).ok()
+        })?,
     })
 }
 

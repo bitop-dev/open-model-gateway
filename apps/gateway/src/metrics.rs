@@ -381,6 +381,11 @@ pub(crate) fn capacity_denied() -> InferenceError {
     METRICS.observe_capacity_denial();
     InferenceError::Busy
 }
+/// [`capacity_denied`] for the guardrail detector pool, under its own scope.
+pub(crate) fn guardrail_capacity_denied() -> InferenceError {
+    METRICS.observe_guardrail_capacity_denial();
+    InferenceError::Busy
+}
 
 pub(crate) fn observe_admission(result: &Result<(), InferenceError>) {
     if let Err(error) = result {
