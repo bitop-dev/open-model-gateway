@@ -36,12 +36,13 @@ pub(super) const LOOSEN_NOT_ALLOWED: &str =
     "A workspace may tighten a platform guardrail rule, never weaken, replace or remove it";
 pub(super) const REDACT_GENERATION_ONLY: &str =
     "A redact rule rewrites the text of generation requests only: name no other workload";
-pub(super) const MODEL_UNAVAILABLE: &str = "detector.model must name an enabled model in the catalog that serves this detector's protocol (System One: systemone)";
-pub(super) const MODEL_CATEGORIES: &str = "detector.categories names a category this detector has no question for: a model rule looks for moderation, prompt_injection or personal_data";
+pub(super) const MODEL_UNAVAILABLE: &str = "detector.model must name an enabled model in the catalog that serves this detector's protocol (System One: systemone; LLM judge: chat_completions)";
+pub(super) const MODEL_CATEGORIES: &str = "detector.categories names a category this detector has no question for: a model rule looks for moderation, prompt_injection or personal_data (an LLM-judge rule also for custom alone, by its own detector.rubric)";
 pub(super) const MODEL_RULE_LOCAL: &str = "detector.kind names a model detector, whose rules are the platform's: a workspace's own layer may tighten one, never add one";
 pub(super) const MODEL_ACTION: &str = "input.action names an action this rule's detector does not take (a model rule monitors or blocks)";
-pub(super) const RULE_UNWRITABLE: &str = "the layer holds a rule this API cannot write back (an LLM-judge rule, or a System One rule naming personal-data kinds), named by rule; a PUT replaces the whole layer and would drop it";
-pub(super) const MODEL_OUTPUT: &str = "output.mode names an output mode this rule's detector does not run (a model rule reads input only: off)";
+pub(super) const RULE_UNWRITABLE: &str = "the layer holds a rule this API cannot write back (a model rule naming personal-data kinds, or one this release cannot run), named by rule; a PUT replaces the whole layer and would drop it";
+pub(super) const MODEL_OUTPUT: &str = "output.mode names an output mode this rule's detector does not run (a model rule: off, monitor or block; never stop)";
+pub(super) const RUBRIC_INVALID: &str = "detector.rubric is an LLM-judge rule's own rubric, for category custom alone: one line of 1 to 2,000 characters, not only whitespace, with no control, line or paragraph separator or invisible format character";
 pub(super) const SCOPE_NOT_MODEL: &str =
     "scope is a model rule's: what its detector model reads (new_content or all)";
 pub(super) const LAYER_CHANGED: &str =
@@ -150,6 +151,7 @@ fn refused(r: Refusal) -> GuardrailError {
                 F::InputAction => MODEL_ACTION,
                 F::OutputMode => MODEL_OUTPUT,
                 F::Scope => SCOPE_NOT_MODEL,
+                F::Rubric => RUBRIC_INVALID,
             };
             GuardrailError::Api(ApiError(StatusCode::BAD_REQUEST, message))
         }

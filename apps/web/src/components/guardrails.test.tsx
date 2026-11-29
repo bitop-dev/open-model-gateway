@@ -889,6 +889,47 @@ describe("System One rules (#843)", () => {
       scope: "all", threshold: 0.3, timeout_ms: 5000, on_error: "fail_open", workloads: ["generation", "embeddings"],
     }]);
   });
+  it("adds a judge rule with its own rubric, choosing only among chat models, and checking responses (#844)", async () => {
+    const data: TypeDefault = { kind: "team", rule_set: platformSet, inspected_workloads: ["generation", "embeddings"] };
+    const fetch = serve({ [typeDefaultPath("team")]: () => data, [`/api/v1/platform/models`]: () => models });
+    const user = mount(<AdminGuardrails session={admin} tab="team" onTabChange={() => {}} />);
+    await user.click(await screen.findByRole("button", { name: "Add rule" }));
+    await user.type(screen.getByLabelText("Name"), "Falcon");
+    await user.selectOptions(screen.getByLabelText("Detector"), "llm_judge");
+    await user.type(screen.getByRole("combobox", { name: /^Judge model/ }), "company");
+    // While the choices are open: the chat model, never the System One model.
+    expect(await screen.findByRole("option", { name: "Chat · company/chat" })).toBeTruthy();
+    expect(screen.queryByRole("option", { name: /company\/guard/ })).toBeNull();
+    await user.click(screen.getByRole("option", { name: "Chat · company/chat" }));
+    expect(fetch.mock.calls.some(([path]) => String(path).startsWith("/api/v1/platform/models?type=generation&enabled=true&q=company"))).toBe(true);
+    expect(screen.getByText(/a model that reasons by default is cut off on every check/)).toBeTruthy();
+    await user.selectOptions(screen.getByLabelText("Judges by"), "custom");
+    expect(screen.queryByRole("checkbox", { name: /^Moderation: harmful content/ })).toBeNull();
+    // A rubric is written before the rule is added.
+    await user.click(screen.getByRole("button", { name: "Add rule" }));
+    expect(writes(fetch)).toHaveLength(0);
+    await user.type(screen.getByLabelText(/^Rubric/), "Flag the text if it names Project Falcon.");
+    await user.selectOptions(screen.getByLabelText("On input"), "monitor");
+    expect([...(screen.getByLabelText(/^On responses/) as HTMLSelectElement).options].map(o => o.value).filter(Boolean)).toEqual(["off", "monitor", "block"]);
+    await user.selectOptions(screen.getByLabelText(/^On responses/), "block");
+    await user.click(screen.getByRole("button", { name: "Add rule" }));
+    await waitFor(() => expect(writes(fetch)).toHaveLength(1));
+    expect(writes(fetch)[0]![2].rules).toEqual([toInput(secrets), {
+      name: "Falcon", protection: "custom", detector: { kind: "llm_judge", categories: ["custom"], model: "company/chat", rubric: "Flag the text if it names Project Falcon." },
+      input: { action: "monitor" }, output: { mode: "block" }, scope: "new_content", threshold: 0.5, timeout_ms: 5000, workloads: ["generation", "embeddings"],
+    }]);
+  });
+  it("writes a judge rule back with its rubric when its layer is saved", async () => {
+    const judge: StoredRule = { ...guard, id: "r-judge", name: "Falcon", protection: "custom", output: { mode: "block" }, detector: { kind: "llm_judge", categories: ["custom"], model: "company/chat", egress: "model", rubric: "Flag the text if it names Project Falcon.", has_rubric: true } };
+    const data: TypeDefault = { kind: "team", rule_set: { ...platformSet, rules: [secrets, judge] }, inspected_workloads: ["generation", "embeddings"] };
+    const fetch = serve({ [typeDefaultPath("team")]: () => data, [`/api/v1/platform/models`]: () => models });
+    const user = mount(<AdminGuardrails session={admin} tab="team" onTabChange={() => {}} />);
+    await user.click(await screen.findByRole("button", { name: "Remove Secrets" }));
+    await user.click(await screen.findByRole("button", { name: "Remove" }));
+    await waitFor(() => expect(writes(fetch)).toHaveLength(1));
+    expect(writes(fetch)[0]![2].rules).toEqual([toInput(judge)]);
+    expect((toInput(judge).detector as { rubric?: string }).rubric).toBe("Flag the text if it names Project Falcon.");
+  });
   it("offers no model detector where text stays inside the gateway, nor in a workspace's own layer", async () => {
     const data: TypeDefault = { kind: "team", rule_set: { ...platformSet, local_only: true }, inspected_workloads: ["generation", "embeddings"] };
     serve({ [typeDefaultPath("team")]: () => data });
@@ -928,7 +969,8 @@ describe("System One rules (#843)", () => {
     const actions = [...(screen.getByLabelText("On input") as HTMLSelectElement).options].map(o => o.value);
     expect(actions).toContain("block");
     expect(actions).not.toContain("redact");
-    expect(screen.queryByLabelText("On responses")).toBeNull();
+    // #844: responses checked more strictly, monitor then block, never stopped mid-stream.
+    expect([...(screen.getByLabelText(/^On responses/) as HTMLSelectElement).options].map(o => o.value).filter(Boolean)).toEqual(["monitor", "block"]);
     // Nothing chosen changes nothing: a choice is required until one is made, and nothing is sent.
     expect((screen.getByLabelText(/^On input/) as HTMLSelectElement).required).toBe(true);
     await user.click(screen.getByRole("button", { name: "Tighten" }));
@@ -955,9 +997,8 @@ describe("System One rules (#843)", () => {
     expect(writes(fetch)[0]![2].rules).toHaveLength(1);
   });
   it("shows a layer read-only while it holds a rule this release can't write back", async () => {
-    const judge: StoredRule = { ...guard, id: "r-judge", name: "Judge", protection: "custom", detector: { kind: "llm_judge", categories: ["custom"], model: "company/judge", egress: "model" } };
     const legacy: StoredRule = { ...guard, id: "r-legacy", name: "Old personal data", protection: "personal_data", detector: { ...guard.detector, categories: ["personal_data"], kinds: ["email"] } };
-    for (const held of [judge, legacy]) {
+    for (const held of [legacy]) {
       const data: TypeDefault = { kind: "team", rule_set: { ...platformSet, rules: [secrets, held] }, inspected_workloads: ["generation", "embeddings"] };
       const fetch = serve({ [typeDefaultPath("team")]: () => data });
       mount(<AdminGuardrails session={admin} tab="team" onTabChange={() => {}} />);

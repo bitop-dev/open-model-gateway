@@ -5,7 +5,7 @@ use super::*;
 /// `guardrail_policy.updated`: the layer, its revision, and each entry's id,
 /// what it refuses and what changes where its text goes and how it is
 /// enforced (detector kind and model, scope, threshold, `on_error`,
-/// `timeout_ms`); custom patterns only as a count.
+/// `timeout_ms`); custom patterns and rubrics only as counts.
 pub(super) async fn audit(
     tx: &mut Transaction<'_, Postgres>,
     u: &impl Actor,
@@ -40,11 +40,18 @@ pub(super) async fn audit(
             Entry::Tightens(..) => 0,
         })
         .sum();
+    // A judge rule's own rubric is configuration text, audited as custom
+    // pattern text is: a count, never the text.
+    let rubrics = rules
+        .iter()
+        .filter(|r| matches!(&r.entry, Entry::Rule(rule) if rule.detector.rubric.is_some()))
+        .count();
     let mut metadata = json!({
         "layer": scope.layer().as_str(),
         "revision": revision,
         "rules": summary,
         "custom_patterns": patterns,
+        "custom_rubrics": rubrics,
         "count": rules.len(),
         "reset": revision.is_none(),
     });
@@ -65,7 +72,8 @@ pub(super) async fn audit(
 /// platform rule a tightening entry names, its closed codes (action, output
 /// mode, uninspectable, workloads, detector, scope, `on_error`), its detector
 /// model's catalog name, threshold and timeout; the layer, revision and
-/// flags; a pattern count. Never a rule's name or a custom pattern.
+/// flags; pattern and rubric counts. Never a rule's name, a custom pattern
+/// or a rubric.
 pub(in crate::management) fn audit_field(action: &str, k: &str, v: &Value) -> bool {
     if action != "guardrail_policy.updated" {
         return false;
@@ -75,7 +83,7 @@ pub(in crate::management) fn audit_field(action: &str, k: &str, v: &Value) -> bo
             matches!(s, "type_default" | "workspace_override" | "workspace_local")
         }),
         "revision" => v.is_null() || v.is_u64(),
-        "custom_patterns" => v.is_u64(),
+        "custom_patterns" | "custom_rubrics" => v.is_u64(),
         "local_only" | "reset" => v.is_boolean(),
         "rules" => v.as_array().is_some_and(|rules| {
             rules.len() <= crate::guardrails::policy::MAX_RULES

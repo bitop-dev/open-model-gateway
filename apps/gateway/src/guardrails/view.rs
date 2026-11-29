@@ -6,8 +6,9 @@ use uuid::Uuid;
 
 // --- Responses -----------------------------------------------------------------
 
-/// A rule as JSON. `patterns` are shown to callers who may read the layer's
-/// configuration, else only their count.
+/// A rule as JSON. `patterns` (and a judge rule's own rubric) are shown to
+/// callers who may read the layer's configuration, else only their count
+/// (and that it has one).
 pub fn rule_json(id: Uuid, entry: &Entry, show_patterns: bool) -> Value {
     match entry {
         Entry::Rule(r) => {
@@ -19,6 +20,14 @@ pub fn rule_json(id: Uuid, entry: &Entry, show_patterns: bool) -> Value {
             });
             if show_patterns {
                 detector["patterns"] = json!(r.detector.patterns);
+            }
+            // A judge rule's own rubric (#844): configuration text, shown to
+            // whom custom patterns are shown; to others only that it has one.
+            if let Some(rubric) = &r.detector.rubric {
+                detector["has_rubric"] = json!(true);
+                if show_patterns {
+                    detector["rubric"] = json!(rubric);
+                }
             }
             // A model rule's detector model (#843).
             if let Some(model) = r

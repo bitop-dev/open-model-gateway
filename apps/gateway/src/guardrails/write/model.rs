@@ -90,8 +90,8 @@ pub(super) fn systemone_runnable(r: &Rule) -> Result<(), Refusal> {
 /// Whether this release runs a stored LLM-judge rule: one naming its
 /// detector model, monitoring or blocking input, and either looking only for
 /// the categories its built-in rubrics cover, or only for `custom` by a
-/// rubric of its own (0105). The API writes no judge rule yet
-/// (`available::MODEL_WRITES`).
+/// rubric of its own (0105). A platform layer's write checks the same before
+/// storing one (`validate`).
 pub(super) fn judge_runnable(r: &Rule) -> Result<(), Refusal> {
     use crate::guardrails::policy::{Category, Protection, available::judge};
     if r.detector.reference.is_none()
@@ -131,20 +131,17 @@ pub(super) fn judge_runnable(r: &Rule) -> Result<(), Refusal> {
 }
 
 /// A PUT replaces the whole layer: one that would drop a stored rule this
-/// API cannot write back (a judge rule and its rubric, a System One rule
-/// naming personal-data kinds, a model rule this release cannot run) is
-/// refused, naming the rule, so no write erases it silently. So is one that
-/// keeps a stored model rule whose output mode the API does not write
-/// (`MODEL_WRITE_OUTPUT_MODES`): the PUT could only set it `off`.
+/// API cannot write back (a model rule naming personal-data kinds, or one
+/// this release cannot run) is refused, naming the rule, so no write erases
+/// it silently.
 pub(super) fn keeps_unwritable(cx: &WriteContext<'_>, kept: &HashSet<Uuid>) -> Result<(), Refusal> {
     let Some(current) = cx.current else {
         return Ok(());
     };
     for stored in &current.rules {
         if let Entry::Rule(r) = &stored.entry
-            && (!kept.contains(&stored.id) && !writable(r)
-                || r.detector.kind.model()
-                    && !available::MODEL_WRITE_OUTPUT_MODES.contains(&r.output_mode))
+            && !kept.contains(&stored.id)
+            && !writable(r)
         {
             return Err(Refusal::Unwritable(stored.id));
         }
@@ -157,9 +154,33 @@ pub(super) fn writable(r: &Rule) -> bool {
     !r.detector.kind.model()
         || (available::MODEL_WRITES.contains(&r.detector.kind)
             && r.detector.kinds.is_empty()
-            && r.detector.rubric.is_none()
+            && (r.detector.rubric.is_none() || r.detector.kind == DetectorKind::LlmJudge)
             && available::MODEL_WRITE_OUTPUT_MODES.contains(&r.output_mode)
             && runnable(r).is_ok())
+}
+
+/// A rule's own rubric as written (#844, 0105): an LLM-judge rule's, for
+/// `custom` alone, one line of 1 to 2,000 characters
+/// (`judge::valid_rubric`, the same rule as the database's CHECK). Written
+/// by Platform Admins only: a model rule belongs to a platform layer
+/// (`model_rule_fits`, and 0106's trigger), whose writers are the
+/// platform's.
+pub(super) fn rubric_of(
+    kind: DetectorKind,
+    rubric: Option<String>,
+    categories: &BTreeSet<Category>,
+) -> Result<Option<String>, Refusal> {
+    let Some(rubric) = rubric else {
+        return Ok(None);
+    };
+    let custom_only = categories.len() == 1 && categories.contains(&Category::Custom);
+    if kind != DetectorKind::LlmJudge
+        || !custom_only
+        || !crate::guardrails::judge::valid_rubric(&rubric)
+    {
+        return Err(Refusal::DetectorField(DetectorField::Rubric));
+    }
+    Ok(Some(rubric))
 }
 
 /// Whether a model rule may be written here: a model rule is the platform's

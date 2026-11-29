@@ -26,7 +26,8 @@ export type DetectorScope = "new_content" | "all";
 /** #843: whether a workspace can use a model rule's detector model now, and the providers of its enabled routes (where the text goes). */
 export type ModelStatus = { usable: boolean; reason: "missing" | "disabled" | "unsupported" | "not_available" | "no_route" | null; providers: string[] };
 export type Detector = { kind: "pattern" | "systemone" | "llm_judge" | "external"; categories: Category[]; patterns?: string[]; pattern_count?: number; kinds?: Kind[]; egress?: Egress;
-  /** #843: a model rule's detector model (a catalog name). */ model?: string; /** #843: the workspace's view only (the effective rules). */ model_status?: ModelStatus };
+  /** #843: a model rule's detector model (a catalog name). */ model?: string; /** #843: the workspace's view only (the effective rules). */ model_status?: ModelStatus;
+  /** #844: a judge rule's own rubric (category custom alone), shown where patterns are; `has_rubric` otherwise. */ rubric?: string; has_rubric?: boolean };
 /** A stored rule of a layer. */
 export type StoredRule = {
   id: string; name: string; protection: Protection; detector: Detector;
@@ -67,12 +68,11 @@ export const isTightening = (e: Entry | EffectiveEntry): e is Tightening => "tig
 /** #843: a rule a detector model decides (System One, the LLM judge): it sends the text it reads to that model. */
 export const isModelRule = (e: Partial<StoredRule>) => e.detector?.kind === "systemone" || e.detector?.kind === "llm_judge";
 /**
- * A stored rule this dashboard can't write back as it is (#843): a judge
- * rule (#844 writes them) and a System One rule naming personal-data kinds
- * (stored before 0106). A save of its layer would drop or change it, so the
+ * A stored rule this dashboard can't write back as it is (#843): a model
+ * rule naming personal-data kinds (stored before 0106). A save of its layer would drop or change it, so the
  * layer is shown read-only.
  */
-export const unwritable = (e: Entry) => !isTightening(e) && (e.detector.kind === "llm_judge" || (e.detector.kind === "systemone" && (e.detector.kinds?.length ?? 0) > 0));
+export const unwritable = (e: Entry) => !isTightening(e) && isModelRule(e) && (e.detector.kinds?.length ?? 0) > 0;
 
 export const actionLabels: Record<InputAction, string> = { off: "Off", monitor: "Monitor", redact: "Redact", block: "Block" };
 export const actionHelp: Record<InputAction, string> = { off: "Not checked on input.", monitor: "Recorded; the request goes on.", redact: "Matches are replaced before sending.", block: "The request is refused before anything is sent." };
@@ -255,7 +255,7 @@ export function toInput(e: Entry): Record<string, unknown> {
   const rule = e as StoredRule;
   return {
     id: rule.id, name: rule.name, protection: rule.protection,
-    detector: { kind: rule.detector.kind, categories: rule.detector.categories, ...(rule.detector.patterns?.length ? { patterns: rule.detector.patterns } : {}), ...(rule.detector.kinds?.length ? { kinds: rule.detector.kinds } : {}), ...present("model", rule.detector.model) },
+    detector: { kind: rule.detector.kind, categories: rule.detector.categories, ...(rule.detector.patterns?.length ? { patterns: rule.detector.patterns } : {}), ...(rule.detector.kinds?.length ? { kinds: rule.detector.kinds } : {}), ...present("model", rule.detector.model), ...present("rubric", rule.detector.rubric) },
     // A model rule's scope: left out, it would be stored as new_content.
     ...present("scope", rule.scope),
     input: { action: rule.input.action, ...present("redact_scope", rule.input.redact_scope) }, ...present("output", rule.output), ...present("on_error", rule.on_error), ...present("workloads", rule.workloads),
@@ -268,7 +268,7 @@ export function toInput(e: Entry): Record<string, unknown> {
  * show keep their stored values.
  */
 export function ruleInput(v: Record<string, string | undefined>, base?: Record<string, unknown>): Record<string, unknown> {
-  if (v.detector === "systemone") return modelRuleInput(v, base);
+  if (v.detector === "systemone" || v.detector === "llm_judge") return modelRuleInput(v, base);
   const looks = (v.protection ?? "secrets") as LooksFor, patterns = (v.patterns ?? "").split("\n").map(p => p.trim()).filter(Boolean);
   const workloads = v.workloads ? parseCheckboxValues(v.workloads) : [];
   const { on_error: _stored, ...kept } = base ?? {};
@@ -302,18 +302,22 @@ export function ruleInput(v: Record<string, string | undefined>, base?: Record<s
 /** The categories a System One rule asks about, in the order the dialog offers them. */
 export const systemoneCategories: Category[] = ["moderation", "prompt_injection", "personal_data"];
 /**
- * A System One rule's PUT entry from the rule dialog (#843): its model,
- * categories, action, threshold, timeout and scope. Its protection is one of
- * its categories: the stored one while it still is, else the first chosen.
+ * A model rule's PUT entry from the rule dialog (#843, #844): System One or
+ * the LLM judge, its model, categories (or a judge rule's own rubric, for
+ * custom alone), action, output mode, threshold, timeout and scope. Its
+ * protection is one of its categories: the stored one while it still is,
+ * else the first chosen.
  */
 function modelRuleInput(v: Record<string, string | undefined>, base?: Record<string, unknown>): Record<string, unknown> {
-  const chosen = parseCheckboxValues(v.categories ?? "[]"), categories = systemoneCategories.filter(c => chosen.includes(c));
+  const judge = v.detector === "llm_judge", own = judge && v.judge_looks === "custom";
+  const chosen = parseCheckboxValues(v.categories ?? "[]"), categories: Category[] = own ? ["custom"] : systemoneCategories.filter(c => chosen.includes(c));
   const stored = base?.protection as Category | undefined, workloads = v.workloads ? parseCheckboxValues(v.workloads) : [];
+  const model = (judge ? v.judge_model : v.model) ?? "";
   return {
-    ...(base?.id ? { id: base.id } : {}), name: (v.name ?? "").trim(), protection: stored && categories.includes(stored) ? stored : categories[0],
-    detector: { kind: "systemone", categories, model: (v.model ?? "").trim() },
-    // Output stays as stored: this dialog does not set a model rule's output mode.
-    input: { action: v.model_action }, ...(base?.output ? { output: base.output } : {}), scope: v.scope || "new_content",
+    ...(base?.id ? { id: base.id } : {}), name: (v.name ?? "").trim(), protection: own ? "custom" : stored && categories.includes(stored) ? stored : categories[0],
+    detector: { kind: judge ? "llm_judge" : "systemone", categories, model: model.trim(), ...(own ? { rubric: (v.rubric ?? "").trim() } : {}) },
+    // The dialog's output mode: a new rule leaves out the default (off); an edited one sends what is chosen.
+    input: { action: v.model_action }, ...(v.model_output && (base || v.model_output !== "off") ? { output: { mode: v.model_output } } : base?.output ? { output: base.output } : {}), scope: v.scope || "new_content",
     ...(v.threshold ? { threshold: Number(v.threshold) } : {}), ...(v.timeout_ms ? { timeout_ms: Number(v.timeout_ms) } : {}),
     ...(v.on_error ? { on_error: v.on_error } : {}), ...(workloads.length ? { workloads } : {}),
     ...(v.uninspectable && (base || v.uninspectable !== "deny") ? { uninspectable: v.uninspectable } : {}),

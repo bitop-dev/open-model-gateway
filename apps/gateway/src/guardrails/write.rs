@@ -23,6 +23,9 @@ struct DetectorIn {
     /// A model rule's detector model: a public model name (#843).
     #[serde(default, deserialize_with = "not_null")]
     model: Option<String>,
+    /// An LLM-judge rule's own rubric, for `custom` alone (#844, 0105).
+    #[serde(default, deserialize_with = "not_null")]
+    rubric: Option<String>,
 }
 #[derive(Deserialize, Default)]
 #[serde(deny_unknown_fields)]
@@ -257,9 +260,12 @@ fn parse_rule(e: EntryIn) -> Result<Rule, Refusal> {
     if categories.is_empty() || categories.len() != d.categories.len() {
         return Err(Refusal::Invalid);
     }
+    let rubric = model::rubric_of(kind, d.rubric, &categories)?;
     // Before the pattern checks: `custom` and `secret` are pattern categories
-    // a model detector has no question for (#843).
+    // a model detector has no question for (#843), except a judge rule's
+    // `custom` by a rubric of its own (#844).
     if kind.model()
+        && rubric.is_none()
         && !categories
             .iter()
             .all(|c| model_categories(kind).contains(c))
@@ -306,8 +312,11 @@ fn parse_rule(e: EntryIn) -> Result<Rule, Refusal> {
         return Err(Refusal::Invalid);
     }
     let patterns = d.patterns.unwrap_or_default();
-    if categories.contains(&Category::Custom) != !patterns.is_empty() {
-        // Custom rules carry their patterns; built-in categories carry none.
+    // Custom rules carry their patterns, or (a judge rule) a rubric; built-in
+    // categories carry none.
+    if rubric.is_some() && !patterns.is_empty()
+        || rubric.is_none() && categories.contains(&Category::Custom) != !patterns.is_empty()
+    {
         return Err(Refusal::Invalid);
     }
     // A model rule asks about personal data as a whole: it names no kinds.
@@ -334,6 +343,7 @@ fn parse_rule(e: EntryIn) -> Result<Rule, Refusal> {
         detector: Detector {
             reference,
             scope,
+            rubric,
             ..Detector::written(kind, categories, patterns, kinds)
         },
         input_action,
