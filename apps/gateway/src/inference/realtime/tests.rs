@@ -63,6 +63,7 @@ impl InferenceRepository for Repo {
             .into_iter()
             .map(|id| Deployment {
                 image_input: false,
+                document_input: false,
                 id,
                 provider: "fake".into(),
                 upstream_model: "upstream".into(),
@@ -167,6 +168,7 @@ impl ProviderAdapter for Fake {
     fn capabilities(&self) -> Capabilities {
         Capabilities {
             image_input: false,
+            document_input: false,
             text_chat: false,
             streaming: false,
             tools: false,

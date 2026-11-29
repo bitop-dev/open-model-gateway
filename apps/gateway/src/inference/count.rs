@@ -124,11 +124,14 @@ pub fn estimate(request: &ChatRequest) -> u64 {
 
 /// The gateway estimate as a count. The estimate counts text only, so a
 /// request with an image (a Messages image block is a canonical image too)
-/// is refused with the field named rather than given a number that leaves
-/// it out; only a provider's own counter counts images.
+/// or a document is refused with the field named rather than given a number
+/// that leaves it out; only a provider's own counter counts them.
 pub(crate) fn estimated(request: &ChatRequest) -> Result<TokenCount, InferenceError> {
     if request.has_images() {
         return Err(InferenceError::InvalidField("image"));
+    }
+    if request.has_documents() {
+        return Err(InferenceError::InvalidField("document"));
     }
     Ok(TokenCount {
         input_tokens: estimate(request),

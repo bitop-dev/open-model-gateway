@@ -37018,7 +37018,7 @@
             "additionalProperties": false,
             "properties": {
               "document_input": {
-                "description": "PDF document input on this route (#51; default false). Enable it only for an upstream model that reads PDF documents and bills them as input tokens. This release stores it and does not read it yet: no request carries a PDF document.",
+                "description": "PDF document input on this route (#51; default false). Enable it only for an upstream model that reads PDF documents and bills them as input tokens. Requests with a PDF referenced by file_id use only routes with it on, on a connection whose wire carries PDFs (openai, anthropic, bedrock); the admission hold covers the price's input token limit.",
                 "type": "boolean"
               },
               "enabled": {

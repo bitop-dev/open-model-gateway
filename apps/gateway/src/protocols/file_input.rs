@@ -27,8 +27,10 @@
 //! (`image_input::Images::take` checks it as one). UTF-8 text without NUL
 //! (never converted lossily) becomes a text part, as inline text it is
 //! inspected by guardrails and priced, and with the body's own text it is
-//! held to what a text body holds ([`TEXT_BYTES`]). Bytes of any other type,
-//! and text where only an image is taken, are refused naming the field.
+//! held to what a text body holds ([`TEXT_BYTES`]). A PDF (`%PDF-`) becomes
+//! a document part, at most [`MAX_DOCUMENTS`] per request, for routes that
+//! allow documents (0102). Bytes of any other type, and anything but an
+//! image where only an image is taken, are refused naming the field.
 //!
 //! Nothing of a file reaches a log, a metric label, an error, a trace or the
 //! database: the bytes live in the request only, and errors carry fixed
@@ -56,8 +58,12 @@ use crate::{
 
 /// File references per request (as many as inline images).
 pub const MAX_FILES: usize = super::image_input::MAX_IMAGES;
-/// The largest file a request may reference: an image's decoded limit.
-pub const MAX_FILE_BYTES: u64 = super::image_input::MAX_DECODED_BYTES as u64;
+/// The largest file a request may reference: a PDF document's limit.
+pub const MAX_FILE_BYTES: u64 = 10 * 1024 * 1024;
+/// The largest image a request may reference: an inline image's limit.
+pub const MAX_IMAGE_BYTES: usize = super::image_input::MAX_DECODED_BYTES;
+/// PDF documents per request.
+pub const MAX_DOCUMENTS: usize = 5;
 /// A text file, with the request's own text outside image data, at most
 /// what a text body holds.
 pub const TEXT_BYTES: usize = crate::inference::image_buffer::TEXT_BODY_BYTES;
@@ -67,6 +73,9 @@ pub const PURPOSES: [&str; 3] = ["user_data", "vision", "assistants"];
 const READ_IDLE: Duration = Duration::from_secs(10);
 /// Every read of one request, in all.
 const READ_TOTAL: Duration = Duration::from_secs(30);
+
+mod documents;
+pub use documents::{Documents, document_part};
 
 /// One `file_id` of a request and the field that names it in a refusal.
 pub struct Reference {
@@ -124,14 +133,14 @@ impl Refusal {
                 StatusCode::PAYLOAD_TOO_LARGE,
                 "invalid_request_error",
                 "file_too_large",
-                "The referenced file is larger than a request may carry (5 MiB)",
+                "The referenced file is larger than a request may carry (5 MiB for an image, 10 MiB for a PDF)",
                 field,
             ),
             Self::UnsupportedType(field) => (
                 StatusCode::BAD_REQUEST,
                 "invalid_request_error",
                 "unsupported_file_type",
-                "The referenced file is not a PNG, JPEG, WebP or GIF image, or UTF-8 text",
+                "The referenced file is not a PNG, JPEG, WebP or GIF image, a PDF document or UTF-8 text",
                 field,
             ),
             Self::TooMany(field) => {
@@ -196,6 +205,8 @@ pub enum Resolved {
     Image(String),
     /// UTF-8 text, as the text part it becomes (the file's name is not sent).
     Text(String),
+    /// A PDF document (the file's name is not sent).
+    Document(crate::inference::types::DocumentInput),
 }
 
 /// A request's resolved references, in order, and the buffer share their
@@ -203,7 +214,10 @@ pub enum Resolved {
 pub struct Files {
     pub contents: Vec<Resolved>,
     pub permit: Option<BufferPermit>,
-    /// Bytes of data URLs the files added to the request.
+    /// Bytes of image data URLs the files added to the request: what the
+    /// large-body check sets aside as image data that was never in the
+    /// body (`LargeBody::allows`). A document is not image data and is not
+    /// counted here.
     pub data_bytes: usize,
     /// Bytes of text the files added to the request.
     pub text_bytes: usize,
@@ -213,6 +227,7 @@ pub struct Files {
 fn data_url_len(bytes: u64) -> usize {
     usize::try_from(bytes.div_ceil(3) * 4).unwrap_or(usize::MAX)
         + crate::inference::image_buffer::LONGEST_IMAGE_PREFIX
+            .max(crate::inference::types::DocumentInput::PREFIX.len())
 }
 
 /// Resolves `references` for `principal` (see the module for the order).
@@ -265,18 +280,7 @@ pub async fn resolve(
             .ok_or(Refusal::NotFound(reference.field))?;
         stored.push((file, reference.field));
     }
-    for (file, field) in &stored {
-        if !file
-            .api_purpose
-            .as_deref()
-            .is_some_and(|purpose| PURPOSES.contains(&purpose))
-        {
-            return Err(Refusal::Purpose(field));
-        }
-        if file.size_bytes > MAX_FILE_BYTES {
-            return Err(Refusal::TooLarge(field));
-        }
-    }
+    admissible(references, &stored)?;
     let permit = hold(buffer, principal, &stored, references[0].field, body_mib)?;
     // One deadline for every read of the request.
     let deadline = tokio::time::Instant::now() + READ_TOTAL;
@@ -301,24 +305,30 @@ pub async fn resolve(
         }
     }
     let mut contents = Vec::with_capacity(stored.len());
-    let (mut data_bytes, mut text_bytes) = (0usize, 0usize);
+    let (mut data_bytes, mut text_bytes, mut documents) = (0usize, 0usize, 0usize);
     // `stored` and `read_all` follow `references` in order.
-    for ((reference, (file, field)), read) in references.iter().zip(&stored).zip(read_all) {
+    for ((reference, (_, field)), read) in references.iter().zip(&stored).zip(read_all) {
         let bytes = read?;
         match kind_of(bytes, field, reference.images_only)? {
             Kind::Image(kind, bytes) => {
-                // Encoding is CPU work: off the async workers.
-                let capacity = data_url_len(file.size_bytes);
-                let url = tokio::task::spawn_blocking(move || {
-                    let mut url = String::with_capacity(capacity);
-                    url.push_str(kind.data_url_prefix());
-                    base64::engine::general_purpose::STANDARD.encode_string(&bytes, &mut url);
-                    url
-                })
-                .await
-                .map_err(|_| storage_failed("encode"))?;
+                if bytes.len() > MAX_IMAGE_BYTES {
+                    return Err(Refusal::TooLarge(field));
+                }
+                let url = data_url(kind.data_url_prefix(), bytes).await?;
                 data_bytes += url.len();
                 contents.push(Resolved::Image(url));
+            }
+            Kind::Pdf(bytes) => {
+                documents += 1;
+                if documents > MAX_DOCUMENTS {
+                    return Err(Refusal::TooMany(field));
+                }
+                let decoded = bytes.len();
+                let prefix = crate::inference::types::DocumentInput::PREFIX;
+                let url = data_url(prefix, bytes).await?;
+                contents.push(Resolved::Document(
+                    crate::inference::types::DocumentInput::new(url, decoded, documents),
+                ));
             }
             Kind::Text(text) => {
                 // As the text will be written upstream: its escaped length.
@@ -337,6 +347,47 @@ pub async fn resolve(
         data_bytes,
         text_bytes,
     })
+}
+
+/// The purpose and size of every referenced file, before any is read.
+fn admissible(
+    references: &[Reference],
+    stored: &[(StoredFile, &'static str)],
+) -> Result<(), Refusal> {
+    for (reference, (file, field)) in references.iter().zip(stored) {
+        if !file
+            .api_purpose
+            .as_deref()
+            .is_some_and(|purpose| PURPOSES.contains(&purpose))
+        {
+            return Err(Refusal::Purpose(field));
+        }
+        // Where only an image may answer, an image's limit applies before
+        // anything is read.
+        let limit = if reference.images_only {
+            MAX_IMAGE_BYTES as u64
+        } else {
+            MAX_FILE_BYTES
+        };
+        if file.size_bytes > limit {
+            return Err(Refusal::TooLarge(field));
+        }
+    }
+    Ok(())
+}
+
+/// `bytes` as a base64 data URL after `prefix`; encoding is CPU work, so
+/// it runs off the async workers.
+async fn data_url(prefix: &'static str, bytes: Vec<u8>) -> Result<String, Refusal> {
+    let capacity = prefix.len() + bytes.len().div_ceil(3) * 4;
+    tokio::task::spawn_blocking(move || {
+        let mut url = String::with_capacity(capacity);
+        url.push_str(prefix);
+        base64::engine::general_purpose::STANDARD.encode_string(&bytes, &mut url);
+        url
+    })
+    .await
+    .map_err(|_| storage_failed("encode"))
 }
 
 /// The buffer share `stored`'s bytes and their base64 need, and the key's
@@ -401,16 +452,24 @@ async fn live(store: &crate::store::Store, principal: &Principal) -> Result<bool
 /// What a file's bytes are: decided from the bytes alone.
 enum Kind {
     Image(ImageType, Vec<u8>),
+    Pdf(Vec<u8>),
     Text(String),
 }
 
-/// An image by its signature, else (unless `images_only`) UTF-8 text
-/// without NUL (never converted lossily), else refused naming `field`.
+/// An image by its signature, else (unless `images_only`) a PDF
+/// ([`is_pdf`]), else UTF-8 text without NUL (never converted lossily),
+/// else refused naming `field`.
 fn kind_of(bytes: Vec<u8>, field: &'static str, images_only: bool) -> Result<Kind, Refusal> {
     if let Some(kind) = ImageType::ALL.into_iter().find(|t| t.matches(&bytes)) {
         return Ok(Kind::Image(kind, bytes));
     }
-    if images_only || bytes.contains(&0) {
+    if images_only {
+        return Err(Refusal::UnsupportedType(field));
+    }
+    if is_pdf(&bytes) {
+        return Ok(Kind::Pdf(bytes));
+    }
+    if bytes.contains(&0) {
         return Err(Refusal::UnsupportedType(field));
     }
     let text = String::from_utf8(bytes).map_err(|_| Refusal::UnsupportedType(field))?;
@@ -418,6 +477,20 @@ fn kind_of(bytes: Vec<u8>, field: &'static str, images_only: bool) -> Result<Kin
         return Err(Refusal::TextTooLarge(field));
     }
     Ok(Kind::Text(text))
+}
+
+/// A PDF's header, `%PDF-` and its version (`digit.digit`), at the first
+/// byte, and its end-of-file marker, `%%EOF`, within its last 1,024 bytes.
+/// Anything else is not taken for a PDF: a text file that merely starts
+/// with `%PDF-` stays text, read by guardrails like any other.
+fn is_pdf(bytes: &[u8]) -> bool {
+    let header = matches!(
+        bytes,
+        [b'%', b'P', b'D', b'F', b'-', major, b'.', minor, ..]
+            if major.is_ascii_digit() && minor.is_ascii_digit()
+    );
+    let tail = &bytes[bytes.len().saturating_sub(1024)..];
+    header && tail.windows(5).any(|w| w == b"%%EOF")
 }
 
 /// The length of `text` as a JSON string's contents: what it costs in the
@@ -659,13 +732,19 @@ pub fn responses_references(
 
 /// A resolved Responses reference: an image becomes the inline
 /// `input_image` with its data URL, keeping its `detail`; text becomes an
-/// `input_text` part.
-pub fn responses_part(part: &mut serde_json::Value, resolved: Resolved) {
+/// `input_text` part; a document becomes a marked part and joins
+/// `documents`.
+pub fn responses_part(part: &mut serde_json::Value, resolved: Resolved, documents: &mut Documents) {
     use serde_json::Value;
     let url = match resolved {
         Resolved::Image(url) => url,
         Resolved::Text(text) => {
             *part = serde_json::json!({"type":"input_text","text":text});
+            return;
+        }
+        Resolved::Document(document) => {
+            *part = serde_json::json!({"type": document_part()});
+            documents.push(document);
             return;
         }
     };
@@ -677,4 +756,34 @@ pub fn responses_part(part: &mut serde_json::Value, resolved: Resolved) {
         image.insert("detail".to_owned(), detail);
     }
     *part = Value::Object(image);
+}
+
+#[cfg(test)]
+mod pdf_tests {
+    use super::is_pdf;
+
+    #[test]
+    fn a_pdf_needs_its_versioned_header_and_its_end_of_file_marker() {
+        let tail = |n: usize| format!("%PDF-1.7\n{}\n%%EOF\n", "x".repeat(n));
+        assert!(is_pdf(tail(10).as_bytes()));
+        // `%%EOF` within the last 1,024 bytes, and not before them.
+        assert!(is_pdf(
+            format!("{}{}", tail(10), "y".repeat(1018)).as_bytes()
+        ));
+        assert!(!is_pdf(
+            format!("{}{}", tail(10), "y".repeat(1024)).as_bytes()
+        ));
+        for bytes in [
+            &b"%PDF- notes, not a document %%EOF"[..],
+            b"%PDF-1.7 a header and no end of file",
+            b"%PDF-x.7\n%%EOF",
+            b"%PDF-17\n%%EOF",
+            b"%PDF-1.\n%%EOF",
+            b" %PDF-1.7\n%%EOF",
+            b"%PDF-1",
+            b"",
+        ] {
+            assert!(!is_pdf(bytes), "{:?}", String::from_utf8_lossy(bytes));
+        }
+    }
 }

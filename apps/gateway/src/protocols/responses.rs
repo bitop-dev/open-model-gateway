@@ -41,6 +41,9 @@ pub struct Request {
     /// Client labels only (session id source for Logs); not forwarded upstream.
     user: Option<String>,
     metadata: Option<client::OpenAiMetadata>,
+    /// Referenced PDF documents (`file_input`), set by the handler.
+    #[serde(skip)]
+    documents: super::file_input::Documents,
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -141,18 +144,22 @@ fn item_metadata(item: &Value, nullable: bool) -> Result<()> {
     Ok(())
 }
 /// The `input`: a user text, or 1 to 4096 items.
-fn input_messages(input: Value, messages: &mut Vec<Message>) -> Result<()> {
+fn input_messages(
+    input: Value,
+    messages: &mut Vec<Message>,
+    mut documents: super::file_input::Documents,
+) -> Result<()> {
     let mut images = super::image_input::Images::default();
     match input {
         Value::String(text) => messages.push(message(Role::User, text)),
         Value::Array(items) if !items.is_empty() && items.len() <= 4096 => {
             for item in items {
-                input_item(item, messages, &mut images)?;
+                input_item(item, messages, &mut images, &mut documents)?;
             }
         }
         _ => return Err(InferenceError::InvalidRequest),
     }
-    Ok(())
+    documents.finished()
 }
 /// One input item, by its type (owned, so an image's data URL moves into
 /// the request without a copy).
@@ -160,9 +167,10 @@ fn input_item(
     item: Value,
     messages: &mut Vec<Message>,
     images: &mut super::image_input::Images,
+    documents: &mut super::file_input::Documents,
 ) -> Result<()> {
     match item["type"].as_str() {
-        None | Some("message") => message_item(item, messages, images),
+        None | Some("message") => message_item(item, messages, images, documents),
         Some("function_call") => function_call_item(&item, messages),
         Some("function_call_output") => function_call_output_item(&item, messages),
         _ => Err(InferenceError::InvalidRequest),
@@ -172,6 +180,7 @@ fn message_item(
     mut item: Value,
     messages: &mut Vec<Message>,
     images: &mut super::image_input::Images,
+    documents: &mut super::file_input::Documents,
 ) -> Result<()> {
     fields(&item, &["type", "role", "content", "id", "status"])?;
     item_metadata(&item, false)?;
@@ -188,7 +197,7 @@ fn message_item(
         Some("developer") => Role::Developer,
         _ => return Err(InferenceError::InvalidRequest),
     };
-    let content = message_content(role, item["content"].take(), images)?;
+    let content = message_content(role, item["content"].take(), images, documents)?;
     messages.push(Message {
         role,
         content: Some(content),
@@ -206,6 +215,7 @@ fn message_content(
     role: Role,
     content: Value,
     images: &mut super::image_input::Images,
+    documents: &mut super::file_input::Documents,
 ) -> Result<Content> {
     let parts = match content {
         Value::String(s) => return Ok(Content::Text(s)),
@@ -214,6 +224,15 @@ fn message_content(
     };
     let mut out: Vec<Part> = Vec::new();
     for mut part in parts {
+        if let Some(document) = part["type"]
+            .as_str()
+            .and_then(|kind| documents.take(kind, role))
+        {
+            // The handler's marked part holds nothing else.
+            fields(&part, &["type"])?;
+            out.push(document?);
+            continue;
+        }
         if part["type"] == "input_image" {
             if role != Role::User {
                 return Err(InferenceError::InvalidField("input.content.input_image"));
@@ -370,7 +389,7 @@ impl Request {
         if let Some(instructions) = self.instructions {
             messages.push(message(Role::System, instructions));
         }
-        input_messages(self.input, &mut messages)?;
+        input_messages(self.input, &mut messages, self.documents)?;
         let tools = function_tools(self.tools)?;
         let tool_choice = tool_choice(self.tool_choice)?;
         validate(ChatRequest {
@@ -432,9 +451,11 @@ pub async fn handle(
     };
     let permit = files.permit;
     let from_files = (files.data_bytes, files.text_bytes);
+    let mut documents = super::file_input::Documents::default();
     for (part, resolved) in wire.file_parts().zip(files.contents) {
-        super::file_input::responses_part(part, resolved);
+        super::file_input::responses_part(part, resolved, &mut documents);
     }
+    wire.documents = documents;
 
     let after = engine.limits().request_timeout + crate::inference::SETTLEMENT_DEADLINE;
     let response = respond(
@@ -771,6 +792,7 @@ pub(crate) fn openapi_normalize(value: Value) -> Result<ChatRequest> {
                 "data:image/png;base64,{}",
                 crate::inference::images::fixtures::PNG_1X1
             )),
+            &mut super::file_input::Documents::default(),
         );
     }
 

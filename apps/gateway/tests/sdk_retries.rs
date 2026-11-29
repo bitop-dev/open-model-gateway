@@ -33,6 +33,7 @@ impl ProviderAdapter for RetryFixture {
     fn capabilities(&self) -> Capabilities {
         Capabilities {
             image_input: false,
+            document_input: false,
             text_chat: true,
             streaming: false,
             tools: false,

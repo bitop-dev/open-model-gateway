@@ -70,6 +70,7 @@ impl ProviderAdapter for OpenAiAdapter {
             streaming: true,
             tools: true,
             image_input: true,
+            document_input: true,
         }
     }
 
@@ -82,7 +83,7 @@ impl ProviderAdapter for OpenAiAdapter {
     }
 
     fn validate_chat_request(&self, request: &ChatRequest) -> Result<()> {
-        super::messages::validate(request, super::messages::ProviderClass::OpenAi)
+        chat_controls::validate(request)
     }
 
     async fn connect_realtime(

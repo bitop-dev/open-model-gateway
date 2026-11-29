@@ -424,6 +424,7 @@ fn the_native_envelope_is_byte_identical_to_its_record() {
     let count = super::super::image_body::json_body_base64(&count, &r).unwrap();
     let target = Deployment {
         image_input: false,
+        document_input: false,
         id: uuid::Uuid::nil(),
         provider: "anthropic".into(),
         upstream_model: "private".into(),

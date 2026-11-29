@@ -74,6 +74,7 @@ impl Mock {
     fn target(&self, profile: Profile) -> Deployment {
         Deployment {
             image_input: false,
+            document_input: false,
             id: uuid::Uuid::new_v4(),
             provider: profile.id().into(),
             upstream_model: "private".into(),
@@ -361,6 +362,7 @@ async fn preadmission_checks_and_execute_defense_need_no_connection_or_handler()
         let adapter = LocalAdapter::new(profile, resolver.clone(), approvals.clone());
         let target = Deployment {
             image_input: false,
+            document_input: false,
             id: uuid::Uuid::new_v4(),
             provider: profile.id().into(),
             upstream_model: "private".into(),
