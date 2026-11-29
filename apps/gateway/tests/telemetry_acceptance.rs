@@ -286,6 +286,22 @@ impl Gateway {
             .unwrap_or(0.0)
     }
 
+    /// Every OpenMetrics line of `name`, for an assertion's message.
+    async fn metric_lines(&self, name: &str) -> String {
+        reqwest::Client::new()
+            .get(format!("http://{}/metrics", self.metrics_addr))
+            .send()
+            .await
+            .unwrap()
+            .text()
+            .await
+            .unwrap()
+            .lines()
+            .filter(|line| line.starts_with(name))
+            .collect::<Vec<_>>()
+            .join("; ")
+    }
+
     /// The sum of every OpenMetrics line of `name`, across all its labels.
     async fn metric_sum(&self, name: &str) -> f64 {
         reqwest::Client::new()
@@ -556,12 +572,13 @@ async fn a_collector_outage_never_fails_or_slows_inference_and_drops_are_counted
     // Same run, same host load, no fault: what a request costs right now.
     let baseline = healthy_baseline(&pool, &keys.team_key.token).await;
 
-    // Phase 1: closed port. Bind to get a free loopback port, then drop
-    // the listener immediately so the address refuses every connection.
-    let closed_addr = {
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        listener.local_addr().unwrap()
-    };
+    // Phase 1: closed port. A socket that is bound but never listens
+    // refuses every connection and keeps its port, so no listener this test
+    // starts afterwards (the gateway's, the mock provider's) can be given
+    // the same port and answer the exporter instead.
+    let closed = tokio::net::TcpSocket::new_v4().unwrap();
+    closed.bind("127.0.0.1:0".parse().unwrap()).unwrap();
+    let closed_addr = closed.local_addr().unwrap();
     let gateway =
         Gateway::for_trace_config(&pool, Some(&format!("http://{closed_addr}/v1/traces")), 1.0)
             .await;
@@ -591,9 +608,11 @@ async fn a_collector_outage_never_fails_or_slows_inference_and_drops_are_counted
         .await;
     assert!(
         transport_deliveries >= 1.0,
-        "a closed port must be counted as a transport delivery failure"
+        "a closed port must be counted as a transport delivery failure: {}",
+        gateway.metric_lines("gateway_trace_deliveries_total").await
     );
     gateway.shutdown().await;
+    drop(closed);
 
     // Phase 2: a hanging collector (accepts, never replies within 2 s).
     let hanging = Collector::start(StatusCode::OK, "{}", Duration::from_secs(5)).await;
