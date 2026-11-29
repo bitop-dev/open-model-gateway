@@ -739,6 +739,41 @@ async fn inference_openapi_completed_area_fixtures(pool: PgPool) {
         assert_eq!(captured.status, StatusCode::OK, "image edit status");
         fixtures.observe(&captured);
     }
+    // The JSON form, with an inline data URL.
+    let body = json!({"model":"company/smart","prompt":"add a hat",
+        "images":[{"image_url":format!("data:image/png;base64,{PNG_1X1}")}],"n":1,"size":"1024x1024","quality":"low","response_format":"b64_json","stream":false});
+    let response = app
+        .clone()
+        .oneshot(
+            axum::http::Request::builder()
+                .method("POST")
+                .uri("/v1/images/edits")
+                .header("authorization", format!("Bearer {key}"))
+                .header("content-type", "application/json")
+                .body(axum::body::Body::from(body.to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let captured = capture("POST", "/v1/images/edits", response).await;
+    assert_eq!(captured.status, StatusCode::OK, "JSON image edit status");
+    fixtures.observe(&captured);
+    fixtures
+        .body_vectors(
+            "POST",
+            "/v1/images/edits",
+            body,
+            &[],
+            &[
+                ("/size", json!("16384x16384")),
+                ("/size", json!("163840x16384")),
+                ("/size", json!("16385x16384")),
+                ("/size", json!("1x1")),
+                ("/size", json!("0x1")),
+            ],
+            send("/v1/images/edits"),
+        )
+        .await;
 
     // Every operation of every completed area earned positive credit, and
     // coverage and boundary vectors hold.
