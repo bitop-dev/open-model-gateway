@@ -70,7 +70,7 @@ Three different "leases" exist:
 * Reservation lease (`governance_reservations.lease_expires_at`): not a fencing token. It only says
   when the reconciler may take a `pending` row. Admission converts [`.request_timeout`](../../apps/gateway/src/inference/attempt.rs#L47)
   to whole seconds and adds five seconds of grace ([`+ 5,`](../../apps/gateway/src/inference/attempt.rs#L50)).
-  The request deadline uses [`started + self.limits.request_timeout`](../../apps/gateway/src/inference/mod.rs#L204).
+  The request deadline uses [`Instant::now() + self.limits.request_timeout`](../../apps/gateway/src/inference/mod.rs#L333).
 * Work leases (`work_leases`, 0029, `leases.rs`): singleton background jobs. Each job transaction
   starts with `Fence::check` -> [`SELECT omg_lease_fence($1,$2,$3)`](../../apps/gateway/src/leases.rs#L107) (epoch = fencing token); the `FOR SHARE` lives in
   the 0029 SQL ([`w.expires_at>clock_timestamp() FOR SHARE`](../../apps/gateway/enterprise_migrations/0029_work_leases.sql#L72)) and is held until commit. The money
