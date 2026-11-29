@@ -756,8 +756,8 @@ async fn a_timed_out_call_s_share_is_held_until_it_is_settled(pool: PgPool) {
     // The detector model never answers in time.
     let w = world_on(pool, 4, answered(), false, Duration::from_secs(5)).await;
     let f = &w.f;
-    // The timed-out call's settlement takes a while.
-    slow_settlements(&f.store.pool).await;
+    // The timed-out call's settlement waits at the gate.
+    let gate = held_settlements(&f.store.pool).await;
     let soon = || Instant::now() + Duration::from_millis(500);
     let first = w
         .engine
@@ -768,7 +768,8 @@ async fn a_timed_out_call_s_share_is_held_until_it_is_settled(pool: PgPool) {
         "{:?}",
         first.err()
     );
-    // Its settlement is still running, with the workspace's share (one).
+    // Its settlement is in progress, with the workspace's share (one).
+    gate.settling().await;
     let second = w
         .engine
         .detect(f.principal, Uuid::now_v7(), request(), soon())
@@ -783,14 +784,52 @@ async fn a_timed_out_call_s_share_is_held_until_it_is_settled(pool: PgPool) {
         1,
         "the second call was not made"
     );
+    gate.open().await;
 }
 
-/// Every reservation settlement takes 1.5 s (a slow write).
-async fn slow_settlements(pool: &PgPool) {
-    sqlx::raw_sql("CREATE FUNCTION slow_settle() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN IF NEW.state<>OLD.state THEN PERFORM pg_sleep(1.5); END IF; RETURN NEW; END $$; CREATE TRIGGER slow_settle BEFORE UPDATE ON governance_reservations FOR EACH ROW EXECUTE FUNCTION slow_settle();")
+/// Every reservation settlement waits until the returned gate is opened
+/// ([`SettlementGate::open`]): the settlement is in progress, holding its
+/// call's permit and share, for as long as the test needs, whatever the
+/// host's load.
+async fn held_settlements(pool: &PgPool) -> SettlementGate {
+    sqlx::raw_sql("CREATE FUNCTION held_settle() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN IF NEW.state<>OLD.state THEN PERFORM pg_advisory_xact_lock_shared(843); END IF; RETURN NEW; END $$; CREATE TRIGGER held_settle BEFORE UPDATE ON governance_reservations FOR EACH ROW EXECUTE FUNCTION held_settle();")
         .execute(pool)
         .await
         .unwrap();
+    let mut held = pool.acquire().await.unwrap();
+    sqlx::query("SELECT pg_advisory_lock(843)")
+        .execute(&mut *held)
+        .await
+        .unwrap();
+    SettlementGate {
+        pool: pool.clone(),
+        held,
+    }
+}
+/// The session lock every settlement waits for ([`held_settlements`]).
+struct SettlementGate {
+    pool: PgPool,
+    held: sqlx::pool::PoolConnection<sqlx::Postgres>,
+}
+impl SettlementGate {
+    /// Until a settlement waits at the gate (it has started, and holds its
+    /// call's permit and share).
+    async fn settling(&self) {
+        let waiting = || {
+            sqlx::query_scalar::<_, bool>("SELECT EXISTS(SELECT FROM pg_locks WHERE locktype='advisory' AND objid=843 AND NOT granted AND database=(SELECT oid FROM pg_database WHERE datname=current_database()))")
+                .fetch_one(&self.pool)
+        };
+        while !waiting().await.unwrap() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }
+    /// Let the settlements finish.
+    async fn open(mut self) {
+        sqlx::query("SELECT pg_advisory_unlock(843)")
+            .execute(&mut *self.held)
+            .await
+            .unwrap();
+    }
 }
 
 /// A detector call dropped mid-attempt (its client went away) is settled in
@@ -800,7 +839,7 @@ async fn slow_settlements(pool: &PgPool) {
 async fn a_dropped_call_s_share_is_held_until_it_is_settled(pool: PgPool) {
     let w = world_on(pool, 4, answered(), false, Duration::from_secs(5)).await;
     let f = &w.f;
-    slow_settlements(&f.store.pool).await;
+    let gate = held_settlements(&f.store.pool).await;
     let (engine, principal) = (w.engine.clone(), f.principal);
     let call = tokio::spawn(async move {
         engine
@@ -812,6 +851,7 @@ async fn a_dropped_call_s_share_is_held_until_it_is_settled(pool: PgPool) {
     }
     call.abort();
     let _ = call.await;
+    gate.settling().await;
     let soon = Instant::now() + Duration::from_millis(500);
     let second = w
         .engine
@@ -827,4 +867,5 @@ async fn a_dropped_call_s_share_is_held_until_it_is_settled(pool: PgPool) {
         1,
         "the second call was not made"
     );
+    gate.open().await;
 }

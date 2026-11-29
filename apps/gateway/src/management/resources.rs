@@ -1256,6 +1256,9 @@ async fn update_model(
             }
         }
     }
+    if let Some(name) = &b.public_name {
+        super::guardrails::refuse_rename(&mut tx, id, name).await?;
+    }
     if sqlx::query("UPDATE models SET public_name=coalesce($2,public_name),display_name=coalesce($3,display_name),description=CASE WHEN $7 THEN $4 ELSE description END,enabled=coalesce($5,enabled),supported_protocols=coalesce($6,supported_protocols) WHERE id=$1").bind(id).bind(b.public_name).bind(b.display_name).bind(b.description.clone().flatten()).bind(b.enabled).bind(b.supported_protocols).bind(b.description.is_some()).execute(&mut *tx).await?.rows_affected()!=1{return Err(missing().into())}
     if b.enabled == Some(false) {
         catalogs::retire(&mut tx).await?;

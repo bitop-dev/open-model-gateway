@@ -503,6 +503,7 @@ async fn concurrent_guardrail_events_lock_no_parent_rows(pool: PgPool) {
         refused: false,
         refuses: false,
         tightened: false,
+        failure: None,
     }];
     let mut tasks = Vec::new();
     for i in 0..64 {

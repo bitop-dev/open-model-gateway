@@ -54,6 +54,28 @@ pub(super) const REASONS: &[(&str, &str)] = &[
         "guardrail_detector_unavailable",
     ),
     (
+        guardrails::MODEL_UNAVAILABLE,
+        "guardrail_detector_unavailable",
+    ),
+    (
+        guardrails::MODEL_CATEGORIES,
+        "guardrail_detector_unavailable",
+    ),
+    (
+        guardrails::MODEL_RULE_LOCAL,
+        "guardrail_detector_unavailable",
+    ),
+    (guardrails::MODEL_ACTION, "guardrail_detector_unavailable"),
+    (guardrails::MODEL_OUTPUT, "guardrail_detector_unavailable"),
+    (
+        guardrails::RULE_UNWRITABLE,
+        "guardrail_detector_unavailable",
+    ),
+    (
+        guardrails::SCOPE_NOT_MODEL,
+        "guardrail_detector_unavailable",
+    ),
+    (
         guardrails::EGRESS_NOT_ALLOWED,
         "guardrail_egress_not_allowed",
     ),

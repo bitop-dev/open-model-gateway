@@ -31,15 +31,20 @@ struct RuleRow {
     uninspectable: Option<String>,
     patterns: Vec<String>,
     kinds: Vec<String>,
+    detector_scope: Option<String>,
     rubric: Option<String>,
 }
-const RULE_COLUMNS: &str = "id,tightens_rule_id,name,protection,detector_kind,detector_ref,categories,input_action,redact_scope,output_mode,(threshold*1000)::int AS threshold,on_error,timeout_ms,workloads,uninspectable,patterns,kinds,rubric";
+const RULE_COLUMNS: &str = "id,tightens_rule_id,name,protection,detector_kind,detector_ref,categories,input_action,redact_scope,output_mode,(threshold*1000)::int AS threshold,on_error,timeout_ms,workloads,uninspectable,patterns,kinds,rubric,detector_scope";
 
 fn names<T: Copy + Ord>(
     parse: fn(&str) -> Option<T>,
     v: &[String],
 ) -> Option<std::collections::BTreeSet<T>> {
     v.iter().map(|s| parse(s)).collect()
+}
+/// An optional stored value: absent, or one this release reads.
+fn stored<T>(v: Option<&str>, parse: fn(&str) -> Option<T>) -> Result<Option<T>, Unreadable> {
+    v.map(|v| parse(v).ok_or(Unreadable)).transpose()
 }
 /// A stored row as an entry. Values come from the table's CHECK constraints;
 /// anything unknown is a storage error (never a silently skipped rule).
@@ -64,8 +69,10 @@ fn decode(row: RuleRow) -> Result<StoredRule, Unreadable> {
         uninspectable,
         patterns: pats,
         kinds,
+        detector_scope,
         rubric,
     } = row;
+    let detector_scope = stored(detector_scope.as_deref(), DetectorScope::parse)?;
     let threshold = threshold
         .map(|t| u16::try_from(t).map_err(|_| bad()))
         .transpose()?;
@@ -73,23 +80,12 @@ fn decode(row: RuleRow) -> Result<StoredRule, Unreadable> {
         Some(target) => Entry::Tightens(
             target,
             Tightening {
-                input_action: input
-                    .as_deref()
-                    .map(|v| InputAction::parse(v).ok_or_else(bad))
-                    .transpose()?,
-                output_mode: output
-                    .as_deref()
-                    .map(|v| OutputMode::parse(v).ok_or_else(bad))
-                    .transpose()?,
-                on_error: on_error
-                    .as_deref()
-                    .map(|v| OnError::parse(v).ok_or_else(bad))
-                    .transpose()?,
+                input_action: stored(input.as_deref(), InputAction::parse)?,
+                output_mode: stored(output.as_deref(), OutputMode::parse)?,
+                on_error: stored(on_error.as_deref(), OnError::parse)?,
                 threshold,
-                uninspectable: uninspectable
-                    .as_deref()
-                    .map(|v| Uninspectable::parse(v).ok_or_else(bad))
-                    .transpose()?,
+                uninspectable: stored(uninspectable.as_deref(), Uninspectable::parse)?,
+                scope: detector_scope,
             },
         ),
         None => Entry::Rule(Box::new(Rule {
@@ -110,6 +106,7 @@ fn decode(row: RuleRow) -> Result<StoredRule, Unreadable> {
                 patterns: pats,
                 kinds: names(Kind::parse, &kinds).ok_or_else(bad)?,
                 reference,
+                scope: detector_scope,
                 rubric,
             },
             input_action: input

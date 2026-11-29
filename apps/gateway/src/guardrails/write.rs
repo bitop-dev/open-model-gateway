@@ -5,6 +5,10 @@ use serde::Deserialize;
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use uuid::Uuid;
+
+mod model;
+pub use model::valid_model_name;
+use model::*;
 // --- Wire format -------------------------------------------------------------
 
 #[derive(Deserialize)]
@@ -16,6 +20,9 @@ struct DetectorIn {
     patterns: Option<Vec<String>>,
     #[serde(default, deserialize_with = "not_null")]
     kinds: Option<Vec<String>>,
+    /// A model rule's detector model: a public model name (#843).
+    #[serde(default, deserialize_with = "not_null")]
+    model: Option<String>,
 }
 #[derive(Deserialize, Default)]
 #[serde(deny_unknown_fields)]
@@ -58,6 +65,10 @@ struct EntryIn {
     workloads: Option<Vec<String>>,
     #[serde(default, deserialize_with = "not_null")]
     uninspectable: Option<String>,
+    /// What a model rule reads: `new_content` (the default) or `all`; a
+    /// tightening may name only `all`.
+    #[serde(default, deserialize_with = "not_null")]
+    scope: Option<String>,
 }
 /// An optional object field: present means a JSON object (never null, never a
 /// positional array, which serde would otherwise read into a struct).
@@ -163,6 +174,20 @@ impl LayerIn {
             .collect()
     }
 
+    /// The detector models the body's rules name (to check before
+    /// validating, as patterns are compiled): only well-formed names
+    /// ([`valid_model_name`]), so nothing else is ever bound to a query;
+    /// `validate` refuses the rest.
+    pub fn models(&self) -> BTreeSet<String> {
+        self.rules
+            .iter()
+            .take(MAX_RULES)
+            .filter_map(|r| r.get("detector")?.get("model")?.as_str())
+            .filter(|m| valid_model_name(m))
+            .map(str::to_owned)
+            .collect()
+    }
+
     /// The first `limit` custom pattern strings, in body order (the order in
     /// which `validate` reaches them).
     pub fn patterns(&self, limit: usize) -> Vec<String> {
@@ -232,6 +257,15 @@ fn parse_rule(e: EntryIn) -> Result<Rule, Refusal> {
     if categories.is_empty() || categories.len() != d.categories.len() {
         return Err(Refusal::Invalid);
     }
+    // Before the pattern checks: `custom` and `secret` are pattern categories
+    // a model detector has no question for (#843).
+    if kind.model()
+        && !categories
+            .iter()
+            .all(|c| model_categories(kind).contains(c))
+    {
+        return Err(Refusal::DetectorField(DetectorField::Categories));
+    }
     let input = e.input.unwrap_or_default();
     let input_action = name_of(
         InputAction::parse,
@@ -259,22 +293,7 @@ fn parse_rule(e: EntryIn) -> Result<Rule, Refusal> {
         ),
         |v| name_of(OnError::parse, v),
     )?;
-    let workloads = match e.workloads {
-        // A redact rule covers generation only (the one workload whose text
-        // it can rewrite); others cover generation and embeddings.
-        None if input_action == InputAction::Redact => BTreeSet::from([Workload::Generation]),
-        None => BTreeSet::from([Workload::Generation, Workload::Embeddings]),
-        Some(list) => {
-            let set = list
-                .iter()
-                .map(|w| name_of(Workload::parse, w))
-                .collect::<Result<BTreeSet<_>, _>>()?;
-            if set.is_empty() || set.len() != list.len() {
-                return Err(Refusal::Invalid);
-            }
-            set
-        }
-    };
+    let workloads = workloads_of(e.workloads, input_action)?;
     let uninspectable = e
         .uninspectable
         .as_deref()
@@ -291,7 +310,12 @@ fn parse_rule(e: EntryIn) -> Result<Rule, Refusal> {
         // Custom rules carry their patterns; built-in categories carry none.
         return Err(Refusal::Invalid);
     }
-    let kinds = kinds_of(d.kinds.unwrap_or_default(), &categories)?;
+    // A model rule asks about personal data as a whole: it names no kinds.
+    let kinds = match d.kinds {
+        Some(listed) if kind.model() && !listed.is_empty() => return Err(Refusal::Invalid),
+        _ if kind.model() => BTreeSet::new(),
+        listed => kinds_of(listed.unwrap_or_default(), &categories)?,
+    };
     if patterns.len() > MAX_PATTERNS
         || patterns
             .iter()
@@ -303,10 +327,15 @@ fn parse_rule(e: EntryIn) -> Result<Rule, Refusal> {
         // The pattern detector neither scores nor waits.
         return Err(Refusal::Invalid);
     }
+    let (reference, scope, threshold) = model_fields(kind, d.model, e.scope, threshold)?;
     Ok(Rule {
         name,
         protection,
-        detector: Detector::written(kind, categories, patterns, kinds),
+        detector: Detector {
+            reference,
+            scope,
+            ..Detector::written(kind, categories, patterns, kinds)
+        },
         input_action,
         redact_scope,
         output_mode,
@@ -315,6 +344,29 @@ fn parse_rule(e: EntryIn) -> Result<Rule, Refusal> {
         timeout_ms,
         workloads,
         uninspectable,
+    })
+}
+
+/// A rule's workloads: each once, at least one. Without them a redact rule
+/// covers generation only (the one workload whose text it can rewrite);
+/// others cover generation and embeddings.
+fn workloads_of(
+    listed: Option<Vec<String>>,
+    input_action: InputAction,
+) -> Result<BTreeSet<Workload>, Refusal> {
+    Ok(match listed {
+        None if input_action == InputAction::Redact => BTreeSet::from([Workload::Generation]),
+        None => BTreeSet::from([Workload::Generation, Workload::Embeddings]),
+        Some(list) => {
+            let set = list
+                .iter()
+                .map(|w| name_of(Workload::parse, w))
+                .collect::<Result<BTreeSet<_>, _>>()?;
+            if set.is_empty() || set.len() != list.len() {
+                return Err(Refusal::Invalid);
+            }
+            set
+        }
     })
 }
 
@@ -352,6 +404,11 @@ fn parse_tightening(e: &EntryIn) -> Result<Tightening, Refusal> {
             .uninspectable
             .as_deref()
             .map(|v| name_of(Uninspectable::parse, v))
+            .transpose()?,
+        scope: e
+            .scope
+            .as_deref()
+            .map(|v| name_of(DetectorScope::parse, v))
             .transpose()?,
     };
     if t == Tightening::default() {
@@ -405,78 +462,6 @@ fn pattern_runnable(r: &Rule) -> Result<(), Refusal> {
     needs(available::UNINSPECTABLE, &r.uninspectable)
 }
 
-/// Whether this release runs a stored System One rule: one naming its
-/// detector model, looking only for the categories its fixed questions
-/// cover, monitoring or blocking input. No write sends a detector model yet,
-/// so a System One rule written through the API is never runnable.
-fn systemone_runnable(r: &Rule) -> Result<(), Refusal> {
-    use super::policy::{OutputMode, available::systemone};
-    if r.detector.reference.is_none()
-        || r.detector.categories.is_empty()
-        || !r.detector.patterns.is_empty()
-        || !r.detector.kinds.is_empty()
-    {
-        return Err(Refusal::DetectorUnavailable);
-    }
-    needs(systemone::PROTECTIONS, &r.protection)?;
-    for c in &r.detector.categories {
-        needs(systemone::CATEGORIES, c)?;
-    }
-    // The protection is one of the categories the rule asks about.
-    if !systemone::category(r.protection).is_some_and(|c| r.detector.categories.contains(&c)) {
-        return Err(Refusal::DetectorUnavailable);
-    }
-    needs(systemone::INPUT_ACTIONS, &r.input_action)?;
-    needs(&[OutputMode::Off], &r.output_mode)?;
-    for w in &r.workloads {
-        needs(available::WORKLOADS, w)?;
-    }
-    needs(available::UNINSPECTABLE, &r.uninspectable)
-}
-
-/// Whether this release runs a stored LLM-judge rule: one naming its
-/// detector model, monitoring or blocking input, and either looking only for
-/// the categories its built-in rubrics cover, or only for `custom` by a
-/// rubric of its own (0105). No write sends a detector model yet, so a judge
-/// rule written through the API is never runnable.
-fn judge_runnable(r: &Rule) -> Result<(), Refusal> {
-    use super::policy::{Category, OutputMode, Protection, available::judge};
-    if r.detector.reference.is_none()
-        || r.detector.categories.is_empty()
-        || !r.detector.patterns.is_empty()
-        || !r.detector.kinds.is_empty()
-    {
-        return Err(Refusal::DetectorUnavailable);
-    }
-    match &r.detector.rubric {
-        // Its own rubric: `custom` alone, the rubric one a rule may hold.
-        Some(rubric) => {
-            let custom_only = r.protection == Protection::Custom
-                && r.detector.categories.len() == 1
-                && r.detector.categories.contains(&Category::Custom);
-            if !custom_only || !super::judge::valid_rubric(rubric) {
-                return Err(Refusal::DetectorUnavailable);
-            }
-        }
-        None => {
-            needs(judge::PROTECTIONS, &r.protection)?;
-            for c in &r.detector.categories {
-                needs(judge::CATEGORIES, c)?;
-            }
-            // The protection is one of the categories the rule asks about.
-            if !judge::category(r.protection).is_some_and(|c| r.detector.categories.contains(&c)) {
-                return Err(Refusal::DetectorUnavailable);
-            }
-        }
-    }
-    needs(judge::INPUT_ACTIONS, &r.input_action)?;
-    needs(&[OutputMode::Off], &r.output_mode)?;
-    for w in &r.workloads {
-        needs(available::WORKLOADS, w)?;
-    }
-    needs(available::UNINSPECTABLE, &r.uninspectable)
-}
-
 /// What a write is checked against.
 pub struct WriteContext<'a> {
     pub layer: Layer,
@@ -488,6 +473,12 @@ pub struct WriteContext<'a> {
     pub foreign_ids: &'a HashSet<Uuid>,
     /// Compiles a custom pattern within the limits.
     pub compile: &'a dyn Fn(&str) -> bool,
+    /// Whether a model is one a rule of the detector may name (#843): in the
+    /// catalog and serving the detector's protocol (`Some`), and whether it
+    /// is enabled. Whether a workspace may use it is not checked here: the
+    /// effective view marks a rule whose model a workspace cannot use, and
+    /// the rule then fails under its `on_error`.
+    pub model: &'a dyn Fn(&str, DetectorKind) -> Option<bool>,
 }
 
 /// Validate a layer's PUT body into its entries (new ids for new entries) and
@@ -560,29 +551,29 @@ pub fn validate(
                 if !tightened.insert(target) {
                     return Err(Refusal::Invalid);
                 }
-                if t.input_action
-                    .is_some_and(|a| !available::INPUT_ACTIONS.contains(&a))
-                    || t.output_mode
-                        .is_some_and(|m| !available::OUTPUT_MODES.contains(&m))
-                {
-                    return Err(Refusal::DetectorUnavailable);
-                }
-                if t.input_action == Some(InputAction::Redact) && !redacts_only_generation(base) {
-                    return Err(Refusal::RedactGenerationOnly);
-                }
-                if t.threshold.is_some() && base.threshold.is_none() {
-                    // A threshold for a rule whose detector does not score.
-                    return Err(Refusal::Invalid);
-                }
-                if loosens(base, &t) {
-                    return Err(Refusal::LoosenNotAllowed(target));
-                }
+                tightening_fits(base, &t, target)?;
                 Entry::Tightens(target, t)
             }
             None => {
-                let rule = parse_rule(e)?;
+                // A model rule's own fields are refused after egress: under
+                // `local_only` the stronger reason wins for a rule that could
+                // never be allowed (a shape error still comes first).
+                let sends_out = e
+                    .detector
+                    .as_ref()
+                    .and_then(|d| DetectorKind::parse(&d.kind))
+                    .is_some_and(|k| k.egress() != Egress::Local);
+                let rule = match parse_rule(e) {
+                    Err(Refusal::DetectorField(_)) if egress_closed && sends_out => {
+                        return Err(Refusal::EgressNotAllowed);
+                    }
+                    parsed => parsed?,
+                };
                 if egress_closed && rule.detector.kind.egress() != Egress::Local {
                     return Err(Refusal::EgressNotAllowed);
+                }
+                if rule.detector.kind.model() {
+                    model_rule_fits(&rule, id, platform_layer, cx)?;
                 }
                 availability(&rule)?;
                 patterns += rule.detector.patterns.len();
@@ -597,7 +588,49 @@ pub fn validate(
         };
         out.push(StoredRule { id, entry });
     }
+    keeps_unwritable(cx, &seen)?;
     Ok((local_only, out))
+}
+
+/// Whether a tightening entry fits the platform rule it names: an action and
+/// output mode this release provides and the rule's detector takes (a model
+/// rule is never redacted), a scope and a threshold of a model rule only,
+/// redaction of a generation-only rule only, and nothing weaker.
+fn tightening_fits(base: &Rule, t: &Tightening, target: Uuid) -> Result<(), Refusal> {
+    if t.input_action
+        .is_some_and(|a| !available::INPUT_ACTIONS.contains(&a))
+        || t.output_mode
+            .is_some_and(|m| !available::OUTPUT_MODES.contains(&m))
+    {
+        return Err(Refusal::DetectorUnavailable);
+    }
+    if t.input_action
+        .is_some_and(|a| !base.detector.kind.input_actions().contains(&a))
+    {
+        return Err(Refusal::DetectorField(DetectorField::InputAction));
+    }
+    if t.output_mode
+        .is_some_and(|m| !base.detector.kind.output_modes().contains(&m))
+    {
+        // An output mode the rule's detector does not run (a model rule
+        // reads input only): it would leave the rule one this release
+        // cannot run.
+        return Err(Refusal::DetectorField(DetectorField::OutputMode));
+    }
+    if t.scope.is_some() && !base.detector.kind.model() {
+        return Err(Refusal::DetectorField(DetectorField::Scope));
+    }
+    if t.input_action == Some(InputAction::Redact) && !redacts_only_generation(base) {
+        return Err(Refusal::RedactGenerationOnly);
+    }
+    if t.threshold.is_some() && base.threshold.is_none() {
+        // A threshold for a rule whose detector does not score.
+        return Err(Refusal::Invalid);
+    }
+    if loosens(base, t) {
+        return Err(Refusal::LoosenNotAllowed(target));
+    }
+    Ok(())
 }
 
 /// Whether a rule names generation and no other workload (the only one a
@@ -611,6 +644,7 @@ fn redacts_only_generation(r: &Rule) -> bool {
 /// the platform rule says.
 fn loosens(base: &Rule, t: &Tightening) -> bool {
     t.uninspectable == Some(Uninspectable::Allow)
+        || t.scope == Some(DetectorScope::NewContent)
         || t.input_action.is_some_and(|a| a < base.input_action)
         || t.output_mode.is_some_and(|m| m < base.output_mode)
         || t.on_error.is_some_and(|o| o < base.on_error)
