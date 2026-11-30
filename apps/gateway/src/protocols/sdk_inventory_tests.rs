@@ -16,7 +16,8 @@ use crate::{
     http,
     inference::{Engine, EngineLimits, error::InferenceError},
     providers::{
-        ProviderRegistry,
+        ProviderAdapter, ProviderRegistry,
+        anthropic::AnthropicAdapter,
         openai::OpenAiAdapter,
         secrets::{Secret, SecretResolver},
     },
@@ -121,6 +122,7 @@ fn every_inventory_row_is_proven_or_not_applicable() {
     for file in files {
         let doc = read_json(&inventory_dir().join(&file));
         let default_test = doc["test"].as_str();
+        let anthropic = anthropic_kind(&doc);
         let rows = doc["rows"]
             .as_array()
             .unwrap_or_else(|| panic!("{file}: a `rows` array"));
@@ -170,6 +172,21 @@ fn every_inventory_row_is_proven_or_not_applicable() {
                                 && (stated("upstream") || stated("response")),
                             "{file}: `{field}`: an accepted case states what the upstream receives or what the SDK returns"
                         ),
+                        // The Anthropic error the SDK raises: its status,
+                        // `error.type` and message (the gateway's Messages
+                        // refusals are fixed strings that name the field).
+                        Some("refused") if anthropic => {
+                            let error = &case["error"];
+                            assert!(
+                                case.get("upstream").is_none()
+                                    && case.get("response").is_none()
+                                    && error["status"].is_u64()
+                                    && error["type"].is_string()
+                                    && error["message"].is_string()
+                                    && error.as_object().is_some_and(|e| e.len() == 3),
+                                "{file}: `{field}`: a refused case states status, type and message"
+                            );
+                        }
                         // The OpenAI error shape the SDK raises, whole.
                         Some("refused") => {
                             let error = &case["error"];
@@ -195,6 +212,12 @@ fn every_inventory_row_is_proven_or_not_applicable() {
             }
         }
     }
+}
+
+/// Anthropic-shaped files (`messages`, `count_tokens`) run on a native
+/// Anthropic route and state Anthropic's error shape.
+fn anthropic_kind(doc: &Value) -> bool {
+    matches!(doc["kind"].as_str(), Some("messages" | "count_tokens"))
 }
 
 struct Resolver;
@@ -262,6 +285,23 @@ fn echo(path: &str, request: &Value) -> Option<(bool, String)> {
                 .collect()
             }
         }
+        ("/v1/messages", false) => json!({
+            "id":"msg_upstream","type":"message","role":"assistant","model":"private",
+            "content":[{"type":"text","text":text}],"stop_reason":"end_turn","stop_sequence":null,
+            "usage":anthropic_usage(2)})
+        .to_string(),
+        ("/v1/messages", true) => [
+            json!({"type":"message_start","message":{"id":"msg_upstream","type":"message","role":"assistant","model":"private","content":[],"stop_reason":null,"stop_sequence":null,"usage":anthropic_usage(0)}}),
+            json!({"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}),
+            json!({"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":text}}),
+            json!({"type":"content_block_stop","index":0}),
+            json!({"type":"message_delta","delta":{"stop_reason":"end_turn","stop_sequence":null},"usage":{"output_tokens":2}}),
+            json!({"type":"message_stop"}),
+        ]
+        .iter()
+        .map(|e| format!("event: {}\ndata: {e}\n\n", e["type"].as_str().unwrap()))
+        .collect(),
+        ("/v1/messages/count_tokens", _) => json!({"input_tokens": 7}).to_string(),
         ("/v1/embeddings", _) => {
             let count = request["input"].as_array().map_or(1, Vec::len);
             json!({"object":"list","model":"private",
@@ -272,6 +312,13 @@ fn echo(path: &str, request: &Value) -> Option<(bool, String)> {
         _ => return None,
     };
     Some((stream, body))
+}
+
+/// Anthropic usage with its cache fields: a route priced with cache rates
+/// settles only on known cache usage (here none).
+fn anthropic_usage(output: u64) -> Value {
+    json!({"input_tokens":3,"output_tokens":output,"cache_creation_input_tokens":0,"cache_read_input_tokens":0,
+        "cache_creation":{"ephemeral_5m_input_tokens":0,"ephemeral_1h_input_tokens":0}})
 }
 
 /// One runner over one inventory file: its JSON report.
@@ -315,26 +362,36 @@ async fn run(runner: &[String], gateway: &str, upstream: &str, key: &str, file: 
 
 /// The runners for the official SDKs present: the Node SDK always (`npm
 /// ci`), the Python SDK when `OMG_SDK_PYTHON` names an interpreter that has
-/// it (`tests/requirements-openai-python.txt`; CI's `sdk-compat-python`
-/// job sets it).
-fn runners() -> Vec<(&'static str, Vec<String>)> {
-    let mut runners = vec![(
-        "openai-node",
-        vec![
-            "node".to_owned(),
-            root().join("tests/sdk-inventory.mjs").display().to_string(),
-        ],
-    )];
-    if let Ok(python) = std::env::var("OMG_SDK_PYTHON") {
-        runners.push((
+/// it (`tests/requirements-openai-python.txt` and
+/// `tests/requirements-anthropic-python.txt`; CI's `sdk-compat-python` job
+/// sets it). Anthropic-shaped files have their own runners.
+fn runners(anthropic: bool) -> Vec<(&'static str, Vec<String>)> {
+    let (node, python, script, module) = if anthropic {
+        (
+            "anthropic-node",
+            "anthropic-python",
+            "tests/sdk-inventory-anthropic.mjs",
+            "tests/sdk_inventory_anthropic.py",
+        )
+    } else {
+        (
+            "openai-node",
             "openai-python",
-            vec![
-                python,
-                root().join("tests/sdk_inventory.py").display().to_string(),
-            ],
+            "tests/sdk-inventory.mjs",
+            "tests/sdk_inventory.py",
+        )
+    };
+    let mut runners = vec![(
+        node,
+        vec!["node".to_owned(), root().join(script).display().to_string()],
+    )];
+    if let Ok(python_bin) = std::env::var("OMG_SDK_PYTHON") {
+        runners.push((
+            python,
+            vec![python_bin, root().join(module).display().to_string()],
         ));
     } else {
-        eprintln!("OMG_SDK_PYTHON unset: the OpenAI Python SDK half is not run here");
+        eprintln!("OMG_SDK_PYTHON unset: the {python} SDK half is not run here");
     }
     runners
 }
@@ -348,6 +405,13 @@ struct Received {
 }
 
 async fn prove_inventory(pool: sqlx::PgPool, files: &[&str]) {
+    let anthropic = anthropic_kind(&read_json(&inventory_dir().join(files[0])));
+    assert!(
+        files
+            .iter()
+            .all(|f| anthropic_kind(&read_json(&inventory_dir().join(f))) == anthropic),
+        "a group's files run on one route"
+    );
     let received = Arc::new(Mutex::new(Received::default()));
     let (recorder, reader) = (received.clone(), received.clone());
     let upstream = Server::start(
@@ -390,10 +454,12 @@ async fn prove_inventory(pool: sqlx::PgPool, files: &[&str]) {
         .unwrap()
         .unwrap();
     let endpoint = format!("{}/v1", upstream.base);
-    // One `openai` connection; `company/smart` generates and `company/embed`
-    // embeds, both priced (an omitted output maximum is sent as 100). The
-    // Files API on an encrypted in-memory store, with batch and user-file
-    // purposes allowed, and room for every batch the runners create.
+    // One connection, `openai` (or `anthropic` for an Anthropic-shaped
+    // group, below); `company/smart` generates and `company/embed` embeds,
+    // both priced by the route's branch (on `openai`, an omitted output
+    // maximum is sent as 100). The Files API on an encrypted in-memory store,
+    // with batch and user-file purposes allowed, and room for every batch the
+    // runners create.
     sqlx::raw_sql(
         "UPDATE provider_connections SET provider='openai',enabled=true,credential_ref='env:FIXTURE_ONLY';
          UPDATE deployments SET enabled=true,upstream_model='private',image_input=true;
@@ -404,29 +470,48 @@ async fn prove_inventory(pool: sqlx::PgPool, files: &[&str]) {
           CROSS JOIN (SELECT provider_connection_id FROM deployments LIMIT 1) d WHERE m.public_name='company/embed';
          INSERT INTO workspace_model_grants(workspace_id,model_id,source)
           SELECT w.id,m.id,'direct' FROM workspaces w CROSS JOIN models m WHERE m.public_name='company/embed';
-         INSERT INTO deployment_prices(id,deployment_id,input_microusd_per_million,output_microusd_per_million,input_token_limit,output_token_limit,pricing_version)
-          SELECT gen_random_uuid(),id,1000000,1000000,100000,100,1 FROM deployments;
          UPDATE installation_settings SET file_batch_enabled=true,file_user_files_enabled=true;
          UPDATE workspace_type_policies SET concurrent_jobs=100;",
     )
     .execute(&pool)
     .await
     .unwrap();
-    let mut registry = ProviderRegistry::default();
-    registry
-        .register(Arc::new(OpenAiAdapter::for_test(
-            Arc::new(Resolver),
-            endpoint,
-        )))
+    let adapter: Arc<dyn ProviderAdapter> = if anthropic {
+        // The same seeded routes as one native Anthropic route, priced with
+        // cache rates (`anthropic_price`).
+        sqlx::raw_sql(
+            "UPDATE provider_connections SET provider='anthropic';
+             UPDATE models SET supported_protocols=ARRAY['chat_completions','responses','messages'] WHERE public_name<>'company/embed';",
+        )
+        .execute(&pool)
+        .await
         .unwrap();
-    let engine = Engine::new(Arc::new(store.clone()), registry, EngineLimits::default()).unwrap();
+        anthropic_price(&pool).await;
+        Arc::new(AnthropicAdapter::for_test(Arc::new(Resolver), endpoint))
+    } else {
+        sqlx::query("INSERT INTO deployment_prices(id,deployment_id,input_microusd_per_million,output_microusd_per_million,input_token_limit,output_token_limit,pricing_version) SELECT gen_random_uuid(),id,1000000,1000000,100000,100,1 FROM deployments")
+            .execute(&pool)
+            .await
+            .unwrap();
+        Arc::new(OpenAiAdapter::for_test(Arc::new(Resolver), endpoint))
+    };
+    let mut registry = ProviderRegistry::default();
+    registry.register(adapter).unwrap();
+    // A count file sends more counts in a minute than a key's default bounds
+    // (`inference::count`); the fixture raises only those two bounds.
+    let limits = EngineLimits {
+        counts_per_key_per_minute: 10_000,
+        counts_per_connection_per_minute: 10_000,
+        ..EngineLimits::default()
+    };
+    let engine = Engine::new(Arc::new(store.clone()), registry, limits).unwrap();
     let runtime = crate::filestore::FileStoreRuntime::memory();
     let gateway = Server::start(
         http::router_with_engine(store, None, engine).layer(axum::Extension(runtime)),
     )
     .await;
     for &file in files {
-        for (sdk, runner) in runners() {
+        for (sdk, runner) in runners(anthropic) {
             let before = received.lock().unwrap().count;
             let report = run(
                 &runner,
@@ -475,6 +560,11 @@ const GROUPS: &[(&str, &[&str])] = &[
             "batches-cancel.json",
         ],
     ),
+    ("anthropic_sdks_messages", &["messages.json"]),
+    (
+        "anthropic_sdks_count_tokens",
+        &["messages-count-tokens.json"],
+    ),
 ];
 fn group(test: &str) -> &'static [&'static str] {
     GROUPS.iter().find(|(t, _)| *t == test).unwrap().1
@@ -501,7 +591,17 @@ fn every_executable_inventory_file_is_run() {
         let doc = read_json(&inventory_dir().join(file));
         let kind = doc["kind"].as_str().unwrap_or_default();
         assert!(
-            ["chat", "responses", "page", "content", "object", "none"].contains(&kind),
+            [
+                "chat",
+                "responses",
+                "page",
+                "content",
+                "object",
+                "messages",
+                "count_tokens",
+                "none"
+            ]
+            .contains(&kind),
             "{file}: kind {kind:?}"
         );
         if kind == "none" {
@@ -566,7 +666,7 @@ async fn openai_sdks_embeddings(pool: sqlx::PgPool) {
     .unwrap();
     assert_eq!(
         labelled,
-        runners().len() as i64,
+        runners(false).len() as i64,
         "embeddings `user` is the attempt's session id, once per runner"
     );
 }
@@ -587,7 +687,7 @@ async fn openai_sdks_files(pool: sqlx::PgPool) {
     .unwrap();
     assert_eq!(
         expiring,
-        3 * runners().len() as i64,
+        3 * runners(false).len() as i64,
         "every accepted expiry applied"
     );
 }
@@ -595,3 +695,34 @@ async fn openai_sdks_files(pool: sqlx::PgPool) {
 async fn openai_sdks_batches(pool: sqlx::PgPool) {
     prove_inventory(pool, group("openai_sdks_batches")).await;
 }
+#[dbtest::test]
+async fn anthropic_sdks_messages(pool: sqlx::PgPool) {
+    prove_inventory(pool, group("anthropic_sdks_messages")).await;
+}
+#[dbtest::test]
+async fn anthropic_sdks_count_tokens(pool: sqlx::PgPool) {
+    prove_inventory(pool, group("anthropic_sdks_count_tokens")).await;
+}
+
+/// A price for every seeded route with cache rates (native Anthropic takes a
+/// cache hint only on such a price) and an output limit with room for an
+/// extended-thinking budget.
+async fn anthropic_price(pool: &sqlx::PgPool) {
+    let rate = crate::billing::CacheRate::Priced {
+        microusd_per_million: 1_000_000,
+    };
+    let cache = crate::billing::CachePricing {
+        read: rate,
+        write: rate,
+        write_5m: rate,
+        write_1h: rate,
+    };
+    sqlx::query("INSERT INTO deployment_prices(id,deployment_id,input_microusd_per_million,output_microusd_per_million,input_token_limit,output_token_limit,pricing_version,cache_pricing) SELECT gen_random_uuid(),id,1000000,1000000,100000,4096,2,$1 FROM deployments")
+        .bind(serde_json::to_value(cache).unwrap())
+        .execute(pool)
+        .await
+        .unwrap();
+}
+
+#[path = "claude_code_shape_tests.rs"]
+mod claude_code;

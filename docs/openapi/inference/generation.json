@@ -2397,7 +2397,19 @@
           "type": "string"
         },
         "cache_control": {
-          "$ref": "#/components/schemas/GenCache"
+          "oneOf": [
+            {
+              "$ref": "#/components/schemas/GenCache"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "$comment": "A null cache_control is no cache hint (#562)."
+        },
+        "citations": {
+          "type": "null",
+          "$comment": "A text block's citations are outside this grammar: null is their omission (#562); a native Anthropic route receives the block as sent. Any other value is refused (400, naming citations)."
         }
       },
       "required": [
@@ -2443,7 +2455,19 @@
           "additionalProperties": false
         },
         "cache_control": {
-          "$ref": "#/components/schemas/GenCache"
+          "oneOf": [
+            {
+              "$ref": "#/components/schemas/GenCache"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "$comment": "A null cache_control is no cache hint (#562)."
+        },
+        "transformations": {
+          "type": "null",
+          "$comment": "Taken only as its omission (#562): null means the same as leaving it out; a native Anthropic route receives the validated block as sent, the null included, and a translated route does not send it. Any other value is refused (400, naming the field)."
         }
       },
       "required": [
@@ -2509,7 +2533,19 @@
           "$comment": "Function tool inputs are caller-owned JSON objects; the gateway preserves their keys and arbitrary nested JSON as function arguments."
         },
         "cache_control": {
-          "$ref": "#/components/schemas/GenCache"
+          "oneOf": [
+            {
+              "$ref": "#/components/schemas/GenCache"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "$comment": "A null cache_control is no cache hint (#562)."
+        },
+        "toolset_name": {
+          "type": "null",
+          "$comment": "Taken only as its omission (#562): null means the same as leaving it out; a native Anthropic route receives the validated block as sent, the null included, and a translated route does not send it. Any other value is refused (400, naming the field)."
         }
       },
       "required": [
@@ -2556,7 +2592,19 @@
           "type": "boolean"
         },
         "cache_control": {
-          "$ref": "#/components/schemas/GenCache"
+          "oneOf": [
+            {
+              "$ref": "#/components/schemas/GenCache"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "$comment": "A null cache_control is no cache hint (#562)."
+        },
+        "toolset_name": {
+          "type": "null",
+          "$comment": "Taken only as its omission (#562): null means the same as leaving it out; a native Anthropic route receives the validated block as sent, the null included, and a translated route does not send it. Any other value is refused (400, naming the field)."
         }
       },
       "required": [
@@ -2676,7 +2724,19 @@
                         "minLength": 1
                       },
                       "cache_control": {
-                        "$ref": "#/components/schemas/GenCache"
+                        "oneOf": [
+                          {
+                            "$ref": "#/components/schemas/GenCache"
+                          },
+                          {
+                            "type": "null"
+                          }
+                        ],
+                        "$comment": "A null cache_control is no cache hint (#562)."
+                      },
+                      "citations": {
+                        "type": "null",
+                        "$comment": "A text block's citations are outside this grammar: null is their omission (#562); a native Anthropic route receives the block as sent. Any other value is refused (400, naming citations)."
                       }
                     },
                     "required": [
@@ -2801,7 +2861,19 @@
                         "minLength": 1
                       },
                       "cache_control": {
-                        "$ref": "#/components/schemas/GenCache"
+                        "oneOf": [
+                          {
+                            "$ref": "#/components/schemas/GenCache"
+                          },
+                          {
+                            "type": "null"
+                          }
+                        ],
+                        "$comment": "A null cache_control is no cache hint (#562)."
+                      },
+                      "citations": {
+                        "type": "null",
+                        "$comment": "A text block's citations are outside this grammar: null is their omission (#562); a native Anthropic route receives the block as sent. Any other value is refused (400, naming citations)."
                       }
                     },
                     "required": [
@@ -2826,7 +2898,14 @@
       "type": "object",
       "properties": {
         "type": {
-          "const": "custom"
+          "oneOf": [
+            {
+              "const": "custom"
+            },
+            {
+              "type": "null"
+            }
+          ]
         },
         "name": {
           "type": "string",
@@ -2843,7 +2922,19 @@
           "type": "boolean"
         },
         "cache_control": {
-          "$ref": "#/components/schemas/GenCache"
+          "oneOf": [
+            {
+              "$ref": "#/components/schemas/GenCache"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "$comment": "A null cache_control is no cache hint (#562)."
+        },
+        "eager_input_streaming": {
+          "type": "null",
+          "$comment": "Taken only as its omission (#562): null means the same as leaving it out; a native Anthropic route receives the validated block as sent, the null included, and a translated route does not send it. Any other value is refused (400, naming the field)."
         }
       },
       "required": [
@@ -2865,10 +2956,17 @@
               ]
             },
             "display": {
-              "type": "string",
-              "enum": [
-                "summarized",
-                "omitted"
+              "oneOf": [
+                {
+                  "type": "string",
+                  "enum": [
+                    "summarized",
+                    "omitted"
+                  ]
+                },
+                {
+                  "type": "null"
+                }
               ]
             }
           },
@@ -2888,10 +2986,17 @@
               "minimum": 1024
             },
             "display": {
-              "type": "string",
-              "enum": [
-                "summarized",
-                "omitted"
+              "oneOf": [
+                {
+                  "type": "string",
+                  "enum": [
+                    "summarized",
+                    "omitted"
+                  ]
+                },
+                {
+                  "type": "null"
+                }
               ]
             }
           },
@@ -4319,9 +4424,24 @@
                           "type": "string",
                           "enum": [
                             "auto",
-                            "none",
                             "any"
                           ]
+                        },
+                        "disable_parallel_tool_use": {
+                          "const": false,
+                          "$comment": "false, the default (parallel tool calls allowed), is its omission (#562); true is refused (400, naming the field)."
+                        }
+                      },
+                      "required": [
+                        "type"
+                      ],
+                      "additionalProperties": false
+                    },
+                    {
+                      "type": "object",
+                      "properties": {
+                        "type": {
+                          "const": "none"
                         }
                       },
                       "required": [
@@ -4338,6 +4458,10 @@
                         "name": {
                           "type": "string",
                           "pattern": "^[A-Za-z0-9_-]{1,64}$"
+                        },
+                        "disable_parallel_tool_use": {
+                          "const": false,
+                          "$comment": "false, the default (parallel tool calls allowed), is its omission (#562); true is refused (400, naming the field)."
                         }
                       },
                       "required": [
@@ -4379,13 +4503,20 @@
                   "type": "object",
                   "properties": {
                     "effort": {
-                      "type": "string",
-                      "enum": [
-                        "low",
-                        "medium",
-                        "high",
-                        "xhigh",
-                        "max"
+                      "oneOf": [
+                        {
+                          "type": "string",
+                          "enum": [
+                            "low",
+                            "medium",
+                            "high",
+                            "xhigh",
+                            "max"
+                          ]
+                        },
+                        {
+                          "type": "null"
+                        }
                       ]
                     },
                     "task_budget": {
@@ -4537,6 +4668,44 @@
                   "type": "null"
                 }
               ]
+            },
+            "cache_control": {
+              "type": "null",
+              "$comment": "Taken only as its omission (#562): null means the same as leaving it out, is never forwarded, and any other value is refused (400, naming the field)."
+            },
+            "container": {
+              "type": "null",
+              "$comment": "Taken only as its omission (#562): null means the same as leaving it out, is never forwarded, and any other value is refused (400, naming the field)."
+            },
+            "diagnostics": {
+              "type": "null",
+              "$comment": "Taken only as its omission (#562): null means the same as leaving it out, is never forwarded, and any other value is refused (400, naming the field)."
+            },
+            "inference_geo": {
+              "type": "null",
+              "$comment": "Taken only as its omission (#562): null means the same as leaving it out, is never forwarded, and any other value is refused (400, naming the field)."
+            },
+            "service_tier": {
+              "oneOf": [
+                {
+                  "const": "auto"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "$comment": "Taken only as its omission (#562): null or the documented default means the same as leaving it out, is never forwarded, and any other value is refused (400, naming the field)."
+            },
+            "speed": {
+              "oneOf": [
+                {
+                  "const": "standard"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "$comment": "Taken only as its omission (#562): null or the documented default means the same as leaving it out, is never forwarded, and any other value is refused (400, naming the field)."
             }
           },
           "required": [
@@ -4668,9 +4837,24 @@
                           "type": "string",
                           "enum": [
                             "auto",
-                            "none",
                             "any"
                           ]
+                        },
+                        "disable_parallel_tool_use": {
+                          "const": false,
+                          "$comment": "false, the default (parallel tool calls allowed), is its omission (#562); true is refused (400, naming the field)."
+                        }
+                      },
+                      "required": [
+                        "type"
+                      ],
+                      "additionalProperties": false
+                    },
+                    {
+                      "type": "object",
+                      "properties": {
+                        "type": {
+                          "const": "none"
                         }
                       },
                       "required": [
@@ -4687,6 +4871,10 @@
                         "name": {
                           "type": "string",
                           "pattern": "^[A-Za-z0-9_-]{1,64}$"
+                        },
+                        "disable_parallel_tool_use": {
+                          "const": false,
+                          "$comment": "false, the default (parallel tool calls allowed), is its omission (#562); true is refused (400, naming the field)."
                         }
                       },
                       "required": [
@@ -4728,13 +4916,20 @@
                   "type": "object",
                   "properties": {
                     "effort": {
-                      "type": "string",
-                      "enum": [
-                        "low",
-                        "medium",
-                        "high",
-                        "xhigh",
-                        "max"
+                      "oneOf": [
+                        {
+                          "type": "string",
+                          "enum": [
+                            "low",
+                            "medium",
+                            "high",
+                            "xhigh",
+                            "max"
+                          ]
+                        },
+                        {
+                          "type": "null"
+                        }
                       ]
                     },
                     "task_budget": {
@@ -4886,11 +5081,49 @@
                   "type": "null"
                 }
               ]
+            },
+            {
+              "type": "null",
+              "$comment": "Taken only as its omission (#562): null means the same as leaving it out, is never forwarded, and any other value is refused (400, naming the field)."
+            },
+            {
+              "type": "null",
+              "$comment": "Taken only as its omission (#562): null means the same as leaving it out, is never forwarded, and any other value is refused (400, naming the field)."
+            },
+            {
+              "type": "null",
+              "$comment": "Taken only as its omission (#562): null means the same as leaving it out, is never forwarded, and any other value is refused (400, naming the field)."
+            },
+            {
+              "type": "null",
+              "$comment": "Taken only as its omission (#562): null means the same as leaving it out, is never forwarded, and any other value is refused (400, naming the field)."
+            },
+            {
+              "oneOf": [
+                {
+                  "const": "auto"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "$comment": "Taken only as its omission (#562): null or the documented default means the same as leaving it out, is never forwarded, and any other value is refused (400, naming the field)."
+            },
+            {
+              "oneOf": [
+                {
+                  "const": "standard"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "$comment": "Taken only as its omission (#562): null or the documented default means the same as leaving it out, is never forwarded, and any other value is refused (400, naming the field)."
             }
           ],
           "items": false,
           "minItems": 15,
-          "maxItems": 15
+          "maxItems": 21
         }
       ],
       "x-omg-request-constraints": "generation-normalization",
@@ -6424,9 +6657,24 @@
                           "type": "string",
                           "enum": [
                             "auto",
-                            "none",
                             "any"
                           ]
+                        },
+                        "disable_parallel_tool_use": {
+                          "const": false,
+                          "$comment": "false, the default (parallel tool calls allowed), is its omission (#562); true is refused (400, naming the field)."
+                        }
+                      },
+                      "required": [
+                        "type"
+                      ],
+                      "additionalProperties": false
+                    },
+                    {
+                      "type": "object",
+                      "properties": {
+                        "type": {
+                          "const": "none"
                         }
                       },
                       "required": [
@@ -6443,6 +6691,10 @@
                         "name": {
                           "type": "string",
                           "pattern": "^[A-Za-z0-9_-]{1,64}$"
+                        },
+                        "disable_parallel_tool_use": {
+                          "const": false,
+                          "$comment": "false, the default (parallel tool calls allowed), is its omission (#562); true is refused (400, naming the field)."
                         }
                       },
                       "required": [
@@ -6474,13 +6726,20 @@
                   "type": "object",
                   "properties": {
                     "effort": {
-                      "type": "string",
-                      "enum": [
-                        "low",
-                        "medium",
-                        "high",
-                        "xhigh",
-                        "max"
+                      "oneOf": [
+                        {
+                          "type": "string",
+                          "enum": [
+                            "low",
+                            "medium",
+                            "high",
+                            "xhigh",
+                            "max"
+                          ]
+                        },
+                        {
+                          "type": "null"
+                        }
                       ]
                     },
                     "task_budget": {
@@ -6512,6 +6771,21 @@
                   "type": "null"
                 }
               ]
+            },
+            "cache_control": {
+              "type": "null",
+              "$comment": "Taken only as its omission (#562): null means the same as leaving it out, is never forwarded, and any other value is refused (400, naming the field)."
+            },
+            "speed": {
+              "oneOf": [
+                {
+                  "const": "standard"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "$comment": "Taken only as its omission (#562): null or the documented default means the same as leaving it out, is never forwarded, and any other value is refused (400, naming the field)."
             }
           },
           "required": [
@@ -6579,9 +6853,24 @@
                           "type": "string",
                           "enum": [
                             "auto",
-                            "none",
                             "any"
                           ]
+                        },
+                        "disable_parallel_tool_use": {
+                          "const": false,
+                          "$comment": "false, the default (parallel tool calls allowed), is its omission (#562); true is refused (400, naming the field)."
+                        }
+                      },
+                      "required": [
+                        "type"
+                      ],
+                      "additionalProperties": false
+                    },
+                    {
+                      "type": "object",
+                      "properties": {
+                        "type": {
+                          "const": "none"
                         }
                       },
                       "required": [
@@ -6598,6 +6887,10 @@
                         "name": {
                           "type": "string",
                           "pattern": "^[A-Za-z0-9_-]{1,64}$"
+                        },
+                        "disable_parallel_tool_use": {
+                          "const": false,
+                          "$comment": "false, the default (parallel tool calls allowed), is its omission (#562); true is refused (400, naming the field)."
                         }
                       },
                       "required": [
@@ -6629,13 +6922,20 @@
                   "type": "object",
                   "properties": {
                     "effort": {
-                      "type": "string",
-                      "enum": [
-                        "low",
-                        "medium",
-                        "high",
-                        "xhigh",
-                        "max"
+                      "oneOf": [
+                        {
+                          "type": "string",
+                          "enum": [
+                            "low",
+                            "medium",
+                            "high",
+                            "xhigh",
+                            "max"
+                          ]
+                        },
+                        {
+                          "type": "null"
+                        }
                       ]
                     },
                     "task_budget": {
@@ -6667,11 +6967,26 @@
                   "type": "null"
                 }
               ]
+            },
+            {
+              "type": "null",
+              "$comment": "Taken only as its omission (#562): null means the same as leaving it out, is never forwarded, and any other value is refused (400, naming the field)."
+            },
+            {
+              "oneOf": [
+                {
+                  "const": "standard"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "$comment": "Taken only as its omission (#562): null or the documented default means the same as leaving it out, is never forwarded, and any other value is refused (400, naming the field)."
             }
           ],
           "items": false,
           "minItems": 7,
-          "maxItems": 7
+          "maxItems": 9
         }
       ],
       "x-omg-request-constraints": "generation-normalization",

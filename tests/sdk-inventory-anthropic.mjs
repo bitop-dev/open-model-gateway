@@ -1,0 +1,245 @@
+// Runs one Anthropic-shaped SDK inventory file (docs/sdk-inventory, #562:
+// `messages`, `count_tokens`) through the official Anthropic TypeScript SDK
+// against a loopback gateway on a native Anthropic route in front of a
+// recording mock upstream (the OpenAI runner is tests/sdk-inventory.mjs).
+// Prints one JSON report on stdout; a failure lists the row, the case and
+// what happened instead. Never run against a provider: both URLs must
+// be explicit loopback fixtures.
+import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
+import { dirname, join } from "node:path";
+import { fileURLToPath } from "node:url";
+import Anthropic, { toFile } from "@anthropic-ai/sdk";
+
+const root = join(dirname(fileURLToPath(import.meta.url)), "..");
+const base = process.env.SDK_TEST_BASE_URL;
+const upstream = process.env.SDK_TEST_UPSTREAM_URL;
+const key = process.env.SDK_TEST_API_KEY;
+const file = process.env.SDK_INVENTORY_FILE;
+assert.ok(base && upstream && key && file, "explicit fixture URLs, key and inventory file required");
+for (const fixture of [base, upstream]) {
+  const url = new URL(fixture);
+  assert.equal(url.protocol, "http:");
+  assert.equal(url.hostname, "127.0.0.1");
+  assert.ok(url.port);
+}
+
+const SDK = "anthropic-node";
+const inventory = JSON.parse(readFileSync(file, "utf8"));
+const surface = inventory.surfaces[SDK];
+assert.ok(surface, `${file}: no ${SDK} surface`);
+// The rows were written for one SDK version: a different installed one fails.
+const installed = JSON.parse(readFileSync(join(root, "node_modules/@anthropic-ai/sdk/package.json"), "utf8")).version;
+assert.equal(surface.package, `@anthropic-ai/sdk@${installed}`, `${file}: written for ${surface.package}`);
+const client = new Anthropic({ apiKey: key, baseURL: base, maxRetries: 0 });
+const failures = [];
+let accepted = 0;
+let refused = 0;
+let dispatched = 0;
+
+// The SDK's documented request surface, read from its installed type
+// declarations: the members of each params interface the inventory names
+// (`interfaces`: a field prefix → one or more interfaces, `Namespace.Name`
+// for a nested one, members of the interfaces it `extends` included) and the
+// discriminator of each member of each union it names (`unions`: a field → a
+// union type, or `{union, by}` when members are told apart by another field
+// than `type`, such as a message's `role`; one row `field[value]` per member).
+// An SDK update that documents something new fails here until the inventory
+// has a row for it. Comments are removed first: their text holds braces and
+// colons that are not declarations.
+const sources = surface.declarations.map((f) => readFileSync(join(root, f), "utf8")
+  .replace(/\/\*[\s\S]*?\*\//g, "").replace(/^\s*\/\/.*$/gm, ""));
+function block(source, from) {
+  const open = source.indexOf("{", from);
+  let depth = 0;
+  for (let i = open; i < source.length; i++) {
+    if (source[i] === "{") depth++;
+    if (source[i] === "}" && --depth === 0) return [source.slice(from, open), source.slice(open, i + 1)];
+  }
+  throw new Error("unbalanced declarations");
+}
+function find(name) {
+  const scopes = name.split(".");
+  const inner = scopes.pop();
+  search: for (const source of sources) {
+    let text = source;
+    for (const scope of scopes) {
+      const at = text.search(new RegExp(`(export )?(declare )?namespace ${scope} \\{`));
+      if (at < 0) continue search;
+      text = block(text, at)[1];
+    }
+    const at = text.search(new RegExp(`(export )?interface ${inner}( extends [^{]+)? \\{`));
+    if (at >= 0) return block(text, at);
+  }
+  throw new Error(`${name} is in none of ${surface.declarations}`);
+}
+function members(name) {
+  const [head, body] = find(name);
+  const parents = head.match(/ extends ([^{]+)/)?.[1].split(",").map((p) => p.trim().replace(/<.*$/, "")) ?? [];
+  const fields = parents.flatMap(members);
+  let depth = 0;
+  for (const line of body.split("\n")) {
+    const member = depth === 1 && line.match(/^\s*([a-z0-9_]+)\??:\s*(.*)$/);
+    if (member) fields.push([member[1], member[2]]);
+    for (const c of line) {
+      if (c === "{") depth++;
+      if (c === "}") depth--;
+    }
+  }
+  assert.ok(fields.length > 0, `${name}: no fields read`);
+  return fields;
+}
+function union(name) {
+  for (const source of sources) {
+    const found = source.match(new RegExp(`export type ${name} = ([^;]+);`));
+    if (found) return found[1].split("|").map((m) => m.trim());
+  }
+  throw new Error(`union ${name} is in none of ${surface.declarations}`);
+}
+const rowFields = inventory.rows.map((r) => r.field);
+const covers = (field) => rowFields.some((f) => f === field || [".", "[", " "].some((s) => f.startsWith(field + s)));
+const required = [];
+for (const [prefix, names] of Object.entries(surface.interfaces ?? {})) {
+  for (const name of [names].flat()) {
+    for (const [member] of members(name)) required.push([prefix ? `${prefix}.${member}` : member, name]);
+  }
+}
+for (const [field, spec] of Object.entries(surface.unions ?? {})) {
+  const { union: name, by = "type" } = typeof spec === "string" ? { union: spec } : spec;
+  for (const member of union(name)) {
+    const value = members(member).find(([k]) => k === by)?.[1].match(/'([a-z_0-9]+)'/)?.[1];
+    assert.ok(value, `${member}: no ${by} literal`);
+    required.push([`${field}[${value}]`, member]);
+  }
+}
+for (const [field, name] of required) {
+  if (!covers(field)) failures.push({ row: field, problem: `${SDK} documents \`${field}\` (${name}); the inventory has no row for it` });
+}
+
+function at(value, path) {
+  for (const part of path.split(".")) {
+    if (value === undefined || value === null) return undefined;
+    value = value[part];
+  }
+  return value;
+}
+// JSON with sorted keys: object member order is not part of the contract.
+const canonical = (v) => JSON.stringify(v, (_, x) => x && typeof x === "object" && !Array.isArray(x)
+  ? Object.fromEntries(Object.entries(x).sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0))) : x);
+// `expected`: dotted paths into `actual` and the value each must have;
+// "$absent" means the key is not there, "$present" that it is, and
+// `{"$not": value}` any value but that one.
+function compare(label, actual, expected) {
+  for (const [path, want] of Object.entries(expected ?? {})) {
+    const got = at(actual, path);
+    const negated = want && typeof want === "object" && !Array.isArray(want) && Object.keys(want).length === 1 && "$not" in want;
+    const ok = want === "$absent" ? got === undefined
+      : want === "$present" ? got !== undefined
+        : negated ? got !== undefined && canonical(got) !== canonical(want.$not) : canonical(got) === canonical(want);
+    if (!ok) return `${label} ${path}: expected ${JSON.stringify(want)}, got ${JSON.stringify(got)}`;
+  }
+  return null;
+}
+
+// What the mock upstream has received: how many requests, and the last body.
+async function received() {
+  const reply = await fetch(`${upstream}/__inventory/received`);
+  assert.equal(reply.status, 200);
+  return reply.json();
+}
+
+// `fixtures`: requests made once, before the cases, whose results the cases
+// name: `{"bind": "$file", "call": "files.create", "args": {…}, "take": "id"}`
+// makes "$file" in a case stand for the created object's `id`. An argument
+// `{"$upload": {"name", "text" | "base64"}}` is a file of that name and content.
+const bound = {};
+const owner = (call) => call.split(".").slice(0, -1).reduce((o, k) => o[k], client);
+async function upload(value) {
+  if (Array.isArray(value)) return Promise.all(value.map(upload));
+  if (!value || typeof value !== "object") return typeof value === "string" && Object.hasOwn(bound, value) ? bound[value] : value;
+  if (value.$upload) {
+    const { name, text, base64 } = value.$upload;
+    return toFile(base64 === undefined ? Buffer.from(text, "utf8") : Buffer.from(base64, "base64"), name);
+  }
+  return Object.fromEntries(await Promise.all(Object.entries(value).map(async ([k, v]) => [k, await upload(v)])));
+}
+for (const fixture of inventory.fixtures ?? []) {
+  const made = await owner(fixture.call)[fixture.call.split(".").at(-1)](await upload(fixture.args));
+  bound[fixture.bind] = made[fixture.take];
+  assert.ok(bound[fixture.bind], `fixture ${fixture.bind}: no ${fixture.take}`);
+}
+
+// One call of the endpoint's SDK method: path parameters (`path`, in order)
+// first, then the body or query, as the SDK takes them.
+const method = surface.call.split(".").at(-1);
+async function call(body) {
+  const args = (surface.path ?? []).map((name) => {
+    const value = body[name];
+    delete body[name];
+    return value;
+  });
+  // A call with path parameters takes no body or query here: anything left
+  // would reach the SDK as request options, which it drops.
+  if (args.length > 0) assert.deepEqual(Object.keys(body), [], `${surface.call}: fields besides its path`);
+  const rest = Object.keys(body).length > 0 ? [body] : [];
+  return owner(surface.call)[method](...args, ...rest);
+}
+
+// The SDK's parsed result as JSON, after reading a stream to its end.
+async function result(value, streamed) {
+  if (inventory.kind === "count_tokens") return JSON.parse(JSON.stringify(value));
+  assert.equal(inventory.kind, "messages");
+  if (!streamed) return JSON.parse(JSON.stringify(value));
+  let stopped = 0;
+  for await (const event of value) if (event.type === "message_stop") stopped++;
+  assert.equal(stopped, 1, "one message_stop");
+  return { stream: "ended" };
+}
+const substitute = (value) => JSON.parse(JSON.stringify(value), (_, v) => (typeof v === "string" && Object.hasOwn(bound, v) ? bound[v] : v));
+
+for (const row of inventory.rows) {
+  for (const [index, c] of (row.cases ?? []).entries()) {
+    const body = await upload(substitute({ ...inventory.base, ...c.set }));
+    const where = { row: row.field, case: index, set: c.set };
+    const before = (await received()).count;
+    let outcome;
+    try {
+      outcome = { value: await result(await call(body), body.stream === true) };
+    } catch (error) {
+      outcome = { error };
+    }
+    const after = await received();
+    const reached = after.count - before;
+    if (reached !== (c.upstream ? 1 : 0)) {
+      failures.push({ ...where, problem: `${reached} upstream requests; the inventory says ${c.upstream ? 1 : 0}` });
+    }
+    dispatched += reached;
+    if (outcome.error) {
+      const { error } = outcome;
+      if (!(error instanceof Anthropic.APIError)) {
+        failures.push({ ...where, problem: `not an API error: ${error?.message ?? error}` });
+        continue;
+      }
+      const observed = { status: error.status, type: error.error?.error?.type ?? null, message: error.error?.error?.message ?? null };
+      if (c.expect !== "refused") {
+        failures.push({ ...where, problem: "refused; the inventory says accepted", observed });
+        continue;
+      }
+      refused++;
+      const want = c.error;
+      if (observed.status !== want.status || observed.type !== want.type || observed.message !== want.message) {
+        failures.push({ ...where, problem: "refused with another error", expected: want, observed });
+      }
+      continue;
+    }
+    if (c.expect !== "accepted") {
+      failures.push({ ...where, problem: "accepted; the inventory says refused", response: outcome.value });
+      continue;
+    }
+    accepted++;
+    const problem = (c.upstream && compare("upstream", after.last, substitute(c.upstream)))
+      || compare("response", outcome.value, c.response && substitute(c.response));
+    if (problem) failures.push({ ...where, problem });
+  }
+}
+process.stdout.write(JSON.stringify({ sdk: SDK, accepted, refused, dispatched, failures }));

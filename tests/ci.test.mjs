@@ -597,7 +597,7 @@ test("vendored SDK tests keep every target and all-feature/doc checks in the req
   ]);
 });
 
-test("the OpenAI Python SDK is installed by hash, binary wheels only, in one read-only required job (#562)", () => {
+test("the OpenAI and Anthropic Python SDKs are installed by hash, binary wheels only, in one read-only required job (#562)", () => {
   const data = loadWorkflow();
   const job = data.jobs["sdk-compat-python"];
   required(job);
@@ -609,25 +609,34 @@ test("the OpenAI Python SDK is installed by hash, binary wheels only, in one rea
     "npm ci",
     "python3 -m venv .sdk-python",
     ".sdk-python/bin/python -m pip install --require-hashes --only-binary :all: --no-deps -r tests/requirements-openai-python.txt",
+    ".sdk-python/bin/python -m pip install --require-hashes --only-binary :all: --no-deps -r tests/requirements-anthropic-python.txt",
     `set -euo pipefail
-cargo test -p open-model-gateway --lib --all-features -- --exact protocols::sdk_inventory_tests::openai_sdks_chat_completions protocols::sdk_inventory_tests::openai_sdks_responses protocols::sdk_inventory_tests::openai_sdks_embeddings protocols::sdk_inventory_tests::openai_sdks_models protocols::sdk_inventory_tests::openai_sdks_files protocols::sdk_inventory_tests::openai_sdks_batches | tee "\${RUNNER_TEMP}/sdk-inventory.log"
-grep -q '^test result: ok. 6 passed' "\${RUNNER_TEMP}/sdk-inventory.log"
+cargo test -p open-model-gateway --lib --all-features -- --exact protocols::sdk_inventory_tests::openai_sdks_chat_completions protocols::sdk_inventory_tests::openai_sdks_responses protocols::sdk_inventory_tests::openai_sdks_embeddings protocols::sdk_inventory_tests::openai_sdks_models protocols::sdk_inventory_tests::openai_sdks_files protocols::sdk_inventory_tests::openai_sdks_batches protocols::sdk_inventory_tests::anthropic_sdks_messages protocols::sdk_inventory_tests::anthropic_sdks_count_tokens | tee "\${RUNNER_TEMP}/sdk-inventory.log"
+grep -q '^test result: ok. 8 passed' "\${RUNNER_TEMP}/sdk-inventory.log"
 `,
   ]);
   // The PyPI download happens nowhere else in the workflows.
   for (const file of ["ci.yml", "image.yml", "branch-images.yml"]) {
     const text = readFileSync(new URL(`../.github/workflows/${file}`, import.meta.url), "utf8");
     const pip = text.split("\n").filter(line => /\bpip\b/.test(line) && !line.trim().startsWith("#"));
-    assert.deepEqual(pip.length, file === "ci.yml" ? 1 : 0, file);
+    assert.deepEqual(pip.length, file === "ci.yml" ? 2 : 0, file);
   }
-  // Every requirement is pinned exactly and hashed.
-  const lines = readFileSync(new URL("./requirements-openai-python.txt", import.meta.url), "utf8")
-    .split("\n").filter(line => line.trim() && !line.startsWith("#"));
-  const pins = lines.filter(line => !line.trim().startsWith("--hash="));
-  assert.ok(pins.some(line => line.startsWith("openai==")));
-  for (const pin of pins) assert.match(pin, /^[a-z0-9-]+==[0-9][0-9.]*[0-9] \\$/);
-  for (const hash of lines.filter(line => line.trim().startsWith("--hash="))) {
-    assert.match(hash, /^ {4}--hash=sha256:[0-9a-f]{64}( \\)?$/);
+  // Every requirement is pinned exactly and hashed, and a package both files
+  // list is the same version with the same hashes (one environment).
+  const pinned = {};
+  for (const [file, sdk] of [["requirements-openai-python.txt", "openai"], ["requirements-anthropic-python.txt", "anthropic"]]) {
+    const text = readFileSync(new URL(`./${file}`, import.meta.url), "utf8");
+    const lines = text.split("\n").filter(line => line.trim() && !line.startsWith("#"));
+    const pins = lines.filter(line => !line.trim().startsWith("--hash="));
+    assert.ok(pins.some(line => line.startsWith(`${sdk}==`)), file);
+    for (const pin of pins) assert.match(pin, /^[a-z0-9-]+==[0-9][0-9.]*[0-9] \\$/);
+    for (const hash of lines.filter(line => line.trim().startsWith("--hash="))) {
+      assert.match(hash, /^ {4}--hash=sha256:[0-9a-f]{64}( \\)?$/);
+    }
+    for (const [, name, entry] of text.matchAll(/^([a-z0-9-]+)(==[^\n]*(?:\n {4}--hash[^\n]*)+)/gm)) {
+      if (name in pinned) assert.equal(entry, pinned[name], `${name}: one version and hash set in both files`);
+      pinned[name] = entry;
+    }
   }
 });
 
