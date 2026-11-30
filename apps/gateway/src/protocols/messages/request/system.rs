@@ -113,7 +113,12 @@ pub(super) fn system_message(
                 if block["type"] != "text" {
                     return Err(invalid("messages.content.type"));
                 }
-                object(block, &["type", "text", "cache_control"], "text")?;
+                object(
+                    block,
+                    &["type", "text", "cache_control", "citations"],
+                    "text",
+                )?;
+                null_only(block, &["citations"])?;
                 cache(block, options)?;
                 let text = block["text"].as_str().filter(|t| !t.is_empty());
                 texts.push(

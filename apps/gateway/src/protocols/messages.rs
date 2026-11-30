@@ -85,6 +85,16 @@ fn beta_error_response(tokens: &[String]) -> Response {
 fn protocol_headers(
     headers: &HeaderMap,
 ) -> std::result::Result<(Vec<String>, ApiVersion), Box<Response>> {
+    // The SDKs send `workspace_id` and `user_profile_id` as these headers
+    // (#562). The workspace is the key's and the upstream credential the
+    // route's, so neither can be honoured: refused by name, never ignored.
+    for header in ["anthropic-workspace-id", "anthropic-user-profile-id"] {
+        if headers.contains_key(header) {
+            return Err(Box::new(error_response(InferenceError::InvalidField(
+                header,
+            ))));
+        }
+    }
     let betas = match beta_headers(headers) {
         Ok(v) => v,
         Err(BetaHeaderError::Denied(tokens)) => {
@@ -194,7 +204,7 @@ pub async fn handle(
         .and_then(|m| m.user_id.as_ref())
         .is_some_and(|u| u.chars().count() > 256)
     {
-        return error_response(InferenceError::InvalidRequest);
+        return error_response(InferenceError::InvalidField("metadata.user_id"));
     }
     let labels = crate::inference::client::current()
         .with_body_session([wire.metadata.as_ref().and_then(|m| m.user_id.as_deref())]);
@@ -261,14 +271,16 @@ fn usage_json(usage: Usage) -> Value {
 /// `anthropic-version`, so every line follows the `2023-06-01` rules (#430).
 pub(crate) fn batch_request(body: Value) -> Result<ChatRequest> {
     let wire: Request = serde_json::from_value(body).map_err(|_| InferenceError::InvalidRequest)?;
-    if wire.stream
-        || wire
-            .metadata
-            .as_ref()
-            .and_then(|m| m.user_id.as_ref())
-            .is_some_and(|u| u.chars().count() > 256)
-    {
+    if wire.stream {
         return Err(InferenceError::InvalidRequest);
+    }
+    if wire
+        .metadata
+        .as_ref()
+        .and_then(|m| m.user_id.as_ref())
+        .is_some_and(|u| u.chars().count() > 256)
+    {
+        return Err(InferenceError::InvalidField("metadata.user_id"));
     }
     wire.normalize()
 }

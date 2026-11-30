@@ -209,9 +209,16 @@ fn strict_text_tool_subset() {
             .extend(extra.as_object().unwrap().clone());
         assert!(parse(v).is_err());
     }
+    // A null cache_control is the documented omission of a cache hint
+    // (#562): accepted, and no hint is recorded.
+    let r = parse(
+        json!({"model":"m","max_tokens":32,"messages":[{"role":"user","content":[
+        {"type":"text","text":"x","cache_control":null}]}]}),
+    )
+    .unwrap();
+    assert!(r.messages_options.unwrap().cache_controls.is_empty());
     for block in [
         json!({"type":"image","source":{}}),
-        json!({"type":"text","text":"x","cache_control":null}),
         json!({"type":"tool_result","tool_use_id":"c","content":"bad","is_error":null}),
     ] {
         assert!(
@@ -645,4 +652,26 @@ async fn an_output_refusal_is_never_an_overloaded_error() {
         let v: Value = serde_json::from_str(&b).unwrap();
         assert_eq!(v["error"]["type"], kind, "body, output {output}");
     }
+}
+
+/// A null `output_config.effort` or `.format` is its omission (#562): the
+/// normalized options no longer hold the key, so no adapter (each tests
+/// for the key) reads it as a value; other keys are kept as sent.
+#[test]
+fn null_effort_and_format_reach_no_adapter() {
+    let r = parse(
+        json!({"model":"m","max_tokens":32,"messages":[{"role":"user","content":"hi"}],
+        "output_config":{"effort":null,"format":null,"task_budget":{"type":"tokens","total":64}}}),
+    )
+    .unwrap();
+    let config = r.messages_options.unwrap().output_config.clone().unwrap();
+    assert_eq!(config, json!({"task_budget":{"type":"tokens","total":64}}));
+    // `tool_choice: none` takes no parallel-tool flag, not even its default.
+    assert!(
+        parse(
+            json!({"model":"m","max_tokens":32,"messages":[{"role":"user","content":"hi"}],
+            "tool_choice":{"type":"none","disable_parallel_tool_use":false}})
+        )
+        .is_err()
+    );
 }

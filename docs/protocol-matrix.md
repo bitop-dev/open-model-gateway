@@ -186,11 +186,18 @@ Deliveries 1–2 validate the field grammar into `ChatRequest.messages_options`;
 | `top_p` (0–1; `2023-06-01` only, **400** under `2026-10-21`) | Forward | Map `top_p` | Map `topP` | Map `top_p` |
 | `top_k` (positive integer; `2023-06-01` only, **400** under `2026-10-21`) | Forward | **400 `top_k`** | **400 `top_k`**, no universal Converse mapping | **400 `top_k`**, not in the pinned compatible dialect |
 | `stop_sequences` | Forward | Map `stop` | Map `stopSequences` | Map `stop` |
-| `metadata.user_id` (up to 256 characters) | Gateway client label only; not forwarded | Map to gateway client label only | Map to gateway client label only | Map to gateway client label only |
+| `metadata.user_id` (up to 256 characters; longer **400 `metadata.user_id`**) | Gateway client label only; not forwarded | Map to gateway client label only | Map to gateway client label only | Map to gateway client label only |
 | Ordinary function tools, `tool_choice:auto/none/any/tool` | Existing mapping | Existing mapping | Map custom tool definitions to Converse `toolSpec`; existing choice constraints | Existing profile constraints |
 | `tool_result.is_error` | Preserve explicit true/false; omission remains absent | True: prefix tool content with `[tool_error]\n`; false/absent unchanged | True: `toolResult.status:"error"`; false/absent omit status | Same marker as OpenAI; false/absent unchanged |
-| `tool_choice.disable_parallel_tool_use` | **400**, no faithful shared representation yet | **400** | **400** | **400** |
+| `tool_choice.disable_parallel_tool_use` | `false` (the default: parallel calls allowed) is its omission, not sent; `true` **400**, no faithful shared representation yet | Same | Same | Same |
+| Documented options outside the grammar (#562): top-level `cache_control`, `container`, `diagnostics`, `inference_geo` and `speed` as `null`; `service_tier: "auto"` and `speed: "standard"` (Anthropic's defaults) | Accepted as their omission, never forwarded; any other value **400** naming the field | Same | Same | Same |
+| Documented nullable block fields (#562): `cache_control: null`; a text block's `citations: null`; an image's `transformations: null`; `toolset_name: null` on `tool_use` and `tool_result`; a tool's `type: null` and `eager_input_streaming: null`; `thinking.display: null` | Their omission; the validated block is forwarded as sent, the `null` included | Their omission; not sent | Their omission; not sent (a null `cache_control` is no cache hint) | Their omission; not sent |
+| `output_config.effort` or `.format` as `null` (#562) | Their omission: removed from `output_config` before any adapter reads it, so not sent | Same: no `reasoning_effort`, `reasoning.effort` or `response_format` | Same | Same |
+| `tool_choice: {"type":"none"}` with `disable_parallel_tool_use` (any value) | **400 `tool_choice`**: Anthropic's `none` takes no parallel-tool flag | Same | Same | Same |
+| `anthropic-workspace-id` and `anthropic-user-profile-id` headers (the SDKs send `workspace_id` and `user_profile_id` as these) | **400** naming the header: the workspace is the key's and the upstream credential the route's, so neither can be honoured | Same | Same | Same |
 | Unknown fields, including nested fields and unknown fields set to null | **400**, naming the field | **400**, naming the field | **400**, naming the field | **400**, naming the field |
+
+The SDK conformance inventory ([`docs/sdk-inventory/messages.json`](sdk-inventory/messages.json), [`messages-count-tokens.json`](sdk-inventory/messages-count-tokens.json)) lists every field of the Anthropic SDKs' `messages` namespace with its outcome on a native route, proven through both SDKs.
 
 On a Bedrock-only Messages route, unsupported thinking, caching, context management and deferred tool loading return HTTP 400 before any reservation or provider call, including when `stream:true`. The Messages frontend also refuses hosted tool types and server-tool history before routing. Ordinary custom tool definitions, calls and correlated results are translated to Converse.
 
