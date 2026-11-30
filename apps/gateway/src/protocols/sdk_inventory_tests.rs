@@ -454,10 +454,12 @@ async fn prove_inventory(pool: sqlx::PgPool, files: &[&str]) {
         .unwrap()
         .unwrap();
     let endpoint = format!("{}/v1", upstream.base);
-    // One `openai` connection; `company/smart` generates and `company/embed`
-    // embeds, both priced (an omitted output maximum is sent as 100). The
-    // Files API on an encrypted in-memory store, with batch and user-file
-    // purposes allowed, and room for every batch the runners create.
+    // One connection, `openai` (or `anthropic` for an Anthropic-shaped
+    // group, below); `company/smart` generates and `company/embed` embeds,
+    // both priced by the route's branch (on `openai`, an omitted output
+    // maximum is sent as 100). The Files API on an encrypted in-memory store,
+    // with batch and user-file purposes allowed, and room for every batch the
+    // runners create.
     sqlx::raw_sql(
         "UPDATE provider_connections SET provider='openai',enabled=true,credential_ref='env:FIXTURE_ONLY';
          UPDATE deployments SET enabled=true,upstream_model='private',image_input=true;

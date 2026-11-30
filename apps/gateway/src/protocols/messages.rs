@@ -271,16 +271,14 @@ fn usage_json(usage: Usage) -> Value {
 /// `anthropic-version`, so every line follows the `2023-06-01` rules (#430).
 pub(crate) fn batch_request(body: Value) -> Result<ChatRequest> {
     let wire: Request = serde_json::from_value(body).map_err(|_| InferenceError::InvalidRequest)?;
-    if wire.stream {
-        return Err(InferenceError::InvalidRequest);
-    }
-    if wire
-        .metadata
-        .as_ref()
-        .and_then(|m| m.user_id.as_ref())
-        .is_some_and(|u| u.chars().count() > 256)
+    if wire.stream
+        || wire
+            .metadata
+            .as_ref()
+            .and_then(|m| m.user_id.as_ref())
+            .is_some_and(|u| u.chars().count() > 256)
     {
-        return Err(InferenceError::InvalidField("metadata.user_id"));
+        return Err(InferenceError::InvalidRequest);
     }
     wire.normalize()
 }

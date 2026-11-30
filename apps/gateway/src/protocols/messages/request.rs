@@ -609,17 +609,14 @@ fn tool_choice(v: &Value) -> Result<ToolChoice> {
     if let Some(flag) = v.get("disable_parallel_tool_use") {
         // No shared parallel-tool control yet: `false`, the default (the
         // model may call tools in parallel), is its omission; `true` is
-        // refused, never discarded.
-        if flag.as_bool() != Some(false) {
+        // refused, never discarded. Anthropic's `none` takes no flag at all.
+        if flag.as_bool() != Some(false) || v["type"] == "none" {
             return Err(invalid("tool_choice.disable_parallel_tool_use"));
         }
     }
     Ok(match v["type"].as_str() {
         Some("auto") if v.get("name").is_none() => ToolChoice::Auto,
-        // Anthropic's `none` takes no parallel-tool flag at all.
-        Some("none") if v.get("name").is_none() && v.get("disable_parallel_tool_use").is_none() => {
-            ToolChoice::None
-        }
+        Some("none") if v.get("name").is_none() => ToolChoice::None,
         Some("any") if v.get("name").is_none() => ToolChoice::Required,
         Some("tool") => ToolChoice::Function(string(&v["name"])?),
         _ => return Err(invalid("tool_choice")),
@@ -656,10 +653,15 @@ impl Request {
         check_omitted(&self)?;
         // A null `effort` or `format` is its omission (#562): removed here, so
         // no adapter (each reads the key's presence) sees it as a value.
+        // An `output_config` the removal empties is itself absent.
         if let Some(config) = self.output_config.as_mut().and_then(Value::as_object_mut) {
+            let sent = config.len();
             config.retain(|key, value| {
                 !(matches!(key.as_str(), "effort" | "format") && value.is_null())
             });
+            if config.is_empty() && sent > 0 {
+                self.output_config = None;
+            }
         }
         let temperature = self.temperature.flatten();
         let top_p = self.top_p.flatten();

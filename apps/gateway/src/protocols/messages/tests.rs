@@ -666,12 +666,24 @@ fn null_effort_and_format_reach_no_adapter() {
     .unwrap();
     let config = r.messages_options.unwrap().output_config.clone().unwrap();
     assert_eq!(config, json!({"task_budget":{"type":"tokens","total":64}}));
-    // `tool_choice: none` takes no parallel-tool flag, not even its default.
-    assert!(
+    // An `output_config` the removal empties is absent; one sent empty stays.
+    for (sent, kept) in [(json!({"effort":null}), None), (json!({}), Some(json!({})))] {
+        let r = parse(
+            json!({"model":"m","max_tokens":32,"messages":[{"role":"user","content":"hi"}],
+            "output_config":sent}),
+        )
+        .unwrap();
+        assert_eq!(r.messages_options.unwrap().output_config.clone(), kept);
+    }
+    // `tool_choice: none` takes no parallel-tool flag, not even its default,
+    // and the refusal names the flag.
+    assert!(matches!(
         parse(
             json!({"model":"m","max_tokens":32,"messages":[{"role":"user","content":"hi"}],
             "tool_choice":{"type":"none","disable_parallel_tool_use":false}})
-        )
-        .is_err()
-    );
+        ),
+        Err(InferenceError::InvalidField(
+            "tool_choice.disable_parallel_tool_use"
+        ))
+    ));
 }
