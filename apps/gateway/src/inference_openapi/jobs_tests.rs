@@ -273,7 +273,11 @@ mod fixtures {
                 .unwrap(),
         )
         .await;
-        assert_eq!(c.status, StatusCode::OK, "purpose-first trailing expiry status");
+        assert_eq!(
+            c.status,
+            StatusCode::OK,
+            "purpose-first trailing expiry status"
+        );
         let stored: Value = serde_json::from_slice(&c.bytes).expect("uploaded file JSON kind");
         assert!(
             stored["purpose"] == "batch"

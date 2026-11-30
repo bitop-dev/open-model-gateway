@@ -64,6 +64,7 @@ pub struct Request {
     dimensions: Option<u32>,
     /// A client label only (a Logs session id when no `X-Session-Id` header
     /// was sent, as on Chat Completions); never forwarded upstream.
+    #[serde(default)]
     user: Option<String>,
 }
 #[derive(Clone, Copy, Default, Deserialize, PartialEq)]
