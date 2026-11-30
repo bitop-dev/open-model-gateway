@@ -569,12 +569,12 @@ async fn inference_openapi_completed_area_fixtures(pool: PgPool) {
 
     // embeddings: float string, base64 array (object and positional forms).
     serve(&pool, "embeddings").await;
-    let embeddings_array = json!({"model":"company/smart","input":["a","b"],"encoding_format":"base64","dimensions":null});
+    let embeddings_array = json!({"model":"company/smart","input":["a","b"],"encoding_format":"base64","dimensions":null,"user":"client-case"});
     for valid in [
         embeddings_valid(),
         embeddings_array,
-        json!(["company/smart", "hello", "float", 2]),
-        json!(["company/smart", ["a", "b"], "base64", null]),
+        json!(["company/smart", "hello", "float", 2, null]),
+        json!(["company/smart", ["a", "b"], "base64", null, "client-case"]),
     ] {
         fixtures
             .body_vectors(

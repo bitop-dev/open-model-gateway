@@ -1,7 +1,7 @@
 //! Files API upload pipeline shared by `POST /v1/files` (inference keys) and
 //! the dashboard upload (browser sessions): a streamed multipart form
 //! (`purpose`, optional `expires_after[anchor]`/`expires_after[seconds]`,
-//! then `file` as the last part) written straight into the encrypted store.
+//! and `file`, in any order) written straight into the encrypted store.
 //!
 //! Nothing is buffered beyond one network chunk plus the first 4 KiB of the
 //! file (basic type sniffing); contents never reach logs, audit or metrics.
@@ -251,8 +251,8 @@ impl Fields {
         Ok(slot)
     }
 
-    /// `(OpenAI purpose, store purpose, expires_after)`.
-    fn validate(&self) -> Result<(&'static str, Purpose, Option<TimeDelta>), UploadError> {
+    /// `(OpenAI purpose, store purpose)`.
+    fn purpose(&self) -> Result<(&'static str, Purpose), UploadError> {
         let requested = self
             .purpose
             .as_deref()
@@ -262,6 +262,12 @@ impl Fields {
             .into_iter()
             .find(|p| *p == requested)
             .ok_or(invalid("Unsupported purpose", Some("purpose")))?;
+        Ok((api_purpose, store_purpose))
+    }
+
+    /// `(OpenAI purpose, store purpose, expires_after)`.
+    fn validate(&self) -> Result<(&'static str, Purpose, Option<TimeDelta>), UploadError> {
+        let (api_purpose, store_purpose) = self.purpose()?;
         let expires_after = match (self.anchor.as_deref(), self.seconds.as_deref()) {
             (None, None) => None,
             (Some("created_at"), Some(s)) => Some(TimeDelta::seconds(
@@ -313,6 +319,51 @@ async fn accepts(files: &FileStorage, purpose: Purpose) -> Result<(), UploadErro
     }
 }
 
+/// How long a refused upload's remaining body is read before the answer.
+const DISCARD_TIME: std::time::Duration = std::time::Duration::from_secs(1);
+
+/// The fields before the file, and the file part's header. A purpose before
+/// the file decides how the file is checked and staged; the expiry is read
+/// with whatever follows the file, so its two fields may sit on either side.
+async fn head<S, E>(
+    files: &FileStorage,
+    form: &mut FormReader<S>,
+    fields: &mut Fields,
+) -> Result<
+    (
+        super::multipart::PartHeader,
+        Option<(&'static str, Purpose)>,
+    ),
+    UploadError,
+>
+where
+    S: Stream<Item = Result<Bytes, E>> + Unpin + Send + 'static,
+{
+    let header = loop {
+        let Some(part) = form.next_part().await.map_err(form_error)? else {
+            return Err(invalid("file is required", Some("file")));
+        };
+        match (part.name.as_str(), part.filename.is_some()) {
+            ("file", true) => break part,
+            ("file", false) => return Err(invalid("file must be a file part", Some("file"))),
+            (_, true) => return Err(invalid("Only one file part is allowed", None)),
+            (name, false) => read_field(form, fields, name).await?,
+        }
+    };
+    if files.runtime().store().is_none() {
+        return Err(UploadError::StoreOff);
+    }
+    let known = fields
+        .purpose
+        .is_some()
+        .then(|| fields.purpose())
+        .transpose()?;
+    if let Some((_, purpose)) = known {
+        accepts(files, purpose).await?;
+    }
+    Ok((header, known))
+}
+
 /// Reads the form and stores the file. Every refusal before or during the
 /// upload leaves nothing behind (partial objects are deleted, the pending row
 /// is marked deleted and its quota reservation released).
@@ -340,28 +391,16 @@ where
         .ok_or(invalid("Expected a multipart/form-data body", None))?;
     let mut form = FormReader::new(body, &boundary, max_bytes.saturating_add(FORM_OVERHEAD));
     let mut fields = Fields::default();
-    let header = loop {
-        let Some(part) = form.next_part().await.map_err(form_error)? else {
-            return Err(invalid("file is required", Some("file")));
-        };
-        match (part.name.as_str(), part.filename.is_some()) {
-            ("file", true) => break part,
-            ("file", false) => return Err(invalid("file must be a file part", Some("file"))),
-            (_, true) => return Err(invalid("Only one file part is allowed", None)),
-            (name, false) => read_field(&mut form, &mut fields, name).await?,
+    let (header, known) = match head(files, &mut form, &mut fields).await {
+        Ok(head) => head,
+        Err(e) => {
+            // Refused before the file was read: read (and drop) a little of
+            // what the client is still sending, so a small form gets this
+            // answer rather than a connection reset mid-upload.
+            form.discard(FORM_OVERHEAD, DISCARD_TIME).await;
+            return Err(e);
         }
     };
-    if files.runtime().store().is_none() {
-        return Err(UploadError::StoreOff);
-    }
-    let known = fields
-        .purpose
-        .is_some()
-        .then(|| fields.validate())
-        .transpose()?;
-    if let Some((_, purpose, _)) = known {
-        accepts(files, purpose).await?;
-    }
     let filename = header
         .filename
         .as_deref()
@@ -369,7 +408,7 @@ where
         .unwrap_or_else(|| "file".to_owned());
     // Provisional store purpose while the real one is unknown.
     let staged_purpose = match known {
-        Some((_, p, _)) => p,
+        Some((_, p)) => p,
         None if filename.to_ascii_lowercase().ends_with(".jsonl") => Purpose::BatchInput,
         None => Purpose::UserFile,
     };
@@ -382,11 +421,11 @@ where
     let failure: Failure = Arc::default();
     let head: Arc<Mutex<Vec<u8>>> = Arc::default();
     let rest = Arc::new(Mutex::new(None));
-    let part: futures::stream::BoxStream<'static, Result<Bytes, FormError>> = if known.is_some() {
-        form.into_last_part().boxed()
-    } else {
-        form.into_part(rest.clone()).boxed()
-    };
+    // Fields may also follow the file (the official SDKs send body fields in
+    // the caller's order, so `{purpose, file, expires_after}` puts the expiry
+    // last): the reader is kept for them either way.
+    let part: futures::stream::BoxStream<'static, Result<Bytes, FormError>> =
+        form.into_part(rest.clone()).boxed();
     let body = checked_body(part, known.map(|k| k.0), failure.clone(), head.clone());
     let new = NewFile {
         created_by_api_key_id: who.api_key_id,
@@ -395,7 +434,7 @@ where
         content_type: client_type,
         max_bytes: Some(max_bytes),
         api_purpose: Some(known.map_or(String::new(), |k| k.0.to_owned())),
-        expires_after: known.and_then(|k| k.2),
+        expires_after: None,
         quota: QuotaMode::Enforce,
         ..NewFile::new(staged_purpose, Some(who.workspace_id))
     };
@@ -420,13 +459,8 @@ where
         }
     };
     let finished = async {
-        if known.is_some() {
-            return files
-                .commit(staged, None, None)
-                .await
-                .map_err(|_| UploadError::Unavailable);
-        }
-        // The file came first: read the fields that follow, then decide.
+        // Read the fields that follow the file (a field given twice, before
+        // and after it, is refused as a duplicate), then decide.
         let decided = async {
             let mut form = rest
                 .lock()
@@ -440,6 +474,12 @@ where
                 read_field(&mut form, &mut fields, &part.name).await?;
             }
             let (api, purpose, expires_after) = fields.validate()?;
+            if let Some((api, purpose)) = known {
+                // The purpose came first: the file was checked and staged for
+                // it, and stays so (a purpose after the file is a duplicate
+                // field, refused above); only the expiry is new here.
+                return Ok((api, purpose, expires_after));
+            }
             accepts(files, purpose).await?;
             let head = head.lock().map(|h| h.clone()).unwrap_or_default();
             sniff(api, &head)?;

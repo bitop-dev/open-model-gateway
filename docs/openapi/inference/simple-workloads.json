@@ -547,13 +547,20 @@
               "minimum": 1,
               "maximum": 16384,
               "description": "Requested dimensions (providers/embeddings.rs MAX_DIMENSIONS); a deployment that cannot honor them is refused with 501 unsupported_capability."
+            },
+            "user": {
+              "type": [
+                "string",
+                "null"
+              ],
+              "description": "A client label only: a Logs session id when no X-Session-Id header was sent (as on Chat Completions); never forwarded upstream."
             }
           }
         },
         {
           "type": "array",
           "minItems": 4,
-          "maxItems": 4,
+          "maxItems": 5,
           "items": false,
           "prefixItems": [
             {
@@ -601,6 +608,13 @@
               "minimum": 1,
               "maximum": 16384,
               "description": "Requested dimensions (providers/embeddings.rs MAX_DIMENSIONS); a deployment that cannot honor them is refused with 501 unsupported_capability."
+            },
+            {
+              "type": [
+                "string",
+                "null"
+              ],
+              "description": "A client label only: a Logs session id when no X-Session-Id header was sent (as on Chat Completions); never forwarded upstream."
             }
           ]
         }
