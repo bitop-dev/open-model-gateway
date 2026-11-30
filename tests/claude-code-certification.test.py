@@ -15,7 +15,8 @@ cert = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(cert)
 
 WS = "0190f0a0-0000-7000-8000-000000000001"
-KEY = "fixture-inference-key-not-real"
+KEY_ID = "0190f0a0-0000-7000-8000-0000000000aa"
+KEY = f"omg_{KEY_ID.replace('-', '')}.{'f' * 64}"
 ADMIN = "omg_admin_00000000000000000000000000000000.fixture-admin-token-not-real"
 SECRET_TEXT = "private fixture response text"
 TRUE_SHA = cert.sha256("/bin/true")
@@ -43,9 +44,6 @@ def seen(**kw):
                        "cache_read_input_tokens": 0, "cache_creation_input_tokens": 0, "api_error_status": None}}
     base.update(kw)
     return base
-
-
-KEY_ID = "0190f0a0-0000-7000-8000-0000000000aa"
 
 
 class Gateway:
@@ -685,7 +683,7 @@ class CertificationTests(unittest.TestCase):
             gateway.record = malformed
             code, output = self.run_main(argv(folder), gateway)
             self.assertEqual(code, 1)
-            self.assertIn("accounting_unavailable", output)
+            self.assertIn("accounting_incomplete", output)
         with tempfile.TemporaryDirectory() as folder:
             gateway = Gateway()
             original_get = gateway.get
@@ -719,6 +717,93 @@ class CertificationTests(unittest.TestCase):
             key.unlink()
             os.mkfifo(key, 0o600)
             self.assertEqual(self.run_main(args)[0], 2)
+
+    def test_compaction_may_ask_twice_and_no_scenario_more(self):
+        request = {"request_id": "r", "status": "succeeded", "attempts": 1, "attempt_states": ["succeeded"], "cost_states": ["settled"], "usage_present": [True],
+                   "attempt_streamed": [True], "attempt_known_cost_microusd": ["10"], "known_cost_microusd": 10, "held_microusd": 0, "unknown_without_hold": False}
+        self.assertEqual(cert.accounting_findings({"compaction": [request] * 2}, False, {}), [], "a second summary request is not a resend")
+        self.assertIn("compaction:more_requests_than_turns", cert.accounting_findings({"compaction": [request] * 3}, False, {}))
+        self.assertIn("stream_text:more_requests_than_turns", cert.accounting_findings({"stream_text": [request] * 2}, False, {}))
+
+    def test_the_management_deadline_bounds_each_read(self):
+        management = cert.Management("https://g.invalid", ADMIN, cert.ssl.create_default_context())
+        self.assertEqual(management.remaining(), 30)
+        management.deadline = cert.time.monotonic() + 5
+        self.assertLessEqual(management.remaining(), 5)
+        management.deadline = cert.time.monotonic() - 1
+        with self.assertRaises(cert.Late):
+            management.remaining()
+
+        class Slow:
+            """A response that sends a little at a time."""
+            def __init__(self):
+                self.chunks = [b'{"a":', b'1}']
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *a):
+                return False
+
+            def read1(self, n):
+                if self.chunks:
+                    management.deadline = cert.time.monotonic() - 1 if len(self.chunks) == 1 else management.deadline
+                    return self.chunks.pop(0)
+                return b""
+
+        class TimesOut:
+            def open(self, request, timeout):
+                raise TimeoutError()
+        management.deadline = cert.time.monotonic() + 30
+        management.opener = type("O", (), {"open": lambda self, r, timeout: Slow()})()
+        with self.assertRaises(cert.Late, msg="the deadline passes between chunks"):
+            management.get("/x")
+        management.deadline, management.opener = cert.time.monotonic() - 1, TimesOut()
+        with self.assertRaises(cert.Late, msg="a read cut at the deadline is the deadline"):
+            management.get("/x")
+        management.deadline = None
+        with self.assertRaises(TimeoutError, msg="without a deadline a timeout stays a network error"):
+            management.get("/x")
+
+    def test_an_accounting_failure_keeps_the_request_ids_read(self):
+        with tempfile.TemporaryDirectory() as folder:
+            gateway = Gateway()
+            original = gateway.record
+
+            def malformed(session, cancel=False):
+                original(session, cancel)
+                if session.endswith("-cancel"):
+                    gateway.rows[session][0]["_attempts"][0]["accounting_state"] = None
+            gateway.record = malformed
+            code, output = self.run_main(argv(folder), gateway)
+            self.assertEqual(code, 1)
+            summary = json.loads((Path(folder) / "summary.json").read_text())
+            self.assertIn("accounting_incomplete", summary["accounting"]["findings"])
+            self.assertEqual(len(summary["accounting"]["requests"]["stream_text"]), 1, "requests read before the failure stay recorded")
+
+    def test_stop_signals_delivered_mid_run_keep_the_summary(self):
+        for sig in (cert.signal.SIGTERM, cert.signal.SIGHUP):
+            with tempfile.TemporaryDirectory() as folder, self.subTest(sig=sig):
+                def stopped(session):
+                    os.kill(os.getpid(), sig)
+                    cert.time.sleep(5)
+                    self.fail("the signal did not stop the run")
+                with self.assertRaises(SystemExit) as raised, patch.object(cert, "scenarios", lambda client, denied, budget: [("stream_text", stopped)]):
+                    self.run_main(argv(folder))
+                self.assertEqual(raised.exception.code, 128 + sig)
+                self.assertTrue(json.loads((Path(folder) / "summary.json").read_text())["aborted"])
+                self.assertEqual([p.name for p in Path(folder).iterdir() if p.name.endswith(".tmp")], [])
+
+    def test_a_summary_that_cannot_be_written_names_the_staged_file(self):
+        with tempfile.TemporaryDirectory() as folder:
+            staged = cert.SummaryFile(Path(folder) / "s.json")
+            with patch.object(cert.os, "fsync", lambda fd: (_ for _ in ()).throw(OSError(28, "No space left"))), self.assertRaises(cert.Refused) as refused:
+                staged.write({"a": 1})
+            self.assertIn(str(staged.tmp), str(refused.exception))
+        with tempfile.TemporaryDirectory() as folder:
+            args = argv(folder)
+            (Path(folder) / "summary.json").symlink_to(Path(folder) / "nowhere")
+            self.assertEqual(self.run_main(args)[0], 2, "a dangling link at --summary is refused before anything is sent")
 
     def test_redirects_never_forward_credentials(self):
         self.assertIsNone(cert.NoRedirect().redirect_request(None, None, 302, "redirect", {}, "https://elsewhere.invalid"))

@@ -53,9 +53,11 @@ PINNED_SHA256 = {
 }
 SCHEMA = "omg.claude-code-certification.v1"
 MAX_USD = 10
-# Claude Code sends thinking on every turn, with budget_tokens =
-# max(1024, min(max_tokens - 1, MAX_THINKING_TOKENS)): the budget must stay
-# below the output cap, so 1024 thinking needs an output cap above 1024.
+# Claude Code asks for thinking on every turn. For a model it treats as
+# budget-thinking it sends budget_tokens = max(1024, min(max_tokens - 1,
+# MAX_THINKING_TOKENS)), which must stay below the output cap, so 1024 needs a
+# cap above 1024; for any other model it sends adaptive thinking, bounded by
+# the output cap alone.
 MAX_OUTPUT_TOKENS = 4096
 THINKING_TOKENS = 1024
 SCENARIO_TIMEOUT = 300
@@ -74,6 +76,9 @@ KEY_TOKEN = re.compile(r"^omg_([0-9a-f]{32})\.[0-9a-f]{64}$")
 # Each scenario: turns allowed per invocation. The run's turns are bounded by
 # their sum; output tokens per turn by MAX_OUTPUT_TOKENS.
 SCENARIOS = {"stream_text": 1, "refusal": 1, "tool_use": 4, "thinking": 1, "cache_write": 1, "cache_read": 1, "compaction": 1, "cancel": 1}
+# Requests each scenario may make; more means a resend. /compact asks again
+# when the first summary comes back without its <summary> tags.
+REQUEST_LIMIT = dict(SCENARIOS, compaction=2, probe=1)
 NOTE = "notes.txt"
 # The only tool names the summary repeats; any other is "other".
 TOOLS = ("Read", "Edit")
@@ -97,6 +102,8 @@ BUDGET_PERIODS = ("day", "week", "month", "lifetime")
 BLOCK_TYPES = ("text", "thinking", "redacted_thinking", "tool_use", "server_tool_use")
 RESULT_SUBTYPES = ("success", "error_during_execution", "error_max_budget_usd", "error_max_structured_output_retries", "error_max_turns")
 API_ERRORS = ("max_output_tokens", "no_response", "stream_idle_timeout", "empty_completion", "message_over_context_limit", "usage_limit_reached")
+# A stopped terminal, `kill` and Ctrl-\\ end the run like Ctrl-C: the summary is kept.
+STOP_SIGNALS = (signal.SIGTERM, signal.SIGHUP, signal.SIGQUIT)
 LOOPBACK = ("127.0.0.1", "[::1]")
 CENT = 10_000
 
@@ -219,13 +226,17 @@ class Management:
         try:
             with self.opener.open(request, timeout=self.remaining()) as response:
                 payload = b""
-                # Read in chunks so the deadline also bounds a slow response.
-                while len(payload) <= MANAGEMENT_LIMIT and (chunk := response.read(65536)):
+                # What arrives, chunk by chunk, so the deadline also bounds a slow response.
+                while len(payload) <= MANAGEMENT_LIMIT and (chunk := response.read1(65536)):
                     payload += chunk
                     self.remaining()
         except urllib.error.HTTPError as error:
             error.close()
             raise Refused(f"The management API answered HTTP {error.code} for {path.split('?')[0]}; response body withheld") from None
+        except (OSError, urllib.error.URLError):
+            # A read cut by a timeout clipped to the deadline is the deadline.
+            self.remaining()
+            raise
         if len(payload) > MANAGEMENT_LIMIT:
             raise Refused("A management response exceeded its bound")
         data = json.loads(payload)
@@ -570,8 +581,7 @@ def probe(origin, key, context, model, session, management, workspace, day):
     if not isinstance(key_id, str) or not UUID.fullmatch(key_id):
         return dict(result, reason="key_not_identified")
     # A gateway key names its own id (omg_<id>.<secret>): the recorded key is this one.
-    own = KEY_TOKEN.fullmatch(key)
-    if own and str(uuid.UUID(own.group(1))) != key_id:
+    if str(uuid.UUID(KEY_TOKEN.fullmatch(key).group(1))) != key_id:
         return dict(result, reason="another_key_recorded")
     return dict(result, result="pass", reason=None, key_id=key_id)
 
@@ -614,51 +624,50 @@ def attempts_of(management, root):
 def account(management, sessions, day, workspace, model):
     """Every request of the run, once it is terminal: whether it is in the
     workspace and for the model, its key, its attempts' states, cost states and
-    holds. Waits for settlement up to
-    ACCOUNTING_WAIT seconds; returns (report, pending, complete)."""
+    holds. Waits for settlement up to ACCOUNTING_WAIT seconds; returns
+    (report, pending, complete). A read that fails or passes the deadline
+    keeps what was read so far, marked incomplete."""
     deadline = time.monotonic() + ACCOUNTING_WAIT
     # Every read, including one in progress, ends by this time.
     management.deadline = deadline + ACCOUNTING_GRACE
-
-    def check():
-        management.remaining()
-
-    report = {}
-    while True:
-        current, pending = {}, False
-        try:
+    report, current = {}, {}
+    try:
+        while True:
+            current, pending = {}, False
             for name, session in sessions.items():
-                check()
-                requests = []
+                management.remaining()
+                current[name] = []
                 for row in session_requests(management, session, day):
-                    check()
                     attempts = attempts_of(management, row["root_request_id"])
-                    states = [a["state"] for a in attempts]
-                    costs = [a["accounting_state"] for a in attempts]
-                    if "started" in states or "pending" in costs:
-                        pending = True
-                    key_id = obj(row.get("key")).get("id")
-                    requests.append({
-                        "request_id": row["root_request_id"], "status": label(row.get("status"), ROW_STATUSES), "attempts": len(attempts),
-                        "in_workspace": obj(row.get("workspace")).get("id") == workspace, "model_matches": row.get("model") == model,
-                        "key_id": key_id if isinstance(key_id, str) and UUID.fullmatch(key_id) else None,
-                        "attempt_states": states, "cost_states": costs, "attempt_streamed": [a["streamed"] for a in attempts],
-                        # Reported usage: input tokens above zero (a dispatched request always has some) and an output count.
-                        "usage_present": [(count(a.get("input_tokens")) or 0) > 0 and count(a.get("output_tokens")) is not None for a in attempts],
-                        "attempt_known_cost_microusd": [str(micro(a.get("cost_microusd"))) if micro(a.get("cost_microusd")) is not None else None for a in attempts],
-                        "known_cost_microusd": sum(micro(a.get("cost_microusd")) or 0 for a in attempts),
-                        "held_microusd": sum(micro(a.get("held_microusd")) or 0 for a in attempts if a["accounting_state"] in ("pending", "unknown")),
-                        "unknown_without_hold": any(a["accounting_state"] == "unknown" and (micro(a.get("held_microusd")) or 0) <= 0 for a in attempts),
-                    })
-                current[name] = requests
-        except Late:
-            management.deadline = None
-            return report or current, True, False
-        report = current
-        if not pending or time.monotonic() > deadline:
-            management.deadline = None
-            return report, pending, True
-        time.sleep(5)
+                    pending = pending or any(a["state"] == "started" or a["accounting_state"] == "pending" for a in attempts)
+                    current[name].append(record(row, attempts, workspace, model))
+            report = current
+            if not pending or time.monotonic() > deadline:
+                return report, pending, True
+            time.sleep(5)
+    except (Refused, OSError, ValueError):
+        # The ids read so far stay in the summary: the last full pass, updated by the one cut short.
+        return {**report, **current}, True, False
+    finally:
+        management.deadline = None
+
+
+def record(row, attempts, workspace, model):
+    """What the summary keeps of one request: ids, fixed labels, flags and amounts."""
+    key_id = obj(row.get("key")).get("id")
+    return {
+        "request_id": row["root_request_id"], "status": label(row.get("status"), ROW_STATUSES), "attempts": len(attempts),
+        "in_workspace": obj(row.get("workspace")).get("id") == workspace, "model_matches": row.get("model") == model,
+        "key_id": key_id if isinstance(key_id, str) and UUID.fullmatch(key_id) else None,
+        "attempt_states": [a["state"] for a in attempts], "cost_states": [a["accounting_state"] for a in attempts],
+        "attempt_streamed": [a["streamed"] for a in attempts],
+        # Reported usage: input tokens above zero (a dispatched request always has some) and an output count.
+        "usage_present": [(count(a.get("input_tokens")) or 0) > 0 and count(a.get("output_tokens")) is not None for a in attempts],
+        "attempt_known_cost_microusd": [str(micro(a.get("cost_microusd"))) if micro(a.get("cost_microusd")) is not None else None for a in attempts],
+        "known_cost_microusd": sum(micro(a.get("cost_microusd")) or 0 for a in attempts),
+        "held_microusd": sum(micro(a.get("held_microusd")) or 0 for a in attempts if a["accounting_state"] in ("pending", "unknown")),
+        "unknown_without_hold": any(a["accounting_state"] == "unknown" and (micro(a.get("held_microusd")) or 0) <= 0 for a in attempts),
+    }
 
 
 def accounting_findings(report, pending, outcomes, key_id=None, complete=True):
@@ -675,8 +684,7 @@ def accounting_findings(report, pending, outcomes, key_id=None, complete=True):
             continue
         if outcomes.get(name) in ("pass", "not_observed") and not requests:
             findings.append(f"{name}:no_requests_recorded")
-        if len(requests) > SCENARIOS.get(name, 1):
-            # Each request is a turn: more than the turns allowed means a resend.
+        if len(requests) > REQUEST_LIMIT.get(name, 1):
             findings.append(f"{name}:more_requests_than_turns")
         # The cancelled turn: exactly one cancelled attempt in the session, and
         # that attempt streamed. Every other request is judged like any other.
@@ -718,7 +726,7 @@ class SummaryFile:
     an existing file and never follows a link."""
 
     def __init__(self, path):
-        self.path, self.fd, self.published = path, None, False
+        self.path, self.fd = path, None
         if not path.parent.is_dir():
             raise Refused("The summary's directory does not exist")
         self.tmp = path.parent / f".{path.name}.{uuid.uuid4().hex}.tmp"
@@ -728,22 +736,26 @@ class SummaryFile:
             raise Refused("The summary's directory is not writable") from None
 
     def write(self, summary):
+        """Write and publish once. The stopping signals wait until it is done; a
+        failure names the staged file, which is left in place."""
         data = (json.dumps(summary, indent=2, sort_keys=True) + "\n").encode()
-        fd, self.fd = self.fd, None
-        if fd is None:
+        if self.fd is None:
             raise Refused("The summary was written already")
+        blocked = signal.pthread_sigmask(signal.SIG_BLOCK, STOP_SIGNALS)
         try:
-            while data:
-                data = data[os.write(fd, data):]
-            os.fsync(fd)
-        finally:
-            os.close(fd)
-        try:
+            fd, self.fd = self.fd, None
+            try:
+                while data:
+                    data = data[os.write(fd, data):]
+                os.fsync(fd)
+            finally:
+                os.close(fd)
             os.link(self.tmp, self.path)
+            os.unlink(self.tmp)
         except OSError:
-            raise Refused(f"{self.path} could not be created; the summary is kept in {self.tmp}") from None
-        os.unlink(self.tmp)
-        self.published = True
+            raise Refused(f"The summary could not be published at {self.path}; what was written is in {self.tmp}") from None
+        finally:
+            signal.pthread_sigmask(signal.SIG_SETMASK, blocked)
 
     def discard(self):
         if self.fd is not None:
@@ -800,7 +812,7 @@ def preconditions(args):
         raise Refused("Run on Linux (not WSL): machine-managed Claude Code policy elsewhere cannot be checked")
     if managed_settings_present():
         raise Refused("Machine-managed Claude Code settings exist in /etc/claude-code: run on a machine without them")
-    if args.summary.exists():
+    if os.path.lexists(args.summary):
         raise Refused("The summary file exists already: choose a new path")
     return origin, host, str(binary)
 
@@ -820,7 +832,7 @@ def install(binary, folder):
 
 
 def terminate(signum, frame):
-    # SIGTERM ends the run through the same path as an interrupt: the summary is kept.
+    # These end the run through the same path as an interrupt: the summary is kept.
     raise SystemExit(128 + signum)
 
 
@@ -835,19 +847,20 @@ def sha256(path):
 def run(args):
     origin, host, binary = preconditions(args)
     summary_file = SummaryFile(args.summary)
-    previous = signal.signal(signal.SIGTERM, terminate)
+    previous = {sig: signal.signal(sig, terminate) for sig in STOP_SIGNALS}
     try:
         return prepare(args, origin, host, binary, summary_file)
     finally:
-        signal.signal(signal.SIGTERM, previous)
+        for sig, handler in previous.items():
+            signal.signal(sig, handler)
         summary_file.discard()
 
 
 def prepare(args, origin, host, binary, summary_file):
     key = read_token(args.key_file, "key")
     admin = read_token(args.admin_token_file, "admin token", prefix="omg_admin_")
-    if key.startswith("omg_admin_") or key == admin:
-        raise Refused("--key-file must hold the workspace inference key, not an admin token")
+    if not KEY_TOKEN.fullmatch(key):
+        raise Refused("--key-file must hold a gateway inference key (omg_<id>.<secret>), not an admin token")
     # Absolute: Claude Code runs in its own working directory.
     ca_file = args.ca_file.resolve() if args.ca_file else None
     context = ssl.create_default_context(cafile=str(ca_file) if ca_file else None)
@@ -881,7 +894,7 @@ def certify(args, origin, host, binary, key, context, management, cap, started, 
         "model": args.model, "route": args.route, "experimental_betas_disabled": args.disable_experimental_betas,
         "origin_transport": "http-loopback" if origin.startswith("http://") else "https",
         "denied_model": args.denied_model, "workspace_id": args.workspace_id,
-        "max_usd": args.max_usd, "max_output_tokens_per_turn": MAX_OUTPUT_TOKENS, "max_thinking_tokens_per_turn": THINKING_TOKENS, "max_turns": sum(SCENARIOS.values()),
+        "max_usd": args.max_usd, "max_output_tokens_per_turn": MAX_OUTPUT_TOKENS, "thinking_budget_tokens_if_budgeted": THINKING_TOKENS, "max_turns": sum(SCENARIOS.values()),
         "run_id": run_id, "started_at": started.isoformat(timespec="seconds"), "discovery": None, "probe": None, "scenarios": [],
         "stopped_at_cap": False, "stop_reason": None, "aborted": False, "accounting": None, "egress_refused_hosts": [], "all_checks_passed": False,
     }
@@ -894,8 +907,11 @@ def certify(args, origin, host, binary, key, context, management, cap, started, 
         if summary_file.fd is not None:
             summary.update(aborted=True, egress_refused_hosts=sorted(guard.blocked), all_checks_passed=False,
                            finished_at=datetime.datetime.now(datetime.timezone.utc).isoformat(timespec="seconds"))
-            summary_file.write(summary)
-            print(f"Run aborted; partial summary written to {args.summary}.", file=sys.stderr)
+            try:
+                summary_file.write(summary)
+                print(f"Run aborted; partial summary written to {args.summary}.", file=sys.stderr)
+            except Refused as failed:
+                print(f"Run aborted; {failed}", file=sys.stderr)
         if isinstance(error, Refused):
             print(f"Refused: {error}", file=sys.stderr)
             return 1
@@ -984,20 +1000,21 @@ def exercise(args, origin, key, context, management, cap, started, guard, client
 def accounting(management, args, sessions, outcomes, key_id, started, before, cap):
     """The accounting check over every session of the run, and the workspace
     budget windows before and after it."""
-    try:
-        report, pending, complete = account(management, sessions, started.date(), args.workspace_id, args.model)
-        management.deadline = time.monotonic() + ACCOUNTING_GRACE
-        after = budget_windows(management.get(f"/api/v1/platform/workspaces/{args.workspace_id}/policy"))
-        management.deadline = None
-    except (Refused, OSError, ValueError):
-        return {"requests": {}, "run_known_and_held_microusd": None, "budgets": [], "findings": ["accounting_unavailable"],
-                "result": "not_run" if not sessions else "fail"}
+    report, pending, complete = account(management, sessions, started.date(), args.workspace_id, args.model)
     findings = accounting_findings(report, pending, outcomes, key_id, complete)
+    management.deadline = time.monotonic() + ACCOUNTING_GRACE
+    try:
+        after = budget_windows(management.get(f"/api/v1/platform/workspaces/{args.workspace_id}/policy"))
+    except (Refused, OSError, ValueError):
+        after = None
+        findings.append("budget_unavailable")
+    finally:
+        management.deadline = None
     added = sum(r["known_cost_microusd"] + r["held_microusd"] for requests in report.values() for r in requests)
     if added > cap:
         findings.append("run_exceeded_max_usd")
     budgets = []
-    for window, (amount, used, unresolved) in before.items():
+    for window, (amount, used, unresolved) in before.items() if after is not None else ():
         if window not in after:
             findings.append(f"budget_{window[0]}_{window[1]}:missing_after")
             continue
@@ -1008,7 +1025,7 @@ def accounting(management, args, sessions, outcomes, key_id, started, before, ca
                         "used_after_microusd": str(used_after), "unresolved_usage": after[window][2]})
         if used_after - used != added:
             findings.append(f"budget_{window[0]}_{window[1]}:added_{used_after - used}_run_{added}")
-    if not budgets:
+    if not budgets and after is not None:
         findings.append("no_budget_window_to_compare")
     # Nothing ran: there is nothing to account for, and no pass to claim.
     verdict = "not_run" if not sessions else "pass" if not findings else "fail"
