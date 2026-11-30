@@ -319,18 +319,6 @@ async fn accepts(files: &FileStorage, purpose: Purpose) -> Result<(), UploadErro
     }
 }
 
-/// Reads the form and stores the file. Every refusal before or during the
-/// upload leaves nothing behind (partial objects are deleted, the pending row
-/// is marked deleted and its quota reservation released).
-///
-/// Field order: OpenAI's Python SDK sends `purpose` first; its Node SDK sends
-/// `file` first. With `purpose` first, the purpose is validated and its
-/// content sniffed while streaming. With `file` first, the file is staged
-/// under a provisional purpose (batch input for `.jsonl` names, otherwise a
-/// user file), the trailing fields are read, and the file is then committed,
-/// moved to the right purpose (a streamed re-encryption, never buffered) or
-/// discarded.
-#[cfg_attr(not(test), expect(clippy::too_many_lines, reason = "#499"))]
 /// How long a refused upload's remaining body is read before the answer.
 const DISCARD_TIME: std::time::Duration = std::time::Duration::from_secs(1);
 
@@ -376,6 +364,18 @@ where
     Ok((header, known))
 }
 
+/// Reads the form and stores the file. Every refusal before or during the
+/// upload leaves nothing behind (partial objects are deleted, the pending row
+/// is marked deleted and its quota reservation released).
+///
+/// Field order: OpenAI's Python SDK sends `purpose` first; its Node SDK sends
+/// `file` first. With `purpose` first, the purpose is validated and its
+/// content sniffed while streaming. With `file` first, the file is staged
+/// under a provisional purpose (batch input for `.jsonl` names, otherwise a
+/// user file), the trailing fields are read, and the file is then committed,
+/// moved to the right purpose (a streamed re-encryption, never buffered) or
+/// discarded.
+#[cfg_attr(not(test), expect(clippy::too_many_lines, reason = "#499"))]
 pub async fn receive<S, E>(
     files: &FileStorage,
     who: Uploader,

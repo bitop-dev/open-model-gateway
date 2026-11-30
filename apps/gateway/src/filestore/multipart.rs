@@ -94,8 +94,12 @@ where
     }
 
     /// Reads and drops what is left of the body: at most `limit` bytes,
-    /// within `time`. Nothing read is kept.
+    /// within `time`. Nothing read is kept. A body that has already ended is
+    /// not polled again.
     pub async fn discard(mut self, limit: u64, time: std::time::Duration) {
+        if self.eof {
+            return;
+        }
         let _ = tokio::time::timeout(time, async {
             let mut left = limit;
             while let Some(Ok(chunk)) = self.body.next().await {
