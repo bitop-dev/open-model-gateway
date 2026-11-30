@@ -375,8 +375,13 @@ async fn a_personal_data_rule_looks_for_its_kinds_only(pool: PgPool) {
     assert_eq!(status, StatusCode::BAD_REQUEST);
     assert_eq!(body["error"]["code"], "guardrail_input_blocked");
     assert_eq!(body["error"]["guardrail"]["category"], "personal_data");
+    // The body names the rule set and the rule by random UUID, which can
+    // hold any four digits: the card is looked for as written and as a run
+    // of digits, neither of which a UUID can hold (no space, at most twelve
+    // characters between hyphens).
+    let refusal = body.to_string();
     assert!(
-        !body.to_string().contains("4111"),
+        !refusal.contains("4111 1111") && !refusal.contains("4111111111111"),
         "the refusal holds no matched text"
     );
     assert_eq!(w.hits.load(Ordering::SeqCst), hits, "nothing was sent");
