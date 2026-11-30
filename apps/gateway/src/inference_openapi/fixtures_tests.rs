@@ -1161,7 +1161,34 @@ fn generation_http(path: &str, key: &str, body: &Value) -> Request<Body> {
     let mut req = request("POST", path, Some(key), Some(body));
     req.headers_mut()
         .insert("anthropic-version", "2023-06-01".parse().unwrap());
+    // A system message's beta parts (#562) need their betas.
+    if beta_parts(body) {
+        req.headers_mut().insert(
+            "anthropic-beta",
+            "mid-conversation-output-config-2026-07-01,mid-conversation-system-clear-at-2026-08-21,mid-conversation-tool-changes-2026-07-01"
+                .parse()
+                .unwrap(),
+        );
+    }
     req
+}
+/// Whether a Messages body holds a system message's beta part: an
+/// `output_config` or `clear_at` on a message, or a tool change.
+fn beta_parts(body: &Value) -> bool {
+    let messages = body
+        .get("messages")
+        .or_else(|| body.get(1))
+        .and_then(Value::as_array);
+    messages.into_iter().flatten().any(|m| {
+        let content = m.get("content").or_else(|| m.get(1));
+        m.get("output_config").is_some_and(|v| !v.is_null())
+            || m.get("clear_at").is_some_and(|v| !v.is_null())
+            || content.and_then(Value::as_array).is_some_and(|blocks| {
+                blocks
+                    .iter()
+                    .any(|b| b["type"] == "tool_addition" || b["type"] == "tool_removal")
+            })
+    })
 }
 
 #[dbtest::test]
@@ -2043,6 +2070,22 @@ fn generation_full_requests(path: &str, file: &str) -> Vec<Value> {
             json!([["user", "text"], ["system", blocks]]),
         ] {
             cases.push(json!({"model":"company/smart","max_tokens":32,"messages":messages}));
+        }
+        // Its beta parts (#562), sent with their betas (`generation_http`):
+        // an effort first, tool changes naming a declared tool, `clear_at`'s
+        // values, and the nulls that are their omission, in both forms.
+        let tools = json!([{"name":"ping","input_schema":{"type":"object"}}]);
+        let change = |kind| json!({"type":kind,"tool":{"type":"tool_reference","name":"ping"}});
+        for messages in [
+            json!([{"role":"system","content":[],"output_config":{"effort":"low"}},{"role":"user","content":"text"}]),
+            json!([{"role":"user","content":"text"},{"role":"system","content":[{"type":"text","text":"mid"},change("tool_addition")],"output_config":null,"clear_at":null},{"role":"assistant","content":"ok"}]),
+            json!([{"role":"user","content":"text"},{"role":"system","content":"mid","clear_at":"next_user_message"}]),
+            json!([{"role":"user","content":"text"},{"role":"system","content":"mid","clear_at":"never"}]),
+            json!([["user", "text"], ["system", [change("tool_removal")]]]),
+        ] {
+            cases.push(
+                json!({"model":"company/smart","max_tokens":32,"tools":tools,"messages":messages}),
+            );
         }
     }
     let mut variants = vec![full.clone()];

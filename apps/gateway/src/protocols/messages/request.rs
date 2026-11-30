@@ -57,6 +57,8 @@ pub(super) struct WireMetadata {
 struct WireMessage {
     role: String,
     content: Value,
+    output_config: Option<Value>,
+    clear_at: Option<Value>,
     /// The names of any other fields, refused by name (`refuse_extra`): never
     /// forwarded, and never a generic refusal that hides which field it was.
     extra: Vec<String>,
@@ -714,6 +716,7 @@ impl Request {
         // The validated tool definitions become the native envelope, their
         // schemas held once, by the canonical tools (#872).
         options.native_tools = native_tools;
+        system::check_declared(&options, &tools)?;
         let tool_choice = self.tool_choice.as_ref().map(tool_choice).transpose()?;
         validate(ChatRequest {
             model: self.model,

@@ -25,6 +25,22 @@ pub(crate) const DENIED_BETA_PREFIXES: &[&str] = &[
     "computer-use-",
 ];
 
+/// The beta of each part of a mid-conversation system message (#562): a
+/// per-message `output_config` (effort), a turn-scoped `clear_at`, and tool
+/// changes by reference (`tool_addition`, `tool_removal`).
+pub(crate) const MID_CONVERSATION_EFFORT: &str = "mid-conversation-output-config-2026-07-01";
+pub(crate) const MID_CONVERSATION_CLEAR_AT: &str = "mid-conversation-system-clear-at-2026-08-21";
+pub(crate) const MID_CONVERSATION_TOOL_CHANGES: &str = "mid-conversation-tool-changes-2026-07-01";
+
+/// Whether the request's `anthropic-beta` values carry `beta` (tokens
+/// compared exactly, as sent).
+fn has_beta(values: &[String], beta: &str) -> bool {
+    values
+        .iter()
+        .flat_map(|v| v.split(','))
+        .any(|token| token.trim_matches([' ', '\t']) == beta)
+}
+
 /// Denied names are reflected only by the Messages HTTP codec to support
 /// Claude Code's capability recovery. Never put them in inference telemetry.
 pub(crate) enum BetaHeaderError {
@@ -93,6 +109,13 @@ pub(crate) fn validate(request: &ChatRequest, class: ProviderClass) -> Result<()
         return Ok(());
     };
     let refuse = |field| Err(InferenceError::InvalidField(field));
+    // A beta part of a mid-conversation system message goes only to a native
+    // route, and only with its beta; otherwise it is refused by its name.
+    for (field, beta) in &options.mid_conversation {
+        if class != ProviderClass::Anthropic || !has_beta(&options.beta_headers, beta) {
+            return refuse(field);
+        }
+    }
     let images_in = |role: crate::inference::types::Role| {
         request.messages.iter().any(|m| {
             m.role == role

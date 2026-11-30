@@ -112,13 +112,24 @@ fn only_text_content_is_accepted_and_anything_else_is_named() {
     for block in [
         json!({"type":"image","source":{"type":"base64","media_type":"image/png","data":"AA=="}}),
         json!({"type":"tool_result","tool_use_id":"t","content":"x"}),
-        json!({"type":"tool_addition","tools":[]}),
-        json!({"type":"tool_removal","tool_names":["x"]}),
         json!({"type":"thinking","thinking":"x","signature":"s"}),
     ] {
         assert_eq!(
             at(json!({"role":"system","content":[block]})),
             Err("messages.content.type".into())
+        );
+    }
+    // A tool change has only its own shape (#562, `mid_conversation_tests`).
+    for (block, named) in [
+        (json!({"type":"tool_addition","tools":[]}), "unknown:tools"),
+        (
+            json!({"type":"tool_removal","tool_names":["x"]}),
+            "unknown:tool_names",
+        ),
+    ] {
+        assert_eq!(
+            at(json!({"role":"system","content":[block]})),
+            Err(named.into())
         );
     }
     // A text block's documented `citations` is taken only as `null`, its
@@ -131,12 +142,17 @@ fn only_text_content_is_accepted_and_anything_else_is_named() {
         at(json!({"role":"system","content":[{"type":"text","text":"x","citations":null}]})),
         Ok(())
     );
-    // Fields beyond role and content on the message itself are named.
+    // A system message's own beta fields in a shape outside their grammar
+    // are named (#562, `mid_conversation_tests`); any other field is unknown.
     for extra in ["clear_at", "output_config"] {
         let mut m = json!({"role":"system","content":"x"});
         m[extra] = json!({});
-        assert_eq!(at(m), Err(format!("unknown:{extra}")));
+        assert_eq!(at(m), Err(extra.to_owned()));
     }
+    assert_eq!(
+        at(json!({"role":"system","content":"x","name":"n"})),
+        Err("unknown:name".into())
+    );
     let mut user = json!({"role":"user","content":"hi","name":"x"});
     assert_eq!(
         parse(body(json!([user.take()]))).map(|_| ()).map_err(field),

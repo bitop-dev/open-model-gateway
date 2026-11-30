@@ -187,6 +187,10 @@ pub struct MessagesOptions {
     pub top_p: Option<f64>,
     pub top_k: Option<u32>,
     pub stop_sequences: Option<Vec<String>>,
+    /// The beta parts of mid-conversation system messages the request uses:
+    /// each field's name and the `anthropic-beta` it needs. Only a native
+    /// route given that beta takes it (`providers::messages::validate`).
+    pub mid_conversation: Vec<(&'static str, &'static str)>,
 }
 impl ChatRequest {
     /// Whether a Messages client is shown translated reasoning: only when it
