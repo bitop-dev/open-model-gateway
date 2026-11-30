@@ -651,39 +651,6 @@ pub fn chat_inspection(request: &ChatRequest) -> Inspection<'_> {
     input
 }
 
-/// The system texts of a request, read joined: each run of consecutive
-/// system messages, and every system text in order when a turn stood between
-/// two of them. Bedrock sends a later system message right after the leading
-/// one (appended to its system prompt).
-#[derive(Default)]
-struct SystemTexts<'a> {
-    run: Vec<&'a str>,
-    every: Vec<&'a str>,
-    after_turn: bool,
-    split: bool,
-}
-impl<'a> SystemTexts<'a> {
-    fn push(&mut self, text: &'a str) {
-        self.run.push(text);
-        self.every.push(text);
-    }
-    /// After each message: a non-system turn ends the run.
-    fn message(&mut self, system: bool, has_content: bool, input: &mut Inspection<'a>) {
-        if system {
-            self.split |= self.after_turn && has_content;
-        } else {
-            self.after_turn |= !self.every.is_empty();
-            join(input, &mut self.run, Part::System);
-        }
-    }
-    fn finish(mut self, input: &mut Inspection<'a>) {
-        join(input, &mut self.run, Part::System);
-        if self.split {
-            join(input, &mut self.every, Part::System);
-        }
-    }
-}
-
 /// Push the joined texts of `pending` (two or more) and clear it.
 fn join<'a>(input: &mut Inspection<'a>, pending: &mut Vec<&'a str>, part: Part) {
     if pending.len() > 1 {
@@ -800,6 +767,8 @@ fn json<'a>(v: &'a Value, part: Part, input: &mut Inspection<'a>) {
 }
 
 mod model_rules;
+mod system_texts;
+use system_texts::SystemTexts;
 mod output;
 mod stopping;
 pub use stopping::{StopCheck, StopPart};
