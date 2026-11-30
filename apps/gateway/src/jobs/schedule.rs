@@ -517,7 +517,7 @@ impl Scheduler {
         self.timings = timings;
         self
     }
-    #[cfg(test)]
+    #[cfg(all(test, feature = "integration-tests"))]
     pub(crate) fn with_secrets(mut self, secrets: Arc<dyn SecretResolver>) -> Self {
         self.secrets = secrets;
         self
