@@ -38632,6 +38632,108 @@
         "required": [],
         "type": "object"
       },
+      "SetupMetricsAuth": {
+        "description": "Closed serde object or existing positional struct array in declared field order. Handler semantic validation is additional.",
+        "oneOf": [
+          {
+            "additionalProperties": false,
+            "description": "Handler semantic validation (RouteSettings::validate, 400 \"The metrics credential must be ...\"): bearer names token_ref and neither username nor password_ref; basic names username and password_ref and no token_ref; none names nothing else. A reference off the allowlist or not of the env:NAME form is refused the same way. The credential is checked before the metrics URL, so its refusal is distinguishable from the approved-origin refusal.",
+            "properties": {
+              "kind": {
+                "description": "none: remove the stored credential (write only). bearer: Authorization: Bearer <token_ref's value>. basic: Authorization: Basic base64(username:<password_ref's value>).",
+                "enum": [
+                  "none",
+                  "bearer",
+                  "basic"
+                ]
+              },
+              "password_ref": {
+                "anyOf": [
+                  {
+                    "type": "string"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "description": "basic only: an env:NAME reference on the provider allowlist, as token_ref. Never returned or audited."
+              },
+              "token_ref": {
+                "anyOf": [
+                  {
+                    "type": "string"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "description": "bearer only: an env:NAME reference (an upper-case variable name) on the provider allowlist, GATEWAY_SECRET_ENV_ALLOWLIST, as a provider connection's credential_ref. Never a secret value; never returned or audited."
+              },
+              "username": {
+                "anyOf": [
+                  {
+                    "type": "string"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "description": "basic only: 1 to 128 characters, no colon and no control character. Configuration, shown back."
+              }
+            },
+            "required": [
+              "kind"
+            ],
+            "type": "object"
+          },
+          {
+            "description": "The positional form does not carry the per-kind rules: they are handler validation (400).",
+            "items": false,
+            "maxItems": 4,
+            "minItems": 1,
+            "prefixItems": [
+              {
+                "enum": [
+                  "none",
+                  "bearer",
+                  "basic"
+                ]
+              },
+              {
+                "anyOf": [
+                  {
+                    "type": "string"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              {
+                "anyOf": [
+                  {
+                    "type": "string"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              {
+                "anyOf": [
+                  {
+                    "type": "string"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              }
+            ],
+            "type": "array"
+          }
+        ]
+      },
       "SetupMetricsGate": {
         "description": "Closed serde object or existing positional struct array in declared field order. Handler semantic validation is additional.",
         "oneOf": [
@@ -38671,6 +38773,17 @@
             ],
             "description": "At least one of max_waiting, max_running and max_kv_cache_percent must be a number (RouteSettings::validate: Set at least one server load threshold). The URL must be /metrics on an approved local endpoint's origin (server-controlled approvals, not expressible here). RouteSettings::validate checks the thresholds before the URL, so a 400 for a missing threshold or an out-of-range one is distinguishable by its message from the URL refusal; the bounds are max_waiting and max_running 0-100000 and max_kv_cache_percent 1-100.",
             "properties": {
+              "auth": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/SetupMetricsAuth"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "description": "The metrics request's credential (#58). Absent keeps the stored credential, and only while the URL is unchanged: a write that changes the URL of a gate with a stored credential and leaves auth out is refused with 400. null or {\"kind\":\"none\"} removes it."
+              },
               "max_kv_cache_percent": {
                 "anyOf": [
                   {
@@ -38720,7 +38833,7 @@
           {
             "description": "The positional array form does not carry the at-least-one-threshold rule: [url] is schema-valid and refused with 400 (\"Set at least one server load threshold\"; documented divergence, probed).",
             "items": false,
-            "maxItems": 4,
+            "maxItems": 5,
             "minItems": 1,
             "prefixItems": [
               {
@@ -38756,6 +38869,16 @@
                     "maximum": 100,
                     "minimum": 1,
                     "type": "integer"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/SetupMetricsAuth"
                   },
                   {
                     "type": "null"
@@ -45034,6 +45157,39 @@
               {
                 "additionalProperties": false,
                 "properties": {
+                  "auth": {
+                    "anyOf": [
+                      {
+                        "additionalProperties": false,
+                        "properties": {
+                          "kind": {
+                            "const": "bearer"
+                          }
+                        },
+                        "required": [
+                          "kind"
+                        ],
+                        "type": "object"
+                      },
+                      {
+                        "additionalProperties": false,
+                        "properties": {
+                          "kind": {
+                            "const": "basic"
+                          },
+                          "username": {
+                            "type": "string"
+                          }
+                        },
+                        "required": [
+                          "kind",
+                          "username"
+                        ],
+                        "type": "object"
+                      }
+                    ],
+                    "description": "Present only when the gate has a credential: its kind (and a basic username); a reference or value is never returned."
+                  },
                   "max_kv_cache_percent": {
                     "anyOf": [
                       {

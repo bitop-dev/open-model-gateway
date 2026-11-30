@@ -786,6 +786,7 @@ fn thresholds_with_approved_url(body: &Value) -> Option<bool> {
     match settings.validate(
         crate::providers::capabilities::accepts_priority_hint("vllm"),
         &approvals,
+        &Default::default(),
     ) {
         Ok(()) => Some(true),
         Err(THRESHOLD_MISSING | THRESHOLD_RANGE) => Some(false),
@@ -1696,6 +1697,7 @@ async fn slice3_fixtures(pool: PgPool, shard: usize) -> PositiveFixtures {
                 max_waiting: waiting,
                 max_running: running,
                 max_kv_cache_percent: kv,
+                auth: None,
             }),
             priority: Some(10),
             window: None,

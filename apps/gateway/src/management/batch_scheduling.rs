@@ -7,6 +7,10 @@
 //! - `PUT …` (platform writers): replace the settings. A metrics URL must be
 //!   `/metrics` on an approved local endpoint's origin
 //!   (`GATEWAY_LOCAL_UPSTREAMS`); priority hints need a vLLM-compatible route.
+//!   The metrics credential (`metrics.auth`) is a bearer token or basic
+//!   password reference on the provider allowlist: set or replaced by naming
+//!   it, removed with `{"kind":"none"}` or `null`, kept when absent (only
+//!   while the URL is unchanged). A reference is never returned or audited.
 //!   Audited as `batch_scheduling.updated`.
 use super::*;
 
@@ -15,7 +19,19 @@ fn management_openapi_slice3_scheduling_request_vectors() {
     openapi::requests::vectors::<crate::jobs::schedule::RouteSettings>(
         "PUT",
         "/api/v1/platform/deployments/{deployment}/batch-scheduling",
-        json!({"max_concurrency":2,"yield_live_threshold":1,"metrics":{"url":"http://127.0.0.1:9999/metrics","max_waiting":0,"max_running":1,"max_kv_cache_percent":10},"priority":1,"window":{"timezone":"UTC","days":["mon"],"start":"23:00","end":"06:00"}}),
+        json!({"max_concurrency":2,"yield_live_threshold":1,"metrics":{"url":"http://127.0.0.1:9999/metrics","max_waiting":0,"max_running":1,"max_kv_cache_percent":10,"auth":{"kind":"bearer","token_ref":"env:METRICS_TOKEN"}},"priority":1,"window":{"timezone":"UTC","days":["mon"],"start":"23:00","end":"06:00"}}),
+    );
+    openapi::requests::component_vectors::<crate::jobs::schedule::MetricsGate>(
+        "PUT",
+        "/api/v1/platform/deployments/{deployment}/batch-scheduling",
+        "SetupMetricsGate",
+        json!({"url":"http://127.0.0.1:9999/metrics","max_waiting":0,"max_running":1,"max_kv_cache_percent":10,"auth":{"kind":"basic","username":"scraper","password_ref":"env:METRICS_PASSWORD"}}),
+    );
+    openapi::requests::component_vectors::<crate::jobs::schedule::MetricsAuth>(
+        "PUT",
+        "/api/v1/platform/deployments/{deployment}/batch-scheduling",
+        "SetupMetricsAuth",
+        json!({"kind":"bearer","token_ref":"env:METRICS_TOKEN"}),
     );
 }
 
@@ -59,8 +75,6 @@ async fn write(
     Path(id): Path<Uuid>,
     Json(settings): Json<RouteSettings>,
 ) -> ApiResult {
-    let mut tx = resources::catalog_tx(&s, &u, true).await?;
-    let provider = provider(&mut tx, id).await?;
     // The same approvals the gateway loads at startup (server-controlled).
     let approvals = crate::providers::local::endpoints::ApprovedEndpoints::from_env(
         &std::env::var("GATEWAY_ENV").unwrap_or_else(|_| "production".into()),
@@ -71,16 +85,38 @@ async fn write(
             "Local endpoint approvals are invalid",
         )
     })?;
+    replace(&s, &u, id, settings, &approvals).await
+}
+
+/// Replace a route's settings under the exclusive catalog lock: settle the
+/// metrics credential against the stored one, validate (approved metrics
+/// origin, allowlisted references), store and audit.
+pub(super) async fn replace(
+    s: &Store,
+    u: &ManagementPrincipal,
+    id: Uuid,
+    mut settings: RouteSettings,
+    approvals: &crate::providers::local::endpoints::ApprovedEndpoints,
+) -> ApiResult {
+    let mut tx = resources::catalog_tx(s, u, true).await?;
+    let provider = provider(&mut tx, id).await?;
+    let stored = schedule::load_settings(&mut *tx, id).await?;
+    let refused = |message| ApiError(StatusCode::BAD_REQUEST, message);
+    if let Some(m) = &mut settings.metrics {
+        m.keep_credential(stored.metrics.as_ref())
+            .map_err(refused)?;
+    }
     settings
         .validate(
             crate::providers::capabilities::accepts_priority_hint(&provider),
-            &approvals,
+            approvals,
+            &s.provider_secrets,
         )
-        .map_err(|message| ApiError(StatusCode::BAD_REQUEST, message))?;
+        .map_err(refused)?;
     schedule::save_settings(&mut tx, id, &settings, u.user_id()).await?;
     resources::audit(
         &mut tx,
-        &u,
+        u,
         None,
         "batch_scheduling.updated",
         "deployment",
@@ -89,6 +125,12 @@ async fn write(
             "max_concurrency": settings.max_concurrency,
             "yield_live_threshold": settings.yield_live_threshold,
             "server_metrics": settings.metrics.is_some(),
+            // The kind only: a reference is never audited.
+            "server_metrics_auth": settings
+                .metrics
+                .as_ref()
+                .and_then(|m| m.auth.as_ref())
+                .map(|a| a.kind),
             "priority": settings.priority,
             "window": settings.window.is_some(),
         }),
@@ -96,4 +138,12 @@ async fn write(
     .await?;
     tx.commit().await?;
     Ok(ok())
+}
+
+/// The metrics credential's kind is recorded on `batch_scheduling.updated`
+/// (a closed value, or null for none); its references never are.
+pub(super) fn audit_field(action: &str, key: &str, value: &Value) -> bool {
+    action == "batch_scheduling.updated"
+        && key == "server_metrics_auth"
+        && (value.is_null() || matches!(value.as_str(), Some("bearer" | "basic")))
 }

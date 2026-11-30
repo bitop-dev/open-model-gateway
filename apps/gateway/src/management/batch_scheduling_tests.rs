@@ -114,3 +114,178 @@ async fn route_batch_scheduling_settings(pool: PgPool) {
     let (_, body) = call(&f.s, &f.admin, "GET", &path(vllm), Value::Null).await;
     assert_eq!(body["settings"], body["defaults"]);
 }
+
+/// The metrics credential (#58) is an allowlisted `env:` reference (the
+/// provider allowlist, as for provider connections), checked before the
+/// approved-origin rule so its refusal is distinguishable; nothing about a
+/// refused write is stored.
+#[dbtest::test]
+async fn metrics_credential_references_are_allowlisted(pool: PgPool) {
+    let mut f = fixture(&pool).await;
+    f.s = f.s.with_secret_allowlists(
+        crate::providers::secrets::EnvSecrets::from_lookup(["METRICS_TOKEN".to_owned()], |_| None),
+        Default::default(),
+    );
+    let vllm = route(&pool, "vllm", Some("http://10.0.0.5:8000/v1")).await;
+    let path = format!("/api/v1/platform/deployments/{vllm}/batch-scheduling");
+    let gate = |auth: Value| json!({"max_concurrency": 2, "metrics": {"url": "http://10.0.0.5:8000/metrics", "max_waiting": 0, "auth": auth}});
+    for auth in [
+        json!({"kind": "bearer", "token_ref": "env:NOT_ALLOWED"}),
+        json!({"kind": "bearer", "token_ref": "METRICS_TOKEN"}),
+        json!({"kind": "bearer", "token_ref": "env:metrics_token"}),
+        json!({"kind": "bearer"}),
+        json!({"kind": "bearer", "token_ref": "env:METRICS_TOKEN", "username": "scraper"}),
+        json!({"kind": "basic", "password_ref": "env:METRICS_TOKEN"}),
+        json!({"kind": "basic", "username": "a:b", "password_ref": "env:METRICS_TOKEN"}),
+        json!({"kind": "basic", "username": "", "password_ref": "env:METRICS_TOKEN"}),
+        json!({"kind": "basic", "username": "scraper\n", "password_ref": "env:METRICS_TOKEN"}),
+        json!({"kind": "basic", "username": "scraper", "password_ref": "env:NOT_ALLOWED"}),
+        json!({"kind": "none", "token_ref": "env:METRICS_TOKEN"}),
+    ] {
+        let (status, body) = call(&f.s, &f.admin, "PUT", &path, gate(auth.clone())).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{auth} → {body}");
+        assert!(
+            body.to_string().contains("metrics credential"),
+            "{auth} → {body}"
+        );
+    }
+    // An allowlisted reference passes the credential rule and meets the
+    // approved-origin rule (nothing is approved here).
+    let (status, body) = call(
+        &f.s,
+        &f.admin,
+        "PUT",
+        &path,
+        gate(json!({"kind": "bearer", "token_ref": "env:METRICS_TOKEN"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert!(
+        body.to_string().contains("approved local endpoint"),
+        "{body}"
+    );
+    let stored: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM deployment_batch_scheduling WHERE deployment_id=$1",
+    )
+    .bind(vllm)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(stored, 0);
+}
+
+/// With an approved origin: a credential is stored as its reference, never
+/// returned or audited; an absent one keeps it on the same URL, a URL change
+/// without one is refused, `none` removes it and `null` is refused.
+#[dbtest::test]
+async fn metrics_credential_is_stored_as_a_reference_and_never_shown(pool: PgPool) {
+    let mut f = fixture(&pool).await;
+    f.s = f.s.with_secret_allowlists(
+        crate::providers::secrets::EnvSecrets::from_lookup(
+            ["METRICS_TOKEN".to_owned(), "METRICS_PASSWORD".to_owned()],
+            |_| None,
+        ),
+        Default::default(),
+    );
+    let approvals = crate::providers::local::endpoints::ApprovedEndpoints::for_test_all(&[
+        "http://gpu.invalid:8000/v1".to_owned(),
+        "http://gpu.invalid:9000/v1".to_owned(),
+    ]);
+    let vllm = route(&pool, "vllm", Some("http://gpu.invalid:8000/v1")).await;
+    let admin = ManagementPrincipal::Browser(f.admin.clone());
+    let path = format!("/api/v1/platform/deployments/{vllm}/batch-scheduling");
+    let put = |metrics: Value| {
+        let settings: crate::jobs::schedule::RouteSettings =
+            serde_json::from_value(json!({"max_concurrency": 2, "metrics": metrics})).unwrap();
+        super::batch_scheduling::replace(&f.s, &admin, vllm, settings, &approvals)
+    };
+    let stored = || async {
+        sqlx::query_as::<_, (Option<String>, Option<String>, Option<String>)>(
+            "SELECT metrics_auth,metrics_username,metrics_secret_ref FROM deployment_batch_scheduling WHERE deployment_id=$1",
+        )
+        .bind(vllm)
+        .fetch_one(&pool)
+        .await
+        .unwrap()
+    };
+    let url = "http://gpu.invalid:8000/metrics";
+    let _ = put(json!({"url": url, "max_waiting": 0, "auth": {"kind": "bearer", "token_ref": "env:METRICS_TOKEN"}}))
+        .await
+        .unwrap();
+    assert_eq!(
+        stored().await,
+        (
+            Some("bearer".into()),
+            None,
+            Some("env:METRICS_TOKEN".into())
+        )
+    );
+    let (status, body) = call(&f.s, &f.auditor, "GET", &path, Value::Null).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(
+        body["settings"]["metrics"]["auth"],
+        json!({"kind": "bearer"})
+    );
+    assert!(!body.to_string().contains("METRICS_TOKEN"), "{body}");
+    // Kept while the URL is the same (a threshold changes).
+    let _ = put(json!({"url": url, "max_waiting": 3})).await.unwrap();
+    assert_eq!(stored().await.2.as_deref(), Some("env:METRICS_TOKEN"));
+    // Not carried to another URL unnamed; nothing changes.
+    let other = "http://gpu.invalid:9000/metrics";
+    assert!(put(json!({"url": other, "max_waiting": 3})).await.is_err());
+    assert_eq!(stored().await.2.as_deref(), Some("env:METRICS_TOKEN"));
+    // Replaced by a basic credential on the other URL.
+    let _ = put(json!({"url": other, "max_waiting": 3, "auth": {"kind": "basic", "username": "scraper", "password_ref": "env:METRICS_PASSWORD"}}))
+        .await
+        .unwrap();
+    assert_eq!(
+        stored().await,
+        (
+            Some("basic".into()),
+            Some("scraper".into()),
+            Some("env:METRICS_PASSWORD".into())
+        )
+    );
+    let (_, body) = call(&f.s, &f.admin, "GET", &path, Value::Null).await;
+    assert_eq!(
+        body["settings"]["metrics"]["auth"],
+        json!({"kind": "basic", "username": "scraper"})
+    );
+    assert!(!body.to_string().contains("METRICS_"), "{body}");
+    // Removed with `none`, or with `null`; a gate without one shows no `auth`.
+    let _ = put(json!({"url": other, "max_waiting": 3, "auth": {"kind": "none"}}))
+        .await
+        .unwrap();
+    assert_eq!(stored().await, (None, None, None));
+    let _ = put(json!({"url": other, "max_waiting": 3, "auth": {"kind": "bearer", "token_ref": "env:METRICS_TOKEN"}}))
+        .await
+        .unwrap();
+    let _ = put(json!({"url": other, "max_waiting": 3, "auth": null}))
+        .await
+        .unwrap();
+    assert_eq!(stored().await, (None, None, None));
+    let (_, body) = call(&f.s, &f.admin, "GET", &path, Value::Null).await;
+    assert!(body["settings"]["metrics"].get("auth").is_none(), "{body}");
+    // Removing the whole gate removes its credential.
+    let _ = put(json!({"url": url, "max_waiting": 0, "auth": {"kind": "bearer", "token_ref": "env:METRICS_TOKEN"}}))
+        .await
+        .unwrap();
+    let settings: crate::jobs::schedule::RouteSettings =
+        serde_json::from_value(json!({"max_concurrency": 2})).unwrap();
+    let _ = super::batch_scheduling::replace(&f.s, &admin, vllm, settings, &approvals)
+        .await
+        .unwrap();
+    assert_eq!(stored().await, (None, None, None));
+    // The audit records the kind, never a reference.
+    let details: Vec<Value> = sqlx::query_scalar(
+        "SELECT metadata FROM audit_events WHERE action='batch_scheduling.updated' AND resource_id=$1 ORDER BY created_at",
+    )
+    .bind(vllm)
+    .fetch_all(&pool)
+    .await
+    .unwrap();
+    assert_eq!(details.len(), 8);
+    assert_eq!(details[0]["server_metrics_auth"], "bearer");
+    assert_eq!(details[2]["server_metrics_auth"], "basic");
+    assert!(details.iter().all(|d| !d.to_string().contains("METRICS_")));
+}

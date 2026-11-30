@@ -460,7 +460,8 @@ GRANT UPDATE(state,attempts,execution_id,status_code,error_code,segment,finished
 -- stall alert reads last_waited_at, written by runners.
 GRANT SELECT,INSERT ON public.deployment_batch_scheduling,public.deployment_batch_signals TO gateway_runtime;
 GRANT UPDATE(max_concurrency,yield_live_threshold,metrics_url,metrics_max_waiting,
- metrics_max_running,metrics_max_kv_cache_percent,priority,window_timezone,window_days,
+ metrics_max_running,metrics_max_kv_cache_percent,metrics_auth,metrics_username,
+ metrics_secret_ref,priority,window_timezone,window_days,
  window_start_minute,window_end_minute,updated_at,updated_by)
  ON public.deployment_batch_scheduling TO gateway_runtime;
 GRANT UPDATE(paused_reason,checked_at,live_in_flight,metrics_checked_at,metrics_ok,
