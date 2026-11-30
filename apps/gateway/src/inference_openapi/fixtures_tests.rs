@@ -1909,7 +1909,8 @@ fn generation_full_requests(path: &str, file: &str) -> Vec<Value> {
             {"role":"assistant","content":[{"type":"thinking","thinking":"reasoning","signature":"opaque"},{"type":"redacted_thinking","data":"opaque"},
                 {"type":"text","text":"earlier","cache_control":cache},{"type":"tool_use","id":"call_0","name":"ping","input":{"nested":[null,true,1,"text",{},[]]},"cache_control":{"type":"ephemeral","ttl":"1h"}},
                 {"type":"tool_use","id":"call_1","name":"ping","input":{},"cache_control":cache},image]},
-            {"role":"user","content":[image,{"type":"tool_result","tool_use_id":"call_0","content":[{"type":"text","text":"result"},image],"is_error":false,"cache_control":cache},{"type":"tool_result","tool_use_id":"call_1","content":"result","is_error":true,"cache_control":cache},{"type":"text","text":"native","cache_control":cache}]}],
+            {"role":"user","content":[image,{"type":"tool_result","tool_use_id":"call_0","content":[{"type":"text","text":"result"},image],"is_error":false,"cache_control":cache},{"type":"tool_result","tool_use_id":"call_1","content":"result","is_error":true,"cache_control":cache},{"type":"text","text":"native","cache_control":cache}]},
+            {"role":"system","content":[{"type":"text","text":"mid-conversation","cache_control":cache}]}],
             "system":[{"type":"text","text":"instructions","cache_control":{"type":"ephemeral","ttl":"1h"}}],
             "max_tokens":2048,"stream":true,"temperature":0.5,"top_p":0.5,"top_k":5,"stop_sequences":["END"],
             "tools":[{"type":"custom","name":"ping","description":"Ping","input_schema":parameters,"defer_loading":false,"cache_control":cache}],
@@ -1972,6 +1973,18 @@ fn generation_full_requests(path: &str, file: &str) -> Vec<Value> {
         let mut equal = full.clone();
         equal["max_tokens"] = json!(32);
         cases.push(equal); // Equal aliases are supported, not just unequal refusals.
+    }
+    if path == "/v1/messages" {
+        // A mid-conversation system message's other forms: string content,
+        // and the positional pair with either content.
+        let blocks = json!([{"type":"text","text":"mid","cache_control":cache}]);
+        for messages in [
+            json!([{"role":"user","content":"text"},{"role":"system","content":"mid"},{"role":"assistant","content":"ok"}]),
+            json!([["user", "text"], ["system", "mid"]]),
+            json!([["user", "text"], ["system", blocks]]),
+        ] {
+            cases.push(json!({"model":"company/smart","max_tokens":32,"messages":messages}));
+        }
     }
     let mut variants = vec![full.clone()];
     let mut nulls = full.clone();
