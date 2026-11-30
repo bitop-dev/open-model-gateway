@@ -221,8 +221,10 @@ impl ApprovedEndpoints {
     /// A server load signal (Prometheus text, batch scheduling): only
     /// `{approved base without the final /v1}/metrics` of an approved local
     /// endpoint, fetched with that approval's pinned client (no redirects,
-    /// proxy or retries; no credentials are ever sent). Returns the client and
-    /// the exact URL.
+    /// proxy or retries). The approval's scheme rule (plain HTTP only to a
+    /// private address, or loopback in development) holds for a route's
+    /// metrics credential as for a connection's (`jobs::schedule::scrape`).
+    /// Returns the client and the exact URL.
     pub fn metrics_endpoint(
         &self,
         url: &str,
@@ -254,6 +256,19 @@ impl ApprovedEndpoints {
     pub(crate) fn for_test(endpoint: &str) -> Self {
         Self::parse(
             &serde_json::json!([{"endpoint":endpoint,"addresses":["127.0.0.1"]}]).to_string(),
+            "development",
+        )
+        .unwrap()
+    }
+    /// [`Self::for_test`] for several endpoints, each pinned to loopback.
+    #[cfg(test)]
+    pub(crate) fn for_test_all(endpoints: &[String]) -> Self {
+        let approvals: Vec<_> = endpoints
+            .iter()
+            .map(|e| serde_json::json!({"endpoint": e, "addresses": ["127.0.0.1"]}))
+            .collect();
+        Self::parse(
+            &serde_json::Value::from(approvals).to_string(),
             "development",
         )
         .unwrap()

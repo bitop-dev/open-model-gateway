@@ -174,6 +174,7 @@ fn load_thresholds_pause_above_their_limit_and_fail_closed() {
         max_waiting: Some(0),
         max_running: None,
         max_kv_cache_percent: Some(90),
+        auth: None,
     };
     let reading = |waiting, kv| Reading {
         waiting,
@@ -205,6 +206,7 @@ fn settings_validation() {
             max_waiting: Some(0),
             max_running: None,
             max_kv_cache_percent: Some(90),
+            auth: None,
         }),
         priority: Some(10),
         window: Some(TimeWindow {
@@ -217,14 +219,16 @@ fn settings_validation() {
     assert_eq!(
         ok.validate(
             crate::providers::capabilities::accepts_priority_hint("vllm"),
-            &approvals
+            &approvals,
+            &Default::default()
         ),
         Ok(())
     );
     assert_eq!(
         RouteSettings::default().validate(
             crate::providers::capabilities::accepts_priority_hint("openai"),
-            &approvals
+            &approvals,
+            &Default::default()
         ),
         Ok(())
     );
@@ -232,14 +236,16 @@ fn settings_validation() {
     assert!(
         ok.validate(
             crate::providers::capabilities::accepts_priority_hint("openai"),
-            &approvals
+            &approvals,
+            &Default::default()
         )
         .is_err()
     );
     assert!(
         ok.validate(
             crate::providers::capabilities::accepts_priority_hint("sglang"),
-            &approvals
+            &approvals,
+            &Default::default()
         )
         .is_err()
     );
@@ -247,6 +253,7 @@ fn settings_validation() {
         s.validate(
             crate::providers::capabilities::accepts_priority_hint("vllm"),
             &approvals,
+            &Default::default(),
         )
         .is_err()
     };
@@ -338,9 +345,16 @@ async fn a_lost_metrics_scrape_is_counted_under_the_local_client() {
     let approvals = ApprovedEndpoints::for_test(&format!("http://fixture.invalid:{port}/v1"));
     let metrics = crate::metrics::characterization_tests::fresh_registry();
     let _sink = crate::egress::count_here(metrics);
-    let reading = fetch_reading(
+    let reading = scrape::fetch_reading(
         Some(&approvals),
-        &format!("http://fixture.invalid:{port}/metrics"),
+        &crate::providers::secrets::EnvSecrets::default(),
+        &MetricsGate {
+            url: format!("http://fixture.invalid:{port}/metrics"),
+            max_waiting: Some(0),
+            max_running: None,
+            max_kv_cache_percent: None,
+            auth: None,
+        },
         Duration::from_secs(5),
     )
     .await;
