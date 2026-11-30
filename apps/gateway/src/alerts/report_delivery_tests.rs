@@ -66,7 +66,13 @@ async fn published(pool: &PgPool, kind: &str) -> (Store, Uuid, Uuid, Uuid, Optio
     leases.renew_once(pool).await;
     let f = leases.held(Lease::ReportScheduler).unwrap();
     let store = Store::new(pool.clone());
-    let c = crate::scheduled_reports::claim(&store, &f, schedule)
+    // A weekly 00:01 report is not due in the first minute of a week: the
+    // claim reads the delivery minute then, and the database clock otherwise.
+    let due: UtcInstant = sqlx::query_scalar("SELECT GREATEST(clock_timestamp(),date_trunc('week',clock_timestamp(),'UTC')+interval '1 minute')")
+        .fetch_one(pool)
+        .await
+        .unwrap();
+    let c = crate::scheduled_reports::claim_at(&store, &f, schedule, due)
         .await
         .unwrap()
         .unwrap();
