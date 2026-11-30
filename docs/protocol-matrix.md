@@ -153,8 +153,7 @@ Deliveries 1–2 validate the field grammar into `ChatRequest.messages_options`;
 | `anthropic-beta` (including repeated values) | Forward original values verbatim except denied prefixes below; never add betas | Same denylist/bounds; not forwarded | Same denylist/bounds; not forwarded | Same denylist/bounds; not forwarded |
 | String/block `system`, text blocks | Preserve system form, block order and content | Keep text | Keep text | Keep text |
 | Mid-conversation `system` message ([#931](#mid-conversation-system-messages-931)): a string or text blocks | Forward in place, as Anthropic's `role: "system"` message | In place, as a Chat `system` message | Appended to the Converse system prompt, in order | In place, as a Chat `system` message |
-| `cache_control` on a mid-conversation `system` message's text block | Preserve exactly (priced as other cache hints) | **400 `messages.content.cache_control`** | **400 `cache_control`** | **400 `messages.content.cache_control`** |
-| `cache_control` on system/message/tool/result blocks and tools; `ttl:5m/1h` | Preserve exactly; pinned v2/v3 price must explicitly price cache reads and every requested write TTL | Validate then drop hints | **400 `cache_control`** | Validate then drop hints |
+| `cache_control` on system/message/tool/result blocks (a mid-conversation `system` message's text blocks included) and tools; `ttl:5m/1h` | Preserve exactly; pinned v2/v3 price must explicitly price cache reads and every requested write TTL | Validate then drop hints | **400 `cache_control`** | Validate then drop hints |
 | `thinking` (`adaptive`, `enabled` with budget, `disabled`; optional `display`) | Forward | OpenAI: validate then drop (Chat has no budget or on/off control). OpenRouter: `reasoning` object, see [below](#reasoning-and-structured-output-on-openai-style-routes) | **400 `thinking`** | Validate then drop: no pinned local reasoning control |
 | `output_config.effort` (`low/medium/high/xhigh/max`) | Forward | OpenAI: `reasoning_effort`, same value. OpenRouter: `reasoning.effort`, same value | Validate then drop | Validate then drop |
 | Assistant `thinking`/`redacted_thinking` history with signatures/data | Preserve order, signatures and data exactly; **400 `thinking`** for a `thinking` block without `signature` | Remove foreign thinking history, signed or not | **400 `thinking`** | Remove foreign thinking history, signed or not |
@@ -206,7 +205,7 @@ Each adapter has one rule. It also applies to a `system` or `developer` message 
 | OpenAI (Chat and Responses wires), OpenRouter, `openai_compatible`, vLLM, SGLang, Ollama | In place, with its role, as the wire carries it. A server whose chat template requires the system message first answers with its own error. |
 | Bedrock Converse | Converse has no system turn: the text is appended to the system prompt, after any earlier system text, in order. A `developer` message is refused (no change). |
 
-Nothing is dropped. With `CLAUDE_CODE_DISABLE_EXPERIMENTAL_BETAS=1`, Claude Code 2.1.326 sends the message as a plain string, which every route accepts. By default it adds `cache_control` to the message's text block. That works on a native Anthropic route, and is refused by name on every translated route.
+Nothing is dropped. A cache hint on the message's text block follows the cache-hint row above: preserved and priced on a native Anthropic route, validated and dropped on OpenAI-style and local routes, and **400 `cache_control`** on Bedrock. Claude Code 2.1.326 adds one by default; with `CLAUDE_CODE_DISABLE_EXPERIMENTAL_BETAS=1` it sends the message as a plain string.
 
 #### Structured output and strict tools on Anthropic and Bedrock routes
 

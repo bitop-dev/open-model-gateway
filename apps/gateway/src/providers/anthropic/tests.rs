@@ -853,11 +853,11 @@ fn a_mid_conversation_system_message_is_sent_in_place() {
     );
 }
 
-/// #931: on a native route, the Messages request's own envelope goes
-/// upstream: the mid-conversation system message in place.
+/// On a native route, the Messages request's own envelope goes upstream: the
+/// mid-conversation system message in place, with its cache hint.
 #[test]
 fn a_native_mid_conversation_system_message_is_forwarded_in_place() {
-    let request = super::super::contract::mid_system_messages_request();
+    let request = super::super::contract::mid_system_cached_request();
     let body = encode("upstream", &request).unwrap();
     assert_eq!(body["system"], "leading");
     let roles: Vec<&str> = body["messages"]
@@ -869,11 +869,12 @@ fn a_native_mid_conversation_system_message_is_forwarded_in_place() {
     assert_eq!(roles, ["user", "system", "assistant", "user"]);
     assert_eq!(
         body["messages"][1]["content"],
-        json!([{"type":"text","text":"mid"}])
+        json!([{"type":"text","text":"mid","cache_control":{"type":"ephemeral"}}]),
+        "its cache hint goes upstream with it"
     );
 }
 
-/// A Chat or Responses request whose later system message Anthropic would
+/// A Chat Completions request whose later system message Anthropic would
 /// refuse for its position is refused before admission, naming the role:
 /// each group of system turns must follow a user turn and be last or
 /// followed by an assistant turn.

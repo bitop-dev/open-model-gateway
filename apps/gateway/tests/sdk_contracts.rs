@@ -193,11 +193,11 @@ async fn real_client_sdks_accept_all_three_protocols(pool: sqlx::PgPool) {
         "SDK contracts failed: {}",
         String::from_utf8_lossy(&output.stderr)
     );
-    // Forty-four priced calls (the last three carry images), including beta/cache/thinking SDK grammar,
-    // the four anthropic-version calls (#430) and the two with a mid-conversation system message
+    // Forty-five priced calls (the last three carry images), including beta/cache/thinking SDK grammar,
+    // the four anthropic-version calls (#430) and the three with a mid-conversation system message
     // (#931). Malformed/stateful/version/placement refusals leave no attempts or dispatch.
     let recorded = recorded.lock().unwrap().clone();
-    assert_eq!(recorded.len(), 44);
+    assert_eq!(recorded.len(), 45);
     // #931: the system message reaches the adapter in place, after the user turn.
     let mid: Vec<_> = recorded
         .iter()
@@ -212,11 +212,21 @@ async fn real_client_sdks_accept_all_three_protocols(pool: sqlx::PgPool) {
                     == Some("Answer briefly.")
         })
         .collect();
-    assert_eq!(mid.len(), 2);
-    assert!(std::ptr::eq(mid[0], &recorded[33]) && std::ptr::eq(mid[1], &recorded[34]));
+    assert_eq!(mid.len(), 3);
+    assert!((33..36).all(|i| std::ptr::eq(mid[i - 33], &recorded[i])));
+    // The third carries its cache hint as a validated hint, which a
+    // translated adapter drops (the adapters' mock contract tests).
+    assert_eq!(
+        recorded[35]
+            .messages_options
+            .as_ref()
+            .unwrap()
+            .cache_controls,
+        [serde_json::json!({"type":"ephemeral"})]
+    );
     // The three image calls, last: each one canonical image, intact.
     let png = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg==";
-    for (i, r) in recorded.iter().enumerate().skip(41) {
+    for (i, r) in recorded.iter().enumerate().skip(42) {
         let images: Vec<&str> = r
             .messages
             .iter()
@@ -228,9 +238,9 @@ async fn real_client_sdks_accept_all_three_protocols(pool: sqlx::PgPool) {
     }
     // 2026-10-21 (create, stream), pinned 2023-06-01, then 2023-06-01 with
     // temperature: only the last carries a sampling parameter.
-    for (i, r) in recorded.iter().enumerate().take(39).skip(35) {
+    for (i, r) in recorded.iter().enumerate().take(40).skip(36) {
         let options = r.messages_options.as_ref().unwrap();
-        assert_eq!(r.temperature, (i == 38).then_some(0.5), "request {i}");
+        assert_eq!(r.temperature, (i == 39).then_some(0.5), "request {i}");
         assert_eq!((options.top_p, options.top_k), (None, None), "request {i}");
     }
     for r in &recorded[31..33] {
@@ -358,7 +368,7 @@ async fn real_client_sdks_accept_all_three_protocols(pool: sqlx::PgPool) {
             Some("sun")
         );
     }
-    for r in &recorded[39..41] {
+    for r in &recorded[40..42] {
         let result = r.messages.last().unwrap();
         assert!(result.tool_result_is_error);
         assert_eq!(
@@ -371,20 +381,21 @@ async fn real_client_sdks_accept_all_three_protocols(pool: sqlx::PgPool) {
         assert_eq!(result.tool_call_id.as_deref(), Some("ping-call"));
     }
     let attempts: (i64, i64) = sqlx::query_as("SELECT count(*),count(*) FILTER(WHERE state='succeeded') FROM inference_executions WHERE workload_kind='generation'").fetch_one(&pool).await.unwrap();
-    assert_eq!(attempts, (44, 44));
+    assert_eq!(attempts, (45, 45));
     let holds: Vec<(i64, i64, i64)> = sqlx::query_as("SELECT r.reserved_tokens,l.amount_microusd,p.output_token_limit FROM governance_reservations r JOIN deployment_prices p ON p.id=r.price_id JOIN monetary_ledger l ON l.execution_id=r.execution_id JOIN inference_executions e ON e.id=r.execution_id WHERE l.kind='hold' AND e.workload_kind='generation' ORDER BY r.admitted_at").fetch_all(&pool).await.unwrap();
-    assert_eq!(holds.len(), 44);
+    assert_eq!(holds.len(), 45);
     for (i, (tokens, amount, ceiling)) in holds.into_iter().enumerate() {
         let cap = [
             100, 100, 7, 7, 7, 7, 7, 100, 100, 100, 100, 100, 100, 100, 100, 100, 32, 32, 100, 100,
             100, 100, 32, 32, 32, 32, 32, 32, 100, 100, 32, 32, 32, 32, 32, 32, 32, 32, 32, 32, 32,
+            32,
             // The image calls: Chat and Responses at the route's bound, Messages at 32.
             100, 100, 32,
         ][i];
         assert_eq!((tokens, amount, ceiling), (1000 + cap, 1000 + cap, 100));
     }
     let settlements: Vec<(i64, i64, i64)> = sqlx::query_as("SELECT r.actual_microusd,r.input_tokens,r.output_tokens FROM governance_reservations r JOIN inference_executions e ON e.id=r.execution_id WHERE r.state='settled' AND e.workload_kind='generation'").fetch_all(&pool).await.unwrap();
-    assert_eq!(settlements, vec![(7, 3, 4); 44]);
+    assert_eq!(settlements, vec![(7, 3, 4); 45]);
     let ledger: (i64, i64) = sqlx::query_as("SELECT count(*),sum(l.amount_microusd)::bigint FROM monetary_ledger l JOIN inference_executions e ON e.id=l.execution_id WHERE l.kind='settlement' AND e.workload_kind='generation'").fetch_one(&pool).await.unwrap();
-    assert_eq!(ledger, (44, 44 * 7));
+    assert_eq!(ledger, (45, 45 * 7));
 }

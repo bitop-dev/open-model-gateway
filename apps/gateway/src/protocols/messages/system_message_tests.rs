@@ -138,20 +138,33 @@ fn only_text_content_is_accepted_and_anything_else_is_named() {
     );
 }
 
+/// A cache hint on a system message's text block follows the rule of every
+/// other cache hint: kept for a native route (and priced there, as one of
+/// `cache_controls`), validated and dropped on OpenAI-style and local routes,
+/// refused on Bedrock.
 #[test]
-fn a_cache_hint_on_a_system_message_goes_only_to_a_native_route() {
+fn a_cache_hint_on_a_system_message_follows_the_cache_hint_rule() {
     let r = parse(body(json!([{"role":"user","content":"hi"},{"role":"system","content":[{"type":"text","text":"x","cache_control":{"type":"ephemeral"}}]}]))).unwrap();
     let options = r.messages_options.as_ref().unwrap();
-    assert!(options.system_message_cache_control);
     assert_eq!(options.cache_controls, vec![json!({"type":"ephemeral"})]);
-    assert!(validate(&r, ProviderClass::Anthropic).is_ok());
-    for class in [ProviderClass::OpenAi, ProviderClass::Local] {
-        assert_eq!(
-            field(validate(&r, class).err().unwrap()),
-            "messages.content.cache_control"
-        );
+    assert_eq!(
+        options.native_messages[1]["content"][0]["cache_control"],
+        json!({"type":"ephemeral"}),
+        "kept in the native envelope"
+    );
+    for class in [
+        ProviderClass::Anthropic,
+        ProviderClass::OpenAi,
+        ProviderClass::Local,
+    ] {
+        assert!(validate(&r, class).is_ok());
     }
-    // Bedrock refuses every cache hint, as before.
+    // An invalid hint is refused on every route, as any cache hint is.
+    let bad = parse(body(
+        json!([{"role":"user","content":"hi"},{"role":"system","content":[{"type":"text","text":"x","cache_control":{"type":"ephemeral","ttl":"2h"}}]}]),
+    ));
+    assert_eq!(field(bad.err().unwrap()), "cache_control");
+    // Bedrock refuses every cache hint.
     assert_eq!(
         field(validate(&r, ProviderClass::Bedrock).err().unwrap()),
         "cache_control"

@@ -2601,7 +2601,7 @@
         },
         {
           "type": "object",
-          "description": "A mid-conversation system message (Anthropic's SystemMessageParam): never first, right after a user message, and last or followed by an assistant message; a misplaced one is 400 messages.role. Text only; a text block's cache_control goes only to a native Anthropic route (translated routes: 400 messages.content.cache_control).",
+          "description": "A mid-conversation system message (Anthropic's SystemMessageParam): never first, right after a user message, and last or followed by an assistant message; a misplaced one is 400 messages.role. Text only; a text block's cache_control follows the cache-hint rule of every route (preserved natively, dropped on OpenAI-style and local routes, refused on Bedrock).",
           "properties": {
             "role": {
               "const": "system"

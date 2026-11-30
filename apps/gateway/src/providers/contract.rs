@@ -169,8 +169,28 @@ pub fn mid_system_messages_request() -> ChatRequest {
     .unwrap()
 }
 
-/// A Chat wire carries the mid-conversation system message in place.
+/// [`mid_system_messages_request`] with a cache hint on the system message's
+/// text block, as Claude Code 2.1.326 sends it by default.
+pub fn mid_system_cached_request() -> ChatRequest {
+    crate::protocols::messages::batch_request(serde_json::json!({
+        "model":"public", "max_tokens":32, "system":"leading",
+        "messages":[
+            {"role":"user","content":"hello"},
+            {"role":"system","content":[{"type":"text","text":"mid","cache_control":{"type":"ephemeral"}}]},
+            {"role":"assistant","content":"ok"},
+            {"role":"user","content":"again"}
+        ]
+    }))
+    .unwrap()
+}
+
+/// A Chat wire carries the mid-conversation system message in place, and no
+/// cache hint (a translated route drops them).
 pub fn assert_mid_system_chat_wire(body: &serde_json::Value) {
+    assert!(
+        !body.to_string().contains("cache_control"),
+        "no cache hint upstream"
+    );
     let turns: Vec<(&str, &str)> = body["messages"]
         .as_array()
         .unwrap()

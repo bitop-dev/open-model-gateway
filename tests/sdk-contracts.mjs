@@ -242,12 +242,15 @@ for (const stream of [false, true]) {
   const reply = stream ? await ordinaryAnthropic.messages.stream(args).finalMessage() : await ordinaryAnthropic.messages.create(args);
   assert.equal(reply.type, "message");
 }
-// Placement, content and (on a translated route) cache hints are refused by name.
+// A cache hint on it, as Claude Code sends by default, follows the cache-hint
+// rule: accepted here (a translated route validates it and drops it).
+assert.equal((await ordinaryAnthropic.messages.create({ model: "company/smart", max_tokens: 32,
+  messages: [{ role: "user", content: "hello" }, { role: "system", content: [{ type: "text", text: "Answer briefly.", cache_control: { type: "ephemeral" } }] }] })).type, "message");
+// Placement and content are refused by name.
 for (const [bad, field] of [
   [[{ role: "system", content: "x" }, { role: "user", content: "hello" }], "messages.role"],
   [[{ role: "user", content: "hello" }, { role: "system", content: "x" }, { role: "user", content: "again" }], "messages.role"],
   [[{ role: "user", content: "hello" }, { role: "system", content: [{ type: "image", source: { type: "base64", media_type: "image/png", data: "AA==" } }] }], "messages.content.type"],
-  [[{ role: "user", content: "hello" }, { role: "system", content: [{ type: "text", text: "x", cache_control: { type: "ephemeral" } }] }], "messages.content.cache_control"],
 ]) {
   await assert.rejects(anthropic.messages.create({ model: "company/smart", max_tokens: 32, messages: bad }),
     (e) => e.status === 400 && e.message.includes(`Unsupported or invalid field: ${field}`));

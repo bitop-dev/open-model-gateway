@@ -549,11 +549,7 @@ fn mark_refused(decision: &mut Decision) {
 /// uninspectable.
 pub fn chat_inspection(request: &ChatRequest) -> Inspection<'_> {
     let mut input = Inspection::default();
-    let mut system = Vec::new();
-    // Every system text in order: Bedrock sends a later system message right
-    // after the leading one (appended to its system prompt), so they are
-    // also read joined across the turns between them.
-    let mut every_system = Vec::new();
+    let mut system = SystemTexts::default();
     for m in &request.messages {
         let part = match m.role {
             Role::System | Role::Developer => Part::System,
@@ -564,8 +560,7 @@ pub fn chat_inspection(request: &ChatRequest) -> Inspection<'_> {
             Some(crate::inference::types::Content::Text(text)) => {
                 input.push(text, part);
                 if part == Part::System {
-                    system.push(text.as_str());
-                    every_system.push(text.as_str());
+                    system.push(text);
                 }
             }
             Some(crate::inference::types::Content::Parts(parts)) => {
@@ -579,8 +574,7 @@ pub fn chat_inspection(request: &ChatRequest) -> Inspection<'_> {
                             input.push(text, part);
                             texts.push(text.as_str());
                             if part == Part::System {
-                                system.push(text.as_str());
-                                every_system.push(text.as_str());
+                                system.push(text);
                             }
                         }
                         // The text on both sides of an image is still read
@@ -593,9 +587,7 @@ pub fn chat_inspection(request: &ChatRequest) -> Inspection<'_> {
             }
             None => {}
         }
-        if part != Part::System {
-            join(&mut input, &mut system, Part::System);
-        }
+        system.message(part == Part::System, m.content.is_some(), &mut input);
         if let Some(id) = &m.tool_call_id {
             input.push(id, Part::ToolResult);
         }
@@ -610,8 +602,7 @@ pub fn chat_inspection(request: &ChatRequest) -> Inspection<'_> {
             }
         }
     }
-    join(&mut input, &mut system, Part::System);
-    join(&mut input, &mut every_system, Part::System);
+    system.finish(&mut input);
     for tool in request.tools.iter() {
         input.push(&tool.name, Part::ToolDescription);
         if let Some(d) = &tool.description {
@@ -658,6 +649,39 @@ pub fn chat_inspection(request: &ChatRequest) -> Inspection<'_> {
         }
     }
     input
+}
+
+/// The system texts of a request, read joined: each run of consecutive
+/// system messages, and every system text in order when a turn stood between
+/// two of them. Bedrock sends a later system message right after the leading
+/// one (appended to its system prompt).
+#[derive(Default)]
+struct SystemTexts<'a> {
+    run: Vec<&'a str>,
+    every: Vec<&'a str>,
+    after_turn: bool,
+    split: bool,
+}
+impl<'a> SystemTexts<'a> {
+    fn push(&mut self, text: &'a str) {
+        self.run.push(text);
+        self.every.push(text);
+    }
+    /// After each message: a non-system turn ends the run.
+    fn message(&mut self, system: bool, has_content: bool, input: &mut Inspection<'a>) {
+        if system {
+            self.split |= self.after_turn && has_content;
+        } else {
+            self.after_turn |= !self.every.is_empty();
+            join(input, &mut self.run, Part::System);
+        }
+    }
+    fn finish(mut self, input: &mut Inspection<'a>) {
+        join(input, &mut self.run, Part::System);
+        if self.split {
+            join(input, &mut self.every, Part::System);
+        }
+    }
 }
 
 /// Push the joined texts of `pending` (two or more) and clear it.

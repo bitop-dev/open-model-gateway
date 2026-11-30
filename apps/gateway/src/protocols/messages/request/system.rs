@@ -114,9 +114,6 @@ pub(super) fn system_message(
                     return Err(invalid("messages.content.type"));
                 }
                 object(block, &["type", "text", "cache_control"], "text")?;
-                if block.get("cache_control").is_some() {
-                    options.system_message_cache_control = true;
-                }
                 cache(block, options)?;
                 let text = block["text"].as_str().filter(|t| !t.is_empty());
                 texts.push(

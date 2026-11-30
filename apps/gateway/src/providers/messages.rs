@@ -169,12 +169,6 @@ pub(crate) fn validate(request: &ChatRequest, class: ProviderClass) -> Result<()
         if options.top_k.is_some() {
             return refuse("top_k");
         }
-        // A translated wire has no cache hint for a mid-conversation system
-        // message (#931): refused by name, never dropped. (Other cache hints
-        // keep the documented translated behaviour.)
-        if options.system_message_cache_control {
-            return refuse("messages.content.cache_control");
-        }
     }
     validate_beta_headers(options.beta_headers.iter().map(String::as_str))
         .map_err(|_| InferenceError::InvalidField("anthropic-beta"))
