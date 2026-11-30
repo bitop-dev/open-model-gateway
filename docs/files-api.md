@@ -42,8 +42,8 @@ The File object:
 
 The upload streams straight into the store. The gateway holds one network chunk plus the first 4 KiB of the file (for type checks) in memory, never the whole file.
 
-- **Field order.** OpenAI's Python SDK sends `purpose` before `file`; its Node SDK sends `file` first. Both work:
-  - **Purpose first:** the purpose is checked before any byte is stored, and the type check runs while streaming.
+- **Field order.** OpenAI's Python SDK sends `purpose` before `file`; its Node SDK sends the fields in the caller's order, `file` first in its examples. Every order works:
+  - **Purpose first:** the purpose is checked before any byte is stored, and the type check runs while streaming. An `expires_after` sent after the file (the Node SDK's `{purpose, file, expires_after}`) is read once the file is staged; its two fields may sit on either side of the file. A `purpose` sent again after the file is a duplicate field (400).
   - **File first:** the file is staged under a provisional purpose (batch input for `.jsonl` names, otherwise a user file), the trailing fields are read, and then the file is committed, moved to the right purpose (a streamed re-encryption, never buffered) or discarded. Either way only the final file remains.
 - **Size.** At most `GATEWAY_FILES_MAX_BYTES` (default 200 MiB, 1 KiB–8 GiB). Larger uploads return `413 file_too_large`.
 - **Filename.** Only the last path segment is kept. Control and bidirectional-override characters are dropped, and the name is bounded to 255 characters.
@@ -54,6 +54,7 @@ The upload streams straight into the store. The gateway holds one network chunk 
   - The batch engine validates every batch line itself when a batch is created.
 - **Content type.** A plain client `type/subtype` is kept (for `vision`, only `image/*`). Downloads are always served as `application/octet-stream`.
 - **Failures leave nothing behind.** A refused, failed, interrupted or abandoned upload (client disconnect, the one-hour upload deadline) deletes any partial object and marks its metadata row deleted, which also releases its quota reservation.
+- **When the client still hears the refusal.** An upload refused before its file is read (purpose, store or form) reads and drops up to 64 KiB more of the body, for at most a second, before answering, so a small form gets its 400. A large upload refused mid-file (a failed type check, quota or size, a duplicate part after the file) is answered at once, and a client still sending may see the connection closed instead of the error (400 or 413).
 
 ## Errors
 

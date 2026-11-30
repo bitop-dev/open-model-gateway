@@ -6403,6 +6403,13 @@
                 "pattern": "[^\\u0009-\\u000D\\u0020\\u0085\\u00A0\\u1680\\u2000-\\u200A\\u2028\\u2029\\u202F\\u205F\\u3000]",
                 "type": "string",
                 "x-omg-max-bytes": 200
+              },
+              "user": {
+                "description": "A client label only: a Logs session id when no X-Session-Id header was sent (as on Chat Completions); never forwarded upstream.",
+                "type": [
+                  "string",
+                  "null"
+                ]
               }
             },
             "required": [
@@ -6413,7 +6420,7 @@
           },
           {
             "items": false,
-            "maxItems": 4,
+            "maxItems": 5,
             "minItems": 4,
             "prefixItems": [
               {
@@ -6459,6 +6466,13 @@
                 "minimum": 1,
                 "type": [
                   "integer",
+                  "null"
+                ]
+              },
+              {
+                "description": "A client label only: a Logs session id when no X-Session-Id header was sent (as on Chat Completions); never forwarded upstream.",
+                "type": [
+                  "string",
                   "null"
                 ]
               }
@@ -10842,7 +10856,7 @@
           },
           "file_parts": 1,
           "file_requires_filename": true,
-          "ordering": "When purpose precedes file, file must be the last part and all expiry fields must precede it. When file precedes purpose, expiry fields may precede or follow the file; trailing purpose/expiry fields are read before the provisional upload is committed, moved or discarded.",
+          "ordering": "When purpose precedes file, the file is checked for that purpose while it streams; expiry fields may precede or follow the file (trailing ones are read before the upload is committed), and a purpose repeated after it is a duplicate field. When file precedes purpose, expiry fields may precede or follow the file; trailing purpose/expiry fields are read before the provisional upload is committed, moved or discarded.",
           "unknown_parts": "reject"
         },
         "x-omg-refusals": [
@@ -10880,7 +10894,7 @@
             "code": "invalid_request_error",
             "envelope": "FileErrorEnvelope",
             "status": 400,
-            "trigger": "Unknown/duplicate form fields, malformed multipart or bad expiry. Empty file, batch head not beginning with { after optional BOM/ASCII whitespace or containing NUL in its first 4096 bytes, or unrecognized vision signature are refused with param=file. A trailing part after file when purpose preceded file is malformed multipart (param=null when the preceding fields were valid)."
+            "trigger": "Unknown/duplicate form fields, malformed multipart or bad expiry. Empty file, batch head not beginning with { after optional BOM/ASCII whitespace or containing NUL in its first 4096 bytes, or unrecognized vision signature are refused with param=file. A second file part, or a purpose repeated after the file, is refused (param=null)."
           }
         ],
         "x-omg-request-schema": {
