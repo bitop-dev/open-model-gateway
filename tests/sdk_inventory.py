@@ -170,11 +170,19 @@ def substitute(value):
     return bound.get(value, value) if isinstance(value, str) else value
 
 
+# What the fixtures send the upstream (creating a video, for one) is counted
+# apart from the cases.
+def fixture_count():
+    return received()["count"]
+
+
+before_fixtures = fixture_count()
 for fixture in inventory.get("fixtures", []):
     made = method_of(fixture["call"])(**substitute(fixture["args"]))
     bound[fixture["bind"]] = getattr(made, fixture["take"])
     assert bound[fixture["bind"]], f"fixture {fixture['bind']}: no {fixture['take']}"
 
+fixture_requests = fixture_count() - before_fixtures
 method = method_of(surface["call"])
 parameters = set(inspect.signature(method).parameters)
 reads = inventory["endpoints"][0].startswith("GET ")
@@ -265,6 +273,13 @@ for row in inventory["rows"]:
             failures.append({**where, "problem": problem})
 
 json.dump(
-    {"sdk": SDK, "accepted": accepted, "refused": refused, "dispatched": dispatched, "failures": failures},
+    {
+        "sdk": SDK,
+        "accepted": accepted,
+        "refused": refused,
+        "dispatched": dispatched,
+        "fixtures": fixture_requests,
+        "failures": failures,
+    },
     sys.stdout,
 )

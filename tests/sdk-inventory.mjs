@@ -161,11 +161,16 @@ async function upload(value) {
   }
   return Object.fromEntries(await Promise.all(Object.entries(value).map(async ([k, v]) => [k, await upload(v)])));
 }
+// What the fixtures send the upstream (creating a video, for one) is counted
+// apart from the cases.
+const beforeFixtures = (await received()).count;
 for (const fixture of inventory.fixtures ?? []) {
   const made = await owner(fixture.call)[fixture.call.split(".").at(-1)](await upload(fixture.args));
   bound[fixture.bind] = made[fixture.take];
   assert.ok(bound[fixture.bind], `fixture ${fixture.bind}: no ${fixture.take}`);
 }
+
+const fixtureRequests = (await received()).count - beforeFixtures;
 
 // One call of the endpoint's SDK method: path parameters (`path`, in order)
 // first, then the body or query, as the SDK takes them.
@@ -265,4 +270,4 @@ for (const row of inventory.rows) {
     if (problem) failures.push({ ...where, problem });
   }
 }
-process.stdout.write(JSON.stringify({ sdk: SDK, accepted, refused, dispatched, failures }));
+process.stdout.write(JSON.stringify({ sdk: SDK, accepted, refused, dispatched, fixtures: fixtureRequests, failures }));

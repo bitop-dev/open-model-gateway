@@ -1,0 +1,57 @@
+{
+ "endpoints": ["POST /v1/audio/speech"],
+ "kind": "bytes",
+ "test": "apps/gateway/src/protocols/sdk_inventory_tests.rs::openai_sdks_audio",
+ "route": "An `openai` connection to `tts-1` in front of a mock upstream that answers with audio bytes of the requested type.",
+ "surfaces": {
+  "openai-node": {
+   "package": "openai@7.63.0",
+   "call": "audio.speech.create",
+   "declarations": [
+    "node_modules/openai/resources/audio/speech.d.ts",
+    "node_modules/openai/resources/audio/transcriptions.d.ts"
+   ],
+   "interfaces": {
+    "": "SpeechCreateParams"
+   }
+  },
+  "openai-python": {
+   "package": "openai==3.51.0",
+   "call": "audio.speech.create",
+   "typeddicts": {
+    "": "openai.types.audio.speech_create_params:SpeechCreateParams"
+   }
+  }
+ },
+ "base": {"model": "company/voice", "input": "Hello", "voice": "alloy"},
+ "rows": [
+  {"field": "input", "cases": [
+   {"expect": "accepted", "set": {}, "upstream": {"model": "tts-1", "input": "Hello", "voice": "alloy"}, "response": {"content_type": "audio/mpeg", "length": 15}},
+   {"expect": "refused", "set": {"input": ""}, "error": {"status": 400, "type": "invalid_request_error", "code": "invalid_request_error", "param": null}}
+  ]},
+  {"field": "model", "cases": [
+   {"expect": "accepted", "set": {"model": "company/voice"}, "upstream": {"model": "tts-1"}}
+  ]},
+  {"field": "voice", "cases": [
+   {"expect": "accepted", "set": {"voice": "coral"}, "upstream": {"voice": "coral"}},
+   {"expect": "refused", "set": {"voice": "no spaces"}, "error": {"status": 400, "type": "invalid_request_error", "code": "invalid_request_error", "param": null}}
+  ]},
+  {"field": "response_format", "cases": [
+   {"expect": "accepted", "set": {"response_format": "wav"}, "upstream": {"response_format": "wav"}, "response": {"content_type": "audio/wav"}},
+   {"expect": "refused", "set": {"response_format": "aac"}, "error": {"status": 400, "type": "unsupported_capability", "code": "unsupported_capability", "param": null}}
+  ]},
+  {"field": "speed", "cases": [
+   {"expect": "accepted", "set": {"speed": 1.5}, "upstream": {"speed": 1.5}},
+   {"expect": "refused", "set": {"speed": 5}, "error": {"status": 400, "type": "invalid_request_error", "code": "invalid_request_error", "param": null}}
+  ]},
+  {"field": "instructions", "cases": [
+   {"expect": "refused", "set": {"instructions": "cheerfully"}, "error": {"status": 400, "type": "unsupported_capability", "code": "unsupported_capability", "param": null}}
+  ]},
+  {"field": "stream_format", "cases": [
+   {"expect": "refused", "set": {"stream_format": "sse"}, "error": {"status": 400, "type": "unsupported_capability", "code": "unsupported_capability", "param": null}}
+  ]},
+  {"field": "(unknown field)", "cases": [
+   {"expect": "refused", "set": {"unknown": 1}, "error": {"status": 400, "type": "invalid_request_error", "code": "invalid_request_error", "param": null}}
+  ]}
+ ]
+}

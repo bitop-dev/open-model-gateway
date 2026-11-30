@@ -11,6 +11,10 @@ What each public `/v1` endpoint does with every request field the official clien
 | `models-list.json` | `GET /v1/models`: the same SDKs. |
 | `files-create.json`, `files-list.json`, `files-retrieve.json`, `files-content.json`, `files-delete.json` | The Files API: the same SDKs. |
 | `batches-create.json`, `batches-list.json`, `batches-retrieve.json`, `batches-cancel.json` | The Batch API (gateway-run batches): the same SDKs. |
+| `images-generations.json`, `images-edits.json` | Images: the same SDKs. |
+| `audio-speech.json`, `audio-transcriptions.json` | Audio: the same SDKs. |
+| `videos-create.json`, `videos-list.json`, `videos-retrieve.json`, `videos-content.json`, `videos-delete.json` | Videos, on a server of the OpenAI video contract: the same SDKs. |
+| `realtime-client-secrets.json`, `realtime-calls.json` | Realtime's refused routes: the same SDKs. `realtime.json` (the WebSocket session) is proven by the realtime contract tests. |
 | `rerank.json`, `systemone.json` | Not applicable: no SDK in scope has these calls. |
 
 ## The checks
@@ -19,7 +23,7 @@ What each public `/v1` endpoint does with every request field the official clien
 
 - **Every `/v1` route has an entry** (`every_v1_route_has_an_inventory_entry`). A route added to `route_policy.rs` fails until it is in `endpoints.json`; an entry for a route that does not exist fails too.
 - **Every row is proven or not applicable** (`every_inventory_row_is_proven_or_not_applicable`). A row names a test that exists, has executable cases or a `proof`, and each case states its outcome.
-- **The rows hold through the SDKs** (`openai_sdks_chat_completions`, `openai_sdks_responses`, `openai_sdks_embeddings`, `openai_sdks_models`, `openai_sdks_files`, `openai_sdks_batches`, against PostgreSQL). A priced gateway runs with an `openai` connection and the Files API on an in-memory store, in front of a mock upstream. The mock answers like an OpenAI server and records each body it is sent, which the runner reads back after each case (`/__inventory/received`). Each SDK runner sends each case:
+- **The rows hold through the SDKs** (`openai_sdks_chat_completions`, `openai_sdks_responses`, `openai_sdks_embeddings`, `openai_sdks_models`, `openai_sdks_files`, `openai_sdks_batches`, `openai_sdks_images`, `openai_sdks_audio`, `openai_sdks_videos`, `openai_sdks_realtime`, against PostgreSQL). A priced gateway runs with an `openai` connection, an `openai_compatible` one for video, and the Files API on an in-memory store, in front of a mock upstream. The mock answers like an OpenAI server and records each body it is sent, which the runner reads back after each case (`/__inventory/received`). Each SDK runner sends each case:
   - Node: `tests/sdk-inventory.mjs`;
   - Python: `tests/sdk_inventory.py`, when `OMG_SDK_PYTHON` names an interpreter that has the SDK.
 
@@ -51,12 +55,12 @@ The Python SDK is installed by CI's read-only `sdk-compat-python` job from `test
 ```
 
 **File-level fields:**
-- `kind` tells the runner how to read the reply: `chat` or `responses` (streams read to their end), `page` (a list: its `data` and `has_more`), `content` (a file's bytes, as `text`), `object` (any other JSON object), or `none` for a file whose rows are all not applicable (no `surfaces`, run by no test). Extras the SDK does not document go in the body, or in the query string for a `GET` endpoint.
+- `kind` tells the runner how to read the reply: `chat` or `responses` (streams read to their end), `page` (a list: its `data` and `has_more`), `content` (a file's bytes, as `text`), `bytes` (binary audio: its `length` and `content_type`), `object` (any other JSON object), or `none` for a file whose rows are all not applicable (no `surfaces`, run by no test). Extras the SDK does not document go in the body, or in the query string for a `GET` endpoint.
 - `fixtures` (optional): requests made once before the cases, whose results the cases name. `{"bind": "$file", "call": "files.create", "args": {…}, "take": "id"}` makes `"$file"` in a case, or in another fixture, stand for the created object's `id`. An argument `{"$upload": {"name": "…", "text": "…"}}` (or `"base64"` for binary content) is a file of that name and content, in cases as in fixtures.
 - `test` is the default proof of every row.
 - `surfaces` names, per SDK:
   - the package version, which must equal the installed one;
-  - the call, such as `chat.completions.create`, and `path`, the request fields the call takes as path parameters, in order (Node passes them positionally, Python by name), such as `["file_id"]`;
+  - the call, such as `chat.completions.create`, and `path`, the request fields the call takes as path parameters, in order (Node passes them positionally, Python by name), such as `["file_id"]`; with `"rest": true` a Node call takes the remaining fields as its query after the path (`videos.downloadContent(id, {variant})`);
   - the request types whose fields must all have rows: `interfaces` (Node, from `declarations`; an interface's `extends` are included) or `typeddicts` (Python, `module:Name`), each keyed by the field prefix its members get. For example, `messages[user]` makes the user message's `name` the row `messages[user].name`.
   - `unions`, keyed by field: one row `field[value]` per member of the union, told apart by its `type` (a union type's name) or by another field (`{"union": "…", "by": "role"}`, as Chat messages are).
 

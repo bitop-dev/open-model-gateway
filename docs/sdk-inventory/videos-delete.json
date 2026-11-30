@@ -1,0 +1,32 @@
+{
+ "endpoints": ["DELETE /v1/videos/{id}"],
+ "kind": "object",
+ "test": "apps/gateway/src/protocols/sdk_inventory_tests.rs::openai_sdks_videos",
+ "route": "An `openai_compatible` connection to a mock server of the OpenAI video contract (`clip-1`, 4 or 8 seconds at 1280x720, priced per second); nothing polls, so a video stays `queued`.",
+ "surfaces": {
+  "openai-node": {
+   "package": "openai@7.63.0",
+   "call": "videos.delete",
+   "path": [
+    "video_id"
+   ],
+   "declarations": [
+    "node_modules/openai/resources/videos.d.ts",
+    "node_modules/openai/core/pagination.d.ts"
+   ]
+  },
+  "openai-python": {
+   "package": "openai==3.51.0",
+   "call": "videos.delete"
+  }
+ },
+ "base": {"video_id": "$video"},
+ "fixtures": [{"bind": "$video", "call": "videos.create", "args": {"model": "company/video", "prompt": "a wave"}, "take": "id"}],
+ "rows": [
+  {"field": "video_id", "cases": [
+   {"expect": "refused", "set": {}, "error": {"status": 400, "type": "invalid_request_error", "code": "video_in_progress", "param": null}},
+   {"expect": "refused", "set": {"video_id": "video_00000000000000000000000000"}, "error": {"status": 404, "type": "invalid_request_error", "code": "not_found", "param": null}}
+  ]},
+  {"field": "(a completed video)", "test": "apps/gateway/src/jobs/video_output_tests.rs::delete_removes_the_stored_copy_first_and_reports_the_provider_s_copy_truthfully", "proof": "Deleting a completed video removes the gateway's stored copy first, then the record, then asks the server, and `upstream_deleted` says whether the server's copy is gone; a video still running is refused with `video_in_progress` (the case above)."}
+ ]
+}

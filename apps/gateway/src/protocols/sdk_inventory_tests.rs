@@ -309,8 +309,18 @@ async fn prove_inventory(pool: sqlx::PgPool, files: &[&str]) {
          INSERT INTO deployments(id,model_id,provider_connection_id,upstream_model,enabled)
           SELECT gen_random_uuid(),m.id,d.provider_connection_id,'private-embed',true FROM models m
           CROSS JOIN (SELECT provider_connection_id FROM deployments LIMIT 1) d WHERE m.public_name='company/embed';
+         INSERT INTO models(id,public_name,supported_protocols) VALUES
+          (gen_random_uuid(),'company/image',ARRAY['images']),
+          (gen_random_uuid(),'company/voice',ARRAY['audio_speech']),
+          (gen_random_uuid(),'company/whisper',ARRAY['audio_transcriptions']),
+          (gen_random_uuid(),'company/video',ARRAY['videos']);
+         INSERT INTO deployments(id,model_id,provider_connection_id,upstream_model,enabled)
+          SELECT gen_random_uuid(),m.id,d.provider_connection_id,u.upstream,true FROM models m
+          JOIN (VALUES('company/image','gpt-image-1'),('company/voice','tts-1'),('company/whisper','whisper-1')) u(model,upstream) ON u.model=m.public_name
+          CROSS JOIN (SELECT provider_connection_id FROM deployments LIMIT 1) d;
          INSERT INTO workspace_model_grants(workspace_id,model_id,source)
-          SELECT w.id,m.id,'direct' FROM workspaces w CROSS JOIN models m WHERE m.public_name='company/embed';
+          SELECT w.id,m.id,'direct' FROM workspaces w CROSS JOIN models m
+          WHERE m.public_name IN ('company/embed','company/image','company/voice','company/whisper','company/video');
          INSERT INTO deployment_prices(id,deployment_id,input_microusd_per_million,output_microusd_per_million,input_token_limit,output_token_limit,pricing_version)
           SELECT gen_random_uuid(),id,1000000,1000000,100000,100,1 FROM deployments;
          UPDATE installation_settings SET file_batch_enabled=true,file_user_files_enabled=true;
@@ -319,13 +329,20 @@ async fn prove_inventory(pool: sqlx::PgPool, files: &[&str]) {
     .execute(&pool)
     .await
     .unwrap();
+    priced_media(&pool, &endpoint).await;
     let mut registry = ProviderRegistry::default();
     registry
         .register(Arc::new(OpenAiAdapter::for_test(
             Arc::new(Resolver),
-            endpoint,
+            endpoint.clone(),
         )))
         .unwrap();
+    for adapter in crate::providers::local::adapters(
+        Arc::new(Resolver),
+        crate::providers::local::endpoints::ApprovedEndpoints::for_test(&endpoint),
+    ) {
+        registry.register(adapter).unwrap();
+    }
     let engine = Engine::new(Arc::new(store.clone()), registry, EngineLimits::default()).unwrap();
     let runtime = crate::filestore::FileStoreRuntime::memory();
     let gateway = Server::start(
@@ -344,17 +361,85 @@ async fn prove_inventory(pool: sqlx::PgPool, files: &[&str]) {
             )
             .await;
             assert_eq!(report["sdk"], sdk);
-            assert!(
-                report["accepted"].as_u64().unwrap() > 0,
-                "{sdk} {file}: nothing accepted"
+            let doc = read_json(&inventory_dir().join(file));
+            let cases = doc["rows"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter_map(|r| r["cases"].as_array())
+                .map(Vec::len)
+                .sum::<usize>() as u64;
+            assert_eq!(
+                report["accepted"].as_u64().unwrap() + report["refused"].as_u64().unwrap(),
+                cases,
+                "{sdk} {file}: every case ran and ended as the inventory says"
             );
             assert_eq!(
                 (received.lock().unwrap().count - before) as u64,
-                report["dispatched"].as_u64().unwrap(),
+                report["dispatched"].as_u64().unwrap() + report["fixtures"].as_u64().unwrap(),
                 "{sdk} {file}: the upstream saw requests the runner did not account for"
             );
         }
     }
+}
+
+/// The v3 prices media needs: `company/image` prices its image input tokens
+/// (an edit is refused without that line), and `company/video`, on an
+/// `openai_compatible` connection to the mock (the video contract), takes 4
+/// or 8 seconds at 1280x720 and prices its seconds. Video outputs are
+/// allowed; nothing polls, so a video stays as the server first reports it.
+async fn priced_media(pool: &sqlx::PgPool, endpoint: &str) {
+    use crate::{
+        billing::v3::Meter,
+        jobs::db_tests::{line, na},
+    };
+    let latest = "INSERT INTO deployment_prices(id,deployment_id,input_token_limit,output_token_limit,pricing_version,price_lines,max_units,created_at)
+        SELECT gen_random_uuid(),d.id,1000,100,3,$2,'{}',clock_timestamp()+interval '1 second'
+        FROM deployments d JOIN models m ON m.id=d.model_id WHERE m.public_name=$1";
+    // `Meter::ALL` holds the meters every price states; the image input
+    // token and video second lines are added beside them.
+    let mut image: Vec<Value> = Meter::ALL
+        .into_iter()
+        .map(|m| match m {
+            Meter::InputTokens | Meter::OutputTokens => line(m, "1000000", 1_000_000),
+            Meter::OutputImages | Meter::Requests => line(m, "0", 1),
+            _ => na(m),
+        })
+        .collect();
+    image.push(line(Meter::InputImageTokens, "1000000", 1_000_000));
+    sqlx::query(latest)
+        .bind("company/image")
+        .bind(json!(image))
+        .execute(pool)
+        .await
+        .unwrap();
+    sqlx::query("INSERT INTO provider_connections(id,name,provider,credential_ref,endpoint,enabled) VALUES(gen_random_uuid(),'Video server','openai_compatible','none',$1,true)")
+        .bind(endpoint)
+        .execute(pool)
+        .await
+        .unwrap();
+    sqlx::query("INSERT INTO deployments(id,model_id,provider_connection_id,upstream_model,enabled,video_seconds,video_sizes) SELECT gen_random_uuid(),m.id,c.id,'clip-1',true,'{4,8}','{1280x720}' FROM models m, provider_connections c WHERE m.public_name='company/video' AND c.provider='openai_compatible'")
+        .execute(pool)
+        .await
+        .unwrap();
+    let mut video: Vec<Value> = Meter::ALL
+        .into_iter()
+        .map(|m| match m {
+            Meter::Requests => line(m, "0", 1),
+            _ => na(m),
+        })
+        .collect();
+    video.push(line(Meter::OutputVideoSecondsMs, "100000", 1000));
+    sqlx::query(latest)
+        .bind("company/video")
+        .bind(json!(video))
+        .execute(pool)
+        .await
+        .unwrap();
+    sqlx::query("UPDATE installation_settings SET file_video_enabled=true WHERE singleton")
+        .execute(pool)
+        .await
+        .unwrap();
 }
 
 /// The executable inventory files, by the test that runs them.
@@ -382,6 +467,28 @@ const GROUPS: &[(&str, &[&str])] = &[
             "batches-cancel.json",
         ],
     ),
+    (
+        "openai_sdks_images",
+        &["images-generations.json", "images-edits.json"],
+    ),
+    (
+        "openai_sdks_audio",
+        &["audio-speech.json", "audio-transcriptions.json"],
+    ),
+    (
+        "openai_sdks_videos",
+        &[
+            "videos-create.json",
+            "videos-list.json",
+            "videos-retrieve.json",
+            "videos-content.json",
+            "videos-delete.json",
+        ],
+    ),
+    (
+        "openai_sdks_realtime",
+        &["realtime-client-secrets.json", "realtime-calls.json"],
+    ),
 ];
 fn group(test: &str) -> &'static [&'static str] {
     GROUPS.iter().find(|(t, _)| *t == test).unwrap().1
@@ -408,7 +515,16 @@ fn every_executable_inventory_file_is_run() {
         let doc = read_json(&inventory_dir().join(file));
         let kind = doc["kind"].as_str().unwrap_or_default();
         assert!(
-            ["chat", "responses", "page", "content", "object", "none"].contains(&kind),
+            [
+                "chat",
+                "responses",
+                "page",
+                "content",
+                "bytes",
+                "object",
+                "none"
+            ]
+            .contains(&kind),
             "{file}: kind {kind:?}"
         );
         if kind == "none" {
@@ -501,4 +617,20 @@ async fn openai_sdks_files(pool: sqlx::PgPool) {
 #[dbtest::test]
 async fn openai_sdks_batches(pool: sqlx::PgPool) {
     prove_inventory(pool, group("openai_sdks_batches")).await;
+}
+#[dbtest::test]
+async fn openai_sdks_images(pool: sqlx::PgPool) {
+    prove_inventory(pool, group("openai_sdks_images")).await;
+}
+#[dbtest::test]
+async fn openai_sdks_audio(pool: sqlx::PgPool) {
+    prove_inventory(pool, group("openai_sdks_audio")).await;
+}
+#[dbtest::test]
+async fn openai_sdks_videos(pool: sqlx::PgPool) {
+    prove_inventory(pool, group("openai_sdks_videos")).await;
+}
+#[dbtest::test]
+async fn openai_sdks_realtime(pool: sqlx::PgPool) {
+    prove_inventory(pool, group("openai_sdks_realtime")).await;
 }

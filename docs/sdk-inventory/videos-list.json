@@ -1,0 +1,45 @@
+{
+ "endpoints": ["GET /v1/videos"],
+ "kind": "page",
+ "test": "apps/gateway/src/protocols/sdk_inventory_tests.rs::openai_sdks_videos",
+ "route": "An `openai_compatible` connection to a mock server of the OpenAI video contract (`clip-1`, 4 or 8 seconds at 1280x720, priced per second); nothing polls, so a video stays `queued`.",
+ "surfaces": {
+  "openai-node": {
+   "package": "openai@7.63.0",
+   "call": "videos.list",
+   "declarations": [
+    "node_modules/openai/resources/videos.d.ts",
+    "node_modules/openai/core/pagination.d.ts"
+   ],
+   "interfaces": {
+    "": "VideoListParams"
+   }
+  },
+  "openai-python": {
+   "package": "openai==3.51.0",
+   "call": "videos.list",
+   "typeddicts": {
+    "": "openai.types.video_list_params:VideoListParams"
+   }
+  }
+ },
+ "base": {},
+ "fixtures": [{"bind": "$video", "call": "videos.create", "args": {"model": "company/video", "prompt": "a wave"}, "take": "id"}],
+ "rows": [
+  {"field": "(no parameters)", "cases": [
+   {"expect": "accepted", "set": {}, "response": {"data.0.id": "$video"}}
+  ]},
+  {"field": "order", "cases": [
+   {"expect": "accepted", "set": {"order": "asc"}, "response": {"data.0.id": {"$not": "$video"}}},
+   {"expect": "refused", "set": {"order": "sideways"}, "error": {"status": 400, "type": "invalid_request_error", "code": "invalid_request_error", "param": null}}
+  ]},
+  {"field": "limit", "cases": [
+   {"expect": "accepted", "set": {"limit": 1}, "response": {"data.1": "$absent"}},
+   {"expect": "refused", "set": {"limit": 0}, "error": {"status": 400, "type": "invalid_request_error", "code": "invalid_request_error", "param": null}}
+  ]},
+  {"field": "after", "cases": [
+   {"expect": "accepted", "set": {"after": "$video"}, "response": {"data.0.id": {"$not": "$video"}}},
+   {"expect": "refused", "set": {"after": "nope"}, "error": {"status": 404, "type": "invalid_request_error", "code": "not_found", "param": null}}
+  ]}
+ ]
+}
