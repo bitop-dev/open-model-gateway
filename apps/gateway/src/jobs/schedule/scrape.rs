@@ -256,12 +256,30 @@ impl MetricsAuth {
     }
 }
 
+impl MetricsAuth {
+    /// The shape a read returns (a kind, a basic username, no reference):
+    /// in a write, it names the stored credential it was read from.
+    fn is_view(&self) -> bool {
+        self.kind != MetricsAuthKind::None
+            && self.token_ref.is_none()
+            && self.password_ref.is_none()
+    }
+}
+
+const URL_CHANGED: &str =
+    "The metrics URL changed: set the metrics credential again, or set it to none.";
+
 impl MetricsGate {
-    /// Settle a write's credential against the stored gate: `none` removes
-    /// it, a credential replaces it, and an absent one keeps the stored
-    /// credential only while the URL is unchanged, so a stored credential
-    /// is never carried to another URL without being named again.
+    /// Settle a write's credential against the stored gate: `none` (or
+    /// `null`) removes it, a credential replaces it, and an absent one, or
+    /// the shape a read returned for the stored one (its kind and basic
+    /// username, so a read can be written back), keeps the stored
+    /// credential only while the URL is unchanged: a stored credential is
+    /// never carried to another URL without being named again. A view that
+    /// does not match the stored credential is left to validation, which
+    /// refuses it for its missing reference.
     pub fn keep_credential(&mut self, stored: Option<&MetricsGate>) -> Result<(), &'static str> {
+        let old = stored.filter(|old| old.auth.is_some());
         match &self.auth {
             Some(a) if a.kind == MetricsAuthKind::None => {
                 if a.token_ref.is_some() || a.username.is_some() || a.password_ref.is_some() {
@@ -269,13 +287,24 @@ impl MetricsGate {
                 }
                 self.auth = None;
             }
+            Some(view) if view.is_view() => {
+                let Some(old) = old.filter(|old| {
+                    old.auth
+                        .as_ref()
+                        .is_some_and(|a| a.kind == view.kind && a.username == view.username)
+                }) else {
+                    return Ok(());
+                };
+                if old.url != self.url {
+                    return Err(URL_CHANGED);
+                }
+                self.auth.clone_from(&old.auth);
+            }
             Some(_) => {}
             None => {
-                if let Some(old) = stored.filter(|old| old.auth.is_some()) {
+                if let Some(old) = old {
                     if old.url != self.url {
-                        return Err(
-                            "The metrics URL changed: set the metrics credential again, or set it to none.",
-                        );
+                        return Err(URL_CHANGED);
                     }
                     self.auth.clone_from(&old.auth);
                 }

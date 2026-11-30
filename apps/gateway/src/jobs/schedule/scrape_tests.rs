@@ -360,3 +360,44 @@ fn a_write_keeps_replaces_or_removes_the_stored_credential() {
     fresh.keep_credential(None).unwrap();
     assert_eq!(fresh.auth, None);
 }
+
+/// What a read returned can be written back: the view of the stored
+/// credential (its kind and basic username) keeps it on the same URL; on
+/// another URL it is refused; a view that does not match the stored
+/// credential (or with nothing stored) is left for validation to refuse.
+#[test]
+fn a_read_view_written_back_keeps_the_stored_credential() {
+    let view = |auth: &MetricsAuth| -> MetricsAuth {
+        serde_json::from_value(serde_json::to_value(auth).unwrap()).unwrap()
+    };
+    let allow = EnvSecrets::from_lookup(["METRICS_TOKEN".to_owned()], |_| None);
+    for auth in [
+        bearer("env:METRICS_TOKEN"),
+        basic("scraper", "env:METRICS_TOKEN"),
+    ] {
+        let stored = gate("http://h:1/metrics".into(), Some(auth.clone()));
+        let mut back = gate("http://h:1/metrics".into(), Some(view(&auth)));
+        back.keep_credential(Some(&stored)).unwrap();
+        assert_eq!(back.auth, Some(auth.clone()));
+        let mut moved = gate("http://h:2/metrics".into(), Some(view(&auth)));
+        assert!(moved.keep_credential(Some(&stored)).is_err());
+        // Nothing stored: the view names no reference and is refused.
+        let mut fresh = gate("http://h:1/metrics".into(), Some(view(&auth)));
+        fresh.keep_credential(None).unwrap();
+        assert!(fresh.auth.unwrap().validate(&allow).is_err());
+    }
+    // A view of another kind, or another username, is not the stored one.
+    let stored = gate(
+        "http://h:1/metrics".into(),
+        Some(basic("scraper", "env:METRICS_TOKEN")),
+    );
+    for other in [
+        view(&bearer("env:METRICS_TOKEN")),
+        view(&basic("someone", "env:METRICS_TOKEN")),
+    ] {
+        let mut back = gate("http://h:1/metrics".into(), Some(other.clone()));
+        back.keep_credential(Some(&stored)).unwrap();
+        assert_eq!(back.auth, Some(other));
+        assert!(back.auth.unwrap().validate(&allow).is_err());
+    }
+}

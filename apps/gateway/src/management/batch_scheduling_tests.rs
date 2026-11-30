@@ -252,6 +252,20 @@ async fn metrics_credential_is_stored_as_a_reference_and_never_shown(pool: PgPoo
         json!({"kind": "basic", "username": "scraper"})
     );
     assert!(!body.to_string().contains("METRICS_"), "{body}");
+    // The settings as read can be written back: the credential is kept.
+    let settings: crate::jobs::schedule::RouteSettings =
+        serde_json::from_value(body["settings"].clone()).unwrap();
+    let _ = super::batch_scheduling::replace(&f.s, &admin, vllm, settings, &approvals)
+        .await
+        .unwrap();
+    assert_eq!(
+        stored().await,
+        (
+            Some("basic".into()),
+            Some("scraper".into()),
+            Some("env:METRICS_PASSWORD".into())
+        )
+    );
     // Removed with `none`, or with `null`; a gate without one shows no `auth`.
     let _ = put(json!({"url": other, "max_waiting": 3, "auth": {"kind": "none"}}))
         .await
@@ -284,8 +298,117 @@ async fn metrics_credential_is_stored_as_a_reference_and_never_shown(pool: PgPoo
     .fetch_all(&pool)
     .await
     .unwrap();
-    assert_eq!(details.len(), 8);
+    assert_eq!(details.len(), 9);
     assert_eq!(details[0]["server_metrics_auth"], "bearer");
     assert_eq!(details[2]["server_metrics_auth"], "basic");
     assert!(details.iter().all(|d| !d.to_string().contains("METRICS_")));
+}
+
+/// Naming a metrics credential is a catalog write: an admin token with only
+/// `governance:write` may keep or remove one, and change everything else,
+/// but not name one or move a stored one to another URL. The audit records
+/// what each write did to the credential.
+#[dbtest::test]
+async fn naming_a_metrics_credential_needs_catalog_write(pool: PgPool) {
+    let mut f = fixture(&pool).await;
+    f.s = f.s.with_secret_allowlists(
+        crate::providers::secrets::EnvSecrets::from_lookup(["METRICS_TOKEN".to_owned()], |_| None),
+        Default::default(),
+    );
+    let approvals = crate::providers::local::endpoints::ApprovedEndpoints::for_test_all(&[
+        "http://gpu.invalid:8000/v1".to_owned(),
+        "http://gpu.invalid:9000/v1".to_owned(),
+    ]);
+    let vllm = route(&pool, "vllm", Some("http://gpu.invalid:8000/v1")).await;
+    // Real token rows: a token actor is revalidated in the transaction.
+    let token = |scopes: &'static [&'static str]| {
+        let (pool, owner) = (pool.clone(), f.admin.user_id);
+        async move {
+            let mut tx = crate::db::begin(&pool).await.unwrap();
+            crate::governance::locks::exclusive(
+                &mut tx,
+                [crate::governance::locks::Scope::User(owner)],
+            )
+            .await
+            .unwrap();
+            let scopes: Vec<String> = scopes.iter().map(|s| (*s).to_owned()).collect();
+            let created =
+                crate::admin_tokens::create_admin_token(&mut tx, owner, "t", &scopes, 30, None)
+                    .await
+                    .unwrap();
+            tx.commit().await.unwrap();
+            ManagementPrincipal::AdminToken(crate::identity::AdminTokenContext {
+                token_id: created.id,
+                owner_user_id: owner,
+                scopes,
+                ip_allowlist: None,
+                client_address: None,
+            })
+        }
+    };
+    let governance = token(&["governance:write"]).await;
+    let catalog = token(&["governance:write", "catalog:write"]).await;
+    let settings = |metrics: Value| -> crate::jobs::schedule::RouteSettings {
+        serde_json::from_value(json!({"max_concurrency": 2, "metrics": metrics})).unwrap()
+    };
+    let (s, approvals) = (&f.s, &approvals);
+    macro_rules! put {
+        ($u:expr, $metrics:expr $(,)?) => {
+            super::batch_scheduling::replace(s, $u, vllm, settings($metrics), approvals)
+        };
+    }
+    let (url, other) = (
+        "http://gpu.invalid:8000/metrics",
+        "http://gpu.invalid:9000/metrics",
+    );
+    let bearer = json!({"kind": "bearer", "token_ref": "env:METRICS_TOKEN"});
+    let refused = put!(
+        &governance,
+        json!({"url": url, "max_waiting": 0, "auth": bearer}),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(refused.0, StatusCode::FORBIDDEN);
+    let _ = put!(
+        &catalog,
+        json!({"url": url, "max_waiting": 0, "auth": bearer}),
+    )
+    .await
+    .unwrap();
+    // Kept (absent or as read) while other settings change.
+    let _ = put!(&governance, json!({"url": url, "max_waiting": 4}))
+        .await
+        .unwrap();
+    let _ = put!(
+        &governance,
+        json!({"url": url, "max_waiting": 5, "auth": {"kind": "bearer"}}),
+    )
+    .await
+    .unwrap();
+    // Not moved to another URL by naming the same reference again.
+    let refused = put!(
+        &governance,
+        json!({"url": other, "max_waiting": 5, "auth": bearer}),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(refused.0, StatusCode::FORBIDDEN);
+    // Removed by either.
+    let _ = put!(
+        &governance,
+        json!({"url": url, "max_waiting": 5, "auth": null}),
+    )
+    .await
+    .unwrap();
+    let outcomes: Vec<Value> = sqlx::query_scalar(
+        "SELECT metadata->'server_metrics_credential' FROM audit_events WHERE action='batch_scheduling.updated' AND resource_id=$1 ORDER BY created_at",
+    )
+    .bind(vllm)
+    .fetch_all(&pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        outcomes,
+        [json!("set"), json!("kept"), json!("kept"), json!("removed")]
+    );
 }

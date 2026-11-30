@@ -106,6 +106,19 @@ pub(super) async fn replace(
         m.keep_credential(stored.metrics.as_ref())
             .map_err(refused)?;
     }
+    let credential = credential_change(stored.metrics.as_ref(), settings.metrics.as_ref());
+    // Naming a secret reference (or sending a stored one to another URL) is
+    // the authority that names a provider connection's credential: an admin
+    // token needs `catalog:write` for it, not only this route's scope.
+    if credential == "set"
+        && u.as_admin_token()
+            .is_some_and(|token| !token.scopes.iter().any(|scope| scope == "catalog:write"))
+    {
+        return Err(ApiError(
+            StatusCode::FORBIDDEN,
+            "Setting a metrics credential needs the catalog:write scope",
+        ));
+    }
     settings
         .validate(
             crate::providers::capabilities::accepts_priority_hint(&provider),
@@ -131,6 +144,7 @@ pub(super) async fn replace(
                 .as_ref()
                 .and_then(|m| m.auth.as_ref())
                 .map(|a| a.kind),
+            "server_metrics_credential": credential,
             "priority": settings.priority,
             "window": settings.window.is_some(),
         }),
@@ -140,10 +154,35 @@ pub(super) async fn replace(
     Ok(ok())
 }
 
-/// The metrics credential's kind is recorded on `batch_scheduling.updated`
-/// (a closed value, or null for none); its references never are.
+/// What a write does to the metrics credential: `kept` (the same one on the
+/// same URL), `set` (a credential named, or a stored one on another URL),
+/// `removed`, or `none` (none before or after).
+fn credential_change(
+    stored: Option<&schedule::MetricsGate>,
+    written: Option<&schedule::MetricsGate>,
+) -> &'static str {
+    match (
+        stored.filter(|g| g.auth.is_some()),
+        written.filter(|g| g.auth.is_some()),
+    ) {
+        (None, None) => "none",
+        (Some(_), None) => "removed",
+        (Some(old), Some(new)) if old.url == new.url && old.auth == new.auth => "kept",
+        (_, Some(_)) => "set",
+    }
+}
+
+/// The metrics credential's kind and what the write did to it are recorded
+/// on `batch_scheduling.updated` (closed values); references never are.
 pub(super) fn audit_field(action: &str, key: &str, value: &Value) -> bool {
     action == "batch_scheduling.updated"
-        && key == "server_metrics_auth"
-        && (value.is_null() || matches!(value.as_str(), Some("bearer" | "basic")))
+        && match key {
+            "server_metrics_auth" => {
+                value.is_null() || matches!(value.as_str(), Some("bearer" | "basic"))
+            }
+            "server_metrics_credential" => {
+                matches!(value.as_str(), Some("kept" | "set" | "removed" | "none"))
+            }
+            _ => false,
+        }
 }

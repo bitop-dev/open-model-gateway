@@ -747,6 +747,10 @@ const METRICS_URL: &str =
     "The metrics URL must be /metrics on an approved local endpoint's origin.";
 /// A priority hint on a route that is not vLLM-compatible: route state.
 const PRIORITY_ROUTE: &str = "Priority hints need a vLLM-compatible route.";
+/// A metrics credential the server refuses: the fixture allowlists no reference
+/// (`GATEWAY_SECRET_ENV_ALLOWLIST`), so every named credential is refused by server
+/// state, after the threshold rules and before the URL rule.
+const METRICS_CREDENTIAL: &str = "The metrics credential must be a bearer token reference or a basic username and password reference, each an env: reference on GATEWAY_SECRET_ENV_ALLOWLIST.";
 /// Did the handler's threshold rules accept the body? `RouteSettings::validate` checks the
 /// thresholds BEFORE the metrics URL and the fixture gateway approves no local endpoint, so
 /// a 400 that is the URL rule proves the thresholds passed, and a 400 that is a threshold
@@ -764,7 +768,7 @@ fn thresholds_accepted(captured: &openapi::responses::Captured) -> bool {
     let refusal: Value = serde_json::from_slice(&captured.bytes).unwrap();
     match refusal["error"]["message"].as_str() {
         Some(THRESHOLD_MISSING | THRESHOLD_RANGE) => false,
-        Some(METRICS_URL) => true,
+        Some(METRICS_URL | METRICS_CREDENTIAL) => true,
         _ => panic!("scheduling vector: the 400 is neither a threshold rule nor the URL rule"),
     }
 }
@@ -1723,6 +1727,32 @@ async fn slice3_fixtures(pool: PgPool, shard: usize) -> PositiveFixtures {
     }
     sqlx::query("UPDATE deployment_batch_signals SET paused_reason='metrics_unavailable',checked_at=clock_timestamp() WHERE deployment_id=$1").bind(vllm).execute(&pool).await.unwrap();
     j.request("GET", &schedule, None).await;
+    // A gate with each kind of metrics credential: the read shows the kind
+    // (and a basic username), never a reference.
+    for auth in [
+        crate::jobs::schedule::MetricsAuth {
+            kind: crate::jobs::schedule::MetricsAuthKind::Bearer,
+            token_ref: Some("env:METRICS_TOKEN".into()),
+            username: None,
+            password_ref: None,
+        },
+        crate::jobs::schedule::MetricsAuth {
+            kind: crate::jobs::schedule::MetricsAuthKind::Basic,
+            token_ref: None,
+            username: Some("scraper".into()),
+            password_ref: Some("env:METRICS_PASSWORD".into()),
+        },
+    ] {
+        let mut settings = gate(Some(5), None, None);
+        settings.metrics.as_mut().unwrap().auth = Some(auth);
+        let mut tx = pool.begin().await.unwrap();
+        crate::jobs::schedule::save_settings(&mut tx, vllm, &settings, f.admin.user_id)
+            .await
+            .unwrap();
+        tx.commit().await.unwrap();
+        let read = j.request("GET", &schedule, None).await;
+        assert!(!read.to_string().contains("METRICS_"), "{read}");
+    }
     // Populated shared preview, and catalog summary's owner-private count.
     direct(&pool, f.team, model).await;
     direct(&pool, f.personal, model).await;
@@ -3737,7 +3767,28 @@ async fn slice3_fixtures(pool: PgPool, shard: usize) -> PositiveFixtures {
         let template = "/api/v1/platform/deployments/{deployment}/batch-scheduling";
         let gate = json!({"url":"http://127.0.0.1:8000/metrics","max_waiting":5,"max_running":null,"max_kv_cache_percent":null});
         let gate_running = json!({"url":"http://127.0.0.1:8000/metrics","max_waiting":null,"max_running":5,"max_kv_cache_percent":50});
-        let gate_positional = json!(["http://127.0.0.1:8000/metrics", 5, null, null]);
+        let gate_positional = json!(["http://127.0.0.1:8000/metrics", 5, null, null, null]);
+        // A gate with each credential shape (object and positional), refused at the
+        // credential rule: the fixture allowlists no reference.
+        let gate_bearer = json!({"url":"http://127.0.0.1:8000/metrics","max_waiting":5,"auth":{"kind":"bearer","token_ref":"env:METRICS_TOKEN","username":null,"password_ref":null}});
+        let gate_basic = json!({"url":"http://127.0.0.1:8000/metrics","max_waiting":5,"auth":{"kind":"basic","token_ref":null,"username":"scraper","password_ref":"env:METRICS_PASSWORD"}});
+        let gate_basic_positional = json!([
+            "http://127.0.0.1:8000/metrics",
+            null,
+            4,
+            50,
+            ["basic", null, "scraper", "env:METRICS_PASSWORD"]
+        ]);
+        let gate_auth_removed =
+            json!({"url":"http://127.0.0.1:8000/metrics","max_waiting":5,"auth":null});
+        let gate_auth_positional = json!([
+            "http://127.0.0.1:8000/metrics",
+            5,
+            null,
+            null,
+            ["bearer", "env:METRICS_TOKEN", null, null]
+        ]);
+        let gate_auth_null = json!(["http://127.0.0.1:8000/metrics", 5, null, null, null]);
         let times = |at: &str| -> Vec<(String, Value)> {
             vec![
                 (format!("{at}/start"), json!("23:00")),
@@ -3763,7 +3814,7 @@ async fn slice3_fixtures(pool: PgPool, shard: usize) -> PositiveFixtures {
             ),
             (
                 &vector_path,
-                json!({"max_concurrency":3,"yield_live_threshold":null,"metrics":["http://127.0.0.1:8000/metrics",null,4,50],"priority":null,"window":null}),
+                json!({"max_concurrency":3,"yield_live_threshold":null,"metrics":["http://127.0.0.1:8000/metrics",null,4,50,null],"priority":null,"window":null}),
                 vec![],
             ),
             (
@@ -3829,6 +3880,51 @@ async fn slice3_fixtures(pool: PgPool, shard: usize) -> PositiveFixtures {
                 json!([3, null, gate_positional, null, null]),
                 vec![],
             ),
+            (
+                &vector_path,
+                json!({"max_concurrency":3,"metrics":gate_bearer.clone()}),
+                vec![],
+            ),
+            (
+                &vector_path,
+                json!({"max_concurrency":3,"metrics":gate_basic}),
+                vec![],
+            ),
+            (
+                &vector_path,
+                json!({"max_concurrency":3,"metrics":gate_auth_positional.clone()}),
+                vec![],
+            ),
+            (
+                &vector_path,
+                json!([3, null, gate_auth_positional, null, null]),
+                vec![],
+            ),
+            (
+                &vector_path,
+                json!([3, null, gate_auth_null, null, null]),
+                vec![],
+            ),
+            (
+                &vector_path,
+                json!([3, null, gate_bearer, null, null]),
+                vec![],
+            ),
+            (
+                &vector_path,
+                json!({"max_concurrency":3,"metrics":gate_basic_positional.clone()}),
+                vec![],
+            ),
+            (
+                &vector_path,
+                json!([3, null, gate_basic_positional, null, null]),
+                vec![],
+            ),
+            (
+                &vector_path,
+                json!({"max_concurrency":3,"metrics":gate_auth_removed}),
+                vec![],
+            ),
         ] {
             let candidates: Vec<(&str, Value)> = candidates
                 .iter()
@@ -3859,16 +3955,18 @@ async fn slice3_fixtures(pool: PgPool, shard: usize) -> PositiveFixtures {
                     };
                     let positional_gate_without_threshold = gate
                         .as_array()
-                        .is_some_and(|items| items.iter().skip(1).all(Value::is_null));
+                        .is_some_and(|items| items.iter().skip(1).take(3).all(Value::is_null));
                     // An IANA zone must be known to the server: another length-valid
                     // name (every window here is UTC) is a domain refusal, read from
                     // the handler's window message.
                     let unknown_zone = unknown_zone(&body);
                     if schema_valid
                         && captured.status == StatusCode::BAD_REQUEST
-                        && (matches!(message.as_deref(), Some(METRICS_URL | PRIORITY_ROUTE))
-                            || (positional_gate_without_threshold
-                                && message.as_deref() == Some(THRESHOLD_MISSING))
+                        && (matches!(
+                            message.as_deref(),
+                            Some(METRICS_URL | METRICS_CREDENTIAL | PRIORITY_ROUTE)
+                        ) || (positional_gate_without_threshold
+                            && message.as_deref() == Some(THRESHOLD_MISSING))
                             || (unknown_zone && message.as_deref() == Some(WINDOW_ZONE)))
                     {
                         Probe::decided(captured, true)

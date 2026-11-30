@@ -448,8 +448,10 @@ pub struct Gate {
 }
 
 type MetricsSlot = Arc<tokio::sync::Mutex<Option<(Instant, Result<Reading, &'static str>)>>>;
-/// A reading is shared only by gates with the same URL and credential, so a
-/// route never reads what another route's credential fetched.
+/// A reading is shared only by gates with the same URL and credential
+/// (references, not values), so a route never reads what another route's
+/// credential fetched. A rotated value behind the same reference is read on
+/// the next fetch, after at most the cache lifetime.
 type MetricsKey = (String, Option<MetricsAuth>);
 
 /// One process's view of route gates (cached; the claim itself is durable).
@@ -561,13 +563,20 @@ impl Scheduler {
     }
 
     async fn reading(&self, gate: &MetricsGate) -> (Instant, Result<Reading, &'static str>) {
-        let slot = self
-            .metrics
-            .lock()
-            .expect("metrics")
-            .entry((gate.url.clone(), gate.auth.clone()))
-            .or_default()
-            .clone();
+        let slot = {
+            let mut metrics = self.metrics.lock().expect("metrics");
+            // A slot no gate has read for a while (its URL or credential
+            // changed) is dropped; one in use or not yet filled is kept.
+            let stale = self.timings.metrics.max(Duration::from_secs(60));
+            metrics.retain(|_, slot| match slot.try_lock() {
+                Ok(s) => s.as_ref().is_none_or(|(at, _)| at.elapsed() < stale),
+                Err(_) => true,
+            });
+            metrics
+                .entry((gate.url.clone(), gate.auth.clone()))
+                .or_default()
+                .clone()
+        };
         // One fetch per URL and credential at a time; concurrent callers
         // share it.
         let mut slot = slot.lock().await;

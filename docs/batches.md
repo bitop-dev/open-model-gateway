@@ -171,13 +171,15 @@ The metric names come from the vLLM source (`vllm/v1/metrics/loggers.py`, main b
   A reference is an `env:` name on the provider allowlist (`GATEWAY_SECRET_ENV_ALLOWLIST`), resolved for each request the same way a local provider connection's `credential_ref` is. Only the reference is stored. The reference and the value are never returned, audited or logged: the API and the route page show the kind and a basic username only.
 
   In a write, `auth` works like this:
-  - **Absent:** keeps the stored credential, but only while the URL is unchanged. Changing the URL of a gate that has one, without naming `auth`, is refused, so a credential never moves to another URL unnamed.
+  - **Absent, or as read** (its kind and basic username, so a read can be written back): keeps the stored credential, but only while the URL is unchanged. Changing the URL of a gate that has one, without naming `auth`, is refused, so a credential never moves to another URL unnamed.
   - **`{"kind":"none"}` or `null`:** removes it.
 
   A gate without a credential is returned without `auth`.
 
   The credential goes only to the route's approved metrics URL, never to a redirect target. It follows the approval's scheme rule, the same as a local connection's credential: plain HTTP only to an approved private address (or loopback in development), and HTTPS to a public one.
 - **Bounds:** a 2-second deadline and a 1 MiB body. Each gateway process caches a reading for 5 seconds. A reading is shared only between routes with the same URL and credential.
+- **Changes take a few seconds:** each process re-reads a route's settings every 5 seconds, so a credential that was replaced or removed can still be sent for up to that long (plus a request already in flight). A rotated value behind the same reference is used from the next fetch.
+- **Authority:** naming a credential (or keeping one while moving it to another URL) is a catalog write: an admin token needs `catalog:write` for it, besides this route's `governance:write`. Keeping or removing one does not. The audit event records the credential's kind and whether the write set, kept or removed it, never a reference.
 - **Fail closed:** any of the following pauses the route as `metrics_unavailable` and shows the error on the route page:
   - an unreachable server, an error status, or an oversized or non-UTF-8 body;
   - a missing gauge for a configured limit;
