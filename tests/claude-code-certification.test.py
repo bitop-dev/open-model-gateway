@@ -18,6 +18,7 @@ WS = "0190f0a0-0000-7000-8000-000000000001"
 KEY = "fixture-inference-key-not-real"
 ADMIN = "omg_admin_00000000000000000000000000000000.fixture-admin-token-not-real"
 SECRET_TEXT = "private fixture response text"
+TRUE_SHA = cert.sha256("/bin/true")
 
 
 def private_file(folder, name, text, mode=0o600):
@@ -54,6 +55,11 @@ class Gateway:
         self.budget, self.used, self.rows, self.cancel_state, self.period, self.probe_cost = budget, 0, {}, cancel_state, period, probe_cost
         self.workspace, self.key_id, self.model, self.policy_reads, self.drop_windows_after = WS, KEY_ID, "company/fast", 0, False
 
+    deadline = None
+
+    def remaining(self):
+        return cert.Management.remaining(self)
+
     def get(self, path, query=None):
         if path.endswith("/policy"):
             self.policy_reads += 1
@@ -75,7 +81,7 @@ class Gateway:
             return
         state, accounting, held, cost = self.cancel_state if cancel else ("succeeded", "settled", "0", self.probe_cost if session.endswith("-probe") else "1200")
         root = f"0190f0a0-0000-7000-8000-{sum(len(r) for r in self.rows.values()):012d}"
-        attempt = {"state": state, "accounting_state": accounting, "held_microusd": held, "cost_microusd": cost, "error_message": SECRET_TEXT,
+        attempt = {"state": state, "accounting_state": accounting, "held_microusd": held, "cost_microusd": cost, "error_message": SECRET_TEXT, "streamed": True,
                    "input_tokens": None if cancel else "10", "output_tokens": None if cancel else "2"}
         self.rows.setdefault(session, []).append({"root_request_id": root, "status": state, "cost_microusd": cost, "held_microusd": held, "model": self.model,
                                                   "streamed": True, "upstream_model": SECRET_TEXT, "app": SECRET_TEXT,
@@ -120,9 +126,11 @@ def fake_run(gateway, outcomes=None, budgets=None):
 class CertificationTests(unittest.TestCase):
     def setUp(self):
         # No machine-managed settings on the machine running the tests.
-        managed = patch.object(cert, "MANAGED_SETTINGS", (Path("/nonexistent/omg-cc-cert/managed"),))
-        managed.start()
-        self.addCleanup(managed.stop)
+        # The fixture CLI is /bin/true, pinned here in place of the release's binaries.
+        for patcher in (patch.object(cert, "MANAGED_SETTINGS", (Path("/nonexistent/omg-cc-cert/managed"),)), patch.object(cert, "platform_checkable", lambda: True),
+                        patch.object(cert, "PINNED_SHA256", {"fixture": TRUE_SHA})):
+            patcher.start()
+            self.addCleanup(patcher.stop)
 
     def run_main(self, args, gateway=None, outcomes=None, version="2.1.326", budgets=None):
         gateway = gateway or Gateway()
@@ -156,7 +164,7 @@ class CertificationTests(unittest.TestCase):
         cases = [
             ("--origin", "http://gateway.invalid"), ("--origin", "https://user:pass@gateway.invalid"), ("--origin", "https://gateway.invalid/v1"),
             ("--origin", "https://gateway.invalid?x=1"), ("--max-usd", "10.01"), ("--max-usd", "0"), ("--max-usd", "nan"), ("--model", "has space"),
-            ("--workspace-id", "not-a-uuid"), ("--claude", "claude"), ("--claude", "/nonexistent/claude"),
+            ("--workspace-id", "not-a-uuid"), ("--claude", "claude"), ("--claude", "/nonexistent/claude"),             ("--summary", "/nonexistent/omg-cc-cert/summary.json"),
         ]
         for flag, value in cases:
             with tempfile.TemporaryDirectory() as folder, self.subTest(flag=flag, value=value):
@@ -208,12 +216,12 @@ class CertificationTests(unittest.TestCase):
             gateway = Gateway()
             code, output = self.run_main(argv(folder), gateway, version="2.1.999")
             self.assertEqual(code, 2)
-            self.assertIn("not the pinned 2.1.326", output)
+            self.assertIn("does not report version 2.1.326", output)
             self.assertEqual(gateway.rows, {})
             self.assertFalse((Path(folder) / "summary.json").exists())
 
     def test_no_lifetime_budget_or_a_larger_one_is_refused_before_any_request(self):
-        for budget, period in ((None, "lifetime"), ("10000001", "lifetime"), ("5000000", "monthly"), ("5000000", "daily")):
+        for budget, period in ((None, "lifetime"), ("10000001", "lifetime"), ("5000000", "month"), ("5000000", "day")):
             with tempfile.TemporaryDirectory() as folder, self.subTest(budget=budget, period=period):
                 gateway = Gateway(budget=budget, period=period)
                 code, output = self.run_main(argv(folder), gateway)
@@ -238,7 +246,9 @@ class CertificationTests(unittest.TestCase):
             self.assertEqual(summary["accounting"]["requests"]["refusal"], [])
             self.assertEqual((summary["probe"]["result"], summary["probe"]["key_id"]), ("pass", KEY_ID))
             self.assertEqual(len(summary["accounting"]["requests"]["probe"]), 1)
-            self.assertEqual(summary["claude_code_sha256"], cert.sha256("/bin/true"))
+            self.assertEqual((summary["claude_code_sha256"], summary["claude_code_platform"]), (TRUE_SHA, "fixture"))
+            self.assertIsNone(summary["stop_reason"])
+            self.assertEqual([p.name for p in Path(folder).iterdir() if p.name.endswith(".tmp")], [], "the staged file is published, not left")
             self.assertFalse(summary["aborted"])
             text = json.dumps(summary) + output
             for secret in (KEY, ADMIN, SECRET_TEXT, "Reply with", "Count from"):
@@ -253,6 +263,7 @@ class CertificationTests(unittest.TestCase):
             results = {s["name"]: s["result"] for s in summary["scenarios"]}
             self.assertEqual(results["tool_use"], "fail")
             self.assertEqual([results[n] for n in ("thinking", "cache_write", "cache_read", "compaction", "cancel")], ["not_run"] * 5)
+            self.assertEqual(summary["stop_reason"], "unexpected_result")
             self.assertFalse(summary["all_checks_passed"])
             self.assertFalse(any(s.endswith("-thinking") for s in gateway.rows))
 
@@ -344,6 +355,7 @@ class CertificationTests(unittest.TestCase):
             "refusal": seen(text_deltas=0, result=dict(seen()["result"], is_error=True, api_error_status=400)),
             "cache_write": seen(),
             "compaction": seen(compacted=True, result=dict(seen()["result"], subtype="error_during_execution", is_error=True)),
+            "stream_text": seen(exit_code=1),
         }
         for name, outcome in cases.items():
             with tempfile.TemporaryDirectory() as folder, self.subTest(name=name):
@@ -360,7 +372,7 @@ class CertificationTests(unittest.TestCase):
 
     def test_accounting_findings(self):
         def request(**kw):
-            r = {"request_id": "r", "status": "succeeded", "attempts": 1, "attempt_states": ["succeeded"], "cost_states": ["settled"], "usage_present": [True],
+            r = {"request_id": "r", "status": "succeeded", "attempts": 1, "attempt_states": ["succeeded"], "cost_states": ["settled"], "usage_present": [True], "attempt_streamed": [True],
                  "attempt_known_cost_microusd": ["10"], "known_cost_microusd": 10, "held_microusd": 0, "unknown_without_hold": False, "cost_unknown": False}
             r.update(kw)
             return r
@@ -378,8 +390,12 @@ class CertificationTests(unittest.TestCase):
         self.assertIn("cancel:not_recorded_as_cancelled", cert.accounting_findings({"cancel": [failed]}, False, {}))
         self.assertIn("stream_text:attempt_without_reservation", cert.accounting_findings({"stream_text": [request(cost_states=["missing"], attempt_known_cost_microusd=[None])]}, False, {}))
         cut = request(status="cancelled", attempt_states=["cancelled"], cost_states=["unknown"], held_microusd=5, usage_present=[False], attempt_known_cost_microusd=[None])
-        self.assertEqual(cert.accounting_findings({"cancel": [cut, request()]}, False, {}), [], "another request of the session is judged on its own")
-        self.assertIn("cancel:not_recorded_as_cancelled", cert.accounting_findings({"cancel": [dict(cut, streamed=False)]}, False, {}))
+        self.assertEqual(cert.accounting_findings({"cancel": [cut, request()]}, False, {}), ["cancel:more_requests_than_turns"],
+                         "another request of the session is judged on its own; only the turn bound flags it")
+        self.assertIn("cancel:not_recorded_as_cancelled", cert.accounting_findings({"cancel": [dict(cut, attempt_streamed=[False])]}, False, {}))
+        self.assertIn("cancel:not_recorded_as_cancelled", cert.accounting_findings({"cancel": [cut, dict(cut)]}, False, {}), "two cancelled attempts")
+        self.assertIn("tool_use:more_requests_than_turns", cert.accounting_findings({"tool_use": [request()] * 5}, False, {}))
+        self.assertIn("probe:more_requests_than_turns", cert.accounting_findings({"probe": [request(), request()]}, False, {}))
         self.assertIn("cancel:not_succeeded", cert.accounting_findings({"cancel": [cut, request(status="failed")]}, False, {}))
         self.assertIn("thinking:unknown_usage", cert.accounting_findings({"thinking": [request(cost_states=["unknown"], held_microusd=5)]}, False, {}))
         self.assertIn("cancel:unknown_cost_without_hold", cert.accounting_findings({"cancel": [request(status="cancelled", attempt_states=["cancelled"], cost_states=["unknown"], unknown_without_hold=True)]}, False, {}))
@@ -443,6 +459,7 @@ class CertificationTests(unittest.TestCase):
         self.assertEqual({env[k] for k in ("ANTHROPIC_MODEL", "ANTHROPIC_DEFAULT_HAIKU_MODEL", "ANTHROPIC_DEFAULT_SONNET_MODEL", "ANTHROPIC_SMALL_FAST_MODEL")}, {"company/fast"})
         self.assertEqual(env["CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC"], "1")
         self.assertEqual(env["NO_PROXY"], "gateway.invalid")
+        self.assertNotIn("NO_PROXY", client.base_env(), "only the inference runs are told the gateway host")
         self.assertTrue(env["HTTPS_PROXY"].startswith("http://127.0.0.1:"))
         self.assertIn("X-Session-Id: omg-cc-cert-x-stream_text", env["ANTHROPIC_CUSTOM_HEADERS"])
         self.assertEqual(env["CLAUDE_CODE_MAX_OUTPUT_TOKENS"], str(cert.MAX_OUTPUT_TOKENS))
@@ -455,13 +472,15 @@ class CertificationTests(unittest.TestCase):
 
         def fake(argv, env, **kw):
             calls.append(env)
-            return cert.subprocess.CompletedProcess(argv, 0, stdout=b"2.1.326<b>\x1b[31m (Claude Code)\n")
+            return cert.subprocess.CompletedProcess(argv, 0, stdout=outputs.pop(0))
+        outputs = [b"2.1.326 (Claude Code)\n", b"2.1.326<b>\x1b[31m (Claude Code)\n", SECRET_TEXT.encode()]
         with tempfile.TemporaryDirectory() as folder, patch.object(cert.subprocess, "run", fake):
             guard = cert.EgressGuard()
-            version = cert.Client("/c", "https://g.invalid", "g.invalid", KEY, "m", Path(folder), guard, None).version()
+            client = cert.Client("/c", "https://g.invalid", "g.invalid", KEY, "m", Path(folder), guard, None)
+            versions = [client.version() for _ in range(3)]
             guard.close()
-        self.assertEqual(version, "2.1.326b31m")
-        self.assertFalse(any(KEY in value or "g.invalid/" in value or name.startswith("ANTHROPIC") for name, value in calls[0].items()))
+        self.assertEqual(versions, ["2.1.326", None, None], "anything but a plain version is not repeated")
+        self.assertFalse(any(KEY in value or "g.invalid" in value or name.startswith("ANTHROPIC") for name, value in calls[0].items()))
 
     def test_machine_managed_claude_code_settings_refuse_the_run(self):
         with tempfile.TemporaryDirectory() as folder:
@@ -500,9 +519,12 @@ class CertificationTests(unittest.TestCase):
                 self.queries.append(dict(query))
                 return self.pages[len(self.queries) - 1]
         row = lambda n: {"root_request_id": f"0190f0a0-0000-7000-8000-{n:012d}"}
-        two = Pages([{"data": [row(1)], "next_cursor": "c1"}, {"data": [row(2), {"root_request_id": "not-a-uuid"}], "next_cursor": None}])
+        two = Pages([{"data": [row(1)], "next_cursor": "c1"}, {"data": [row(2)], "next_cursor": None}])
         self.assertEqual(len(cert.session_requests(two, "s", cert.datetime.date(2026, 11, 30))), 2)
         self.assertEqual(two.queries[1]["cursor"], "c1")
+        for page in ({"data": None, "next_cursor": None}, {"data": [row(1), {"root_request_id": "not-a-uuid"}], "next_cursor": None}, {"next_cursor": None}):
+            with self.subTest(page=page), self.assertRaises(cert.Refused):
+                cert.session_requests(Pages([page]), "s", cert.datetime.date(2026, 11, 30))
         endless = Pages([{"data": [row(n)], "next_cursor": f"c{n}"} for n in range(cert.LOG_PAGES + 1)])
         with self.assertRaises(cert.Refused):
             cert.session_requests(endless, "s", cert.datetime.date(2026, 11, 30))
@@ -522,12 +544,20 @@ class CertificationTests(unittest.TestCase):
             {"type": "assistant", "message": {"content": [{"type": "text", "text": SECRET_TEXT}, {"type": "tool_use", "name": "Edit", "input": {"new_string": SECRET_TEXT}},
                                                           {"type": "tool_use", "name": SECRET_TEXT}]}},
             {"type": "system", "subtype": "compact_boundary"},
-            {"type": "result", "subtype": "success", "is_error": True, "result": f"API Error: 403 {SECRET_TEXT}", "usage": {"input_tokens": 3}},
+            {"type": "result", "subtype": "success", "is_error": True, "result": f"API Error: 403 {SECRET_TEXT}", "api_error": "syntheticsecret",
+             "usage": {"input_tokens": 3, "cache_read_input_tokens": True}},
         ]:
             cert.observe(event, state)
         self.assertNotIn(SECRET_TEXT, json.dumps(state, default=sorted))
         self.assertEqual((state["text_deltas"], state["thinking_deltas"], state["tools"], state["compacted"]), (1, 1, ["Edit", "other"], True))
-        self.assertEqual(state["result"]["api_error_status"], 403)
+        self.assertIsNone(state["result"]["api_error_status"], "a status is read from the structured field only, never from text")
+        self.assertIsNone(state["result"]["cache_read_input_tokens"], "a boolean is not a token count")
+        self.assertEqual(state["result"]["api_error"], "other")
+        cert.observe({"type": "result", "subtype": SECRET_TEXT, "is_error": True, "api_error_status": 404}, state)
+        self.assertEqual((state["result"]["api_error_status"], state["result"]["subtype"]), (404, "other"))
+        cert.observe({"type": "assistant", "message": {"content": [{"type": "syntheticsecret"}]}}, state)
+        self.assertIn("other", state["blocks"])
+        self.assertNotIn("syntheticsecret", state["blocks"])
 
     def test_the_egress_guard_refuses_and_records_only_the_host(self):
         guard = cert.EgressGuard()
@@ -599,6 +629,96 @@ class CertificationTests(unittest.TestCase):
         with patch.dict(os.environ, {"HTTPS_PROXY": "http://proxy.invalid:3128"}):
             ambient = cert.urllib.request.build_opener()
         self.assertTrue(any(isinstance(h, cert.urllib.request.ProxyHandler) and h.proxies for h in ambient.handlers), "the control: a default opener would")
+
+    def test_the_summary_is_staged_privately_and_never_replaces_a_file(self):
+        with tempfile.TemporaryDirectory() as folder:
+            target = Path(folder) / "summary.json"
+            staged = cert.SummaryFile(target)
+            self.assertEqual(cert.stat.S_IMODE(staged.tmp.stat().st_mode), 0o600)
+            victim = Path(folder) / "victim"
+            victim.write_text("keep")
+            target.symlink_to(victim)
+            with self.assertRaises(cert.Refused):
+                staged.write({"a": 1})
+            self.assertEqual(victim.read_text(), "keep", "a link at the destination is neither followed nor replaced")
+            self.assertTrue(staged.tmp.exists(), "the summary is kept where it was staged")
+        with tempfile.TemporaryDirectory() as folder:
+            staged = cert.SummaryFile(Path(folder) / "s.json")
+            staged.discard()
+            self.assertEqual(list(Path(folder).iterdir()), [], "a refused run leaves nothing behind")
+
+    def test_the_binary_must_be_a_pinned_build_and_the_platform_checkable(self):
+        with tempfile.TemporaryDirectory() as folder:
+            gateway = Gateway()
+            with patch.object(cert, "PINNED_SHA256", {"linux-x64": "0" * 64}):
+                code, output = self.run_main(argv(folder), gateway)
+            self.assertEqual(code, 2)
+            self.assertIn("its SHA-256 is not pinned", output)
+            self.assertEqual((gateway.rows, gateway.policy_reads), ({}, 0), "nothing was sent")
+            self.assertEqual(list(Path(folder).glob(".summary.json.*")), [])
+        with tempfile.TemporaryDirectory() as folder, patch.object(cert, "platform_checkable", lambda: False):
+            code, output = self.run_main(argv(folder))
+            self.assertEqual(code, 2)
+            self.assertIn("Run on Linux", output)
+
+    def test_the_probe_matches_the_key_id_the_key_names(self):
+        for key_hex, result in ((KEY_ID.replace("-", ""), "pass"), ("1" * 32, "another_key_recorded")):
+            with tempfile.TemporaryDirectory() as folder, self.subTest(result=result):
+                args = argv(folder)
+                private_file(folder, "key", f"omg_{key_hex}.{'a' * 64}\n")
+                code, output = self.run_main(args)
+                summary = json.loads((Path(folder) / "summary.json").read_text())
+                self.assertEqual(summary["probe"]["result"] if result == "pass" else summary["probe"]["reason"], result)
+                self.assertEqual(code, 0 if result == "pass" else 1)
+                if result != "pass":
+                    self.assertEqual(summary["stop_reason"], "probe_failed")
+
+    def test_malformed_accounting_or_a_changed_budget_fails(self):
+        with tempfile.TemporaryDirectory() as folder:
+            gateway = Gateway()
+            original = gateway.record
+
+            def malformed(session, cancel=False):
+                original(session, cancel)
+                if session.endswith("-thinking"):
+                    gateway.rows[session][0]["_attempts"][0]["accounting_state"] = None
+            gateway.record = malformed
+            code, output = self.run_main(argv(folder), gateway)
+            self.assertEqual(code, 1)
+            self.assertIn("accounting_unavailable", output)
+        with tempfile.TemporaryDirectory() as folder:
+            gateway = Gateway()
+            original_get = gateway.get
+
+            def raised(path, query=None):
+                if path.endswith("/policy") and gateway.policy_reads >= 1:
+                    gateway.budget = "11000000"
+                return original_get(path, query)
+            gateway.get = raised
+            code, output = self.run_main(argv(folder), gateway)
+            self.assertEqual(code, 1)
+            self.assertIn("budget_platform_lifetime:amount_changed", output)
+
+    def test_sigterm_ends_the_run_through_the_summary_path(self):
+        observed = []
+        with tempfile.TemporaryDirectory() as folder:
+            def term(session):
+                observed.append(cert.signal.getsignal(cert.signal.SIGTERM))
+                cert.terminate(cert.signal.SIGTERM, None)
+            with self.assertRaises(SystemExit) as stopped, patch.object(cert, "scenarios", lambda client, denied, budget: [("stream_text", term)]):
+                self.run_main(argv(folder))
+            self.assertEqual(stopped.exception.code, 143)
+            self.assertIs(observed[0], cert.terminate)
+            self.assertIsNot(cert.signal.getsignal(cert.signal.SIGTERM), cert.terminate, "the handler is restored")
+            self.assertTrue(json.loads((Path(folder) / "summary.json").read_text())["aborted"])
+
+    def test_a_named_pipe_as_a_key_file_is_refused_without_waiting(self):
+        with tempfile.TemporaryDirectory() as folder:
+            args = argv(folder)
+            key = Path(args[args.index("--key-file") + 1])
+            key.unlink()
+            os.mkfifo(key, 0o600)
+            self.assertEqual(self.run_main(args)[0], 2)
 
     def test_redirects_never_forward_credentials(self):
         self.assertIsNone(cert.NoRedirect().redirect_request(None, None, 302, "redirect", {}, "https://elsewhere.invalid"))
