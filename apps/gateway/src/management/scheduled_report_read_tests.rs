@@ -46,7 +46,15 @@ async fn occurrence_body_at(
     let fence = leases.held(Lease::ReportScheduler).unwrap();
     let c = match now {
         Some(now) => crate::scheduled_reports::claim_at(&f.s, &fence, schedule, now).await,
-        None => crate::scheduled_reports::claim(&f.s, &fence, schedule).await,
+        // A weekly 00:01 report is not due in the first minute of a week: the
+        // claim reads the delivery minute then, and the database clock otherwise.
+        None => {
+            let due = sqlx::query_scalar("SELECT GREATEST(clock_timestamp(),date_trunc('week',clock_timestamp(),'UTC')+interval '1 minute')")
+                .fetch_one(pool)
+                .await
+                .unwrap();
+            crate::scheduled_reports::claim_at(&f.s, &fence, schedule, due).await
+        }
     }
     .unwrap()
     .unwrap();

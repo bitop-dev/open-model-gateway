@@ -188,9 +188,11 @@ impl DetectorKind {
     }
 }
 
-/// What this release can enforce: the pattern detector, on input only, for
-/// secrets, personal data (#841) and custom patterns, with monitor, redact
-/// (generation only) and block.
+/// What this release can enforce. The pattern detector, in every layer, for
+/// secrets, personal data (#841) and custom patterns: monitor, redact
+/// (generation only) and block on input, `OUTPUT_MODES` on output. The
+/// model detectors of `MODEL_WRITES`, in platform layers only, each with
+/// its own module's input actions and `MODEL_WRITE_OUTPUT_MODES` on output.
 /// Generation and embeddings are read; images, transcription and realtime are
 /// never read, so a rule naming them decides on content it cannot inspect
 /// (`uninspectable`: refuse it, or let it through recorded as skipped). A
@@ -236,9 +238,10 @@ pub mod available {
         Workload::Realtime,
     ];
     pub const UNINSPECTABLE: &[Uninspectable] = &[Uninspectable::Allow, Uninspectable::Deny];
-    /// What a System One rule may look for and do (#843): its fixed
-    /// questions' categories (`guardrails::systemone::question`), on input
-    /// only, monitor or block. It needs its detector model (`reference`).
+    /// What a System One rule may look for and do on input (#843): its fixed
+    /// questions' categories (`guardrails::systemone::question`), monitor or
+    /// block. Its output modes are `MODEL_WRITE_OUTPUT_MODES`. It needs its
+    /// detector model (`reference`).
     pub mod systemone {
         use super::super::*;
         pub const PROTECTIONS: &[Protection] = &[
