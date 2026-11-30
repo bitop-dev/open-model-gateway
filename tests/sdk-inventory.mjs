@@ -66,14 +66,14 @@ function find(name) {
       if (at < 0) continue search;
       text = block(text, at)[1];
     }
-    const at = text.search(new RegExp(`(export )?interface ${inner}( extends [^{]+)? \\{`));
+    const at = text.search(new RegExp(`(export )?interface ${inner}(<[^{]*>)?( extends [^{]+)? \\{`));
     if (at >= 0) return block(text, at);
   }
   throw new Error(`${name} is in none of ${surface.declarations}`);
 }
 function members(name) {
   const [head, body] = find(name);
-  const parents = head.match(/ extends ([^{]+)/)?.[1].split(",").map((p) => p.trim().replace(/<.*$/, "")) ?? [];
+  const parents = head.replace(/^[^<]*<[^{]*?>(?= extends| *$)/, "").match(/ extends ([^{]+)/)?.[1].split(",").map((p) => p.trim().replace(/<.*$/, "")) ?? [];
   const fields = parents.flatMap(members);
   let depth = 0;
   for (const line of body.split("\n")) {
@@ -176,9 +176,10 @@ async function call(body) {
     delete body[name];
     return value;
   });
-  // A call with path parameters takes no body or query here: anything left
-  // would reach the SDK as request options, which it drops.
-  if (args.length > 0) assert.deepEqual(Object.keys(body), [], `${surface.call}: fields besides its path`);
+  // A call with path parameters takes no body or query unless the surface
+  // says so (`rest`): anything left would reach the SDK as request options,
+  // which it drops.
+  if (args.length > 0 && !surface.rest) assert.deepEqual(Object.keys(body), [], `${surface.call}: fields besides its path`);
   const rest = Object.keys(body).length > 0 ? [body] : [];
   return owner(surface.call)[method](...args, ...rest);
 }
@@ -209,8 +210,11 @@ async function result(value, streamed) {
       return { data: JSON.parse(JSON.stringify(value.data)), has_more: value.has_more ?? null };
     case "content":
       return { text: await value.text() };
+    case "bytes":
+      return { length: (await value.arrayBuffer()).byteLength, content_type: value.headers.get("content-type") };
     default:
-      return JSON.parse(JSON.stringify(value));
+      // A plain-text answer (a transcription as `text`) is `{text}`.
+      return typeof value === "string" ? { text: value } : JSON.parse(JSON.stringify(value));
   }
 }
 const substitute = (value) => JSON.parse(JSON.stringify(value), (_, v) => (typeof v === "string" && Object.hasOwn(bound, v) ? bound[v] : v));

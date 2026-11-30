@@ -213,7 +213,10 @@ def result(value, streamed):
         return {"data": [as_json(item) for item in value.data], "has_more": getattr(value, "has_more", None)}
     if kind == "content":
         return {"text": value.text}
-    return as_json(value)
+    if kind == "bytes":
+        return {"length": len(value.content), "content_type": value.response.headers.get("content-type")}
+    # A plain-text answer (a transcription as `text`) is {text}.
+    return {"text": value} if isinstance(value, str) else as_json(value)
 
 
 for row in inventory["rows"]:

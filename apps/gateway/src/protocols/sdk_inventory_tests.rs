@@ -22,7 +22,7 @@ use crate::{
     },
     store::Store,
 };
-use axum::{Router, body::Bytes, http::Uri, response::IntoResponse};
+use axum::Router;
 use serde_json::{Value, json};
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -197,6 +197,8 @@ fn every_inventory_row_is_proven_or_not_applicable() {
     }
 }
 
+mod upstream;
+
 struct Resolver;
 impl SecretResolver for Resolver {
     fn resolve(&self, _: &str) -> Result<Secret, InferenceError> {
@@ -219,59 +221,6 @@ impl Server {
         let task = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
         Self { base, task }
     }
-}
-
-/// The OpenAI upstream's answer (a reply whose text is the request it
-/// received), or `None` for a path no OpenAI route is.
-fn echo(path: &str, request: &Value) -> Option<(bool, String)> {
-    let text = request.to_string();
-    let stream = request["stream"] == true;
-    let body = match (path, stream) {
-        ("/v1/chat/completions", false) => json!({
-            "id":"upstream","object":"chat.completion","created":0,"model":"private",
-            "choices":[{"index":0,"message":{"role":"assistant","content":text},"finish_reason":"stop"}],
-            "usage":{"prompt_tokens":3,"completion_tokens":2,"total_tokens":5}})
-        .to_string(),
-        ("/v1/chat/completions", true) => [
-            json!({"id":"upstream","object":"chat.completion.chunk","created":0,"model":"private","choices":[{"index":0,"delta":{"role":"assistant","content":text},"finish_reason":null}]}),
-            json!({"id":"upstream","object":"chat.completion.chunk","created":0,"model":"private","choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}),
-            json!({"id":"upstream","object":"chat.completion.chunk","created":0,"model":"private","choices":[],"usage":{"prompt_tokens":3,"completion_tokens":2,"total_tokens":5}}),
-        ]
-        .iter()
-        .map(|c| format!("data: {c}\n\n"))
-        .chain(["data: [DONE]\n\n".to_owned()])
-        .collect(),
-        ("/v1/responses", stream) => {
-            let message = json!({"id":"m","type":"message","role":"assistant","status":"completed","content":[{"type":"output_text","text":text,"annotations":[]}]});
-            let response = json!({"id":"upstream","object":"response","created_at":0,"model":"private","status":"completed","output":[message],"usage":{"input_tokens":3,"output_tokens":2,"total_tokens":5}});
-            if !stream {
-                response.to_string()
-            } else {
-                [
-                    json!({"type":"response.created","response":{"id":"upstream","object":"response","created_at":0,"model":"private","status":"in_progress","output":[]}}),
-                    json!({"type":"response.output_item.added","output_index":0,"item":{"id":"m","type":"message","role":"assistant","status":"in_progress","content":[]}}),
-                    json!({"type":"response.content_part.added","output_index":0,"item_id":"m","content_index":0,"part":{"type":"output_text","text":"","annotations":[]}}),
-                    json!({"type":"response.output_text.delta","output_index":0,"item_id":"m","content_index":0,"delta":text}),
-                    json!({"type":"response.output_text.done","output_index":0,"item_id":"m","content_index":0,"text":text}),
-                    json!({"type":"response.content_part.done","output_index":0,"item_id":"m","content_index":0,"part":{"type":"output_text","text":text,"annotations":[]}}),
-                    json!({"type":"response.output_item.done","output_index":0,"item":message}),
-                    json!({"type":"response.completed","response":response}),
-                ]
-                .iter()
-                .map(|e| format!("event: {}\ndata: {e}\n\n", e["type"].as_str().unwrap()))
-                .collect()
-            }
-        }
-        ("/v1/embeddings", _) => {
-            let count = request["input"].as_array().map_or(1, Vec::len);
-            json!({"object":"list","model":"private",
-                "data":(0..count).map(|i| json!({"object":"embedding","index":i,"embedding":[0.25,-0.5,1.0]})).collect::<Vec<_>>(),
-                "usage":{"prompt_tokens":3,"total_tokens":3}})
-            .to_string()
-        }
-        _ => return None,
-    };
-    Some((stream, body))
 }
 
 /// One runner over one inventory file: its JSON report.
@@ -339,51 +288,9 @@ fn runners() -> Vec<(&'static str, Vec<String>)> {
     runners
 }
 
-/// What the mock upstream has received: how many requests, and the last
-/// body.
-#[derive(Default)]
-struct Received {
-    count: usize,
-    last: Value,
-}
-
 async fn prove_inventory(pool: sqlx::PgPool, files: &[&str]) {
-    let received = Arc::new(Mutex::new(Received::default()));
-    let (recorder, reader) = (received.clone(), received.clone());
-    let upstream = Server::start(
-        Router::new()
-            .route(
-                "/__inventory/received",
-                axum::routing::get(move || {
-                    let r = reader.lock().unwrap();
-                    std::future::ready(axum::Json(json!({"count": r.count, "last": r.last})))
-                }),
-            )
-            .fallback(move |uri: Uri, bytes: Bytes| {
-                let recorder = recorder.clone();
-                async move {
-                    // Counted before anything else: a request of any shape
-                    // to any path reached the provider.
-                    let request: Value = serde_json::from_slice(&bytes)
-                        .unwrap_or_else(|_| json!({"$unparsed": bytes.len()}));
-                    {
-                        let mut r = recorder.lock().unwrap();
-                        r.count += 1;
-                        r.last = request.clone();
-                    }
-                    let Some((stream, body)) = echo(uri.path(), &request) else {
-                        return axum::http::StatusCode::INTERNAL_SERVER_ERROR.into_response();
-                    };
-                    let media = if stream {
-                        "text/event-stream"
-                    } else {
-                        "application/json"
-                    };
-                    ([("content-type", media)], body).into_response()
-                }
-            }),
-    )
-    .await;
+    let received = Arc::new(Mutex::new(upstream::Received::default()));
+    let upstream = Server::start(upstream::router(received.clone())).await;
     let store = Store::new(pool.clone());
     let keys = bootstrap::seed(&store, Environment::Development)
         .await
