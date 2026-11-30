@@ -25,8 +25,8 @@
  "base": {"model": "company/image", "prompt": "make it blue", "image": {"$upload": {"name": "dot.png", "base64": "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg=="}}},
  "rows": [
   {"field": "image", "cases": [
-   {"expect": "accepted", "set": {}, "upstream": {"$form.model": "gpt-image-1", "$form.prompt": "make it blue"}, "response": {"data.0.b64_json": "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg=="}},
-   {"expect": "accepted", "set": {"image": [{"$upload": {"name": "dot.png", "base64": "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg=="}}, {"$upload": {"name": "dot.png", "base64": "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg=="}}]}, "upstream": {"$form.model": "gpt-image-1"}},
+   {"expect": "accepted", "set": {}, "upstream": {"$method": "POST", "$path": "/v1/images/edits", "$form.model": "gpt-image-1", "$form.prompt": "make it blue", "$form.image[].filename": "image-1.png", "$form.image[].bytes": 70, "$form.mask": "$absent", "$form.response_format": "$absent"}, "response": {"data.0.b64_json": "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg=="}},
+   {"expect": "accepted", "set": {"image": [{"$upload": {"name": "dot.png", "base64": "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg=="}}, {"$upload": {"name": "dot.png", "base64": "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg=="}}]}, "upstream": {"$form.image[].0.filename": "image-1.png", "$form.image[].1.filename": "image-2.png", "$form.image[].1.bytes": 70}},
    {"expect": "refused", "set": {"image": {"$upload": {"name": "a.gif", "text": "GIF89a"}}}, "error": {"status": 400, "type": "invalid_request_error", "code": "invalid_request_error", "param": null}}
   ]},
   {"field": "prompt", "cases": [
@@ -37,7 +37,7 @@
    {"expect": "accepted", "set": {"model": "company/image"}, "upstream": {"$form.model": "gpt-image-1"}}
   ]},
   {"field": "mask", "cases": [
-   {"expect": "accepted", "set": {"mask": {"$upload": {"name": "dot.png", "base64": "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg=="}}}, "upstream": {"$form.mask": "$present"}}
+   {"expect": "accepted", "set": {"mask": {"$upload": {"name": "dot.png", "base64": "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg=="}}}, "upstream": {"$form.mask.filename": "mask.png", "$form.mask.bytes": 70}}
   ]},
   {"field": "n", "cases": [
    {"expect": "accepted", "set": {"n": 2}, "upstream": {"$form.n": "2"}, "response": {"data.1.b64_json": "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg=="}},
@@ -45,14 +45,14 @@
   ]},
   {"field": "size", "cases": [
    {"expect": "accepted", "set": {"size": "1024x1024"}, "upstream": {"$form.size": "1024x1024"}},
-   {"expect": "refused", "set": {"size": "256x256"}, "error": {"status": 400, "type": "unsupported_capability", "code": "unsupported_capability", "param": null}}
+   {"expect": "refused", "set": {"size": "256x256"}, "error": {"status": 400, "type": "unsupported_capability", "code": "unsupported_capability", "param": null, "message": "No registered deployment supports the requested capabilities"}}
   ]},
   {"field": "quality", "cases": [
    {"expect": "accepted", "set": {"quality": "low"}, "upstream": {"$form.quality": "low"}},
    {"expect": "refused", "set": {"quality": "hd"}, "error": {"status": 400, "type": "invalid_request_error", "code": "invalid_request_error", "param": null}}
   ]},
   {"field": "response_format", "cases": [
-   {"expect": "accepted", "set": {"response_format": "b64_json"}, "upstream": {"$form.model": "gpt-image-1"}},
+   {"expect": "accepted", "set": {"response_format": "b64_json"}, "upstream": {"$form.response_format": "$absent"}},
    {"expect": "refused", "set": {"response_format": "url"}, "error": {"status": 400, "type": "unsupported_capability", "code": "unsupported_capability", "param": null}}
   ]},
   {"field": "background", "cases": [

@@ -24,7 +24,7 @@
  "fixtures": [{"bind": "$video", "call": "videos.create", "args": {"model": "company/video", "prompt": "a wave"}, "take": "id"}],
  "rows": [
   {"field": "video_id", "cases": [
-   {"expect": "refused", "set": {}, "error": {"status": 400, "type": "invalid_request_error", "code": "video_in_progress", "param": null}},
+   {"expect": "refused", "set": {}, "error": {"status": 400, "type": "invalid_request_error", "code": "video_in_progress", "param": null, "message": "A video can be deleted once it is completed or failed"}},
    {"expect": "refused", "set": {"video_id": "video_00000000000000000000000000"}, "error": {"status": 404, "type": "invalid_request_error", "code": "not_found", "param": null}}
   ]},
   {"field": "(a completed video)", "test": "apps/gateway/src/jobs/video_output_tests.rs::delete_removes_the_stored_copy_first_and_reports_the_provider_s_copy_truthfully", "proof": "Deleting a completed video removes the gateway's stored copy first, then the record, then asks the server, and `upstream_deleted` says whether the server's copy is gone; a video still running is refused with `video_in_progress` (the case above)."}

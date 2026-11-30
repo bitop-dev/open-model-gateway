@@ -24,21 +24,25 @@
   }
  },
  "base": {},
- "fixtures": [{"bind": "$video", "call": "videos.create", "args": {"model": "company/video", "prompt": "a wave"}, "take": "id"}],
+ "fixtures": [
+  {"bind": "$older", "call": "videos.create", "args": {"model": "company/video", "prompt": "a wave"}, "take": "id"},
+  {"bind": "$newer", "call": "videos.create", "args": {"model": "company/video", "prompt": "a wave"}, "take": "id"}
+ ],
  "rows": [
   {"field": "(no parameters)", "cases": [
-   {"expect": "accepted", "set": {}, "response": {"data.0.id": "$video"}}
+   {"expect": "accepted", "set": {}, "response": {"data.0.id": "$newer", "data.1.id": "$older"}}
   ]},
   {"field": "order", "cases": [
-   {"expect": "accepted", "set": {"order": "asc"}, "response": {"data.0.id": {"$not": "$video"}}},
+   {"expect": "accepted", "set": {"order": "asc"}, "response": {"data.0.id": {"$not": "$newer"}}},
+   {"expect": "accepted", "set": {"order": "asc", "after": "$older"}, "response": {"data.0.id": "$newer"}},
    {"expect": "refused", "set": {"order": "sideways"}, "error": {"status": 400, "type": "invalid_request_error", "code": "invalid_request_error", "param": null}}
   ]},
   {"field": "limit", "cases": [
-   {"expect": "accepted", "set": {"limit": 1}, "response": {"data.1": "$absent"}},
+   {"expect": "accepted", "set": {"limit": 1}, "response": {"data.0.id": "$newer", "data.1": "$absent"}},
    {"expect": "refused", "set": {"limit": 0}, "error": {"status": 400, "type": "invalid_request_error", "code": "invalid_request_error", "param": null}}
   ]},
   {"field": "after", "cases": [
-   {"expect": "accepted", "set": {"after": "$video"}, "response": {"data.0.id": {"$not": "$video"}}},
+   {"expect": "accepted", "set": {"after": "$newer"}, "response": {"data.0.id": "$older"}},
    {"expect": "refused", "set": {"after": "nope"}, "error": {"status": 404, "type": "invalid_request_error", "code": "not_found", "param": null}}
   ]}
  ]

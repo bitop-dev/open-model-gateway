@@ -26,7 +26,7 @@
  "base": {"model": "company/video", "prompt": "a wave"},
  "rows": [
   {"field": "prompt", "cases": [
-   {"expect": "accepted", "set": {}, "upstream": {"$form.model": "clip-1", "$form.prompt": "a wave"}, "response": {"object": "video", "status": "queued"}},
+   {"expect": "accepted", "set": {}, "upstream": {"$method": "POST", "$path": "/v1/videos", "$form.model": "clip-1", "$form.prompt": "a wave", "$form.seconds": "4", "$form.size": "$absent"}, "response": {"object": "video", "status": "queued", "seconds": "4"}},
    {"expect": "refused", "set": {"prompt": ""}, "error": {"status": 400, "type": "invalid_request_error", "code": "invalid_request_error", "param": null}}
   ]},
   {"field": "model", "cases": [
@@ -35,14 +35,14 @@
   ]},
   {"field": "seconds", "cases": [
    {"expect": "accepted", "set": {"seconds": "8"}, "upstream": {"$form.seconds": "8"}, "response": {"seconds": "8"}},
-   {"expect": "refused", "set": {"seconds": "12"}, "error": {"status": 400, "type": "invalid_request_error", "code": "unsupported_video_parameter", "param": "seconds"}}
+   {"expect": "refused", "set": {"seconds": "12"}, "error": {"status": 400, "type": "invalid_request_error", "code": "unsupported_video_parameter", "param": "seconds", "message": "No route of this model accepts this clip length"}}
   ]},
   {"field": "size", "cases": [
    {"expect": "accepted", "set": {"size": "1280x720"}, "upstream": {"$form.size": "1280x720"}},
-   {"expect": "refused", "set": {"size": "720x1280"}, "error": {"status": 400, "type": "invalid_request_error", "code": "unsupported_video_parameter", "param": "size"}}
+   {"expect": "refused", "set": {"size": "720x1280"}, "error": {"status": 400, "type": "invalid_request_error", "code": "unsupported_video_parameter", "param": "size", "message": "No route of this model accepts this size"}}
   ]},
   {"field": "input_reference", "cases": [
-   {"expect": "refused", "set": {"input_reference": {"$upload": {"name": "dot.png", "base64": "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg=="}}}, "error": {"status": 400, "type": "invalid_request_error", "code": "unsupported_video_parameter", "param": "input_reference"}}
+   {"expect": "refused", "set": {"input_reference": {"$upload": {"name": "dot.png", "base64": "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg=="}}}, "error": {"status": 400, "type": "invalid_request_error", "code": "unsupported_video_parameter", "param": "input_reference", "message": "The gateway does not take this video option"}}
   ]}
  ]
 }

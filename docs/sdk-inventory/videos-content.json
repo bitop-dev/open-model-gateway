@@ -31,7 +31,7 @@
  "fixtures": [{"bind": "$video", "call": "videos.create", "args": {"model": "company/video", "prompt": "a wave"}, "take": "id"}],
  "rows": [
   {"field": "video_id", "cases": [
-   {"expect": "refused", "set": {}, "error": {"status": 400, "type": "invalid_request_error", "code": "video_not_ready", "param": null}},
+   {"expect": "refused", "set": {}, "error": {"status": 400, "type": "invalid_request_error", "code": "video_not_ready", "param": null, "message": "Video content is available once the video is completed"}},
    {"expect": "refused", "set": {"video_id": "video_00000000000000000000000000"}, "error": {"status": 404, "type": "invalid_request_error", "code": "not_found", "param": null}}
   ]},
   {"field": "variant", "cases": [

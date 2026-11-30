@@ -24,7 +24,7 @@
  "fixtures": [{"bind": "$video", "call": "videos.create", "args": {"model": "company/video", "prompt": "a wave"}, "take": "id"}],
  "rows": [
   {"field": "video_id", "cases": [
-   {"expect": "accepted", "set": {}, "response": {"id": "$video", "object": "video"}, "upstream": {"$bytes": 0}},
+   {"expect": "accepted", "set": {}, "response": {"id": "$video", "object": "video"}, "upstream": {"$bytes": 0, "$method": "GET", "$path": {"$prefix": "/v1/videos/vid_"}}},
    {"expect": "refused", "set": {"video_id": "video_00000000000000000000000000"}, "error": {"status": 404, "type": "invalid_request_error", "code": "not_found", "param": null}}
   ]}
  ]

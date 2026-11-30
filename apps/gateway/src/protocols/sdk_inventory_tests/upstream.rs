@@ -4,7 +4,8 @@
 //! which the runners read back at `/__inventory/received`.
 //!
 //! A recorded body is its JSON, or for a multipart form `{"$form": {field:
-//! text, or {"filename", "bytes"} for a file part}}`, or `{"$bytes": n}`.
+//! text, or {"filename", "bytes"} for a file part}}`, or `{"$bytes": n}`,
+//! with the request's `$method` and `$path` (path and query) beside it.
 use axum::{
     Router,
     body::Bytes,
@@ -42,10 +43,16 @@ pub(super) fn router(received: Arc<Mutex<Received>>) -> Router {
                     // Counted before anything else: a request of any shape
                     // to any path reached the provider.
                     let request = parse(&headers, &bytes);
+                    let mut recorded = request.clone();
+                    if let Some(fields) = recorded.as_object_mut() {
+                        fields.insert("$method".into(), json!(method.as_str()));
+                        let target = uri.path_and_query().map_or(uri.path(), |p| p.as_str());
+                        fields.insert("$path".into(), json!(target));
+                    }
                     let count = {
                         let mut r = received.lock().unwrap();
                         r.count += 1;
-                        r.last = request.clone();
+                        r.last = recorded;
                         r.count
                     };
                     match answer(&method, uri.path(), &request, count) {
@@ -72,15 +79,17 @@ fn parse(headers: &HeaderMap, bytes: &[u8]) -> Value {
 }
 
 /// The parts of a multipart form, by name (a repeated name, `image[]`, is a
-/// list).
+/// list). Split as bytes: a file part's `bytes` is its exact length.
 fn form(bytes: &[u8], boundary: &str) -> Value {
-    let body = String::from_utf8_lossy(bytes);
+    let delimiter = format!("--{boundary}").into_bytes();
     let mut fields = Map::new();
-    for part in body.split(&format!("--{boundary}")) {
-        let Some((head, data)) = part.split_once("\r\n\r\n") else {
+    for part in split(bytes, &delimiter) {
+        let Some(at) = part.windows(4).position(|w| w == b"\r\n\r\n") else {
             continue;
         };
-        let data = data.strip_suffix("\r\n").unwrap_or(data);
+        let head = String::from_utf8_lossy(&part[..at]);
+        let data = &part[at + 4..];
+        let data = data.strip_suffix(b"\r\n").unwrap_or(data);
         let attribute = |key: &str| {
             head.split(';')
                 .find_map(|a| a.trim().strip_prefix(&format!("{key}=\"")))
@@ -92,7 +101,7 @@ fn form(bytes: &[u8], boundary: &str) -> Value {
         };
         let value = match attribute("filename") {
             Some(filename) => json!({"filename": filename, "bytes": data.len()}),
-            None => json!(data),
+            None => json!(String::from_utf8_lossy(data)),
         };
         match fields.get_mut(&name) {
             Some(Value::Array(list)) => list.push(value),
@@ -103,6 +112,17 @@ fn form(bytes: &[u8], boundary: &str) -> Value {
         }
     }
     Value::Object(fields)
+}
+
+/// `bytes` cut at every `delimiter`.
+fn split<'a>(mut bytes: &'a [u8], delimiter: &[u8]) -> Vec<&'a [u8]> {
+    let mut out = Vec::new();
+    while let Some(at) = bytes.windows(delimiter.len()).position(|w| w == delimiter) {
+        out.push(&bytes[..at]);
+        bytes = &bytes[at + delimiter.len()..];
+    }
+    out.push(bytes);
+    out
 }
 
 fn video(id: &str, request: &Value) -> Value {

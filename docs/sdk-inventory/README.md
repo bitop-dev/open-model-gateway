@@ -29,7 +29,7 @@ What each public `/v1` endpoint does with every request field the official clien
 
   The runner reads the reply through the SDK's own parsing, and checks the outcome:
   - an accepted case must succeed, streamed or not. The provider must have received `upstream`, or, for a route that reaches no provider (files, models, creating a batch), the SDK must have returned `response`. Every accepted case states one or both;
-  - a refused case must fail with the stated `error`: its status, `type`, `code` and `param` are compared (not the human-readable message).
+  - a refused case must fail with the stated `error`: its status, `type`, `code` and `param` are compared, and the API's own `message` where the case states one.
 
   Each case reaches the provider exactly once when it states `upstream`, and never otherwise; the runner and the test both count.
 - **The SDK's surface is complete.** Before sending anything, each runner reads the request fields its SDK documents from the installed SDK:
@@ -77,8 +77,9 @@ A row is one of three kinds:
 A field in parentheses, such as `(required only)` or `(unknown field)`, is not an SDK field: it probes the base request or a field no SDK documents.
 
 **A case** is the `base` request with the case's `set` fields replaced (top-level keys), and one of two outcomes:
-- `"expect": "accepted"`, with `upstream` (dotted paths into the body the provider received) and/or `response` (dotted paths into what the SDK returned), each with the value it must have. `"$absent"` means the key is not there, `"$present"` that it is, and a fixture's name stands for its value.
-- `"expect": "refused"`, with `error`: `{status, type, code, param}`, the documented OpenAI error shape the SDK raises. Generation refusals name no `param` (null); the Files API's do.
+- `"expect": "accepted"`, with `upstream` (dotted paths into the request the provider received) and/or `response` (dotted paths into what the SDK returned), each with the value it must have. `"$absent"` means the key is not there, `"$present"` that it is, `{"$not": value}` any value but that one, `{"$prefix": text}` a string that starts with that text, and a fixture's name stands for its value.
+  - The recorded request is its JSON body; for a multipart form, `{"$form": {name: text, or {"filename", "bytes"} for a file part}}` (a repeated name, such as `image[]`, is a list); for any other body, `{"$bytes": length}`. Beside it are `$method` and `$path` (path and query).
+- `"expect": "refused"`, with `error`: `{status, type, code, param}`, the documented OpenAI error shape the SDK raises, and optionally `message`, the API's exact message, for a refusal that names what it refused. Generation refusals name no `param` (null); the Files API's do.
 
 **Accepted options that are not run.** A documented option the gateway does not run may be accepted when it is null or the documented default, because either means the same as leaving it out (`apps/gateway/src/protocols/omitted.rs`). Such an option is never forwarded, and any other value is refused. The cases for each option show both.
 
@@ -89,6 +90,6 @@ A field in parentheses, such as `(required only)` or `(unknown field)`, is not a
    - an accepted case with what the upstream must receive, and a refused case for each value outside what the gateway takes;
    - for a nullable field, a null case;
    - for a field with a default, a case at the default.
-3. A new `kind` of reply (Messages, for example) is one more branch in three places: the mock upstream's `echo` in `sdk_inventory_tests.rs` and `result` in each runner. A new group of files is one more `#[dbtest::test]` there, and one more name in CI's `sdk-compat-python` step.
+3. A new `kind` of reply (Messages, for example) is one more branch in three places: the mock upstream's `answer` in `sdk_inventory_tests/upstream.rs` and `result` in each runner. A new group of files is one more `#[dbtest::test]` there, and one more name in CI's `sdk-compat-python` step.
 4. Run `cargo test -p open-model-gateway --lib --all-features protocols::sdk_inventory_tests`, with `DATABASE_URL` and, for the Python half, `OMG_SDK_PYTHON`. A failure lists the row, the case and what happened instead.
 5. Update `docs/protocol-matrix.md` when the change alters what an endpoint accepts.

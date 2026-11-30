@@ -71,10 +71,24 @@ function find(name) {
   }
   throw new Error(`${name} is in none of ${surface.declarations}`);
 }
+// The interfaces a declaration `extends`, by name: its own type parameters
+// and each parent's type arguments are skipped by depth, so `A<B, C>, D` is
+// two parents, `A` and `D`.
+function parents(head) {
+  let depth = 0;
+  let kept = "";
+  for (const c of head.replace(/^\s*(export )?(declare )?interface [A-Za-z0-9_]+/, "")) {
+    if (c === "<") depth++;
+    else if (c === ">") depth--;
+    else if (depth === 0) kept += c === "," ? "\n" : c;
+  }
+  kept = kept.trim();
+  if (!kept.startsWith("extends ")) return [];
+  return kept.slice("extends ".length).split("\n").map((p) => p.trim()).filter(Boolean);
+}
 function members(name) {
   const [head, body] = find(name);
-  const parents = head.replace(/^[^<]*<[^{]*?>(?= extends| *$)/, "").match(/ extends ([^{]+)/)?.[1].split(",").map((p) => p.trim().replace(/<.*$/, "")) ?? [];
-  const fields = parents.flatMap(members);
+  const fields = parents(head).flatMap(members);
   let depth = 0;
   for (const line of body.split("\n")) {
     const member = depth === 1 && line.match(/^\s*([a-z0-9_]+)\??:\s*(.*)$/);
@@ -125,15 +139,18 @@ function at(value, path) {
 const canonical = (v) => JSON.stringify(v, (_, x) => x && typeof x === "object" && !Array.isArray(x)
   ? Object.fromEntries(Object.entries(x).sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0))) : x);
 // `expected`: dotted paths into `actual` and the value each must have;
-// "$absent" means the key is not there, "$present" that it is, and
-// `{"$not": value}` any value but that one.
+// "$absent" means the key is not there, "$present" that it is,
+// `{"$not": value}` any value but that one, and `{"$prefix": text}` a string
+// that starts with that text.
 function compare(label, actual, expected) {
   for (const [path, want] of Object.entries(expected ?? {})) {
     const got = at(actual, path);
-    const negated = want && typeof want === "object" && !Array.isArray(want) && Object.keys(want).length === 1 && "$not" in want;
+    const only = (k) => want && typeof want === "object" && !Array.isArray(want) && Object.keys(want).length === 1 && k in want;
     const ok = want === "$absent" ? got === undefined
       : want === "$present" ? got !== undefined
-        : negated ? got !== undefined && canonical(got) !== canonical(want.$not) : canonical(got) === canonical(want);
+        : only("$not") ? got !== undefined && canonical(got) !== canonical(want.$not)
+          : only("$prefix") ? typeof got === "string" && got.startsWith(want.$prefix)
+            : canonical(got) === canonical(want);
     if (!ok) return `${label} ${path}: expected ${JSON.stringify(want)}, got ${JSON.stringify(got)}`;
   }
   return null;
@@ -247,15 +264,18 @@ for (const row of inventory.rows) {
         failures.push({ ...where, problem: `not an API error: ${error?.message ?? error}` });
         continue;
       }
-      const observed = { status: error.status, type: error.type ?? null, code: error.code ?? null, param: error.param ?? null, message: error.message };
+      // `message` is the API body's own, not the SDK's rendering of it.
+      const observed = { status: error.status, type: error.type ?? null, code: error.code ?? null, param: error.param ?? null, message: error.error?.message ?? null };
       if (c.expect !== "refused") {
         failures.push({ ...where, problem: "refused; the inventory says accepted", observed });
         continue;
       }
       refused++;
       const want = c.error;
+      // A refusal's `message` is compared only where the inventory states one.
       if (observed.status !== want.status || observed.type !== want.type
-          || observed.code !== want.code || observed.param !== want.param) {
+          || observed.code !== want.code || observed.param !== want.param
+          || ("message" in want && observed.message !== want.message)) {
         failures.push({ ...where, problem: "refused with another error", expected: want, observed });
       }
       continue;

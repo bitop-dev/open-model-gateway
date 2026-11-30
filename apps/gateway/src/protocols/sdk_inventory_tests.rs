@@ -170,9 +170,11 @@ fn every_inventory_row_is_proven_or_not_applicable() {
                                 && (stated("upstream") || stated("response")),
                             "{file}: `{field}`: an accepted case states what the upstream receives or what the SDK returns"
                         ),
-                        // The OpenAI error shape the SDK raises, whole.
+                        // The OpenAI error shape the SDK raises, whole, and
+                        // optionally its exact message.
                         Some("refused") => {
                             let error = &case["error"];
+                            let message = error.get("message");
                             assert!(
                                 case.get("upstream").is_none()
                                     && case.get("response").is_none()
@@ -180,8 +182,9 @@ fn every_inventory_row_is_proven_or_not_applicable() {
                                     && error["type"].is_string()
                                     && error["code"].is_string()
                                     && (error["param"].is_null() || error["param"].is_string())
-                                    && error.as_object().is_some_and(|e| e.len() == 4),
-                                "{file}: `{field}`: a refused case states status, type, code and param"
+                                    && message.is_none_or(|m| m.as_str().is_some_and(|m| !m.is_empty()))
+                                    && error.as_object().is_some_and(|e| e.len() == 4 + usize::from(message.is_some())),
+                                "{file}: `{field}`: a refused case states status, type, code and param (and may state message)"
                             );
                         }
                         other => panic!("{file}: `{field}`: expect {other:?}"),
