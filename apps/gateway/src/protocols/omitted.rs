@@ -35,9 +35,10 @@ impl<'de, D: Omission> Deserialize<'de> for Omitted<D> {
         }
     }
 }
+// Each marker is an empty enum whose `omits` lists the values that mean
+// the option's omission.
 macro_rules! omissions {
-    ($($(#[$doc:meta])* $name:ident: |$v:ident| $omits:expr;)*) => {$(
-        $(#[$doc])*
+    ($($name:ident: |$v:ident| $omits:expr;)*) => {$(
         pub(super) enum $name {}
         impl Omission for $name {
             fn omits($v: &Value) -> bool {
@@ -47,25 +48,25 @@ macro_rules! omissions {
     )*};
 }
 omissions! {
-    /// Null only: an option with no documented default value.
+    // Null only: an option with no default this gateway can stand behind.
     Null: |v| v.is_null();
-    /// Null or `false` (`logprobs`, `store`, `background`).
+    // Null or `false` (`logprobs`, `store`, `background`).
     NullOrFalse: |v| v.is_null() || *v == Value::Bool(false);
-    /// `true` (Chat's `parallel_tool_calls`, which the SDK does not make
-    /// nullable).
+    // `true` (Chat's `parallel_tool_calls`, which the SDK does not make
+    // nullable).
     True: |v| *v == Value::Bool(true);
-    /// Null or `true` (Responses' `parallel_tool_calls`).
+    // Null or `true` (Responses' `parallel_tool_calls`).
     NullOrTrue: |v| v.is_null() || *v == Value::Bool(true);
-    /// Null or `"auto"` (`service_tier`: the project's own tier).
+    // Null or `"auto"` (`service_tier`: the project's own tier).
     NullOrAuto: |v| v.is_null() || v == "auto";
-    /// Null or `["text"]` (Chat's `modalities`).
+    // Null or `["text"]` (Chat's `modalities`).
     NullOrText: |v| v.is_null() || v.as_array().is_some_and(|a| a.len() == 1 && a[0] == "text");
-    /// Null or an empty list (Responses' `include`).
+    // Null or an empty list (Responses' `include`).
     NullOrEmptyList: |v| v.is_null() || v.as_array().is_some_and(Vec::is_empty);
-    /// Null or an empty object (Chat's `logit_bias`).
+    // Null or an empty object (Chat's `logit_bias`).
     NullOrEmptyMap: |v| v.is_null() || v.as_object().is_some_and(serde_json::Map::is_empty);
-    /// `{"type":"text"}` (Chat's `response_format`, which the SDK does not
-    /// make nullable).
+    // `{"type":"text"}` (Chat's `response_format`, which the SDK does not
+    // make nullable).
     TextFormat: |v| v.as_object().is_some_and(|o| o.len() == 1 && o.get("type").is_some_and(|t| t == "text"));
 }
 
