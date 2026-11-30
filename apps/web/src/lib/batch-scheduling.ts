@@ -9,9 +9,15 @@ import type { Field, Values } from "./forms";
 import { parseCheckboxValues } from "./forms";
 
 export type Day = "mon" | "tue" | "wed" | "thu" | "fri" | "sat" | "sun";
-export type MetricsGate = { url: string; max_waiting?: number | null; max_running?: number | null; max_kv_cache_percent?: number | null };
+/** The metrics credential as the server shows it: its kind and a basic username, never a reference or value. */
+export type MetricsAuthView = { kind: "bearer" } | { kind: "basic"; username: string };
+/** A write's credential: absent keeps the stored one (same URL only), `none` removes it, the others replace it. */
+export type MetricsAuthInput = { kind: "none" } | { kind: "bearer"; token_ref: string } | { kind: "basic"; username: string; password_ref: string };
+export type MetricsGate = { url: string; max_waiting?: number | null; max_running?: number | null; max_kv_cache_percent?: number | null; auth?: MetricsAuthView | null };
+export type MetricsGateBody = Omit<MetricsGate, "auth"> & { auth?: MetricsAuthInput };
 export type TimeWindow = { timezone: string; days: Day[]; start: string; end: string };
 export type BatchScheduling = { max_concurrency: number; yield_live_threshold?: number | null; metrics?: MetricsGate | null; priority?: number | null; window?: TimeWindow | null };
+export type BatchSchedulingBody = Omit<BatchScheduling, "metrics"> & { metrics: MetricsGateBody | null };
 export type PauseReason = "outside_window" | "live_traffic" | "server_busy" | "metrics_unavailable" | "concurrency" | "fair_share" | "workers" | "rate_limited";
 export type MetricsReading = { checked_at: string; ok: boolean | null; waiting: number | null; running: number | null; kv_cache_permille: number | null; error: string | null };
 export type RouteBatchStatus = { queued_lines: number; waiting_batches: number; running_lines: number; paused_reason: PauseReason | null; checked_at: string | null; live_in_flight: number | null; metrics: MetricsReading | null };
@@ -65,10 +71,19 @@ export function metricsGateText(m: MetricsGate): string {
   ].filter(Boolean);
   return `Pause if ${limits.join(" or ")}`;
 }
+/** The metrics credential in plain words; references are never shown. */
+export function credentialText(auth: MetricsAuthView | null | undefined): string {
+  if (!auth) return "None";
+  return auth.kind === "bearer" ? "Bearer token · reference hidden" : `Basic · ${auth.username} · password reference hidden`;
+}
+const readingErrors: Record<string, string> = {
+  unauthorized: "credential refused",
+  credential_unavailable: "credential reference not resolvable",
+};
 /** The last server reading: "2 waiting · 4 running · KV cache 91.3%", or why it failed. */
 export function readingText(r: MetricsReading | null): string | null {
   if (!r) return null;
-  if (r.ok === false) return `Unavailable${r.error ? ` (${r.error.replace(/_/g, " ")})` : ""} · treated as busy`;
+  if (r.ok === false) return `Unavailable${r.error ? ` (${readingErrors[r.error] ?? r.error.replace(/_/g, " ")})` : ""} · treated as busy`;
   const parts = [r.waiting != null ? `${r.waiting} waiting` : null, r.running != null ? `${r.running} running` : null, r.kv_cache_permille != null ? `KV cache ${(r.kv_cache_permille / 10).toFixed(1)}%` : null].filter(Boolean);
   return parts.length ? parts.join(" · ") : "No vLLM gauges";
 }
@@ -86,6 +101,7 @@ export function settingsRows(s: BatchScheduling, prioritySupported: boolean): { 
     { label: "Batch lines at once", value: String(s.max_concurrency) },
     { label: "Yield to live traffic", value: s.yield_live_threshold ? `Pause when ${s.yield_live_threshold}+ live requests run` : "Off" },
     { label: "Server load signal", value: s.metrics ? metricsGateText(s.metrics) : "Off" },
+    ...(s.metrics ? [{ label: "Metrics credential", value: credentialText(s.metrics.auth) }] : []),
     ...(prioritySupported || s.priority ? [{ label: "Priority hint", value: s.priority ? `priority ${s.priority} on batch lines` : "Off" }] : []),
     { label: "Time window", value: s.window ? windowText(s.window) : "Any time" },
   ];
@@ -94,6 +110,10 @@ export function settingsRows(s: BatchScheduling, prioritySupported: boolean): { 
 const optionalInt = (min: number, max: number) => (value: string) => !value ? undefined : /^\d+$/.test(value) && Number(value) >= min && Number(value) <= max ? undefined : `Enter a whole number from ${min} to ${max}.`;
 const hhmm = (value: string) => /^([01]\d|2[0-3]):[0-5]\d$/.test(value) ? undefined : "Use HH:MM (24-hour).";
 const hasUrl = (v: Values) => !!v.metrics_url?.trim();
+const authIs = (kind: string) => (v: Values) => hasUrl(v) && v.metrics_auth === kind;
+/** The server takes `env:NAME` with an upper-case name on the provider allowlist. */
+const variableName = (value: string) => /^[A-Z_][A-Z0-9_]{0,127}$/.test(value) ? undefined : "Enter an upper-case environment variable name (A–Z, 0–9, _), not a secret or env: prefix.";
+const username = (value: string) => !value || Array.from(value).length > 128 || /[:\p{Cc}]/u.test(value) ? "Use 1–128 characters, with no colon." : undefined;
 const hasDays = (v: Values) => { try { return parseCheckboxValues(v.window_days || "[]").length > 0; } catch { return false; } };
 const localZone = () => { try { return Intl.DateTimeFormat().resolvedOptions().timeZone || "UTC"; } catch { return "UTC"; } };
 const str = (n: number | null | undefined) => n == null ? "" : String(n);
@@ -108,6 +128,7 @@ export function schedulingFields(s: BatchScheduling, prioritySupported: boolean)
     { name: "metrics_max_waiting", label: "Pause if waiting requests >", type: "number", min: 0, max: 100000, value: str(s.metrics?.max_waiting), placeholder: "No limit", visibleWhen: hasUrl, validate: optionalInt(0, 100000) },
     { name: "metrics_max_running", label: "Pause if running requests >", type: "number", min: 0, max: 100000, value: str(s.metrics?.max_running), placeholder: "No limit", visibleWhen: hasUrl, validate: optionalInt(0, 100000) },
     { name: "metrics_max_kv_cache_percent", label: "Pause if KV cache use > (%)", type: "number", min: 1, max: 100, value: str(s.metrics?.max_kv_cache_percent), placeholder: "No limit", visibleWhen: hasUrl, validate: optionalInt(1, 100) },
+    ...credentialFields(s.metrics),
   ];
   if (prioritySupported || s.priority) fields.push({ name: "priority", label: "vLLM priority for batch lines", type: "number", min: 1, max: 1000000, value: str(s.priority), placeholder: "Off", help: "Needs --scheduling-policy priority. Lower runs first; live traffic is 0.", validate: optionalInt(1, 1000000) });
   fields.push(
@@ -119,15 +140,43 @@ export function schedulingFields(s: BatchScheduling, prioritySupported: boolean)
   return fields;
 }
 
+/** The metrics credential: kept, removed or replaced. Only environment variable names are entered; the stored reference is never shown. */
+function credentialFields(stored: MetricsGate | null | undefined): Field[] {
+  const current = stored?.auth;
+  const options = [
+    ...(current ? [{ value: "keep", label: `Keep current (${current.kind === "bearer" ? "bearer token" : "basic"})` }] : []),
+    { value: "none", label: current ? "None (remove)" : "None" },
+    { value: "bearer", label: current ? "New bearer token" : "Bearer token" },
+    { value: "basic", label: current ? "New basic credential" : "Basic (username and password)" },
+  ];
+  return [
+    { name: "metrics_auth", label: "Metrics credential", type: "select", required: true, options, value: current ? "keep" : "none", visibleWhen: hasUrl,
+      help: "For a /metrics behind an auth proxy. Sent only to this URL.",
+      validate: (value, v) => value === "keep" && v.metrics_url?.trim() !== stored?.url ? "The URL changed: name the credential again, or choose None." : undefined },
+    { name: "metrics_token_variable", label: "Token environment variable name", maxLength: 128, placeholder: "METRICS_TOKEN", help: "The variable's name, never the token. It must be on GATEWAY_SECRET_ENV_ALLOWLIST.", visibleWhen: authIs("bearer"), requiredWhen: authIs("bearer"), validate: variableName },
+    { name: "metrics_username", label: "Username", maxLength: 128, value: current?.kind === "basic" ? current.username : "", visibleWhen: authIs("basic"), requiredWhen: authIs("basic"), validate: username },
+    { name: "metrics_password_variable", label: "Password environment variable name", maxLength: 128, placeholder: "METRICS_PASSWORD", help: "The variable's name, never the password. It must be on GATEWAY_SECRET_ENV_ALLOWLIST.", visibleWhen: authIs("basic"), requiredWhen: authIs("basic"), validate: variableName },
+  ];
+}
+function credentialBody(v: Values): MetricsAuthInput | undefined {
+  switch (v.metrics_auth) {
+    case "bearer": return { kind: "bearer", token_ref: `env:${v.metrics_token_variable!.trim()}` };
+    case "basic": return { kind: "basic", username: v.metrics_username!, password_ref: `env:${v.metrics_password_variable!.trim()}` };
+    case "none": return { kind: "none" };
+    default: return undefined;
+  }
+}
+
+const withCredential = (auth: MetricsAuthInput | undefined) => auth ? { auth } : {};
 const intOrNull = (value: string | undefined) => value?.trim() ? Number(value.trim()) : null;
 /** PUT body from dialog values (validated by the fields first). */
-export function schedulingBody(v: Values): BatchScheduling {
+export function schedulingBody(v: Values): BatchSchedulingBody {
   const days = parseCheckboxValues(v.window_days || "[]") as Day[];
   const url = v.metrics_url?.trim();
   return {
     max_concurrency: Number(v.max_concurrency),
     yield_live_threshold: intOrNull(v.yield_live_threshold),
-    metrics: url ? { url, max_waiting: intOrNull(v.metrics_max_waiting), max_running: intOrNull(v.metrics_max_running), max_kv_cache_percent: intOrNull(v.metrics_max_kv_cache_percent) } : null,
+    metrics: url ? { url, max_waiting: intOrNull(v.metrics_max_waiting), max_running: intOrNull(v.metrics_max_running), max_kv_cache_percent: intOrNull(v.metrics_max_kv_cache_percent), ...withCredential(credentialBody(v)) } : null,
     priority: intOrNull(v.priority),
     window: days.length ? { timezone: v.window_timezone!.trim(), days: DAYS.map(d => d.value).filter(d => days.includes(d)), start: v.window_start!.trim(), end: v.window_end!.trim() } : null,
   };

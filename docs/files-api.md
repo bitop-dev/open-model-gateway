@@ -54,6 +54,7 @@ The upload streams straight into the store. The gateway holds one network chunk 
   - The batch engine validates every batch line itself when a batch is created.
 - **Content type.** A plain client `type/subtype` is kept (for `vision`, only `image/*`). Downloads are always served as `application/octet-stream`.
 - **Failures leave nothing behind.** A refused, failed, interrupted or abandoned upload (client disconnect, the one-hour upload deadline) deletes any partial object and marks its metadata row deleted, which also releases its quota reservation.
+- **When the client still hears the refusal.** An upload refused before its file is read (purpose, store or form) reads and drops up to 64 KiB more of the body, for at most a second, before answering, so a small form gets its 400. A large upload refused mid-file (a failed type check, quota or size, a duplicate part after the file) is answered at once, and a client still sending may see the connection closed instead of the error (400 or 413).
 
 ## Errors
 
