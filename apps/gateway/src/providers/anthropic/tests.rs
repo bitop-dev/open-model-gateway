@@ -820,3 +820,138 @@ fn a_request_with_documents_alone_is_held_to_the_32_mb_request() {
         Some(InferenceError::InvalidField("document"))
     );
 }
+
+/// #931: a system message after the conversation started (a Chat or
+/// Responses request on an Anthropic route) goes upstream in place, as a
+/// `role: "system"` message; a leading one stays in the top-level `system`.
+#[test]
+fn a_mid_conversation_system_message_is_sent_in_place() {
+    let text = |role: Role, t: &str| Message {
+        role,
+        content: Some(t.into()),
+        tool_calls: vec![],
+        tool_call_id: None,
+        tool_result_is_error: false,
+    };
+    let mut req = request(false);
+    req.messages = vec![
+        text(Role::System, "leading"),
+        text(Role::User, "hello"),
+        text(Role::System, "mid"),
+        text(Role::Developer, "late developer"),
+        text(Role::Assistant, "ok"),
+    ];
+    let body = encode("upstream", &req).unwrap();
+    assert_eq!(body["system"], json!([{"type":"text","text":"leading"}]));
+    assert_eq!(
+        body["messages"],
+        json!([
+            {"role":"user","content":[{"type":"text","text":"hello"}]},
+            {"role":"system","content":[{"type":"text","text":"mid"},{"type":"text","text":"late developer"}]},
+            {"role":"assistant","content":[{"type":"text","text":"ok"}]},
+        ])
+    );
+}
+
+/// On a native route, the Messages request's own envelope goes upstream: the
+/// mid-conversation system message in place, with its cache hint.
+#[test]
+fn a_native_mid_conversation_system_message_is_forwarded_in_place() {
+    let request = super::super::contract::mid_system_cached_request();
+    let body = encode("upstream", &request).unwrap();
+    assert_eq!(body["system"], "leading");
+    let roles: Vec<&str> = body["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|m| m["role"].as_str().unwrap())
+        .collect();
+    assert_eq!(roles, ["user", "system", "assistant", "user"]);
+    assert_eq!(
+        body["messages"][1]["content"],
+        json!([{"type":"text","text":"mid","cache_control":{"type":"ephemeral"}}]),
+        "its cache hint goes upstream with it"
+    );
+}
+
+/// A Chat Completions request whose later system message Anthropic would
+/// refuse for its position is refused before admission, naming the role:
+/// each group of system turns must follow a user turn and be last or
+/// followed by an assistant turn.
+#[test]
+fn a_misplaced_mid_conversation_system_message_is_refused_before_admission() {
+    let text = |role: Role, t: &str| Message {
+        role,
+        content: Some(t.into()),
+        tool_calls: vec![],
+        tool_call_id: None,
+        tool_result_is_error: false,
+    };
+    for turns in [
+        vec![
+            (Role::User, "hi"),
+            (Role::Assistant, "ok"),
+            (Role::System, "late"),
+        ],
+        vec![
+            (Role::User, "hi"),
+            (Role::System, "mid"),
+            (Role::User, "again"),
+        ],
+        vec![
+            (Role::User, "hi"),
+            (Role::Assistant, "ok"),
+            (Role::Developer, "late"),
+            (Role::User, "again"),
+        ],
+    ] {
+        let mut req = request(false);
+        req.messages = turns.iter().map(|(r, t)| text(*r, t)).collect();
+        assert!(matches!(
+            encode("upstream", &req),
+            Err(InferenceError::InvalidField("messages.role"))
+        ));
+    }
+    // Consecutive system turns after a user turn, then an assistant turn, are
+    // one system message of several text blocks.
+    let mut req = request(false);
+    req.messages = [
+        (Role::User, "hi"),
+        (Role::System, "a"),
+        (Role::Developer, "b"),
+        (Role::Assistant, "ok"),
+    ]
+    .iter()
+    .map(|(r, t)| text(*r, t))
+    .collect();
+    let body = encode("upstream", &req).unwrap();
+    assert_eq!(
+        body["messages"][1],
+        json!({"role":"system","content":[{"type":"text","text":"a"},{"type":"text","text":"b"}]})
+    );
+    assert_eq!(body["messages"].as_array().unwrap().len(), 3);
+}
+
+/// Anthropic's own count receives a mid-conversation system message with its
+/// cache hint, as generation does. A count is never billed, so no price is
+/// checked for the hint here; generation checks it before any reservation.
+#[tokio::test]
+async fn the_native_count_sends_a_system_message_with_its_cache_hint() {
+    let mock = Mock::new(200, Some(br#"{"input_tokens":12}"#.to_vec())).await;
+    let counted = mock
+        .adapter
+        .count_input_tokens(
+            &target(),
+            &super::super::contract::mid_system_cached_request(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(counted, Some(12));
+    let sent = mock.capture.lock().unwrap()[0].2.clone();
+    assert_eq!(sent["messages"][1]["role"], "system");
+    assert_eq!(
+        sent["messages"][1]["content"][0]["cache_control"],
+        json!({"type":"ephemeral"})
+    );
+    assert!(sent.get("max_tokens").is_none());
+}

@@ -88,8 +88,9 @@ identity reference and endpoint (at most 64; the oldest key is evicted).
 
 - Chat Completions and Messages through the gateway's canonical text/function-tool
   request model; Responses is not supported.
-- Text user/assistant turns and a leading sequence of nonempty system messages.
-  Developer messages, late system messages, and assistant prefills are rejected.
+- Text user/assistant turns and nonempty system messages: leading ones form the
+  Converse system prompt, and a later one is appended to it, in order (#931).
+  Developer messages and assistant prefills are rejected.
 - Function tool definitions with object JSON schemas. `strict: true` is sent as
   Converse `toolSpec.strict: true`, for Chat Completions and Messages clients;
   absent/false strictness is Converse's default and sends nothing. Bedrock decides

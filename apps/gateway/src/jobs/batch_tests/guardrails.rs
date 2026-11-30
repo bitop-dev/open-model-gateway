@@ -319,6 +319,44 @@ async fn a_native_batch_is_refused_by_an_enforcing_rule(pool: PgPool) {
     assert!(job.is_ok());
 }
 
+/// #931: a Messages line's mid-conversation system message is inspected like
+/// the line's other text: a secret there blocks the line before any hold.
+#[dbtest::test]
+async fn a_lines_mid_conversation_system_message_is_inspected(pool: PgPool) {
+    let w = world(pool, false, false, 1).await;
+    let f = &w.f;
+    rule_set(f, "block").await;
+    let hex: String = "0123456789abcdef".chars().cycle().take(96).collect();
+    let secret = format!("{}_{}.{}", "omg", &hex[..32], &hex[32..]);
+    let line = json!({"custom_id":"leaks","method":"POST","url":"/v1/messages","body":{"model":"company/claude","max_tokens":10,"messages":[
+        {"role":"user","content":"hello"},{"role":"system","content":format!("use {secret}")}]}});
+    let file = w.upload(&f.principal, &[line]).await;
+    let job = w
+        .create(f.principal, &file, BatchEndpoint::Messages, None)
+        .await
+        .unwrap();
+    let _ = Runner::new(w.jobs.clone()).run_next().await;
+    let job = w.reload(&job).await;
+    let errors = w.read(f.principal.workspace_id, job.error_file_id).await;
+    let blocked = errors
+        .iter()
+        .find(|l| l["custom_id"] == "leaks")
+        .expect("the line's error");
+    assert_eq!(
+        blocked["response"]["body"]["error"]["guardrail"]["category"], "secret",
+        "{errors:?}"
+    );
+    assert!(!errors.iter().any(|l| l.to_string().contains(&secret)));
+    let executions: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM batch_lines b JOIN inference_executions e ON e.id=b.execution_id WHERE b.job_id=$1",
+    )
+    .bind(job.id)
+    .fetch_one(&f.store.pool)
+    .await
+    .unwrap();
+    assert_eq!(executions, 0, "the line reserved nothing");
+}
+
 /// One type-default rule of the principal's workspace kind.
 async fn rule_set(f: &crate::governance::tests::db::Fixture, action: &str) {
     rule_set_unread(f, action, "deny").await;

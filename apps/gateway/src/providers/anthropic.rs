@@ -275,28 +275,6 @@ fn content_blocks(message: &Message, images: &mut usize) -> Result<Vec<Value>> {
     }
     Ok(content)
 }
-/// Splits the messages into the system blocks and the conversation; system text may only lead.
-fn system_and_messages(request: &ChatRequest) -> Result<(Vec<Value>, Vec<Value>)> {
-    let mut system = vec![];
-    let mut messages = vec![];
-    let mut conversation = false;
-    let mut images = 0;
-    for message in &request.messages {
-        if matches!(message.role, Role::System | Role::Developer) {
-            if conversation || !message.tool_calls.is_empty() {
-                return Err(InferenceError::Unsupported);
-            }
-            if let Some(text) = &message.content {
-                system.push(json!({"type":"text","text":text.require_text()?}));
-            }
-            continue;
-        }
-        conversation = true;
-        let content = content_blocks(message, &mut images)?;
-        messages.push(json!({"role":if message.role == Role::Assistant { "assistant" } else { "user" },"content":content}));
-    }
-    Ok((system, messages))
-}
 /// Sampling fields carried from the Messages-API options.
 fn set_sampling(value: &mut Value, request: &ChatRequest) {
     if let Some(t) = request.temperature {
@@ -793,7 +771,9 @@ mod fidelity_tests;
 mod images;
 /// The native Messages envelope in the body (`set_native_overrides`).
 mod native;
+mod turns;
 use native::set_native_overrides;
+use turns::system_and_messages;
 #[cfg(test)]
 mod stream_property_tests;
 #[cfg(all(test, feature = "integration-tests"))]
