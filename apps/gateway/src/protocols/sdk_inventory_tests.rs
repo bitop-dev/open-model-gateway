@@ -182,8 +182,11 @@ fn every_inventory_row_is_proven_or_not_applicable() {
                                     && error["type"].is_string()
                                     && error["code"].is_string()
                                     && (error["param"].is_null() || error["param"].is_string())
-                                    && message.is_none_or(|m| m.as_str().is_some_and(|m| !m.is_empty()))
-                                    && error.as_object().is_some_and(|e| e.len() == 4 + usize::from(message.is_some())),
+                                    && message
+                                        .is_none_or(|m| m.as_str().is_some_and(|m| !m.is_empty()))
+                                    && error.as_object().is_some_and(
+                                        |e| e.len() == 4 + usize::from(message.is_some())
+                                    ),
                                 "{file}: `{field}`: a refused case states status, type, code and param (and may state message)"
                             );
                         }
