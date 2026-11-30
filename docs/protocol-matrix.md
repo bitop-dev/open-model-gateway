@@ -160,6 +160,8 @@ Requires exactly one `anthropic-version` header: `2023-06-01` or `2026-10-21` (t
 
 ### Claude Code field rules
 
+The paid real-client certification (#73) has a runbook and a script ([live acceptance](live-acceptance.md#6-claude-code-certification-73)). It has not been run: nothing below is certified with a real client.
+
 Deliveries 1–2 validate the field grammar into `ChatRequest.messages_options`; adapters enforce the following rules before admission and again before dispatch. Native Anthropic routes preserve validated block envelopes and signatures, not arbitrary caller JSON or headers. **400** below always means Anthropic `invalid_request_error` naming the field. OpenAI-style means OpenAI and OpenRouter; local means every approved compatible/vLLM/SGLang/Ollama profile.
 
 | Field | Anthropic | OpenAI-style | Bedrock Converse | Local |
