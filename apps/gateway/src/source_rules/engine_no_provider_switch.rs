@@ -31,8 +31,9 @@
 //!   provider added to an enum is refused without a list to update.
 //!
 //! A fifth rule: the only items the scanned files may take from `providers`
-//! are `ProviderAdapter`, `ProviderRegistry` and the items of a shared
-//! submodule (below).
+//! are `ProviderAdapter`, `ProviderRegistry`, the provider-neutral
+//! `providers::secrets` (reference allowlist and resolver) and the items of a
+//! shared submodule (below).
 //!
 //! The provider ids, adapter types, provider modules and provider-kind enums
 //! are read from the tree: ids from `ProviderAdapter::id` bodies and the
@@ -101,8 +102,11 @@ const STRICT: &[&str] = &[
 ];
 
 /// The only items the scanned files may take from `providers`, besides the
-/// items of a shared submodule.
-const PROVIDER_ITEMS: &[&str] = &["ProviderAdapter", "ProviderRegistry"];
+/// items of a shared submodule: the adapter trait, the registry and
+/// `secrets`, the provider-neutral reference allowlist and resolver (SMTP
+/// and a batch route's metrics credential use it too). Resolving an
+/// allowlisted `env:` reference names no provider.
+const PROVIDER_ITEMS: &[&str] = &["ProviderAdapter", "ProviderRegistry", "secrets"];
 
 /// Spellings a model name starts with (lowercase), pinned.
 const MODEL_PREFIXES: &[&str] = &[
@@ -1048,6 +1052,9 @@ pub fn line() {}",
             let found = problems(&[parse_fixture(path, import)], &names);
             assert_eq!(found.len(), 1, "{path}: {found:?}");
         }
+        // The provider-neutral reference resolver names no provider.
+        let secrets = "use crate::providers::secrets::{EnvSecrets, SecretResolver};";
+        assert!(problems(&[parse_fixture("jobs/schedule.rs", secrets)], &names).is_empty());
         let other = problems(
             &[parse_fixture("management/batch_scheduling.rs", import)],
             &names,

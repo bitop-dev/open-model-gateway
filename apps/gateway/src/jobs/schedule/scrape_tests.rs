@@ -401,3 +401,20 @@ fn a_read_view_written_back_keeps_the_stored_credential() {
         assert!(back.auth.unwrap().validate(&allow).is_err());
     }
 }
+
+/// A debug print of a gate shows the credential's kind and username only.
+#[test]
+fn a_debug_print_names_no_reference() {
+    let printed = format!(
+        "{:?}",
+        gate(
+            "http://h:1/metrics".into(),
+            Some(basic("scraper", "env:METRICS_PASSWORD"))
+        )
+    );
+    assert!(
+        printed.contains("Basic") && printed.contains("scraper"),
+        "{printed}"
+    );
+    assert!(!printed.contains("METRICS_PASSWORD"), "{printed}");
+}

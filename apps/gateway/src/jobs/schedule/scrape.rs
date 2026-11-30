@@ -127,7 +127,7 @@ pub enum MetricsAuthKind {
 /// secret value. In a write, an absent `auth` keeps the stored credential
 /// (see [`MetricsGate::keep_credential`]). Serialized, it shows its kind and
 /// username only: a reference is never returned.
-#[derive(Clone, Debug, PartialEq, Eq, Hash, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Hash, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct MetricsAuth {
     pub kind: MetricsAuthKind,
@@ -137,6 +137,15 @@ pub struct MetricsAuth {
     pub username: Option<String>,
     #[serde(default)]
     pub password_ref: Option<String>,
+}
+/// Shows what a read shows: the kind and username, never a reference.
+impl std::fmt::Debug for MetricsAuth {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("MetricsAuth")
+            .field("kind", &self.kind)
+            .field("username", &self.username)
+            .finish_non_exhaustive()
+    }
 }
 impl Serialize for MetricsAuth {
     fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
