@@ -172,10 +172,14 @@ def substitute(value):
     return bound.get(value, value) if isinstance(value, str) else value
 
 
+# Fixture requests are counted apart from the cases' (`fixtures` in the
+# report), so the test can account for every request the upstream saw.
+before_fixtures = received()["count"]
 for fixture in inventory.get("fixtures", []):
     made = method_of(fixture["call"])(**substitute(fixture["args"]))
     bound[fixture["bind"]] = getattr(made, fixture["take"])
     assert bound[fixture["bind"]], f"fixture {fixture['bind']}: no {fixture['take']}"
+fixture_requests = received()["count"] - before_fixtures
 
 method = method_of(surface["call"])
 parameters = set(inspect.signature(method).parameters)
@@ -253,6 +257,13 @@ for row in inventory["rows"]:
             failures.append({**where, "problem": problem})
 
 json.dump(
-    {"sdk": SDK, "accepted": accepted, "refused": refused, "dispatched": dispatched, "failures": failures},
+    {
+        "sdk": SDK,
+        "accepted": accepted,
+        "refused": refused,
+        "dispatched": dispatched,
+        "fixtures": fixture_requests,
+        "failures": failures,
+    },
     sys.stdout,
 )
