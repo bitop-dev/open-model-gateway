@@ -10,7 +10,7 @@ import { AdminGuardrails, WorkspaceGuardrailsAdmin, WorkspaceGuardrailsTab } fro
 import { GuardrailDecisions, GuardrailRequests } from "../pages/request-detail";
 import {
   guardrailsPath, inspectedSentence, inspectionSentence, outputHelp, platformGuardrailsPath, refusesWhole, ruleInput, stricterActions, stricterPart, toInput, typeDefaultPath,
-  type EffectiveEntry, type Kind, type Workload, type PlatformWorkspaceGuardrails, type RuleSet, type StoredRule, type TypeDefault, type WorkspaceGuardrails,
+  type EffectiveEntry, type Kind, type Workload, type PlatformWorkspaceGuardrails, type RuleSet, type StoredRule, type TypeDefault, type WorkspaceGuardrails, modelStatusReasons,
 } from "../lib/guardrails";
 import { attemptFilters, logsSearch, requestFilters, requestQuery } from "../lib/requests";
 import { dashboardHref, parseDashboardLocation } from "../lib/locations";
@@ -63,7 +63,8 @@ describe("Guardrails: wording and bodies (#840)", () => {
     // A Block rule also refuses what it can't read.
     expect(inspectionSentence(codes)).toContain("It also refuses a request it can't read (one with an image, audio or a document that isn't plain text), and a native batch when it is created.");
     expect(inspectionSentence(secrets)).not.toContain("can't read");
-    expect(inspectedSentence(["generation", "embeddings"])).toContain("the request is refused with a 503 under any rule, Monitor included");
+    expect(inspectedSentence(["generation", "embeddings"])).toContain("the request is refused with a 503 under any rule, Monitor included. Only a model rule's own detector call can leave a request unjudged");
+    expect(modelStatusReasons.unsupported).toContain("System One, or Chat Completions for a judge rule");
     expect(inspectionSentence({ ...secrets, input: { action: "off" } })).toBe("Off: checks nothing on input.");
     expect(inspectionSentence({ ...codes, workloads: ["embeddings"], detector: { ...codes.detector, patterns: undefined, pattern_count: 3 } })).toContain("3 custom patterns in the input of embeddings requests");
   });
