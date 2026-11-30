@@ -931,3 +931,27 @@ fn a_misplaced_mid_conversation_system_message_is_refused_before_admission() {
     );
     assert_eq!(body["messages"].as_array().unwrap().len(), 3);
 }
+
+/// Anthropic's own count receives a mid-conversation system message with its
+/// cache hint, as generation does. A count is never billed, so no price is
+/// checked for the hint here; generation checks it before any reservation.
+#[tokio::test]
+async fn the_native_count_sends_a_system_message_with_its_cache_hint() {
+    let mock = Mock::new(200, Some(br#"{"input_tokens":12}"#.to_vec())).await;
+    let counted = mock
+        .adapter
+        .count_input_tokens(
+            &target(),
+            &super::super::contract::mid_system_cached_request(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(counted, Some(12));
+    let sent = mock.capture.lock().unwrap()[0].2.clone();
+    assert_eq!(sent["messages"][1]["role"], "system");
+    assert_eq!(
+        sent["messages"][1]["content"][0]["cache_control"],
+        json!({"type":"ephemeral"})
+    );
+    assert!(sent.get("max_tokens").is_none());
+}

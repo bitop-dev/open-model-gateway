@@ -205,7 +205,11 @@ Each adapter has one rule. It also applies to a `system` or `developer` message 
 | OpenAI (Chat and Responses wires), OpenRouter, `openai_compatible`, vLLM, SGLang, Ollama | In place, with its role, as the wire carries it. A server whose chat template requires the system message first answers with its own error. |
 | Bedrock Converse | Converse has no system turn: the text is appended to the system prompt, after any earlier system text, in order. A `developer` message is refused (no change). |
 
-Nothing is dropped. A cache hint on the message's text block follows the cache-hint row above: preserved and priced on a native Anthropic route, validated and dropped on OpenAI-style and local routes, and **400 `cache_control`** on Bedrock. Claude Code 2.1.326 adds one by default; with `CLAUDE_CODE_DISABLE_EXPERIMENTAL_BETAS=1` it sends the message as a plain string.
+The system text is preserved on every route. A cache hint on the message's text block follows the cache-hint row above:
+
+- **Native Anthropic:** preserved. Generation prices it before any reservation. A token count sends it to Anthropic's count endpoint without a price check, since a count is never billed.
+- **OpenAI-style and local routes:** validated and dropped.
+- **Bedrock:** refused with **400 `cache_control`**. On a Message Batches line, the batch report gives such a line as `invalid_body` without naming the field. Claude Code 2.1.326 adds one by default; with `CLAUDE_CODE_DISABLE_EXPERIMENTAL_BETAS=1` it sends the message as a plain string.
 
 #### Structured output and strict tools on Anthropic and Bedrock routes
 
