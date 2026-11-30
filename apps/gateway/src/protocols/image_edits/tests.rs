@@ -46,6 +46,7 @@ fn parse(parts: &[P<'_>]) -> Result<ImageEditRequest> {
         &body(parts),
         1 << 20,
     )
+    .map(|(request, _)| request)
 }
 
 fn base<'a>() -> Vec<P<'a>> {
@@ -104,7 +105,8 @@ fn image_bytes_are_slices_of_the_received_body() {
         &bytes,
         1 << 20,
     )
-    .unwrap();
+    .unwrap()
+    .0;
     let range = bytes.as_ptr_range();
     assert!(range.contains(&r.images[0].bytes().as_ptr()));
 }
@@ -129,6 +131,40 @@ fn options_outside_the_subset_are_refused_by_name() {
     let mut parts = base();
     parts.push(P::Field("response_format", "url"));
     assert_eq!(parse(&parts).err(), Some(InferenceError::Unsupported));
+    // An object option arrives as bracketed parts, refused by its name.
+    let mut parts = base();
+    parts.push(P::Field("svg[background]", "transparent"));
+    assert_eq!(
+        parse(&parts).err(),
+        Some(InferenceError::InvalidField("svg"))
+    );
+    let mut parts = base();
+    parts.push(P::Field("partial_images", "1"));
+    assert_eq!(
+        parse(&parts).err(),
+        Some(InferenceError::InvalidField("partial_images"))
+    );
+}
+
+#[test]
+fn user_is_a_label_and_partial_images_zero_its_omission() {
+    let mut parts = base();
+    parts.push(P::Field("user", "u1"));
+    parts.push(P::Field("partial_images", "0"));
+    let (request, user) = parse_multipart(
+        &format!("multipart/form-data; boundary={BOUNDARY}"),
+        &body(&parts),
+        1 << 20,
+    )
+    .unwrap();
+    assert_eq!(user.as_deref(), Some("u1"));
+    assert_eq!((request.n, request.size), (1, None));
+    // Each at most once.
+    parts.push(P::Field("user", "u2"));
+    assert_eq!(
+        parse(&parts).err(),
+        Some(InferenceError::InvalidField("user"))
+    );
 }
 
 #[test]
@@ -227,6 +263,7 @@ fn parse_raw(body: Bytes) -> Result<ImageEditRequest> {
         &body,
         1 << 20,
     )
+    .map(|(request, _)| request)
 }
 
 #[test]

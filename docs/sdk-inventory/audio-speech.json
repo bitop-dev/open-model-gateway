@@ -48,6 +48,7 @@
    {"expect": "refused", "set": {"instructions": "cheerfully"}, "error": {"status": 400, "type": "unsupported_capability", "code": "unsupported_capability", "param": null}}
   ]},
   {"field": "stream_format", "cases": [
+   {"expect": "accepted", "set": {"stream_format": "audio"}, "upstream": {"stream_format": "$absent", "model": "tts-1"}, "response": {"content_type": "audio/mpeg"}},
    {"expect": "refused", "set": {"stream_format": "sse"}, "error": {"status": 400, "type": "unsupported_capability", "code": "unsupported_capability", "param": null}}
   ]},
   {"field": "(unknown field)", "cases": [

@@ -8,13 +8,16 @@
 //! - `mask` (optional file part): a PNG of the first image's size;
 //! - `prompt`, `model`, `n?` (1–4), `size?`, `quality?`,
 //!   `response_format?` (`b64_json` only; `url` is `unsupported_capability`,
-//!   the gateway never hosts files) and `stream?` (`false` only).
+//!   the gateway never hosts files), `stream?` (`false` only) and
+//!   `partial_images?` (`0` only: nothing streams);
+//! - `user?`: a client label (a Logs session id), never forwarded.
 //!
 //! OpenAI options outside the subset (`background`, `input_fidelity`,
-//! `output_format`, `output_compression`, `partial_images`, `stream=true`,
-//! `moderation`, `user`, `safety_identifier`, `markup`, `complexity`,
-//! `frame_count`, `frame_duration_ms`) are refused by name before routing,
-//! never dropped; any other field is invalid. Image bytes stay slices of the
+//! `output_format`, `output_compression`, `moderation`, `safety_identifier`,
+//! `markup`, `complexity`, `frame_count`, `frame_duration_ms`, `svg`, and
+//! `partial_images` or `stream` other than above) are refused by name before
+//! routing, never dropped; any other field is invalid. A form has no null:
+//! the SDKs leave a null option out of it. Image bytes stay slices of the
 //! received body. Filenames are read by the parser only to tell file parts
 //! from fields: never kept, logged or echoed, and neither is the prompt.
 use axum::{
@@ -47,24 +50,24 @@ const MAX_FIELD_BYTES: usize = 256;
 /// The prompt: its character bound at four UTF-8 bytes each.
 const MAX_PROMPT_BYTES: usize = IMAGE_MAX_PROMPT_CHARS * 4;
 
-/// OpenAI edit options the gateway does not implement, refused by name.
-pub(super) const UNSUPPORTED: [&str; 12] = [
+/// OpenAI edit options the gateway does not implement, refused by name (an
+/// object such as `svg` arrives as `svg[...]` parts).
+pub(super) const UNSUPPORTED: [&str; 11] = [
     "background",
     "input_fidelity",
     "output_format",
     "output_compression",
-    "partial_images",
     "moderation",
-    "user",
     "safety_identifier",
     "markup",
     "complexity",
     "frame_count",
     "frame_duration_ms",
+    "svg",
 ];
 
 /// The text fields of the subset.
-const FIELDS: [&str; 7] = [
+const FIELDS: [&str; 9] = [
     "model",
     "prompt",
     "n",
@@ -72,6 +75,8 @@ const FIELDS: [&str; 7] = [
     "quality",
     "response_format",
     "stream",
+    "partial_images",
+    "user",
 ];
 
 /// How the request names its images: one `image`, or `image[]` parts.
@@ -122,20 +127,23 @@ pub(super) fn count(value: &str) -> Result<u32> {
 }
 
 /// Strictly parse a multipart edit request into its canonical form.
+/// The request, and its `user` label.
 pub(crate) fn parse_multipart(
     content_type: &str,
     body: &Bytes,
     max_response_bytes: usize,
-) -> Result<ImageEditRequest> {
+) -> Result<(ImageEditRequest, Option<String>)> {
     let invalid = InferenceError::InvalidRequest;
     let boundary = multipart::boundary(content_type)?;
     let parts = multipart::parse(body, &boundary, MAX_PARTS)?;
     let (mut images, mut form, mut mask) = (Vec::new(), None, None);
     let (mut model, mut prompt, mut n, mut size, mut quality) = (None, None, None, None, None);
+    let mut user = None;
     let mut seen = std::collections::BTreeSet::new();
     for part in &parts {
         let name = part.name.as_str();
-        if let Some(field) = UNSUPPORTED.into_iter().find(|f| *f == name) {
+        let option = name.split_once('[').map_or(name, |(option, _)| option);
+        if let Some(field) = UNSUPPORTED.into_iter().find(|f| *f == option) {
             return Err(InferenceError::InvalidField(field));
         }
         match (name, part.filename.is_some()) {
@@ -212,7 +220,11 @@ pub(crate) fn parse_multipart(
                 "url" => return Err(InferenceError::Unsupported),
                 _ => return Err(InferenceError::InvalidField("response_format")),
             },
-            // Streaming partial images is not implemented.
+            "user" => user = Some(value),
+            // Streaming partial images is not implemented: no partial
+            // image is ever sent.
+            "partial_images" if value == "0" => {}
+            "partial_images" => return Err(InferenceError::InvalidField("partial_images")),
             _ if value == "false" => {}
             _ => return Err(InferenceError::InvalidField("stream")),
         }
@@ -228,7 +240,7 @@ pub(crate) fn parse_multipart(
         max_response_bytes,
     };
     request.validate()?;
-    Ok(request)
+    Ok((request, user))
 }
 
 pub async fn handle(
@@ -257,14 +269,14 @@ pub async fn handle(
             }
             Err(_) => return error(InferenceError::InvalidRequest),
         };
-        let request = match parse_multipart(&content_type, &body, cap) {
-            Ok(request) => request,
+        let (request, user) = match parse_multipart(&content_type, &body, cap) {
+            Ok(parsed) => parsed,
             Err(e) => return error(e),
         };
         // The request's images are slices of `body`; dropping this handle
         // leaves them as the only references.
         drop(body);
-        return respond(&engine, principal, request_id, request).await;
+        return respond(&engine, principal, request_id, request, user.as_deref()).await;
     }
     // The JSON form is read by the shared JSON body extractor, as every
     // other inference body is, with its refusals: 413 past the body's
@@ -318,6 +330,7 @@ pub async fn handle(
         mut request,
         images,
         mask,
+        user,
     } = form;
     let built = images
         .into_iter()
@@ -330,20 +343,25 @@ pub async fn handle(
         });
     let after = engine.limits().request_timeout + crate::inference::SETTLEMENT_DEADLINE;
     let response = match built {
-        Ok(()) => respond(&engine, principal, request_id, request).await,
+        Ok(()) => respond(&engine, principal, request_id, request, user.as_deref()).await,
         Err(e) => error(e),
     };
     super::file_input::holding(response, permit, after)
 }
 
+/// Runs the edit, with `user` as the request's Logs session label when no
+/// `X-Session-Id` header was sent, as on Chat Completions.
 async fn respond(
     engine: &Engine,
     principal: Principal,
     request_id: RequestId,
     request: ImageEditRequest,
+    user: Option<&str>,
 ) -> Response {
-    match engine
-        .execute_workload(principal, request, request_id.0)
+    let labels = crate::inference::client::current()
+        .with_body_session(crate::inference::client::openai_session(None, user));
+    match labels
+        .scope(engine.execute_workload(principal, request, request_id.0))
         .await
     {
         Ok(response) => Json(super::images::render(response)).into_response(),

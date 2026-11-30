@@ -52,43 +52,58 @@
    {"expect": "refused", "set": {"response_format": "url"}, "error": {"status": 400, "type": "unsupported_capability", "code": "unsupported_capability", "param": null}}
   ]},
   {"field": "background", "cases": [
-   {"expect": "refused", "set": {"background": "transparent"}, "error": {"status": 400, "type": "invalid_request_error", "code": "invalid_request_error", "param": null}}
+   {"expect": "accepted", "set": {"background": null}, "upstream": {"background": "$absent"}},
+   {"expect": "refused", "set": {"background": "transparent"}, "error": {"status": 400, "type": "invalid_request_error", "code": "invalid_request_error", "param": null, "message": "background"}}
   ]},
   {"field": "complexity", "cases": [
-   {"expect": "refused", "set": {"complexity": "low"}, "error": {"status": 400, "type": "invalid_request_error", "code": "invalid_request_error", "param": null}}
+   {"expect": "accepted", "set": {"complexity": null}, "upstream": {"complexity": "$absent"}},
+   {"expect": "refused", "set": {"complexity": "low"}, "error": {"status": 400, "type": "invalid_request_error", "code": "invalid_request_error", "param": null, "message": "complexity"}}
   ]},
   {"field": "frame_count", "cases": [
-   {"expect": "refused", "set": {"frame_count": 2}, "error": {"status": 400, "type": "invalid_request_error", "code": "invalid_request_error", "param": null}}
+   {"expect": "accepted", "set": {"frame_count": null}, "upstream": {"frame_count": "$absent"}},
+   {"expect": "refused", "set": {"frame_count": 2}, "error": {"status": 400, "type": "invalid_request_error", "code": "invalid_request_error", "param": null, "message": "frame_count"}}
   ]},
   {"field": "frame_duration_ms", "cases": [
-   {"expect": "refused", "set": {"frame_duration_ms": 100}, "error": {"status": 400, "type": "invalid_request_error", "code": "invalid_request_error", "param": null}}
+   {"expect": "accepted", "set": {"frame_duration_ms": null}, "upstream": {"frame_duration_ms": "$absent"}},
+   {"expect": "refused", "set": {"frame_duration_ms": 100}, "error": {"status": 400, "type": "invalid_request_error", "code": "invalid_request_error", "param": null, "message": "frame_duration_ms"}}
   ]},
   {"field": "moderation", "cases": [
-   {"expect": "refused", "set": {"moderation": "low"}, "error": {"status": 400, "type": "invalid_request_error", "code": "invalid_request_error", "param": null}}
+   {"expect": "accepted", "set": {"moderation": null}, "upstream": {"moderation": "$absent"}},
+   {"expect": "refused", "set": {"moderation": "low"}, "error": {"status": 400, "type": "invalid_request_error", "code": "invalid_request_error", "param": null, "message": "moderation"}}
   ]},
   {"field": "output_compression", "cases": [
-   {"expect": "refused", "set": {"output_compression": 50}, "error": {"status": 400, "type": "invalid_request_error", "code": "invalid_request_error", "param": null}}
+   {"expect": "accepted", "set": {"output_compression": null}, "upstream": {"output_compression": "$absent"}},
+   {"expect": "refused", "set": {"output_compression": 50}, "error": {"status": 400, "type": "invalid_request_error", "code": "invalid_request_error", "param": null, "message": "output_compression"}}
   ]},
   {"field": "output_format", "cases": [
-   {"expect": "refused", "set": {"output_format": "png"}, "error": {"status": 400, "type": "invalid_request_error", "code": "invalid_request_error", "param": null}}
+   {"expect": "accepted", "set": {"output_format": null}, "upstream": {"output_format": "$absent"}},
+   {"expect": "refused", "set": {"output_format": "png"}, "error": {"status": 400, "type": "invalid_request_error", "code": "invalid_request_error", "param": null, "message": "output_format"}},
+   {"expect": "refused", "set": {"output_format": "png"}, "error": {"status": 400, "type": "invalid_request_error", "code": "invalid_request_error", "param": null, "message": "output_format"}}
   ]},
   {"field": "partial_images", "cases": [
-   {"expect": "refused", "set": {"partial_images": 1}, "error": {"status": 400, "type": "invalid_request_error", "code": "invalid_request_error", "param": null}}
+   {"expect": "accepted", "set": {"partial_images": 0}, "upstream": {"partial_images": "$absent"}},
+   {"expect": "accepted", "set": {"partial_images": null}, "upstream": {"partial_images": "$absent"}},
+   {"expect": "refused", "set": {"partial_images": 1}, "error": {"status": 400, "type": "invalid_request_error", "code": "invalid_request_error", "param": null, "message": "partial_images"}}
   ]},
   {"field": "safety_identifier", "cases": [
-   {"expect": "refused", "set": {"safety_identifier": "u1"}, "error": {"status": 400, "type": "invalid_request_error", "code": "invalid_request_error", "param": null}}
+   {"expect": "accepted", "set": {"safety_identifier": null}, "upstream": {"safety_identifier": "$absent"}},
+   {"expect": "refused", "set": {"safety_identifier": "u1"}, "error": {"status": 400, "type": "invalid_request_error", "code": "invalid_request_error", "param": null, "message": "safety_identifier"}}
   ]},
   {"field": "stream", "cases": [
-   {"expect": "refused", "set": {"stream": true}, "error": {"status": 400, "type": "invalid_request_error", "code": "invalid_request_error", "param": null}}
+   {"expect": "accepted", "set": {"stream": false}, "upstream": {"stream": "$absent"}},
+   {"expect": "accepted", "set": {"stream": null}, "upstream": {"stream": "$absent"}},
+   {"expect": "refused", "set": {"stream": true}, "error": {"status": 400, "type": "invalid_request_error", "code": "invalid_request_error", "param": null, "message": "stream"}}
   ]},
   {"field": "style", "cases": [
-   {"expect": "refused", "set": {"style": "vivid"}, "error": {"status": 400, "type": "invalid_request_error", "code": "invalid_request_error", "param": null}}
+   {"expect": "accepted", "set": {"style": null}, "upstream": {"style": "$absent"}},
+   {"expect": "refused", "set": {"style": "vivid"}, "error": {"status": 400, "type": "invalid_request_error", "code": "invalid_request_error", "param": null, "message": "style"}}
   ]},
   {"field": "svg", "cases": [
-   {"expect": "refused", "set": {"svg": {"background": "transparent"}}, "error": {"status": 400, "type": "invalid_request_error", "code": "invalid_request_error", "param": null}}
+   {"expect": "accepted", "set": {"svg": null}, "upstream": {"svg": "$absent"}},
+   {"expect": "refused", "set": {"svg": {"background": "transparent"}}, "error": {"status": 400, "type": "invalid_request_error", "code": "invalid_request_error", "param": null, "message": "svg"}}
   ]},
   {"field": "user", "cases": [
-   {"expect": "refused", "set": {"user": "u1"}, "error": {"status": 400, "type": "invalid_request_error", "code": "invalid_request_error", "param": null}}
+   {"expect": "accepted", "set": {"user": "u1"}, "upstream": {"user": "$absent", "model": "gpt-image-1"}}
   ]},
   {"field": "(unknown field)", "cases": [
    {"expect": "refused", "set": {"unknown": 1}, "error": {"status": 400, "type": "invalid_request_error", "code": "invalid_request_error", "param": null}}
