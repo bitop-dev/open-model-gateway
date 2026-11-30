@@ -571,7 +571,24 @@ async fn inline_images_reach_the_responses_wire_as_input_image_parts() {
 /// #931: the Responses wire takes a system item at any position, in place.
 #[test]
 fn a_mid_conversation_system_message_keeps_its_place_on_the_responses_wire() {
-    let request = super::super::contract::mid_system_messages_request();
+    // A Responses request's later system item, as the Responses frontend
+    // passes it on (the only frontend that reaches this wire).
+    let text = |role: Role, t: &str| Message {
+        role,
+        content: Some(t.into()),
+        tool_calls: vec![],
+        tool_call_id: None,
+        tool_result_is_error: false,
+    };
+    let mut request = super::super::contract::mid_system_messages_request();
+    request.messages_options = None;
+    request.messages = vec![
+        text(Role::System, "leading"),
+        text(Role::User, "hello"),
+        text(Role::System, "mid"),
+        text(Role::Assistant, "ok"),
+        text(Role::User, "again"),
+    ];
     let body = super::encode("private", &request);
     let roles: Vec<&str> = body["input"]
         .as_array()

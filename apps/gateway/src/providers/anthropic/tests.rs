@@ -847,8 +847,7 @@ fn a_mid_conversation_system_message_is_sent_in_place() {
         body["messages"],
         json!([
             {"role":"user","content":[{"type":"text","text":"hello"}]},
-            {"role":"system","content":[{"type":"text","text":"mid"}]},
-            {"role":"system","content":[{"type":"text","text":"late developer"}]},
+            {"role":"system","content":[{"type":"text","text":"mid"},{"type":"text","text":"late developer"}]},
             {"role":"assistant","content":[{"type":"text","text":"ok"}]},
         ])
     );
@@ -912,8 +911,8 @@ fn a_misplaced_mid_conversation_system_message_is_refused_before_admission() {
             Err(InferenceError::InvalidField("messages.role"))
         ));
     }
-    // A group of consecutive system turns after a user turn, then an
-    // assistant turn, is one placement.
+    // Consecutive system turns after a user turn, then an assistant turn, are
+    // one system message of several text blocks.
     let mut req = request(false);
     req.messages = [
         (Role::User, "hi"),
@@ -924,5 +923,10 @@ fn a_misplaced_mid_conversation_system_message_is_refused_before_admission() {
     .iter()
     .map(|(r, t)| text(*r, t))
     .collect();
-    assert!(encode("upstream", &req).is_ok());
+    let body = encode("upstream", &req).unwrap();
+    assert_eq!(
+        body["messages"][1],
+        json!({"role":"system","content":[{"type":"text","text":"a"},{"type":"text","text":"b"}]})
+    );
+    assert_eq!(body["messages"].as_array().unwrap().len(), 3);
 }

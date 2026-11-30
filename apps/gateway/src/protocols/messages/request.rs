@@ -45,9 +45,9 @@ struct WireMessage {
     extra: Vec<String>,
 }
 /// An object `{role, content, ...}`, or the positional form `[role, content]`
-/// (exactly two items), as the derived parser read them: a repeated `role` or
-/// `content` and ill-typed values still fail (the generic 400). Other object
-/// keys are kept by name only, for `refuse_extra`.
+/// (exactly two items). A repeated `role` or `content`, or an ill-typed one,
+/// fails deserialization (the generic 400). Other object keys are kept by
+/// name only, for `refuse_extra`.
 impl<'de> Deserialize<'de> for WireMessage {
     fn deserialize<D: serde::Deserializer<'de>>(
         deserializer: D,

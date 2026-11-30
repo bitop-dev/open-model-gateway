@@ -2,7 +2,6 @@
 //! (Anthropic's `SystemMessageParam`: a string or text blocks, after a user
 //! turn, last or followed by an assistant turn, never first).
 use super::*;
-use crate::inference::error::FieldName;
 use crate::inference::types::Role;
 use crate::providers::messages::{ProviderClass, validate};
 use serde_json::json;
@@ -170,7 +169,6 @@ fn a_cache_hint_on_a_system_message_goes_only_to_a_native_route() {
     ] {
         assert!(validate(&plain, class).is_ok());
     }
-    let _ = FieldName::parse("x");
 }
 
 /// Guardrails read a mid-conversation system message as system text, in its
@@ -205,10 +203,9 @@ fn the_token_estimate_counts_a_system_message() {
     );
 }
 
-/// The message parser reads what the derived one did: the positional
-/// `[role, content]` form (exactly two items), and a repeated `role` or
-/// `content` fails as before. A system message's blank or missing text is
-/// named.
+/// The message parser reads the positional `[role, content]` form (exactly
+/// two items) and refuses a repeated `role` or `content`. A system message's
+/// blank, missing or non-string text is named.
 #[test]
 fn the_message_parser_keeps_its_forms_and_names_a_bad_text() {
     let positional = parse(body(json!([["user", "hi"], ["system", "mid"]]))).unwrap();
@@ -243,5 +240,44 @@ fn the_message_parser_keeps_its_forms_and_names_a_bad_text() {
             at(json!({"role":"system","content":[{"type":"text","text":text}]})),
             Err("messages.content.text".into())
         );
+    }
+}
+
+/// A leading system text and a later one are also read joined: Bedrock sends
+/// them next to each other in its system prompt.
+#[test]
+fn a_leading_and_a_later_system_text_are_read_joined() {
+    let r = parse(
+        json!({"model":"m","max_tokens":32,"system":"first-half","messages":[
+        {"role":"user","content":"hi"},{"role":"system","content":"second-half"}]}),
+    )
+    .unwrap();
+    let input = crate::guardrails::enforce::chat_inspection(&r);
+    assert!(
+        input
+            .segments
+            .iter()
+            .any(|s| s.text == "first-halfsecond-half")
+    );
+}
+
+/// A token count names a misplaced or malformed system message as a
+/// generation request does.
+#[test]
+fn a_count_names_what_it_refuses() {
+    for (messages, named) in [
+        (
+            json!([{"role":"system","content":"x"},{"role":"user","content":"hi"}]),
+            "messages.role",
+        ),
+        (
+            json!([{"role":"user","content":"hi"},{"role":"system","content":[{"type":"image","source":{}}]}]),
+            "messages.content.type",
+        ),
+    ] {
+        let refused = count(json!({"model":"m","messages":messages}))
+            .err()
+            .unwrap();
+        assert_eq!(field(refused), named);
     }
 }

@@ -275,10 +275,12 @@ fn content_blocks(message: &Message, images: &mut usize) -> Result<Vec<Value>> {
     }
     Ok(content)
 }
-/// Splits the messages into the system blocks and the conversation; system text may only lead.
+/// Splits the messages into the leading system blocks and the conversation,
+/// where a later system or developer message stays in place as a system
+/// message.
 fn system_and_messages(request: &ChatRequest) -> Result<(Vec<Value>, Vec<Value>)> {
     let mut system = vec![];
-    let mut messages = vec![];
+    let mut messages: Vec<Value> = vec![];
     let mut conversation = false;
     let mut images = 0;
     for message in &request.messages {
@@ -290,9 +292,17 @@ fn system_and_messages(request: &ChatRequest) -> Result<(Vec<Value>, Vec<Value>)
                 let block = json!({"type":"text","text":text.require_text()?});
                 if conversation {
                     // After the conversation started: in place, as Anthropic's
-                    // mid-conversation system message (#931). Its placement
-                    // rules and model support are the upstream's to apply.
-                    messages.push(json!({"role":"system","content":[block]}));
+                    // mid-conversation system message, consecutive ones as
+                    // one message of several text blocks. Its placement is
+                    // checked below; model support is the upstream's.
+                    match messages.last_mut() {
+                        Some(last) if last["role"] == "system" => {
+                            if let Some(blocks) = last["content"].as_array_mut() {
+                                blocks.push(block);
+                            }
+                        }
+                        _ => messages.push(json!({"role":"system","content":[block]})),
+                    }
                 } else {
                     system.push(block);
                 }
@@ -306,24 +316,15 @@ fn system_and_messages(request: &ChatRequest) -> Result<(Vec<Value>, Vec<Value>)
     check_system_placement(&messages)?;
     Ok((system, messages))
 }
-/// Anthropic's placement rule for system turns in `messages`, checked before
-/// admission so a request it would refuse is never reserved or sent: each
-/// run of consecutive system turns follows a user turn and is either last or
-/// followed by an assistant turn.
+/// Anthropic's placement rule for a system message in `messages`, checked
+/// before admission so a request it would refuse is never reserved or sent:
+/// it follows a user message and is either last or followed by an assistant
+/// message. (Consecutive ones are already one message.)
 fn check_system_placement(messages: &[Value]) -> Result<()> {
     let role = |i: usize| messages.get(i).and_then(|m| m["role"].as_str());
-    let mut i = 0;
-    while i < messages.len() {
-        if role(i) != Some("system") {
-            i += 1;
-            continue;
-        }
-        let start = i;
-        while role(i) == Some("system") {
-            i += 1;
-        }
-        let after_user = start > 0 && role(start - 1) == Some("user");
-        if !after_user || !matches!(role(i), None | Some("assistant")) {
+    for i in (0..messages.len()).filter(|&i| role(i) == Some("system")) {
+        let after_user = i > 0 && role(i - 1) == Some("user");
+        if !after_user || !matches!(role(i + 1), None | Some("assistant")) {
             return Err(InferenceError::InvalidField("messages.role"));
         }
     }

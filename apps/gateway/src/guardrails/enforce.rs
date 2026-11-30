@@ -550,6 +550,10 @@ fn mark_refused(decision: &mut Decision) {
 pub fn chat_inspection(request: &ChatRequest) -> Inspection<'_> {
     let mut input = Inspection::default();
     let mut system = Vec::new();
+    // Every system text in order: Bedrock sends a later system message right
+    // after the leading one (appended to its system prompt), so they are
+    // also read joined across the turns between them.
+    let mut every_system = Vec::new();
     for m in &request.messages {
         let part = match m.role {
             Role::System | Role::Developer => Part::System,
@@ -561,6 +565,7 @@ pub fn chat_inspection(request: &ChatRequest) -> Inspection<'_> {
                 input.push(text, part);
                 if part == Part::System {
                     system.push(text.as_str());
+                    every_system.push(text.as_str());
                 }
             }
             Some(crate::inference::types::Content::Parts(parts)) => {
@@ -575,6 +580,7 @@ pub fn chat_inspection(request: &ChatRequest) -> Inspection<'_> {
                             texts.push(text.as_str());
                             if part == Part::System {
                                 system.push(text.as_str());
+                                every_system.push(text.as_str());
                             }
                         }
                         // The text on both sides of an image is still read
@@ -605,6 +611,7 @@ pub fn chat_inspection(request: &ChatRequest) -> Inspection<'_> {
         }
     }
     join(&mut input, &mut system, Part::System);
+    join(&mut input, &mut every_system, Part::System);
     for tool in request.tools.iter() {
         input.push(&tool.name, Part::ToolDescription);
         if let Some(d) = &tool.description {
