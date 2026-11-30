@@ -331,6 +331,51 @@ async fn accepts(files: &FileStorage, purpose: Purpose) -> Result<(), UploadErro
 /// moved to the right purpose (a streamed re-encryption, never buffered) or
 /// discarded.
 #[cfg_attr(not(test), expect(clippy::too_many_lines, reason = "#499"))]
+/// How long a refused upload's remaining body is read before the answer.
+const DISCARD_TIME: std::time::Duration = std::time::Duration::from_secs(1);
+
+/// The fields before the file, and the file part's header. A purpose before
+/// the file decides how the file is checked and staged; the expiry is read
+/// with whatever follows the file, so its two fields may sit on either side.
+async fn head<S, E>(
+    files: &FileStorage,
+    form: &mut FormReader<S>,
+    fields: &mut Fields,
+) -> Result<
+    (
+        super::multipart::PartHeader,
+        Option<(&'static str, Purpose)>,
+    ),
+    UploadError,
+>
+where
+    S: Stream<Item = Result<Bytes, E>> + Unpin + Send + 'static,
+{
+    let header = loop {
+        let Some(part) = form.next_part().await.map_err(form_error)? else {
+            return Err(invalid("file is required", Some("file")));
+        };
+        match (part.name.as_str(), part.filename.is_some()) {
+            ("file", true) => break part,
+            ("file", false) => return Err(invalid("file must be a file part", Some("file"))),
+            (_, true) => return Err(invalid("Only one file part is allowed", None)),
+            (name, false) => read_field(form, fields, name).await?,
+        }
+    };
+    if files.runtime().store().is_none() {
+        return Err(UploadError::StoreOff);
+    }
+    let known = fields
+        .purpose
+        .is_some()
+        .then(|| fields.purpose())
+        .transpose()?;
+    if let Some((_, purpose)) = known {
+        accepts(files, purpose).await?;
+    }
+    Ok((header, known))
+}
+
 pub async fn receive<S, E>(
     files: &FileStorage,
     who: Uploader,
@@ -346,31 +391,16 @@ where
         .ok_or(invalid("Expected a multipart/form-data body", None))?;
     let mut form = FormReader::new(body, &boundary, max_bytes.saturating_add(FORM_OVERHEAD));
     let mut fields = Fields::default();
-    let header = loop {
-        let Some(part) = form.next_part().await.map_err(form_error)? else {
-            return Err(invalid("file is required", Some("file")));
-        };
-        match (part.name.as_str(), part.filename.is_some()) {
-            ("file", true) => break part,
-            ("file", false) => return Err(invalid("file must be a file part", Some("file"))),
-            (_, true) => return Err(invalid("Only one file part is allowed", None)),
-            (name, false) => read_field(&mut form, &mut fields, name).await?,
+    let (header, known) = match head(files, &mut form, &mut fields).await {
+        Ok(head) => head,
+        Err(e) => {
+            // Refused before the file was read: read (and drop) a little of
+            // what the client is still sending, so a small form gets this
+            // answer rather than a connection reset mid-upload.
+            form.discard(FORM_OVERHEAD, DISCARD_TIME).await;
+            return Err(e);
         }
     };
-    if files.runtime().store().is_none() {
-        return Err(UploadError::StoreOff);
-    }
-    // A purpose before the file decides how the file is checked and staged;
-    // the expiry is read with whatever follows the file, so its two fields
-    // may sit on either side.
-    let known = fields
-        .purpose
-        .is_some()
-        .then(|| fields.purpose())
-        .transpose()?;
-    if let Some((_, purpose)) = known {
-        accepts(files, purpose).await?;
-    }
     let filename = header
         .filename
         .as_deref()

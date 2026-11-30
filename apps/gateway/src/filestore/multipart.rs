@@ -93,6 +93,21 @@ where
         }
     }
 
+    /// Reads and drops what is left of the body: at most `limit` bytes,
+    /// within `time`. Nothing read is kept.
+    pub async fn discard(mut self, limit: u64, time: std::time::Duration) {
+        let _ = tokio::time::timeout(time, async {
+            let mut left = limit;
+            while let Some(Ok(chunk)) = self.body.next().await {
+                let Some(rest) = left.checked_sub(chunk.len() as u64) else {
+                    return;
+                };
+                left = rest;
+            }
+        })
+        .await;
+    }
+
     async fn fill(&mut self) -> Result<bool, FormError> {
         if self.eof {
             return Ok(false);
@@ -392,6 +407,32 @@ fn part_header(headers: &str) -> Result<PartHeader, FormError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn discard_reads_at_most_its_limit_of_what_is_left() {
+        use std::sync::{
+            Arc,
+            atomic::{AtomicUsize, Ordering},
+        };
+        let pulled = Arc::new(AtomicUsize::new(0));
+        let counter = pulled.clone();
+        let chunks = futures::stream::iter(
+            (0..10).map(|_| Ok::<_, std::io::Error>(Bytes::from(vec![b'x'; 100]))),
+        )
+        .inspect(move |_| {
+            counter.fetch_add(1, Ordering::SeqCst);
+        });
+        FormReader::new(Box::pin(chunks), "b", u64::MAX)
+            .discard(250, std::time::Duration::from_secs(1))
+            .await;
+        // Two chunks fit the limit; the third, which does not, is the last read.
+        assert_eq!(pulled.load(Ordering::SeqCst), 3);
+        // A body that ends sooner is read to its end.
+        let short = futures::stream::iter([Ok::<_, std::io::Error>(Bytes::from_static(b"end"))]);
+        FormReader::new(short, "b", u64::MAX)
+            .discard(250, std::time::Duration::from_secs(1))
+            .await;
+    }
 
     fn form(boundary: &str, parts: &[(&str, Option<&str>, &[u8])]) -> Vec<u8> {
         let mut out = Vec::new();
