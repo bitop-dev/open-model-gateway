@@ -125,12 +125,15 @@ function at(value, path) {
 const canonical = (v) => JSON.stringify(v, (_, x) => x && typeof x === "object" && !Array.isArray(x)
   ? Object.fromEntries(Object.entries(x).sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0))) : x);
 // `expected`: dotted paths into `actual` and the value each must have;
-// "$absent" means the key is not there, "$present" that it is.
+// "$absent" means the key is not there, "$present" that it is, and
+// `{"$not": value}` any value but that one.
 function compare(label, actual, expected) {
   for (const [path, want] of Object.entries(expected ?? {})) {
     const got = at(actual, path);
+    const negated = want && typeof want === "object" && !Array.isArray(want) && Object.keys(want).length === 1 && "$not" in want;
     const ok = want === "$absent" ? got === undefined
-      : want === "$present" ? got !== undefined : canonical(got) === canonical(want);
+      : want === "$present" ? got !== undefined
+        : negated ? got !== undefined && canonical(got) !== canonical(want.$not) : canonical(got) === canonical(want);
     if (!ok) return `${label} ${path}: expected ${JSON.stringify(want)}, got ${JSON.stringify(got)}`;
   }
   return null;
@@ -146,13 +149,16 @@ async function received() {
 // `fixtures`: requests made once, before the cases, whose results the cases
 // name: `{"bind": "$file", "call": "files.create", "args": {…}, "take": "id"}`
 // makes "$file" in a case stand for the created object's `id`. An argument
-// `{"$upload": {"name", "text"}}` is a file of that name and content.
+// `{"$upload": {"name", "text" | "base64"}}` is a file of that name and content.
 const bound = {};
 const owner = (call) => call.split(".").slice(0, -1).reduce((o, k) => o[k], client);
 async function upload(value) {
   if (Array.isArray(value)) return Promise.all(value.map(upload));
-  if (!value || typeof value !== "object") return typeof value === "string" && value in bound ? bound[value] : value;
-  if (value.$upload) return toFile(Buffer.from(value.$upload.text, "utf8"), value.$upload.name);
+  if (!value || typeof value !== "object") return typeof value === "string" && Object.hasOwn(bound, value) ? bound[value] : value;
+  if (value.$upload) {
+    const { name, text, base64 } = value.$upload;
+    return toFile(base64 === undefined ? Buffer.from(text, "utf8") : Buffer.from(base64, "base64"), name);
+  }
   return Object.fromEntries(await Promise.all(Object.entries(value).map(async ([k, v]) => [k, await upload(v)])));
 }
 for (const fixture of inventory.fixtures ?? []) {
@@ -170,6 +176,9 @@ async function call(body) {
     delete body[name];
     return value;
   });
+  // A call with path parameters takes no body or query here: anything left
+  // would reach the SDK as request options, which it drops.
+  if (args.length > 0) assert.deepEqual(Object.keys(body), [], `${surface.call}: fields besides its path`);
   const rest = Object.keys(body).length > 0 ? [body] : [];
   return owner(surface.call)[method](...args, ...rest);
 }
@@ -204,7 +213,7 @@ async function result(value, streamed) {
       return JSON.parse(JSON.stringify(value));
   }
 }
-const substitute = (value) => JSON.parse(JSON.stringify(value), (_, v) => (typeof v === "string" && v in bound ? bound[v] : v));
+const substitute = (value) => JSON.parse(JSON.stringify(value), (_, v) => (typeof v === "string" && Object.hasOwn(bound, v) ? bound[v] : v));
 
 for (const row of inventory.rows) {
   for (const [index, c] of (row.cases ?? []).entries()) {
@@ -229,7 +238,7 @@ for (const row of inventory.rows) {
         failures.push({ ...where, problem: `not an API error: ${error?.message ?? error}` });
         continue;
       }
-      const observed = { status: error.status, type: error.type, code: error.code, param: error.param, message: error.message };
+      const observed = { status: error.status, type: error.type ?? null, code: error.code ?? null, param: error.param ?? null, message: error.message };
       if (c.expect !== "refused") {
         failures.push({ ...where, problem: "refused; the inventory says accepted", observed });
         continue;
@@ -237,7 +246,7 @@ for (const row of inventory.rows) {
       refused++;
       const want = c.error;
       if (observed.status !== want.status || observed.type !== want.type
-          || observed.code !== want.code || (observed.param ?? null) !== want.param) {
+          || observed.code !== want.code || observed.param !== want.param) {
         failures.push({ ...where, problem: "refused with another error", expected: want, observed });
       }
       continue;
@@ -247,7 +256,7 @@ for (const row of inventory.rows) {
       continue;
     }
     accepted++;
-    const problem = (c.upstream && compare("upstream", after.last, c.upstream))
+    const problem = (c.upstream && compare("upstream", after.last, substitute(c.upstream)))
       || compare("response", outcome.value, c.response && substitute(c.response));
     if (problem) failures.push({ ...where, problem });
   }

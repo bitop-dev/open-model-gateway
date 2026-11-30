@@ -285,6 +285,35 @@ mod fixtures {
             "purpose-first trailing expiry applies"
         );
         fixtures.observe(&c);
+        // A purpose repeated after the file is a duplicate field, never a
+        // second choice of purpose for a file checked and staged for the first.
+        let repeated = format!(
+            "--B\r\nContent-Disposition: form-data; name=\"purpose\"\r\n\r\nbatch\r\n--B\r\nContent-Disposition: form-data; name=\"file\"; filename=\"input.jsonl\"\r\n\r\n{line}\r\n--B\r\nContent-Disposition: form-data; name=\"purpose\"\r\n\r\nuser_data\r\n--B--\r\n"
+        );
+        let c = capture(
+            "POST",
+            "/v1/files",
+            app.clone()
+                .oneshot(
+                    Request::builder()
+                        .method("POST")
+                        .uri("/v1/files")
+                        .header("authorization", format!("Bearer {key}"))
+                        .header("content-type", "multipart/form-data; boundary=B")
+                        .body(Body::from(repeated))
+                        .unwrap(),
+                )
+                .await
+                .unwrap(),
+        )
+        .await;
+        let error: Value = serde_json::from_slice(&c.bytes).expect("duplicate purpose JSON kind");
+        assert!(
+            c.status == StatusCode::BAD_REQUEST
+                && error["error"]["message"] == "Duplicate form field",
+            "a purpose after the file is a duplicate field"
+        );
+        fixtures.observe(&c);
 
         use base64::Engine as _;
         let png = base64::engine::general_purpose::STANDARD

@@ -51,8 +51,8 @@ The Python SDK is installed by CI's read-only `sdk-compat-python` job from `test
 ```
 
 **File-level fields:**
-- `kind` tells the runner how to read the reply: `chat` or `responses` (streams read to their end), `page` (a list: its `data` and `has_more`), `content` (a file's bytes, as `text`), or `object` (any other JSON object).
-- `fixtures` (optional): requests made once before the cases, whose results the cases name. `{"bind": "$file", "call": "files.create", "args": {…}, "take": "id"}` makes `"$file"` in a case, or in another fixture, stand for the created object's `id`. An argument `{"$upload": {"name": "…", "text": "…"}}` is a file of that name and content.
+- `kind` tells the runner how to read the reply: `chat` or `responses` (streams read to their end), `page` (a list: its `data` and `has_more`), `content` (a file's bytes, as `text`), `object` (any other JSON object), or `none` for a file whose rows are all not applicable (no `surfaces`, run by no test). Extras the SDK does not document go in the body, or in the query string for a `GET` endpoint.
+- `fixtures` (optional): requests made once before the cases, whose results the cases name. `{"bind": "$file", "call": "files.create", "args": {…}, "take": "id"}` makes `"$file"` in a case, or in another fixture, stand for the created object's `id`. An argument `{"$upload": {"name": "…", "text": "…"}}` (or `"base64"` for binary content) is a file of that name and content, in cases as in fixtures.
 - `test` is the default proof of every row.
 - `surfaces` names, per SDK:
   - the package version, which must equal the installed one;

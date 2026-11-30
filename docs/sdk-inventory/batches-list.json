@@ -35,7 +35,7 @@
    {"expect": "refused", "set": {"limit": 0}, "error": {"status": 400, "type": "invalid_request_error", "code": "invalid_request_error", "param": null}}
   ]},
   {"field": "after", "cases": [
-   {"expect": "accepted", "set": {"after": "$batch"}, "response": {"data.0.object": "batch"}},
+   {"expect": "accepted", "set": {"after": "$batch"}, "response": {"data.0.id": {"$not": "$batch"}, "data.0.object": "batch"}},
    {"expect": "refused", "set": {"after": "nope"}, "error": {"status": 404, "type": "invalid_request_error", "code": "not_found", "param": null}}
   ]}
  ]

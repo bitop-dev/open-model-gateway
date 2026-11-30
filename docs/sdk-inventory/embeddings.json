@@ -38,12 +38,14 @@
    {"expect": "refused", "set": {"input": [1, 2]}, "error": {"status": 400, "type": "invalid_request_error", "code": "invalid_request_error", "param": null}},
    {"expect": "refused", "set": {"input": [[1, 2]]}, "error": {"status": 400, "type": "invalid_request_error", "code": "invalid_request_error", "param": null}},
    {"expect": "refused", "set": {"input": []}, "error": {"status": 400, "type": "invalid_request_error", "code": "invalid_request_error", "param": null}},
-   {"expect": "refused", "set": {"input": null}, "error": {"status": 400, "type": "invalid_request_error", "code": "invalid_request_error", "param": null}}
+   {"expect": "refused", "set": {"input": null}, "error": {"status": 400, "type": "invalid_request_error", "code": "invalid_request_error", "param": null}},
+   {"expect": "refused", "set": {"input": ""}, "error": {"status": 400, "type": "invalid_request_error", "code": "invalid_request_error", "param": null}}
   ]},
   {"field": "dimensions", "cases": [
    {"expect": "accepted", "set": {"dimensions": 3}, "upstream": {"dimensions": 3}},
    {"expect": "refused", "set": {"dimensions": 0}, "error": {"status": 400, "type": "invalid_request_error", "code": "invalid_request_error", "param": null}},
-   {"expect": "accepted", "set": {"dimensions": null}, "upstream": {"dimensions": "$absent"}}
+   {"expect": "accepted", "set": {"dimensions": null}, "upstream": {"dimensions": "$absent"}},
+   {"expect": "refused", "set": {"dimensions": 16385}, "error": {"status": 400, "type": "invalid_request_error", "code": "invalid_request_error", "param": null}}
   ]},
   {"field": "encoding_format", "cases": [
    {"expect": "accepted", "set": {"encoding_format": "float"}, "upstream": {"encoding_format": "float"}, "response": {"data.0.embedding": [0.25, -0.5, 1.0]}},

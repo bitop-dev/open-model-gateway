@@ -24,13 +24,13 @@
   }
  },
  "base": {},
- "fixtures": [{"bind": "$file", "call": "files.create", "args": {"purpose": "batch", "file": {"$upload": {"name": "lines.jsonl", "text": "{\"custom_id\": \"a\", \"method\": \"POST\", \"url\": \"/v1/chat/completions\", \"body\": {\"model\": \"company/smart\", \"messages\": [{\"role\": \"user\", \"content\": \"hi\"}], \"max_tokens\": 5}}\n"}}}, "take": "id"}],
+ "fixtures": [{"bind": "$file", "call": "files.create", "args": {"purpose": "batch", "file": {"$upload": {"name": "fixture.jsonl", "text": "{\"custom_id\": \"a\", \"method\": \"POST\", \"url\": \"/v1/chat/completions\", \"body\": {\"model\": \"company/smart\", \"messages\": [{\"role\": \"user\", \"content\": \"hi\"}], \"max_tokens\": 5}}\n"}}}, "take": "id"}],
  "rows": [
   {"field": "(no parameters)", "cases": [
-   {"expect": "accepted", "set": {}, "response": {"data.0.object": "file", "data.0.id": "$present"}}
+   {"expect": "accepted", "set": {}, "response": {"data.0.filename": "fixture.jsonl"}}
   ]},
   {"field": "purpose", "cases": [
-   {"expect": "accepted", "set": {"purpose": "batch"}, "response": {"data.0.purpose": "batch"}},
+   {"expect": "accepted", "set": {"purpose": "user_data"}, "response": {"data.0.purpose": "user_data"}},
    {"expect": "refused", "set": {"purpose": "nonsense"}, "error": {"status": 400, "type": "invalid_request_error", "code": "invalid_request_error", "param": "purpose"}}
   ]},
   {"field": "limit", "cases": [
@@ -38,11 +38,11 @@
    {"expect": "refused", "set": {"limit": 0}, "error": {"status": 400, "type": "invalid_request_error", "code": "invalid_request_error", "param": "limit"}}
   ]},
   {"field": "order", "cases": [
-   {"expect": "accepted", "set": {"order": "asc"}, "response": {"data.0.object": "file"}},
+   {"expect": "accepted", "set": {"order": "asc", "limit": 1}, "response": {"data.0.filename": "lines.jsonl", "data.1": "$absent"}},
    {"expect": "refused", "set": {"order": "sideways"}, "error": {"status": 400, "type": "invalid_request_error", "code": "invalid_request_error", "param": "order"}}
   ]},
   {"field": "after", "cases": [
-   {"expect": "accepted", "set": {"after": "$file", "order": "asc"}, "response": {"data": []}},
+   {"expect": "accepted", "set": {"after": "$file"}, "response": {"data.0.id": {"$not": "$file"}, "data.0.object": "file"}},
    {"expect": "refused", "set": {"after": "nope"}, "error": {"status": 400, "type": "invalid_request_error", "code": "invalid_request_error", "param": "after"}}
   ]},
   {"field": "(unknown field)", "cases": [

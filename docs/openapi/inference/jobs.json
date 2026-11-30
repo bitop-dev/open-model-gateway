@@ -1345,7 +1345,7 @@
             "status": 400,
             "envelope": "FileErrorEnvelope",
             "code": "invalid_request_error",
-            "trigger": "Unknown/duplicate form fields, malformed multipart or bad expiry. Empty file, batch head not beginning with { after optional BOM/ASCII whitespace or containing NUL in its first 4096 bytes, or unrecognized vision signature are refused with param=file. A trailing part after file when purpose preceded file is malformed multipart (param=null when the preceding fields were valid)."
+            "trigger": "Unknown/duplicate form fields, malformed multipart or bad expiry. Empty file, batch head not beginning with { after optional BOM/ASCII whitespace or containing NUL in its first 4096 bytes, or unrecognized vision signature are refused with param=file. A second file part, or a purpose repeated after the file, is refused (param=null)."
           }
         ]
       }

@@ -1,7 +1,7 @@
 //! Files API upload pipeline shared by `POST /v1/files` (inference keys) and
 //! the dashboard upload (browser sessions): a streamed multipart form
 //! (`purpose`, optional `expires_after[anchor]`/`expires_after[seconds]`,
-//! then `file` as the last part) written straight into the encrypted store.
+//! and `file`, in any order) written straight into the encrypted store.
 //!
 //! Nothing is buffered beyond one network chunk plus the first 4 KiB of the
 //! file (basic type sniffing); contents never reach logs, audit or metrics.
@@ -252,7 +252,8 @@ impl Fields {
     }
 
     /// `(OpenAI purpose, store purpose, expires_after)`.
-    fn validate(&self) -> Result<(&'static str, Purpose, Option<TimeDelta>), UploadError> {
+    /// `(OpenAI purpose, store purpose)`.
+    fn purpose(&self) -> Result<(&'static str, Purpose), UploadError> {
         let requested = self
             .purpose
             .as_deref()
@@ -262,6 +263,11 @@ impl Fields {
             .into_iter()
             .find(|p| *p == requested)
             .ok_or(invalid("Unsupported purpose", Some("purpose")))?;
+        Ok((api_purpose, store_purpose))
+    }
+
+    fn validate(&self) -> Result<(&'static str, Purpose, Option<TimeDelta>), UploadError> {
+        let (api_purpose, store_purpose) = self.purpose()?;
         let expires_after = match (self.anchor.as_deref(), self.seconds.as_deref()) {
             (None, None) => None,
             (Some("created_at"), Some(s)) => Some(TimeDelta::seconds(
@@ -354,12 +360,15 @@ where
     if files.runtime().store().is_none() {
         return Err(UploadError::StoreOff);
     }
+    // A purpose before the file decides how the file is checked and staged;
+    // the expiry is read with whatever follows the file, so its two fields
+    // may sit on either side.
     let known = fields
         .purpose
         .is_some()
-        .then(|| fields.validate())
+        .then(|| fields.purpose())
         .transpose()?;
-    if let Some((_, purpose, _)) = known {
+    if let Some((_, purpose)) = known {
         accepts(files, purpose).await?;
     }
     let filename = header
@@ -369,7 +378,7 @@ where
         .unwrap_or_else(|| "file".to_owned());
     // Provisional store purpose while the real one is unknown.
     let staged_purpose = match known {
-        Some((_, p, _)) => p,
+        Some((_, p)) => p,
         None if filename.to_ascii_lowercase().ends_with(".jsonl") => Purpose::BatchInput,
         None => Purpose::UserFile,
     };
@@ -395,7 +404,7 @@ where
         content_type: client_type,
         max_bytes: Some(max_bytes),
         api_purpose: Some(known.map_or(String::new(), |k| k.0.to_owned())),
-        expires_after: known.and_then(|k| k.2),
+        expires_after: None,
         quota: QuotaMode::Enforce,
         ..NewFile::new(staged_purpose, Some(who.workspace_id))
     };
@@ -435,10 +444,10 @@ where
                 read_field(&mut form, &mut fields, &part.name).await?;
             }
             let (api, purpose, expires_after) = fields.validate()?;
-            if let Some((_, known, _)) = known {
-                // The purpose came first: the file was checked and staged
-                // for it, and only an expiry can still follow.
-                debug_assert!(purpose == known);
+            if let Some((api, purpose)) = known {
+                // The purpose came first: the file was checked and staged for
+                // it, and stays so (a purpose after the file is a duplicate
+                // field, refused above); only the expiry is new here.
                 return Ok((api, purpose, expires_after));
             }
             accepts(files, purpose).await?;

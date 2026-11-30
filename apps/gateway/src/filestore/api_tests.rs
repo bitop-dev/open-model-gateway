@@ -900,6 +900,122 @@ fn file_first(name: &str, data: &[u8], fields: &[(&str, &str)]) -> Vec<u8> {
     out
 }
 
+/// A form with `before` fields, the file, then `after` fields; `tail` is
+/// what follows them (the closing delimiter, unless a test cuts it off).
+fn purpose_first(
+    before: &[(&str, &str)],
+    name: &str,
+    data: &[u8],
+    after: &[(&str, &str)],
+    tail: &str,
+) -> Vec<u8> {
+    let field = |k: &str, v: &str| {
+        format!("--{BOUNDARY}\r\nContent-Disposition: form-data; name=\"{k}\"\r\n\r\n{v}\r\n")
+    };
+    let mut out: Vec<u8> = before
+        .iter()
+        .flat_map(|(k, v)| field(k, v).into_bytes())
+        .collect();
+    out.extend_from_slice(format!("--{BOUNDARY}\r\nContent-Disposition: form-data; name=\"file\"; filename=\"{name}\"\r\nContent-Type: text/plain\r\n\r\n").as_bytes());
+    out.extend_from_slice(data);
+    out.extend_from_slice(b"\r\n");
+    for (k, v) in after {
+        out.extend_from_slice(field(k, v).as_bytes());
+    }
+    out.extend_from_slice(tail.as_bytes());
+    out
+}
+
+#[dbtest::test]
+async fn purpose_first_forms_read_the_fields_after_the_file(pool: PgPool) {
+    let f = fixture(pool.clone()).await;
+    allow(&pool, true, true).await;
+    let rt = FileStoreRuntime::memory();
+    let app = app(&f.store, &rt);
+    let mine = bearer(&f, f.principal.workspace_id).await;
+    let lines = jsonl(2);
+    let end = format!("--{BOUNDARY}--\r\n");
+    // The Node SDK's `{purpose, file, expires_after}`, and a pair split
+    // around the file: the expiry applies, from the file's creation.
+    for (before, after, seconds) in [
+        (
+            vec![("purpose", "batch")],
+            vec![
+                ("expires_after[anchor]", "created_at"),
+                ("expires_after[seconds]", "3600"),
+            ],
+            3600,
+        ),
+        (
+            vec![
+                ("purpose", "batch"),
+                ("expires_after[anchor]", "created_at"),
+            ],
+            vec![("expires_after[seconds]", "7200")],
+            7200,
+        ),
+    ] {
+        let (status, v) = json(
+            &app,
+            "POST",
+            "/v1/files",
+            &mine,
+            Some(purpose_first(&before, "in.jsonl", &lines, &after, &end)),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{v}");
+        assert_eq!(v["purpose"], "batch");
+        assert_eq!(
+            v["expires_at"].as_i64().unwrap() - v["created_at"].as_i64().unwrap(),
+            seconds
+        );
+    }
+    // Refused after the file was staged: a purpose again, a second file, a
+    // bad expiry, a body cut off after the file. Nothing is kept.
+    let second_file = format!(
+        "--{BOUNDARY}\r\nContent-Disposition: form-data; name=\"file\"; filename=\"b.jsonl\"\r\n\r\n{{}}\r\n{end}"
+    );
+    for (after, tail) in [
+        (vec![("purpose", "user_data")], end.clone()),
+        (vec![], second_file),
+        (
+            vec![
+                ("expires_after[anchor]", "created_at"),
+                ("expires_after[seconds]", "60"),
+            ],
+            end.clone(),
+        ),
+        (vec![("expires_after[anchor]", "created_at")], String::new()),
+    ] {
+        let (status, v) = json(
+            &app,
+            "POST",
+            "/v1/files",
+            &mine,
+            Some(purpose_first(
+                &[("purpose", "batch")],
+                "in.jsonl",
+                &lines,
+                &after,
+                &tail,
+            )),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{v}");
+    }
+    let live: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM stored_files WHERE deleted_at IS NULL")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(live, 2, "only the two accepted uploads remain");
+    let usage = FileStorage::new(f.store.clone(), rt)
+        .workspace_storage(f.principal.workspace_id)
+        .await
+        .unwrap();
+    assert_eq!(usage.used_bytes, 2 * lines.len() as u64);
+}
+
 #[dbtest::test]
 async fn file_first_forms_are_staged_then_resolved(pool: PgPool) {
     let f = fixture(pool.clone()).await;

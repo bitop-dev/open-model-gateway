@@ -243,13 +243,22 @@ mod tests {
             json!({"model":"m","input":"x","encoding_format":"unknown"}),
             json!({"model":"m","input":"x","dimensions":0}),
             json!({"model":"m","input":"x","dimensions":16385}),
-            json!({"model":"m","input":"x","user":"private"}),
             json!({"model":"m","input":"x","stream":true}),
         ] {
             let r = serde_json::from_value::<Request>(value)
                 .map_err(|_| InferenceError::InvalidRequest)
                 .and_then(Request::normalize);
             assert!(r.is_err());
+        }
+        // `user` is a client label (a Logs session id), never a request field.
+        for user in [json!("private"), json!(null)] {
+            let value = json!({"model":"m","input":"x","user":user});
+            assert!(
+                serde_json::from_value::<Request>(value)
+                    .map_err(|_| InferenceError::InvalidRequest)
+                    .and_then(Request::normalize)
+                    .is_ok()
+            );
         }
         let r = serde_json::from_value::<Request>(
             json!({"model":"m","input":["a","b"],"dimensions":2,"encoding_format":"float"}),

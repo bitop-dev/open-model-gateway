@@ -10,6 +10,7 @@ The SDK comes from tests/requirements-openai-python.txt
 (protocols::sdk_inventory_tests) takes the interpreter from OMG_SDK_PYTHON.
 """
 
+import base64
 import copy
 import importlib
 import inspect
@@ -118,7 +119,8 @@ def same(a, b):
 
 def compare(label, actual, expected):
     """`expected`: dotted paths into `actual` and the value each must have;
-    "$absent" means the key is not there, "$present" that it is."""
+    "$absent" means the key is not there, "$present" that it is, and
+    {"$not": value} any value but that one."""
     for dotted, want in (expected or {}).items():
         got = at(actual, dotted)
         missing = got is MISSING
@@ -126,6 +128,8 @@ def compare(label, actual, expected):
             ok = missing
         elif want == "$present":
             ok = not missing
+        elif isinstance(want, dict) and list(want) == ["$not"]:
+            ok = not missing and not same(got, want["$not"])
         else:
             ok = not missing and same(got, want)
         if not ok:
@@ -150,14 +154,16 @@ def method_of(call):
 
 # `fixtures`: requests made once, before the cases, whose results the cases
 # name ("$file" stands for the created object's `take` field). An argument
-# {"$upload": {"name", "text"}} is a file of that name and content.
+# {"$upload": {"name", "text" | "base64"}} is a file of that name and content.
 bound = {}
 
 
 def substitute(value):
     if isinstance(value, dict):
         if "$upload" in value:
-            return (value["$upload"]["name"], value["$upload"]["text"].encode("utf-8"))
+            upload = value["$upload"]
+            data = base64.b64decode(upload["base64"]) if "base64" in upload else upload["text"].encode("utf-8")
+            return (upload["name"], data)
         return {k: substitute(v) for k, v in value.items()}
     if isinstance(value, list):
         return [substitute(v) for v in value]
@@ -249,7 +255,7 @@ for row in inventory["rows"]:
             failures.append({**where, "problem": "accepted; the inventory says refused", "response": value})
             continue
         accepted += 1
-        problem = (case.get("upstream") and compare("upstream", after["last"], case["upstream"])) or compare(
+        problem = (case.get("upstream") and compare("upstream", after["last"], substitute(case["upstream"]))) or compare(
             "response", value, substitute(case.get("response"))
         )
         if problem:

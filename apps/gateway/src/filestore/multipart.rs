@@ -215,8 +215,8 @@ where
     }
 
     /// The current part's data as a stream that, after the part, requires the
-    /// closing delimiter (the file must be the last part). Any form error ends
-    /// the stream with an error item, so a store never commits a partial form.
+    /// closing delimiter. Any form error ends the stream with an error item.
+    #[cfg(test)]
     pub fn into_last_part(self) -> impl Stream<Item = Result<Bytes, FormError>> + Send + 'static {
         async_stream::stream! {
             let mut form = self;
