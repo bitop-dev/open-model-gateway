@@ -39,7 +39,8 @@ fn nullable_store_stays_stateless_and_strict() {
         json!({"stream":{}}),
         json!({"tools":null}),
         json!({"unknown":null}),
-        json!({"reasoning":null}),
+        json!({"reasoning":{"effort":null}}),
+        json!({"background":true}),
     ] {
         let mut value = json!({"model":"m","input":"hello"});
         value
@@ -55,8 +56,10 @@ fn strict_stateless_subset() {
     for extra in [
         json!({"store":true}),
         json!({"previous_response_id":"x"}),
-        json!({"background":false}),
+        json!({"background":true}),
         json!({"reasoning":{}}),
+        json!({"truncation":"auto"}),
+        json!({"include":["reasoning.encrypted_content"]}),
         // metadata/user are Logs session labels only: string pairs, else rejected.
         json!({"metadata":{"k":1}}),
         json!({"user":7}),

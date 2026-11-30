@@ -3,6 +3,7 @@ use std::{
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
+use super::omitted::*;
 use crate::http::json_body::JsonBodyRejection;
 use axum::{
     Extension, Json,
@@ -42,6 +43,50 @@ pub struct Request {
     /// Client labels only (session id source for Logs); not forwarded upstream.
     user: Option<String>,
     metadata: Option<client::OpenAiMetadata>,
+    // Documented options outside this subset, taken only as their own
+    // omission (null or the documented default; `super::omitted`).
+    #[serde(default, rename = "audio")]
+    _audio: Omitted<Null>,
+    #[serde(default, rename = "frequency_penalty")]
+    _frequency_penalty: Omitted<Null>,
+    #[serde(default, rename = "logit_bias")]
+    _logit_bias: Omitted<NullOrEmptyMap>,
+    #[serde(default, rename = "logprobs")]
+    _logprobs: Omitted<NullOrFalse>,
+    #[serde(default, rename = "modalities")]
+    _modalities: Omitted<NullOrText>,
+    #[serde(default, rename = "moderation")]
+    _moderation: Omitted<Null>,
+    #[serde(default, rename = "parallel_tool_calls")]
+    _parallel_tool_calls: Omitted<True>,
+    #[serde(default, rename = "prediction")]
+    _prediction: Omitted<Null>,
+    #[serde(default, rename = "presence_penalty")]
+    _presence_penalty: Omitted<Null>,
+    #[serde(default, rename = "prompt_cache_key")]
+    _prompt_cache_key: Omitted<Null>,
+    #[serde(default, rename = "prompt_cache_retention")]
+    _prompt_cache_retention: Omitted<Null>,
+    #[serde(default, rename = "reasoning_effort")]
+    _reasoning_effort: Omitted<Null>,
+    #[serde(default, rename = "response_format")]
+    _response_format: Omitted<TextFormat>,
+    #[serde(default, rename = "safety_identifier")]
+    _safety_identifier: Omitted<Null>,
+    #[serde(default, rename = "seed")]
+    _seed: Omitted<Null>,
+    #[serde(default, rename = "service_tier")]
+    _service_tier: Omitted<NullOrAuto>,
+    #[serde(default, rename = "stop")]
+    _stop: Omitted<Null>,
+    #[serde(default, rename = "store")]
+    _store: Omitted<NullOrFalse>,
+    #[serde(default, rename = "top_logprobs")]
+    _top_logprobs: Omitted<Null>,
+    #[serde(default, rename = "top_p")]
+    _top_p: Omitted<Null>,
+    #[serde(default, rename = "verbosity")]
+    _verbosity: Omitted<Null>,
     /// Referenced PDF documents (`file_input`), set by the handler.
     #[serde(skip)]
     documents: super::file_input::Documents,
@@ -62,6 +107,11 @@ struct WireMessage {
     tool_call_id: Option<String>,
     #[serde(default)]
     refusal: NoRefusal,
+    /// Assistant `audio` and `function_call`: null only, like `refusal`.
+    #[serde(default)]
+    audio: NoRefusal,
+    #[serde(default)]
+    function_call: NoRefusal,
 }
 /// Public assistant metadata: null means no refusal. Non-null refusal content
 /// is outside this text/function subset; do not silently discard it.
@@ -207,7 +257,11 @@ fn message(
     documents: &mut super::file_input::Documents,
 ) -> Result<Message, InferenceError> {
     let invalid = InferenceError::InvalidRequest;
-    if message.role != Role::Assistant && matches!(message.refusal, NoRefusal::Null) {
+    if message.role != Role::Assistant
+        && [&message.refusal, &message.audio, &message.function_call]
+            .iter()
+            .any(|f| matches!(f, NoRefusal::Null))
+    {
         return Err(invalid);
     }
     if message.role == Role::Tool {

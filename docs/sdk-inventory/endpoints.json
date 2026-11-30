@@ -1,0 +1,33 @@
+{
+ "endpoints": {
+  "GET /v1/models": "pending",
+  "POST /v1/chat/completions": "chat-completions.json",
+  "POST /v1/responses": "responses.json",
+  "POST /v1/embeddings": "pending",
+  "POST /v1/rerank": "pending",
+  "POST /v1/systemone": "pending",
+  "GET /v1/files": "pending",
+  "POST /v1/files": "pending",
+  "GET /v1/files/{id}": "pending",
+  "DELETE /v1/files/{id}": "pending",
+  "GET /v1/files/{id}/content": "pending",
+  "GET /v1/batches": "pending",
+  "POST /v1/batches": "pending",
+  "GET /v1/batches/{id}": "pending",
+  "POST /v1/batches/{id}/cancel": "pending",
+  "POST /v1/images/generations": "pending",
+  "POST /v1/images/edits": "pending",
+  "POST /v1/audio/transcriptions": "pending",
+  "POST /v1/audio/speech": "pending",
+  "GET /v1/videos": "pending",
+  "POST /v1/videos": "pending",
+  "GET /v1/videos/{id}": "pending",
+  "DELETE /v1/videos/{id}": "pending",
+  "GET /v1/videos/{id}/content": "pending",
+  "GET /v1/realtime": "pending",
+  "POST /v1/realtime/client_secrets": "pending",
+  "POST /v1/realtime/calls": "pending",
+  "POST /v1/messages": "pending",
+  "POST /v1/messages/count_tokens": "pending"
+ }
+}

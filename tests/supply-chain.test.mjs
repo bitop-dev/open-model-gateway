@@ -199,6 +199,14 @@ const DOWNLOADERS = [
 // internet. Exempt only as a whole line, exactly (no extra arguments such as --next).
 const LOCAL_PROBE = /^[ \t]*curl --fail --silent --show-error --cacert \.local\/staging\/local-ca\.crt https:\/\/localhost:18443\/health\/ready[ \t]*$/gm;
 
+// The OpenAI Python SDK for the SDK inventory (#562): pip downloads from PyPI only
+// what tests/requirements-openai-python.txt lists by exact version and SHA-256
+// (`--require-hashes`, which refuses any artifact whose hash is not listed),
+// binary wheels only (no build step runs) and nothing else (`--no-deps`).
+// Exempt only as this whole line, in ci.yml's read-only sdk-compat-python job.
+const HASHED_PIP = /^[ \t]*\.sdk-python\/bin\/python -m pip install --require-hashes --only-binary :all: --no-deps -r tests\/requirements-openai-python\.txt[ \t]*$/gm;
+const HASHED_PIP_JOB = "job 'sdk-compat-python'";
+
 // `gh api` talks to the GitHub API with the job token (prune-dev-images deletes old
 // dev package versions); it fetches no code. Exempt only these exact shapes, in that
 // file: listing and deleting this repository's own container package versions.
@@ -219,7 +227,7 @@ const OBSCURING = [
   [/--next\b/, "curl --next"],
 ];
 
-export function downloadViolations(file, script) {
+export function downloadViolations(file, script, where = "") {
   const out = [];
   // Whole-line shell comments do not run.
   const joined = script.replace(/^[ \t]*#.*$/gm, "").replace(/\\\n\s*/g, " ");
@@ -228,6 +236,7 @@ export function downloadViolations(file, script) {
   }
   let text = joined.replace(LOCAL_PROBE, "");
   if (GH_API_FILES.has(file)) for (const re of GH_API_ALLOWED) text = text.replace(re, "");
+  if (file === ".github/workflows/ci.yml" && where.startsWith(`${HASHED_PIP_JOB} `)) text = text.replace(HASHED_PIP, "");
   for (const [re, label] of DOWNLOADERS) {
     if (re.test(text)) out.push(`${file}: ${label} in a run step; use ${FETCH_SCRIPT} <https-url> <sha256> <dest>`);
   }
@@ -1348,9 +1357,16 @@ test("every run-time download goes through fetch-verified.sh with a literal URL 
   const found = [];
   for (const { file, text } of repoFiles()) {
     const data = toData(parseStrict(text, file));
-    for (const [where, script] of runScripts(data)) found.push(...downloadViolations(file, script).map(v => `${where}: ${v}`));
+    for (const [where, script] of runScripts(data)) found.push(...downloadViolations(file, script, where).map(v => `${where}: ${v}`));
   }
   assert.deepEqual(found, []);
+  // The hashed pip exemption holds only for its own line in its own job.
+  for (const [file, where] of [[".github/workflows/ci.yml", "job 'web' step 1"], [".github/workflows/image.yml", "job 'sdk-compat-python' step 1"]]) {
+    assert.ok(downloadViolations(file, ".sdk-python/bin/python -m pip install --require-hashes --only-binary :all: --no-deps -r tests/requirements-openai-python.txt", where).length > 0);
+  }
+  for (const line of ["pip install openai", ".sdk-python/bin/python -m pip install --require-hashes --no-deps -r tests/requirements-openai-python.txt", ".sdk-python/bin/python -m pip install --require-hashes --only-binary :all: --no-deps -r tests/requirements-openai-python.txt openai"]) {
+    assert.ok(downloadViolations(".github/workflows/ci.yml", line, "job 'sdk-compat-python' step 7").length > 0, line);
+  }
   // The download steps exist (a guard against this check going vacuous).
   const calls = repoFiles().filter(f => /fetch-verified\.sh/.test(f.text)).map(f => f.file);
   for (const f of [".github/workflows/image.yml", ".github/workflows/ci.yml", ".github/actions/setup-node/action.yml"]) assert.ok(calls.includes(f), `${f} fetches its tools with the script`);

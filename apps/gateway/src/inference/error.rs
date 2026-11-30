@@ -239,7 +239,7 @@ impl InferenceError {
     }
     pub fn message(self) -> &'static str {
         match self {
-            Self::InvalidRequest => "Invalid or unsupported chat request fields",
+            Self::InvalidRequest => "Invalid or unsupported request fields",
             Self::InvalidField(field) => field,
             Self::UnknownField(_) => "Unknown request field",
             Self::ContextLength => "prompt is too long",
