@@ -27,7 +27,7 @@
   "GET /v1/realtime": "realtime.json",
   "POST /v1/realtime/client_secrets": "realtime-client-secrets.json",
   "POST /v1/realtime/calls": "realtime-calls.json",
-  "POST /v1/messages": "pending",
-  "POST /v1/messages/count_tokens": "pending"
+  "POST /v1/messages": "messages.json",
+  "POST /v1/messages/count_tokens": "messages-count-tokens.json"
  }
 }

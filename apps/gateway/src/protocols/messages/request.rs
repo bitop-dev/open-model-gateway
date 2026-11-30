@@ -4,8 +4,10 @@ use super::*;
 use serde::Deserialize;
 
 mod native;
+mod omitted;
 mod system;
 use native::native_messages;
+use omitted::{check_omitted, null_only};
 use system::{check_placement, system_message};
 
 #[derive(Deserialize)]
@@ -33,6 +35,19 @@ pub struct Request {
     thinking: Option<Value>,
     output_config: Option<Value>,
     context_management: Option<Value>,
+    // `Omitted`: options outside the grammar, taken only as their omission.
+    #[serde(default)]
+    cache_control: Option<Value>,
+    #[serde(default)]
+    container: Option<Value>,
+    #[serde(default)]
+    diagnostics: Option<Value>,
+    #[serde(default)]
+    inference_geo: Option<Value>,
+    #[serde(default)]
+    service_tier: Option<Value>,
+    #[serde(default)]
+    speed: Option<Value>,
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -65,7 +80,7 @@ fn object(value: &Value, allowed: &[&str], field: &'static str) -> Result<()> {
     Ok(())
 }
 fn cache(block: &Value, options: &mut MessagesOptions) -> Result<()> {
-    if let Some(v) = block.get("cache_control") {
+    if let Some(v) = block.get("cache_control").filter(|v| !v.is_null()) {
         object(v, &["type", "ttl"], "cache_control")?;
         if v["type"] != "ephemeral" || v.get("ttl").is_some_and(|v| v != "5m" && v != "1h") {
             return Err(invalid("cache_control"));
@@ -89,7 +104,12 @@ fn text_blocks(value: &Value, options: &mut MessagesOptions) -> Result<Vec<Strin
     for block in blocks {
         match block["type"].as_str() {
             Some("text") => {
-                object(block, &["type", "text", "cache_control"], "text")?;
+                object(
+                    block,
+                    &["type", "text", "cache_control", "citations"],
+                    "text",
+                )?;
+                null_only(block, &["citations"])?;
                 cache(block, options)?;
                 text.push(string(&block["text"])?);
             }
@@ -103,7 +123,12 @@ fn text_blocks(value: &Value, options: &mut MessagesOptions) -> Result<Vec<Strin
 /// declared type's signature, the decoded size, the header's dimensions).
 /// No remote URL sources: neither gateway nor upstream fetches caller URLs.
 fn image(block: &Value, options: &mut MessagesOptions) -> Result<ImageInput> {
-    object(block, &["type", "source", "cache_control"], "image")?;
+    object(
+        block,
+        &["type", "source", "cache_control", "transformations"],
+        "image",
+    )?;
+    null_only(block, &["transformations"])?;
     cache(block, options)?;
     let source = &block["source"];
     if source["type"].as_str() != Some("base64") {
@@ -161,7 +186,7 @@ fn thinking(value: &Value, maximum: u32) -> Result<()> {
     }
     if value
         .get("display")
-        .is_some_and(|v| !matches!(v.as_str(), Some("summarized" | "omitted")))
+        .is_some_and(|v| !v.is_null() && !matches!(v.as_str(), Some("summarized" | "omitted")))
     {
         return Err(invalid("thinking.display"));
     }
@@ -183,14 +208,15 @@ fn output(value: &Value) -> Result<()> {
         }
     }
     if value.get("effort").is_some_and(|v| {
-        !matches!(
-            v.as_str(),
-            Some("low" | "medium" | "high" | "xhigh" | "max")
-        )
+        !v.is_null()
+            && !matches!(
+                v.as_str(),
+                Some("low" | "medium" | "high" | "xhigh" | "max")
+            )
     }) {
         return Err(invalid("output_config.effort"));
     }
-    if let Some(format) = value.get("format") {
+    if let Some(format) = value.get("format").filter(|v| !v.is_null()) {
         object(format, &["type", "schema"], "output_config.format")?;
         if format["type"] != "json_schema" || !format["schema"].is_object() {
             return Err(invalid("output_config.format"));
@@ -387,7 +413,12 @@ fn content_block(
     let role = turn.role;
     match block["type"].as_str() {
         Some("text") => {
-            object(block, &["type", "text", "cache_control"], "text")?;
+            object(
+                block,
+                &["type", "text", "cache_control", "citations"],
+                "text",
+            )?;
+            null_only(block, &["citations"])?;
             cache(block, options)?;
             push_text(&mut turn.content, string(&block["text"])?);
         }
@@ -422,9 +453,17 @@ fn content_block(
 fn tool_use(block: &Value, options: &mut MessagesOptions) -> Result<ToolCall> {
     object(
         block,
-        &["type", "id", "name", "input", "cache_control"],
+        &[
+            "type",
+            "id",
+            "name",
+            "input",
+            "cache_control",
+            "toolset_name",
+        ],
         "tool_use",
     )?;
+    null_only(block, &["toolset_name"])?;
     cache(block, options)?;
     let id = string(&block["id"])?;
     let n = string(&block["name"])?;
@@ -451,9 +490,11 @@ fn tool_result(
             "content",
             "is_error",
             "cache_control",
+            "toolset_name",
         ],
         "tool_result",
     )?;
+    null_only(block, &["toolset_name"])?;
     cache(block, options)?;
     let id = string(&block["tool_use_id"])?;
     if id.is_empty() {
@@ -501,7 +542,12 @@ fn tool_content(value: &Value, options: &mut MessagesOptions) -> Result<Option<C
     for block in blocks {
         match block["type"].as_str() {
             Some("text") => {
-                object(block, &["type", "text", "cache_control"], "text")?;
+                object(
+                    block,
+                    &["type", "text", "cache_control", "citations"],
+                    "text",
+                )?;
+                null_only(block, &["citations"])?;
                 cache(block, options)?;
                 push_text(&mut content, string(&block["text"])?);
             }
@@ -517,7 +563,7 @@ fn tool_content(value: &Value, options: &mut MessagesOptions) -> Result<Option<C
 /// envelope, holds no second copy of the schema; the native encoder puts it
 /// back from the canonical tool (#872).
 fn function_tool(t: &mut Value, options: &mut MessagesOptions) -> Result<FunctionTool> {
-    if t.get("type").is_some_and(|v| v != "custom") {
+    if t.get("type").is_some_and(|v| !v.is_null() && v != "custom") {
         return Err(invalid("tools.type"));
     }
     object(
@@ -530,9 +576,11 @@ fn function_tool(t: &mut Value, options: &mut MessagesOptions) -> Result<Functio
             "strict",
             "defer_loading",
             "cache_control",
+            "eager_input_streaming",
         ],
         "tools",
     )?;
+    null_only(t, &["eager_input_streaming"])?;
     cache(t, options)?;
     options.strict_tools |= t.get("strict").is_some();
     if let Some(v) = t.get("defer_loading") {
@@ -559,10 +607,12 @@ fn tool_choice(v: &Value) -> Result<ToolChoice> {
         "tool_choice",
     )?;
     if let Some(flag) = v.get("disable_parallel_tool_use") {
-        flag.as_bool()
-            .ok_or_else(|| invalid("tool_choice.disable_parallel_tool_use"))?;
-        // No shared parallel-tool control yet; refuse, never discard.
-        return Err(invalid("tool_choice.disable_parallel_tool_use"));
+        // No shared parallel-tool control yet: `false`, the default (the
+        // model may call tools in parallel), is its omission; `true` is
+        // refused, never discarded. Anthropic's `none` takes no flag at all.
+        if flag.as_bool() != Some(false) || v["type"] == "none" {
+            return Err(invalid("tool_choice.disable_parallel_tool_use"));
+        }
     }
     Ok(match v["type"].as_str() {
         Some("auto") if v.get("name").is_none() => ToolChoice::Auto,
@@ -599,7 +649,20 @@ impl Request {
     pub(super) fn image_data_bytes(&self) -> usize {
         image_data_bytes(&self.messages)
     }
-    pub(super) fn normalize(self) -> Result<ChatRequest> {
+    pub(super) fn normalize(mut self) -> Result<ChatRequest> {
+        check_omitted(&self)?;
+        // A null `effort` or `format` is its omission (#562): removed here, so
+        // no adapter (each reads the key's presence) sees it as a value.
+        // An `output_config` the removal empties is itself absent.
+        if let Some(config) = self.output_config.as_mut().and_then(Value::as_object_mut) {
+            let sent = config.len();
+            config.retain(|key, value| {
+                !(matches!(key.as_str(), "effort" | "format") && value.is_null())
+            });
+            if config.is_empty() && sent > 0 {
+                self.output_config = None;
+            }
+        }
         let temperature = self.temperature.flatten();
         let top_p = self.top_p.flatten();
         let top_k = self.top_k.flatten();
@@ -687,6 +750,12 @@ pub struct CountRequest {
     tool_choice: Option<Value>,
     thinking: Option<Value>,
     output_config: Option<Value>,
+    /// A count's documented options outside the grammar (`check_omitted`):
+    /// `cache_control` and `speed`.
+    #[serde(default)]
+    cache_control: Option<Value>,
+    #[serde(default)]
+    speed: Option<Value>,
 }
 impl CountRequest {
     /// See [`image_data_bytes`].
@@ -714,6 +783,12 @@ impl CountRequest {
             thinking: self.thinking,
             output_config: self.output_config,
             context_management: None,
+            cache_control: self.cache_control,
+            container: None,
+            diagnostics: None,
+            inference_geo: None,
+            service_tier: None,
+            speed: self.speed,
         }
         .normalize()?;
         request.max_output_tokens = None;

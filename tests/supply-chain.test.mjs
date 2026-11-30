@@ -199,12 +199,13 @@ const DOWNLOADERS = [
 // internet. Exempt only as a whole line, exactly (no extra arguments such as --next).
 const LOCAL_PROBE = /^[ \t]*curl --fail --silent --show-error --cacert \.local\/staging\/local-ca\.crt https:\/\/localhost:18443\/health\/ready[ \t]*$/gm;
 
-// The OpenAI Python SDK for the SDK inventory (#562): pip downloads from PyPI only
-// what tests/requirements-openai-python.txt lists by exact version and SHA-256
+// The OpenAI and Anthropic Python SDKs for the SDK inventory (#562): pip downloads
+// from PyPI only what tests/requirements-openai-python.txt and
+// tests/requirements-anthropic-python.txt list by exact version and SHA-256
 // (`--require-hashes`, which refuses any artifact whose hash is not listed),
 // binary wheels only (no build step runs) and nothing else (`--no-deps`).
-// Exempt only as this whole line, in ci.yml's read-only sdk-compat-python job.
-const HASHED_PIP = /^[ \t]*\.sdk-python\/bin\/python -m pip install --require-hashes --only-binary :all: --no-deps -r tests\/requirements-openai-python\.txt[ \t]*$/gm;
+// Exempt only as these whole lines, in ci.yml's read-only sdk-compat-python job.
+const HASHED_PIP = /^[ \t]*\.sdk-python\/bin\/python -m pip install --require-hashes --only-binary :all: --no-deps -r tests\/requirements-(openai|anthropic)-python\.txt[ \t]*$/gm;
 const HASHED_PIP_JOB = "job 'sdk-compat-python'";
 
 // `gh api` talks to the GitHub API with the job token (prune-dev-images deletes old
@@ -1362,9 +1363,11 @@ test("every run-time download goes through fetch-verified.sh with a literal URL 
   assert.deepEqual(found, []);
   // The hashed pip exemption holds only for its own line in its own job.
   for (const [file, where] of [[".github/workflows/ci.yml", "job 'web' step 1"], [".github/workflows/image.yml", "job 'sdk-compat-python' step 1"]]) {
-    assert.ok(downloadViolations(file, ".sdk-python/bin/python -m pip install --require-hashes --only-binary :all: --no-deps -r tests/requirements-openai-python.txt", where).length > 0);
+    for (const sdk of ["openai", "anthropic"]) {
+      assert.ok(downloadViolations(file, `.sdk-python/bin/python -m pip install --require-hashes --only-binary :all: --no-deps -r tests/requirements-${sdk}-python.txt`, where).length > 0);
+    }
   }
-  for (const line of ["pip install openai", ".sdk-python/bin/python -m pip install --require-hashes --no-deps -r tests/requirements-openai-python.txt", ".sdk-python/bin/python -m pip install --require-hashes --only-binary :all: --no-deps -r tests/requirements-openai-python.txt openai"]) {
+  for (const line of ["pip install openai", "pip install anthropic", ".sdk-python/bin/python -m pip install --require-hashes --no-deps -r tests/requirements-openai-python.txt", ".sdk-python/bin/python -m pip install --require-hashes --only-binary :all: --no-deps -r tests/requirements-openai-python.txt openai", ".sdk-python/bin/python -m pip install --require-hashes --only-binary :all: --no-deps -r tests/requirements-anthropic-python.txt anthropic", ".sdk-python/bin/python -m pip install --require-hashes --only-binary :all: --no-deps -r tests/requirements-other-python.txt"]) {
     assert.ok(downloadViolations(".github/workflows/ci.yml", line, "job 'sdk-compat-python' step 7").length > 0, line);
   }
   // The download steps exist (a guard against this check going vacuous).

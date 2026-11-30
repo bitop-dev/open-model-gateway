@@ -121,9 +121,15 @@ fn only_text_content_is_accepted_and_anything_else_is_named() {
             Err("messages.content.type".into())
         );
     }
+    // A text block's documented `citations` is taken only as `null`, its
+    // omission (#562); any other value is refused by name.
     assert_eq!(
         at(json!({"role":"system","content":[{"type":"text","text":"x","citations":[]}]})),
-        Err("unknown:citations".into())
+        Err("citations".into())
+    );
+    assert_eq!(
+        at(json!({"role":"system","content":[{"type":"text","text":"x","citations":null}]})),
+        Ok(())
     );
     // Fields beyond role and content on the message itself are named.
     for extra in ["clear_at", "output_config"] {

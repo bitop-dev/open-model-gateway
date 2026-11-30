@@ -1143,10 +1143,12 @@ async fn generation_gateway_with(
         .bind(cache).execute(pool).await.unwrap();
     let mut registry = ProviderRegistry::default();
     registry.register(Arc::new(GenerationAdapter)).unwrap();
-    // The vector journeys send many token counts, and read the referenced
-    // file many times, with one key.
+    // The vector journeys send many token counts (provider-backed ones for a
+    // body with an image), and read the referenced file many times, with one
+    // key.
     let limits = EngineLimits {
         counts_per_key_per_minute: u32::MAX,
+        counts_per_connection_per_minute: u32::MAX,
         image_input: crate::inference::image_buffer::ImageInputLimits {
             file_reads_per_key_per_minute: u32::MAX,
             ..image_input
@@ -1355,7 +1357,7 @@ async fn generation_real_handler_fixtures(pool: PgPool, shard: usize) -> Fixture
 
 /// `POST /v1/messages/count_tokens` (#72) on the fixture route, which has no
 /// native counter: every accepted body is an estimate, and nothing executes.
-const COUNT_FIELDS: [(&str, usize); 7] = [
+const COUNT_FIELDS: [(&str, usize); 9] = [
     ("model", 0),
     ("messages", 1),
     ("system", 2),
@@ -1363,6 +1365,8 @@ const COUNT_FIELDS: [(&str, usize); 7] = [
     ("tool_choice", 10),
     ("thinking", 12),
     ("output_config", 13),
+    ("cache_control", 15),
+    ("speed", 20),
 ];
 /// A count body with the count fields of a Messages fixture (object or the
 /// positional form, whose Messages positions are the second tuple field).
@@ -1957,6 +1961,12 @@ fn generation_positional(path: &str, body: &Value) -> Value {
             "thinking",
             "output_config",
             "context_management",
+            "cache_control",
+            "container",
+            "diagnostics",
+            "inference_geo",
+            "service_tier",
+            "speed",
         ],
     };
     let length = fields.len();
@@ -2164,6 +2174,13 @@ fn generation_full_requests(path: &str, file: &str) -> Vec<Value> {
             "thinking",
             "output_config",
             "context_management",
+            // Documented options taken only as their omission (#562).
+            "cache_control",
+            "container",
+            "diagnostics",
+            "inference_geo",
+            "service_tier",
+            "speed",
         ],
     };
     for key in optional {
@@ -2195,6 +2212,7 @@ fn generation_full_requests(path: &str, file: &str) -> Vec<Value> {
         }
         _ => {
             child_nulls["metadata"]["user_id"] = Value::Null;
+            variants.extend(messages_nullable_variants(&full));
         }
     }
     variants.push(child_nulls);
@@ -2207,6 +2225,9 @@ fn generation_full_requests(path: &str, file: &str) -> Vec<Value> {
     if path == "/v1/messages" {
         automatic["system"] = json!("instructions");
         automatic["thinking"] = json!({"type":"adaptive","display":"omitted"});
+        // Anthropic's defaults, each its omission (#562).
+        automatic["service_tier"] = json!("auto");
+        automatic["speed"] = json!("standard");
     }
     cases.push(automatic.clone());
     cases.push(generation_positional(path, &automatic));
@@ -2225,6 +2246,74 @@ fn generation_full_requests(path: &str, file: &str) -> Vec<Value> {
         cases.push(nested);
     }
     cases
+}
+
+/// The Messages fixture with every documented nullable field the grammar
+/// takes as its omission set to null (#562): each block's `cache_control`, a
+/// text block's `citations`, an image's `transformations`, `toolset_name` on
+/// tool calls and results, a tool's `type` and `eager_input_streaming`,
+/// `output_config.effort`; and, once per arm, `thinking.display: null` and
+/// `tool_choice.disable_parallel_tool_use: false` (`none` without it).
+fn messages_nullable_variants(full: &Value) -> Vec<Value> {
+    fn nulls(value: &mut Value) {
+        match value {
+            Value::Object(fields) => {
+                if fields.contains_key("cache_control") {
+                    fields.insert("cache_control".into(), Value::Null);
+                }
+                match fields.get("type").and_then(Value::as_str) {
+                    Some("text") if fields.contains_key("text") => {
+                        fields.insert("citations".into(), Value::Null);
+                    }
+                    Some("image") => {
+                        fields.insert("transformations".into(), Value::Null);
+                    }
+                    Some("tool_use" | "tool_result") => {
+                        fields.insert("toolset_name".into(), Value::Null);
+                    }
+                    _ => {}
+                }
+                fields.values_mut().for_each(nulls);
+            }
+            Value::Array(items) => items.iter_mut().for_each(nulls),
+            _ => {}
+        }
+    }
+    let mut base = full.clone();
+    for field in ["messages", "system"] {
+        nulls(&mut base[field]);
+    }
+    if !base["system"].is_array() {
+        base["system"] =
+            json!([{"type":"text","text":"instructions","cache_control":null,"citations":null}]);
+    }
+    for tool in base["tools"].as_array_mut().unwrap() {
+        tool["cache_control"] = Value::Null;
+        tool["type"] = Value::Null;
+        tool["eager_input_streaming"] = Value::Null;
+    }
+    base["output_config"] = json!({"effort": null});
+    let name = full["tools"][0]["name"].clone();
+    [
+        (
+            json!({"type":"adaptive","display":null}),
+            json!({"type":"auto","disable_parallel_tool_use":false}),
+        ),
+        (
+            json!({"type":"enabled","budget_tokens":1024,"display":null}),
+            json!({"type":"tool","name":name,"disable_parallel_tool_use":false}),
+        ),
+        // `none` takes no parallel-tool flag.
+        (json!({"type":"disabled"}), json!({"type":"none"})),
+    ]
+    .into_iter()
+    .map(|(thinking, choice)| {
+        let mut variant = base.clone();
+        variant["thinking"] = thinking;
+        variant["tool_choice"] = choice;
+        variant
+    })
+    .collect()
 }
 
 /// `full` with content parts, inline images (#24) and the stored image

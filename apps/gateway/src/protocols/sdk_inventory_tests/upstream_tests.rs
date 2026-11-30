@@ -1,6 +1,7 @@
 //! The SDK inventory's mock upstream: answers like an OpenAI server (and,
 //! for videos, like a server of the OpenAI video contract behind an
-//! `openai_compatible` connection), and records every request it is sent,
+//! `openai_compatible` connection; for Messages and its token count, like
+//! Anthropic's), and records every request it is sent,
 //! which the runners read back at `/__inventory/received`.
 //!
 //! A recorded body is its JSON, or for a multipart form `{"$form": {field:
@@ -187,6 +188,26 @@ fn answer(
                     .into_bytes(),
             ))
         }
+        ("POST", "/v1/messages") if !stream => json(json!({
+            "id":"msg_upstream","type":"message","role":"assistant","model":"private",
+            "content":[{"type":"text","text":text}],"stop_reason":"end_turn","stop_sequence":null,
+            "usage":anthropic_usage(2)})),
+        ("POST", "/v1/messages") => Some((
+            "text/event-stream",
+            [
+                json!({"type":"message_start","message":{"id":"msg_upstream","type":"message","role":"assistant","model":"private","content":[],"stop_reason":null,"stop_sequence":null,"usage":anthropic_usage(0)}}),
+                json!({"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}),
+                json!({"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":text}}),
+                json!({"type":"content_block_stop","index":0}),
+                json!({"type":"message_delta","delta":{"stop_reason":"end_turn","stop_sequence":null},"usage":{"output_tokens":2}}),
+                json!({"type":"message_stop"}),
+            ]
+            .iter()
+            .map(|e| format!("event: {}\ndata: {e}\n\n", e["type"].as_str().unwrap()))
+            .collect::<String>()
+            .into_bytes(),
+        )),
+        ("POST", "/v1/messages/count_tokens") => json(json!({"input_tokens": 7})),
         ("POST", "/v1/embeddings") => {
             let count = request["input"].as_array().map_or(1, Vec::len);
             json(json!({"object":"list","model":"private",
@@ -224,4 +245,11 @@ fn answer(
         ),
         _ => None,
     }
+}
+
+/// Anthropic usage with its cache fields: a route priced with cache rates
+/// settles only on known cache usage (here none).
+fn anthropic_usage(output: u64) -> Value {
+    json!({"input_tokens":3,"output_tokens":output,"cache_creation_input_tokens":0,"cache_read_input_tokens":0,
+        "cache_creation":{"ephemeral_5m_input_tokens":0,"ephemeral_1h_input_tokens":0}})
 }

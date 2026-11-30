@@ -16,6 +16,8 @@ What each public `/v1` endpoint does with every request field the official clien
 | `videos-create.json`, `videos-list.json`, `videos-retrieve.json`, `videos-content.json`, `videos-delete.json` | Videos, on a server of the OpenAI video contract: the same SDKs. |
 | `realtime-client-secrets.json`, `realtime-calls.json` | Realtime's refused routes: the same SDKs. `realtime.json` (the WebSocket session) is proven by the realtime contract tests. |
 | `rerank.json`, `systemone.json` | Not applicable: no SDK in scope has these calls. |
+| `messages.json` | `POST /v1/messages`: Anthropic TypeScript SDK 1.13.0 and Anthropic Python SDK 2.13.0 (the `messages` namespace), and Claude Code 2.1.326's two recorded request shapes. |
+| `messages-count-tokens.json` | `POST /v1/messages/count_tokens`: the same Anthropic SDKs. |
 
 ## The checks
 
@@ -23,13 +25,13 @@ What each public `/v1` endpoint does with every request field the official clien
 
 - **Every `/v1` route has an entry** (`every_v1_route_has_an_inventory_entry`). A route added to `route_policy.rs` fails until it is in `endpoints.json`; an entry for a route that does not exist fails too.
 - **Every row is proven or not applicable** (`every_inventory_row_is_proven_or_not_applicable`). A row names a test that exists, has executable cases or a `proof`, and each case states its outcome.
-- **The rows hold through the SDKs** (`openai_sdks_chat_completions`, `openai_sdks_responses`, `openai_sdks_embeddings`, `openai_sdks_models`, `openai_sdks_files`, `openai_sdks_batches`, `openai_sdks_images`, `openai_sdks_audio`, `openai_sdks_videos`, `openai_sdks_realtime`, against PostgreSQL). A priced gateway runs with an `openai` connection, an `openai_compatible` one for video, and the Files API on an in-memory store, in front of a mock upstream. The mock answers like an OpenAI server and records each body it is sent, which the runner reads back after each case (`/__inventory/received`). Each SDK runner sends each case:
-  - Node: `tests/sdk-inventory.mjs`;
-  - Python: `tests/sdk_inventory.py`, when `OMG_SDK_PYTHON` names an interpreter that has the SDK.
+- **The rows hold through the SDKs** (`openai_sdks_chat_completions`, `openai_sdks_responses`, `openai_sdks_embeddings`, `openai_sdks_models`, `openai_sdks_files`, `openai_sdks_batches`, `openai_sdks_images`, `openai_sdks_audio`, `openai_sdks_videos`, `openai_sdks_realtime`, `anthropic_sdks_messages`, `anthropic_sdks_count_tokens`, against PostgreSQL). A priced gateway runs with an `openai` connection, an `openai_compatible` one for video (an `anthropic` one, on a price with cache rates, for the Anthropic-shaped files: `kind` `messages` or `count_tokens`) and the Files API on an in-memory store, in front of a mock upstream. The mock answers like an OpenAI server and records each body it is sent, which the runner reads back after each case (`/__inventory/received`). Each SDK runner sends each case:
+  - Node: `tests/sdk-inventory.mjs` (OpenAI), `tests/sdk-inventory-anthropic.mjs` (Anthropic);
+  - Python: `tests/sdk_inventory.py` (OpenAI), `tests/sdk_inventory_anthropic.py` (Anthropic), when `OMG_SDK_PYTHON` names an interpreter that has the SDK.
 
   The runner reads the reply through the SDK's own parsing, and checks the outcome:
   - an accepted case must succeed, streamed or not. The provider must have received `upstream`, or, for a route that reaches no provider (files, models, creating a batch), the SDK must have returned `response`. Every accepted case states one or both;
-  - a refused case must fail with the stated `error`: its status, `type`, `code` and `param` are compared, and the API's own `message` where the case states one.
+  - a refused case must fail with the stated `error`: for OpenAI, its status, `type`, `code` and `param` are compared, and the API's own `message` where the case states one; for Anthropic, its status, `error.type` and message (the gateway's Messages refusals are fixed strings that name the refused field).
 
   Each case reaches the provider exactly once when it states `upstream`, and never otherwise; the runner and the test both count.
 - **The SDK's surface is complete.** Before sending anything, each runner reads the request fields its SDK documents from the installed SDK:
@@ -38,7 +40,7 @@ What each public `/v1` endpoint does with every request field the official clien
 
   It fails when the SDK documents a field, or a member of a union such as an input item or tool type, that has no row. An SDK update therefore cannot add an unreviewed field.
 
-The Python SDK is installed by CI's read-only `sdk-compat-python` job from `tests/requirements-openai-python.txt`, by exact versions and hashes, as binary wheels. Locally, `OMG_SDK_PYTHON` is a CPython 3.11, 3.12 or 3.14 (the versions whose wheels the file lists) with those packages installed. Without it, the Node half runs alone and the test says so; on the Spark test platform it is not set, so only the Node half runs there.
+The Python SDKs are installed by CI's read-only `sdk-compat-python` job from `tests/requirements-openai-python.txt` and `tests/requirements-anthropic-python.txt` (into one environment: the packages both list are the same versions), by exact versions and hashes, as binary wheels. Locally, `OMG_SDK_PYTHON` is a CPython 3.11, 3.12 or 3.14 (the versions whose wheels the file lists) with those packages installed. Without it, the Node half runs alone and the test says so; on the Spark test platform it is not set, so only the Node half runs there.
 
 ## The format
 
@@ -55,7 +57,7 @@ The Python SDK is installed by CI's read-only `sdk-compat-python` job from `test
 ```
 
 **File-level fields:**
-- `kind` tells the runner how to read the reply: `chat` or `responses` (streams read to their end), `page` (a list: its `data` and `has_more`), `content` (a file's bytes, as `text`), `bytes` (binary audio: its `length` and `content_type`), `object` (any other JSON object), or `none` for a file whose rows are all not applicable (no `surfaces`, run by no test). Extras the SDK does not document go in the body, or in the query string for a `GET` endpoint.
+- `kind` tells the runner how to read the reply: `chat` or `responses` (streams read to their end), `page` (a list: its `data` and `has_more`), `content` (a file's bytes, as `text`), `bytes` (binary audio: its `length` and `content_type`), `object` (any other JSON object), `messages` (an Anthropic message; streams read to `message_stop`) and `count_tokens` (Anthropic's count), or `none` for a file whose rows are all not applicable (no `surfaces`, run by no test). Extras the SDK does not document go in the body, or in the query string for a `GET` endpoint.
 - `fixtures` (optional): requests made once before the cases, whose results the cases name. `{"bind": "$file", "call": "files.create", "args": {…}, "take": "id"}` makes `"$file"` in a case, or in another fixture, stand for the created object's `id`. An argument `{"$upload": {"name": "…", "text": "…"}}` (or `"base64"` for binary content) is a file of that name and content, in cases as in fixtures.
 - `test` is the default proof of every row.
 - `surfaces` names, per SDK:
@@ -79,9 +81,13 @@ A field in parentheses, such as `(required only)` or `(unknown field)`, is not a
 **A case** is the `base` request with the case's `set` fields replaced (top-level keys), and one of two outcomes:
 - `"expect": "accepted"`, with `upstream` (dotted paths into the request the provider received) and/or `response` (dotted paths into what the SDK returned), each with the value it must have. `"$absent"` means the key is not there, `"$present"` that it is, `{"$not": value}` any value but that one, `{"$prefix": text}` a string that starts with that text, and a fixture's name stands for its value.
   - The recorded request is its JSON body; for a multipart form, `{"$form": {name: text, or {"filename", "bytes"} for a file part}}` (a repeated name, such as `image[]`, is a list); for any other body, `{"$bytes": length}`. Beside it are `$method` and `$path` (path and query).
-- `"expect": "refused"`, with `error`: `{status, type, code, param}`, the documented OpenAI error shape the SDK raises, and optionally `message`, the API's exact message, for a refusal that names what it refused. Generation refusals name no `param` (null); the Files API's do.
+- `"expect": "refused"`, with `error`: `{status, type, code, param}`, the documented OpenAI error shape the SDK raises, and optionally `message`, the API's exact message, for a refusal that names what it refused; for an Anthropic-shaped file, `{status, type, message}`, Anthropic's error type and the gateway's message (the grammar's refusals name the field; an ill-typed value, such as a `null` where a string is required, gets the generic 400). Generation refusals name no `param` (null); the Files API's do.
 
-**Accepted options that are not run.** A documented option the gateway does not run may be accepted when it is null or the documented default, because either means the same as leaving it out (`apps/gateway/src/protocols/omitted.rs`). Such an option is never forwarded, and any other value is refused. The cases for each option show both.
+**Accepted options that are not run.** A documented option the gateway does not run may be accepted when it is null or the documented default, because either means the same as leaving it out (`apps/gateway/src/protocols/omitted.rs`; for Messages, `protocols/messages/request/omitted.rs`, which refuses any other value by name). Such an option is never forwarded, and any other value is refused. The cases for each option show both. A top-level option is never forwarded, so its `null` case's `$absent` shows what the upstream received, not that the SDK sent the `null`; the Node SDK sends it as given. A nullable field of a Messages content block or tool, such as a text block's `citations: null`, is part of the block a native Anthropic route receives as sent; a null `output_config.effort` or `.format` is removed before any adapter reads it.
+
+**Claude Code** is not an SDK CI can run: its rows name `protocols/claude_code_shape_tests.rs`, which sends its recorded request shapes as they are.
+
+**The Anthropic `beta` namespace** (`client.beta.messages`) documents further fields for the same routes; the inventory covers the `messages` namespace, and Claude Code's rows cover the beta fields it sends.
 
 ## Adding an endpoint or a row
 
