@@ -150,6 +150,16 @@ fn chat(stream: bool) -> ChatRequest {
     }
 }
 #[tokio::test]
+async fn a_mid_conversation_system_message_keeps_its_place_on_openrouter() {
+    let mock = Mock::json(glm_complete()).await;
+    let request = super::super::contract::mid_system_cached_request();
+    mock.adapter()
+        .execute(&target("private"), request)
+        .await
+        .unwrap();
+    super::super::contract::assert_mid_system_chat_wire(&mock.last().2);
+}
+#[tokio::test]
 async fn messages_parallel_calls_and_results_preserve_openrouter_turns() {
     let mock = Mock::json(glm_complete()).await;
     let request = super::super::contract::parallel_messages_request();
