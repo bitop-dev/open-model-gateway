@@ -2051,8 +2051,22 @@
           },
           {
             "additionalProperties": false,
-            "description": "A mid-conversation system message (Anthropic's SystemMessageParam): never first, right after a user message, and last or followed by an assistant message; a misplaced one is 400 messages.role. Text only; a text block's cache_control follows the cache-hint rule of every route (preserved natively, dropped on OpenAI-style and local routes, refused on Bedrock).",
+            "description": "A mid-conversation system message (Anthropic's SystemMessageParam). Adjacent system messages are one group: at most one has content, and the group stands never first, right after a user message, and last or followed by an assistant message; a misplaced one is 400 messages.role. A text block's cache_control follows the cache-hint rule of every route (preserved natively, dropped on OpenAI-style and local routes, refused on Bedrock). Its beta parts (clear_at, tool_addition and tool_removal blocks; the per-message effort is the next arm) are forwarded only to a native Anthropic route whose request's anthropic-beta carries the part's beta, and otherwise refused with 400 naming the part (#562).",
             "properties": {
+              "clear_at": {
+                "description": "Beta mid-conversation-system-clear-at-2026-08-21: when the message stops applying. With next_user_message its text blocks take no cache_control (400 cache_control). A null clear_at is its omission.",
+                "oneOf": [
+                  {
+                    "enum": [
+                      "never",
+                      "next_user_message"
+                    ]
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
               "content": {
                 "oneOf": [
                   {
@@ -2061,43 +2075,85 @@
                   },
                   {
                     "items": {
-                      "additionalProperties": false,
-                      "description": "A system message's text block: nonempty text (400 messages.content.text otherwise).",
-                      "properties": {
-                        "cache_control": {
-                          "$comment": "A null cache_control is no cache hint (#562).",
-                          "oneOf": [
-                            {
-                              "$ref": "#/components/schemas/GenCache"
+                      "oneOf": [
+                        {
+                          "additionalProperties": false,
+                          "description": "A system message's text block: nonempty text (400 messages.content.text otherwise).",
+                          "properties": {
+                            "cache_control": {
+                              "$comment": "A null cache_control is no cache hint (#562).",
+                              "oneOf": [
+                                {
+                                  "$ref": "#/components/schemas/GenCache"
+                                },
+                                {
+                                  "type": "null"
+                                }
+                              ]
                             },
-                            {
+                            "citations": {
+                              "$comment": "A text block's citations are outside this grammar: null is their omission (#562); a native Anthropic route receives the block as sent. Any other value is refused (400, naming citations).",
                               "type": "null"
+                            },
+                            "text": {
+                              "minLength": 1,
+                              "type": "string"
+                            },
+                            "type": {
+                              "const": "text"
                             }
-                          ]
+                          },
+                          "required": [
+                            "type",
+                            "text"
+                          ],
+                          "type": "object"
                         },
-                        "citations": {
-                          "$comment": "A text block's citations are outside this grammar: null is their omission (#562); a native Anthropic route receives the block as sent. Any other value is refused (400, naming citations).",
-                          "type": "null"
-                        },
-                        "text": {
-                          "minLength": 1,
-                          "type": "string"
-                        },
-                        "type": {
-                          "const": "text"
+                        {
+                          "additionalProperties": false,
+                          "description": "A tool change by reference (beta mid-conversation-tool-changes-2026-07-01): the name of a tool declared in the request's tools (400 messages.content.tool.name otherwise). Other references and the by-value tool_definition are 400 messages.content.tool.type. A message holding a tool_removal stands right before an assistant message or last (400 tool_removal otherwise). Not with clear_at (400 clear_at).",
+                          "properties": {
+                            "tool": {
+                              "additionalProperties": false,
+                              "properties": {
+                                "name": {
+                                  "minLength": 1,
+                                  "type": "string"
+                                },
+                                "type": {
+                                  "const": "tool_reference"
+                                }
+                              },
+                              "required": [
+                                "type",
+                                "name"
+                              ],
+                              "type": "object"
+                            },
+                            "type": {
+                              "enum": [
+                                "tool_addition",
+                                "tool_removal"
+                              ]
+                            }
+                          },
+                          "required": [
+                            "type",
+                            "tool"
+                          ],
+                          "type": "object"
                         }
-                      },
-                      "required": [
-                        "type",
-                        "text"
-                      ],
-                      "type": "object"
+                      ]
                     },
                     "maxItems": 256,
                     "minItems": 1,
                     "type": "array"
                   }
                 ]
+              },
+              "output_config": {
+                "$comment": "A null output_config is its omission (#562); a per-message effort is the next arm.",
+                "type": "null"
               },
               "role": {
                 "const": "system"
@@ -2106,6 +2162,42 @@
             "required": [
               "role",
               "content"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "description": "A per-message effort (beta mid-conversation-output-config-2026-07-01): empty content and only effort. Alone it stands anywhere in messages, first included; next to a system message with content, the group follows that message's placement rules. Forwarded only to a native Anthropic route whose request's anthropic-beta carries the beta; otherwise 400 output_config.",
+            "properties": {
+              "content": {
+                "const": []
+              },
+              "output_config": {
+                "additionalProperties": false,
+                "properties": {
+                  "effort": {
+                    "enum": [
+                      "low",
+                      "medium",
+                      "high",
+                      "xhigh",
+                      "max"
+                    ]
+                  }
+                },
+                "required": [
+                  "effort"
+                ],
+                "type": "object"
+              },
+              "role": {
+                "const": "system"
+              }
+            },
+            "required": [
+              "role",
+              "content",
+              "output_config"
             ],
             "type": "object"
           },
@@ -2203,37 +2295,75 @@
                   },
                   {
                     "items": {
-                      "additionalProperties": false,
-                      "description": "A system message's text block: nonempty text (400 messages.content.text otherwise).",
-                      "properties": {
-                        "cache_control": {
-                          "$comment": "A null cache_control is no cache hint (#562).",
-                          "oneOf": [
-                            {
-                              "$ref": "#/components/schemas/GenCache"
+                      "oneOf": [
+                        {
+                          "additionalProperties": false,
+                          "description": "A system message's text block: nonempty text (400 messages.content.text otherwise).",
+                          "properties": {
+                            "cache_control": {
+                              "$comment": "A null cache_control is no cache hint (#562).",
+                              "oneOf": [
+                                {
+                                  "$ref": "#/components/schemas/GenCache"
+                                },
+                                {
+                                  "type": "null"
+                                }
+                              ]
                             },
-                            {
+                            "citations": {
+                              "$comment": "A text block's citations are outside this grammar: null is their omission (#562); a native Anthropic route receives the block as sent. Any other value is refused (400, naming citations).",
                               "type": "null"
+                            },
+                            "text": {
+                              "minLength": 1,
+                              "type": "string"
+                            },
+                            "type": {
+                              "const": "text"
                             }
-                          ]
+                          },
+                          "required": [
+                            "type",
+                            "text"
+                          ],
+                          "type": "object"
                         },
-                        "citations": {
-                          "$comment": "A text block's citations are outside this grammar: null is their omission (#562); a native Anthropic route receives the block as sent. Any other value is refused (400, naming citations).",
-                          "type": "null"
-                        },
-                        "text": {
-                          "minLength": 1,
-                          "type": "string"
-                        },
-                        "type": {
-                          "const": "text"
+                        {
+                          "additionalProperties": false,
+                          "description": "A tool change by reference (beta mid-conversation-tool-changes-2026-07-01): the name of a tool declared in the request's tools (400 messages.content.tool.name otherwise). Other references and the by-value tool_definition are 400 messages.content.tool.type. A message holding a tool_removal stands right before an assistant message or last (400 tool_removal otherwise). Not with clear_at (400 clear_at).",
+                          "properties": {
+                            "tool": {
+                              "additionalProperties": false,
+                              "properties": {
+                                "name": {
+                                  "minLength": 1,
+                                  "type": "string"
+                                },
+                                "type": {
+                                  "const": "tool_reference"
+                                }
+                              },
+                              "required": [
+                                "type",
+                                "name"
+                              ],
+                              "type": "object"
+                            },
+                            "type": {
+                              "enum": [
+                                "tool_addition",
+                                "tool_removal"
+                              ]
+                            }
+                          },
+                          "required": [
+                            "type",
+                            "tool"
+                          ],
+                          "type": "object"
                         }
-                      },
-                      "required": [
-                        "type",
-                        "text"
-                      ],
-                      "type": "object"
+                      ]
                     },
                     "maxItems": 256,
                     "minItems": 1,

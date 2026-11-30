@@ -29,7 +29,17 @@ pub(super) fn native_messages(wire: &[WireMessage]) -> Vec<Value> {
                     }
                 }
             }
-            json!({"role":m.role,"content":content})
+            let mut message = json!({"role":m.role,"content":content});
+            // A system message's beta parts (`system::system_message`).
+            for (key, value) in [
+                ("output_config", &m.output_config),
+                ("clear_at", &m.clear_at),
+            ] {
+                if let Some(value) = value.as_ref().filter(|v| !v.is_null()) {
+                    message[key] = value.clone();
+                }
+            }
+            message
         })
         .collect()
 }

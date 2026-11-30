@@ -12,6 +12,9 @@ use axum::{
     response::IntoResponse,
 };
 
+#[path = "mid_conversation_http_tests.rs"]
+mod mid_conversation;
+
 /// The default shape: top-level `context_management, max_tokens, messages,
 /// metadata, model, output_config, stream, system, thinking, tools`; a user
 /// turn of two text blocks, then a mid-conversation system message whose
