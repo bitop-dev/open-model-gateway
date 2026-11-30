@@ -93,9 +93,11 @@ where
         }
     }
 
-    /// Reads and drops what is left of the body: at most `limit` bytes,
-    /// within `time`. Nothing read is kept. A body that has already ended is
-    /// not polled again.
+    /// Reads and drops what is left of the body, within `time`: chunks until
+    /// `limit` bytes are used up (the chunk that crosses it is the last one
+    /// read, and an empty chunk counts as one byte), or until the body ends
+    /// or fails. A body the reader has seen end is not polled again. Nothing
+    /// read is kept.
     pub async fn discard(mut self, limit: u64, time: std::time::Duration) {
         if self.eof {
             return;
@@ -103,7 +105,7 @@ where
         let _ = tokio::time::timeout(time, async {
             let mut left = limit;
             while let Some(Ok(chunk)) = self.body.next().await {
-                let Some(rest) = left.checked_sub(chunk.len() as u64) else {
+                let Some(rest) = left.checked_sub(chunk.len().max(1) as u64) else {
                     return;
                 };
                 left = rest;
@@ -418,24 +420,54 @@ mod tests {
             Arc,
             atomic::{AtomicUsize, Ordering},
         };
-        let pulled = Arc::new(AtomicUsize::new(0));
-        let counter = pulled.clone();
-        let chunks = futures::stream::iter(
-            (0..10).map(|_| Ok::<_, std::io::Error>(Bytes::from(vec![b'x'; 100]))),
-        )
-        .inspect(move |_| {
-            counter.fetch_add(1, Ordering::SeqCst);
-        });
-        FormReader::new(Box::pin(chunks), "b", u64::MAX)
-            .discard(250, std::time::Duration::from_secs(1))
-            .await;
+        use std::time::Duration;
+        let counted = |chunks: Vec<Bytes>| {
+            let pulled = Arc::new(AtomicUsize::new(0));
+            let counter = pulled.clone();
+            let stream = futures::stream::iter(chunks.into_iter().map(Ok::<_, std::io::Error>))
+                .inspect(move |_| {
+                    counter.fetch_add(1, Ordering::SeqCst);
+                });
+            (pulled, stream)
+        };
         // Two chunks fit the limit; the third, which does not, is the last read.
-        assert_eq!(pulled.load(Ordering::SeqCst), 3);
-        // A body that ends sooner is read to its end.
-        let short = futures::stream::iter([Ok::<_, std::io::Error>(Bytes::from_static(b"end"))]);
-        FormReader::new(short, "b", u64::MAX)
-            .discard(250, std::time::Duration::from_secs(1))
+        let (pulled, body) = counted(vec![Bytes::from(vec![b'x'; 100]); 10]);
+        FormReader::new(body, "b", u64::MAX)
+            .discard(250, Duration::from_secs(1))
             .await;
+        assert_eq!(pulled.load(Ordering::SeqCst), 3);
+        // Empty chunks use up the limit too.
+        let (pulled, body) = counted(vec![Bytes::new(); 10]);
+        FormReader::new(body, "b", u64::MAX)
+            .discard(3, Duration::from_secs(1))
+            .await;
+        assert_eq!(pulled.load(Ordering::SeqCst), 4);
+        // A body that ends sooner is read to its end.
+        let (pulled, body) = counted(vec![Bytes::from_static(b"end"); 2]);
+        FormReader::new(body, "b", u64::MAX)
+            .discard(250, Duration::from_secs(1))
+            .await;
+        assert_eq!(pulled.load(Ordering::SeqCst), 2);
+        // A body that stops sending is left after `time`.
+        let silent = futures::stream::pending::<Result<Bytes, std::io::Error>>();
+        tokio::time::timeout(
+            Duration::from_secs(5),
+            FormReader::new(silent, "b", u64::MAX).discard(250, Duration::from_millis(50)),
+        )
+        .await
+        .expect("discard ends at its time limit");
+        // A body the reader has seen end is not polled again (this one
+        // panics if it is).
+        let mut polls = 0;
+        let ended = futures::stream::poll_fn(move |_| {
+            polls += 1;
+            assert!(polls <= 2, "polled after its end");
+            std::task::Poll::Ready((polls == 1).then(|| Ok::<_, std::io::Error>(Bytes::new())))
+        });
+        let mut reader = FormReader::new(ended, "b", u64::MAX);
+        assert!(reader.fill().await.unwrap());
+        assert!(!reader.fill().await.unwrap());
+        reader.discard(250, Duration::from_secs(1)).await;
     }
 
     fn form(boundary: &str, parts: &[(&str, Option<&str>, &[u8])]) -> Vec<u8> {
