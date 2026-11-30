@@ -801,9 +801,21 @@ fn validates_semantics_without_silent_loss() {
         req.max_output_tokens = Some(max);
         check(req);
     }
+    // A system message after the conversation started has no place on the
+    // Converse wire: it is appended to the system prompt, in order (#931).
     let mut req = request();
     req.messages.push(message(Role::System, "late"));
-    check(req);
+    let input = encode(&req).unwrap();
+    let system: Vec<String> = input
+        .system
+        .unwrap()
+        .into_iter()
+        .map(|b| match b {
+            aws::SystemContentBlock::Text(t) => t,
+            _ => unreachable!(),
+        })
+        .collect();
+    assert_eq!(system, ["instructions", "late"]);
     let mut req = request();
     req.messages[0].role = Role::Developer;
     check(req);
@@ -1492,4 +1504,27 @@ async fn an_image_reaches_no_log_line_whatever_rust_log_enables() {
         assert_eq!(logged.contains(canary), !policy, "policy {policy}");
         assert!(logged.contains("beginning attempt"));
     }
+}
+
+/// #931: Converse has no system turn: the mid-conversation system message
+/// joins the system prompt after the leading one, and the turns stay.
+#[tokio::test]
+async fn a_mid_conversation_system_message_joins_the_converse_system_prompt() {
+    let mock = Mock::serve(complete(false), wire(events(false)), 200).await;
+    let request = super::super::contract::mid_system_messages_request();
+    let adapter = mock.adapter();
+    adapter.validate_chat_request(&request).unwrap();
+    adapter.execute(&target(), request).await.unwrap();
+    let capture = mock.requests.lock().unwrap();
+    assert_eq!(
+        capture[0].body["system"],
+        json!([{"text":"leading"},{"text":"mid"}])
+    );
+    let roles: Vec<&str> = capture[0].body["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|m| m["role"].as_str().unwrap())
+        .collect();
+    assert_eq!(roles, ["user", "assistant", "user"]);
 }

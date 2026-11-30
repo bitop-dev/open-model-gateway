@@ -233,6 +233,28 @@ for (const stream of [false, true]) {
   if (stream) await ordinaryAnthropic.messages.stream(args, options).finalMessage();
   else await ordinaryAnthropic.messages.create(args, options);
 }
+// #931: a mid-conversation system message (Anthropic's SystemMessageParam), as
+// Claude Code 2.1.326 sends it with experimental betas disabled: a string after
+// the user turn, last. This fixture is translated, so it goes upstream in place.
+const midSystem = [{ role: "user", content: "hello" }, { role: "system", content: "Answer briefly." }];
+for (const stream of [false, true]) {
+  const args = { model: "company/smart", max_tokens: 32, messages: midSystem };
+  const reply = stream ? await ordinaryAnthropic.messages.stream(args).finalMessage() : await ordinaryAnthropic.messages.create(args);
+  assert.equal(reply.type, "message");
+}
+// A cache hint on it, as Claude Code sends by default, follows the cache-hint
+// rule: accepted here (a translated route validates it and drops it).
+assert.equal((await ordinaryAnthropic.messages.create({ model: "company/smart", max_tokens: 32,
+  messages: [{ role: "user", content: "hello" }, { role: "system", content: [{ type: "text", text: "Answer briefly.", cache_control: { type: "ephemeral" } }] }] })).type, "message");
+// Placement and content are refused by name.
+for (const [bad, field] of [
+  [[{ role: "system", content: "x" }, { role: "user", content: "hello" }], "messages.role"],
+  [[{ role: "user", content: "hello" }, { role: "system", content: "x" }, { role: "user", content: "again" }], "messages.role"],
+  [[{ role: "user", content: "hello" }, { role: "system", content: [{ type: "image", source: { type: "base64", media_type: "image/png", data: "AA==" } }] }], "messages.content.type"],
+]) {
+  await assert.rejects(anthropic.messages.create({ model: "company/smart", max_tokens: 32, messages: bad }),
+    (e) => e.status === 400 && e.message.includes(`Unsupported or invalid field: ${field}`));
+}
 // Betas are an open list, except capabilities/pricing the gateway cannot bound.
 // Anthropic's exact wording enables Claude Code's retry without rejected betas.
 for (const [beta, denied] of [["context-1m-2025-08-07", "context-1m-2025-08-07"], ["files-api-2025-04-14", "files-api-2025-04-14"], ["claude-code-20250219, code-execution-2025-05-22", "code-execution-2025-05-22"]]) {

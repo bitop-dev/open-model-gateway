@@ -4,7 +4,9 @@ use super::*;
 use serde::Deserialize;
 
 mod native;
+mod system;
 use native::native_messages;
+use system::{check_placement, system_message};
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -37,11 +39,12 @@ pub struct Request {
 pub(super) struct WireMetadata {
     pub(super) user_id: Option<String>,
 }
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
 struct WireMessage {
     role: String,
     content: Value,
+    /// The names of any other fields, refused by name (`refuse_extra`): never
+    /// forwarded, and never a generic refusal that hides which field it was.
+    extra: Vec<String>,
 }
 fn present<'de, D, T>(deserializer: D) -> std::result::Result<Option<Option<T>>, D::Error>
 where
@@ -343,6 +346,7 @@ fn wire_message(
     let role = match wire.role.as_str() {
         "user" => Role::User,
         "assistant" => Role::Assistant,
+        "system" => return system_message(wire, options, messages),
         _ => return Err(invalid("messages.role")),
     };
     if let Value::String(s) = wire.content {
@@ -619,6 +623,7 @@ impl Request {
             native_messages: native_messages(&self.messages),
             ..Default::default()
         };
+        check_placement(&self.messages)?;
         let mut messages = vec![];
         system_messages(self.system.as_ref(), &mut options, &mut messages)?;
         // Kept as the native envelope: moved, not copied (#872).

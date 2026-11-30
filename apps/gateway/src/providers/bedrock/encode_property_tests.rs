@@ -479,7 +479,6 @@ enum Fault {
     ChoiceWithoutTools(u8),
     ChoiceUnknownFunction,
     DeveloperRole(usize),
-    LateSystem,
     EmptySystem(bool),
     OrphanToolResult,
     DuplicateToolResult,
@@ -522,7 +521,6 @@ fn fault() -> impl Strategy<Value = Fault> {
         Fault::DuplicateToolName,
         Fault::ChoiceNoneWithTools,
         Fault::ChoiceUnknownFunction,
-        Fault::LateSystem,
         Fault::OrphanToolResult,
         Fault::DuplicateToolResult,
         Fault::MissingToolResult,
@@ -674,10 +672,6 @@ fn inject(r: &mut ChatRequest, fault: &Fault) -> InferenceError {
             r.messages
                 .insert(at, msg(Role::Developer, Some("d".into())));
             Unsupported
-        }
-        Fault::LateSystem => {
-            r.messages.push(msg(Role::System, Some("late".into())));
-            InvalidRequest
         }
         Fault::EmptySystem(none) => {
             r.messages.insert(
