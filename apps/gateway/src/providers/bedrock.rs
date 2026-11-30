@@ -487,11 +487,11 @@ impl Turns {
         self.append(message, role, content)
     }
 
+    /// A system message's text joins the system prompt, in order. Converse
+    /// has no system turn, so one after the conversation started is
+    /// appended there too (#931), never dropped.
     fn push_system(&mut self, message: &Message) -> Result<()> {
-        if !self.messages.is_empty()
-            || !message.tool_calls.is_empty()
-            || message.tool_call_id.is_some()
-        {
+        if !message.tool_calls.is_empty() || message.tool_call_id.is_some() {
             return Err(invalid());
         }
         let text = message

@@ -2650,6 +2650,54 @@
           "additionalProperties": false
         },
         {
+          "type": "object",
+          "description": "A mid-conversation system message (Anthropic's SystemMessageParam): never first, right after a user message, and last or followed by an assistant message; a misplaced one is 400 messages.role. Text only; a text block's cache_control follows the cache-hint rule of every route (preserved natively, dropped on OpenAI-style and local routes, refused on Bedrock).",
+          "properties": {
+            "role": {
+              "const": "system"
+            },
+            "content": {
+              "oneOf": [
+                {
+                  "type": "string",
+                  "minLength": 1
+                },
+                {
+                  "type": "array",
+                  "items": {
+                    "type": "object",
+                    "description": "A system message's text block: nonempty text (400 messages.content.text otherwise).",
+                    "properties": {
+                      "type": {
+                        "const": "text"
+                      },
+                      "text": {
+                        "type": "string",
+                        "minLength": 1
+                      },
+                      "cache_control": {
+                        "$ref": "#/components/schemas/GenCache"
+                      }
+                    },
+                    "required": [
+                      "type",
+                      "text"
+                    ],
+                    "additionalProperties": false
+                  },
+                  "minItems": 1,
+                  "maxItems": 256
+                }
+              ]
+            }
+          },
+          "required": [
+            "role",
+            "content"
+          ],
+          "additionalProperties": false
+        },
+        {
           "type": "array",
           "prefixItems": [
             {
@@ -2726,6 +2774,51 @@
           "minItems": 2,
           "maxItems": 2,
           "items": false
+        },
+        {
+          "type": "array",
+          "prefixItems": [
+            {
+              "const": "system"
+            },
+            {
+              "oneOf": [
+                {
+                  "type": "string",
+                  "minLength": 1
+                },
+                {
+                  "type": "array",
+                  "items": {
+                    "type": "object",
+                    "description": "A system message's text block: nonempty text (400 messages.content.text otherwise).",
+                    "properties": {
+                      "type": {
+                        "const": "text"
+                      },
+                      "text": {
+                        "type": "string",
+                        "minLength": 1
+                      },
+                      "cache_control": {
+                        "$ref": "#/components/schemas/GenCache"
+                      }
+                    },
+                    "required": [
+                      "type",
+                      "text"
+                    ],
+                    "additionalProperties": false
+                  },
+                  "minItems": 1,
+                  "maxItems": 256
+                }
+              ]
+            }
+          ],
+          "items": false,
+          "minItems": 2,
+          "maxItems": 2
         }
       ]
     },

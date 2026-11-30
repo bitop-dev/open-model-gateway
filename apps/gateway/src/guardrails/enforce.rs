@@ -549,7 +549,7 @@ fn mark_refused(decision: &mut Decision) {
 /// uninspectable.
 pub fn chat_inspection(request: &ChatRequest) -> Inspection<'_> {
     let mut input = Inspection::default();
-    let mut system = Vec::new();
+    let mut system = SystemTexts::default();
     for m in &request.messages {
         let part = match m.role {
             Role::System | Role::Developer => Part::System,
@@ -560,7 +560,7 @@ pub fn chat_inspection(request: &ChatRequest) -> Inspection<'_> {
             Some(crate::inference::types::Content::Text(text)) => {
                 input.push(text, part);
                 if part == Part::System {
-                    system.push(text.as_str());
+                    system.push(text);
                 }
             }
             Some(crate::inference::types::Content::Parts(parts)) => {
@@ -574,7 +574,7 @@ pub fn chat_inspection(request: &ChatRequest) -> Inspection<'_> {
                             input.push(text, part);
                             texts.push(text.as_str());
                             if part == Part::System {
-                                system.push(text.as_str());
+                                system.push(text);
                             }
                         }
                         // The text on both sides of an image is still read
@@ -587,9 +587,7 @@ pub fn chat_inspection(request: &ChatRequest) -> Inspection<'_> {
             }
             None => {}
         }
-        if part != Part::System {
-            join(&mut input, &mut system, Part::System);
-        }
+        system.message(part == Part::System, m.content.is_some(), &mut input);
         if let Some(id) = &m.tool_call_id {
             input.push(id, Part::ToolResult);
         }
@@ -604,7 +602,7 @@ pub fn chat_inspection(request: &ChatRequest) -> Inspection<'_> {
             }
         }
     }
-    join(&mut input, &mut system, Part::System);
+    system.finish(&mut input);
     for tool in request.tools.iter() {
         input.push(&tool.name, Part::ToolDescription);
         if let Some(d) = &tool.description {
@@ -672,9 +670,16 @@ pub fn texts_inspection<'a>(texts: impl IntoIterator<Item = &'a String>) -> Insp
 
 /// A native Messages message: `{role, content}`.
 fn message<'a>(m: &'a Value, input: &mut Inspection<'a>) {
+    // A mid-conversation system message (#931) is system text here too, as
+    // its canonical copy is: never user content a redact rule rewrites.
+    let part = if m["role"] == "system" {
+        Part::System
+    } else {
+        Part::Content
+    };
     match m.get("content") {
-        Some(c) => content(c, Part::Content, input),
-        None => json(m, Part::Content, input),
+        Some(c) => content(c, part, input),
+        None => json(m, part, input),
     }
 }
 
@@ -762,6 +767,8 @@ fn json<'a>(v: &'a Value, part: Part, input: &mut Inspection<'a>) {
 }
 
 mod model_rules;
+mod system_texts;
+use system_texts::SystemTexts;
 mod output;
 mod stopping;
 pub use stopping::{StopCheck, StopPart};
