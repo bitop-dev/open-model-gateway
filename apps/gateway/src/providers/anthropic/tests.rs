@@ -873,3 +873,56 @@ fn a_native_mid_conversation_system_message_is_forwarded_in_place() {
         json!([{"type":"text","text":"mid"}])
     );
 }
+
+/// A Chat or Responses request whose later system message Anthropic would
+/// refuse for its position is refused before admission, naming the role:
+/// each group of system turns must follow a user turn and be last or
+/// followed by an assistant turn.
+#[test]
+fn a_misplaced_mid_conversation_system_message_is_refused_before_admission() {
+    let text = |role: Role, t: &str| Message {
+        role,
+        content: Some(t.into()),
+        tool_calls: vec![],
+        tool_call_id: None,
+        tool_result_is_error: false,
+    };
+    for turns in [
+        vec![
+            (Role::User, "hi"),
+            (Role::Assistant, "ok"),
+            (Role::System, "late"),
+        ],
+        vec![
+            (Role::User, "hi"),
+            (Role::System, "mid"),
+            (Role::User, "again"),
+        ],
+        vec![
+            (Role::User, "hi"),
+            (Role::Assistant, "ok"),
+            (Role::Developer, "late"),
+            (Role::User, "again"),
+        ],
+    ] {
+        let mut req = request(false);
+        req.messages = turns.iter().map(|(r, t)| text(*r, t)).collect();
+        assert!(matches!(
+            encode("upstream", &req),
+            Err(InferenceError::InvalidField("messages.role"))
+        ));
+    }
+    // A group of consecutive system turns after a user turn, then an
+    // assistant turn, is one placement.
+    let mut req = request(false);
+    req.messages = [
+        (Role::User, "hi"),
+        (Role::System, "a"),
+        (Role::Developer, "b"),
+        (Role::Assistant, "ok"),
+    ]
+    .iter()
+    .map(|(r, t)| text(*r, t))
+    .collect();
+    assert!(encode("upstream", &req).is_ok());
+}

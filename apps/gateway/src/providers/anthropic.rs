@@ -303,7 +303,31 @@ fn system_and_messages(request: &ChatRequest) -> Result<(Vec<Value>, Vec<Value>)
         let content = content_blocks(message, &mut images)?;
         messages.push(json!({"role":if message.role == Role::Assistant { "assistant" } else { "user" },"content":content}));
     }
+    check_system_placement(&messages)?;
     Ok((system, messages))
+}
+/// Anthropic's placement rule for system turns in `messages`, checked before
+/// admission so a request it would refuse is never reserved or sent: each
+/// run of consecutive system turns follows a user turn and is either last or
+/// followed by an assistant turn.
+fn check_system_placement(messages: &[Value]) -> Result<()> {
+    let role = |i: usize| messages.get(i).and_then(|m| m["role"].as_str());
+    let mut i = 0;
+    while i < messages.len() {
+        if role(i) != Some("system") {
+            i += 1;
+            continue;
+        }
+        let start = i;
+        while role(i) == Some("system") {
+            i += 1;
+        }
+        let after_user = start > 0 && role(start - 1) == Some("user");
+        if !after_user || !matches!(role(i), None | Some("assistant")) {
+            return Err(InferenceError::InvalidField("messages.role"));
+        }
+    }
+    Ok(())
 }
 /// Sampling fields carried from the Messages-API options.
 fn set_sampling(value: &mut Value, request: &ChatRequest) {

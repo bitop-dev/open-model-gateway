@@ -204,3 +204,44 @@ fn the_token_estimate_counts_a_system_message() {
         100
     );
 }
+
+/// The message parser reads what the derived one did: the positional
+/// `[role, content]` form (exactly two items), and a repeated `role` or
+/// `content` fails as before. A system message's blank or missing text is
+/// named.
+#[test]
+fn the_message_parser_keeps_its_forms_and_names_a_bad_text() {
+    let positional = parse(body(json!([["user", "hi"], ["system", "mid"]]))).unwrap();
+    assert_eq!(roles(&positional), ["system", "user", "system"]);
+    let raw = |messages: &str| {
+        let text = format!(r#"{{"model":"m","max_tokens":32,"messages":{messages}}}"#);
+        let value: Value = serde_json::from_str(&text).unwrap_or(Value::Null);
+        // Duplicate keys must fail before a Value would merge them: parse the text itself.
+        serde_json::from_str::<Request>(&text)
+            .map_err(|_| InferenceError::InvalidRequest)
+            .and_then(Request::normalize)
+            .map(|_| value)
+    };
+    for duplicated in [
+        r#"[{"role":"user","content":"hi","content":"hi"}]"#,
+        r#"[{"role":"user","role":"user","content":"hi"}]"#,
+        r#"[["user","hi","extra"]]"#,
+        r#"[["user"]]"#,
+    ] {
+        assert!(
+            matches!(raw(duplicated), Err(InferenceError::InvalidRequest)),
+            "{duplicated}"
+        );
+    }
+    let at = |system: Value| {
+        parse(body(json!([{"role":"user","content":"hi"},system])))
+            .map(|_| ())
+            .map_err(field)
+    };
+    for text in [json!(null), json!(""), json!(3)] {
+        assert_eq!(
+            at(json!({"role":"system","content":[{"type":"text","text":text}]})),
+            Err("messages.content.text".into())
+        );
+    }
+}

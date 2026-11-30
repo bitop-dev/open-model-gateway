@@ -187,7 +187,7 @@ Claude Code 2.1.326 sends one on every request. On `/v1/messages`, `/v1/messages
 - directly follows a `user` message (Anthropic also allows one after an assistant turn that ends in server-tool use; server tools are refused here, so that turn never occurs);
 - is the last message, or is followed by an `assistant` message.
 
-Anything else is refused with **400 `messages.role`**. Content is a nonempty string, or 1 to 256 nonempty `text` blocks with an optional `cache_control`. Any other block type (images, tool results, thinking, `tool_addition`, `tool_removal`) is **400 `messages.content.type`**. Any other field is **400** naming it (`Unknown field: clear_at`, `output_config`, a text block's `citations`).
+Anything else is refused with **400 `messages.role`**. Content is a nonempty string (else **400 `messages.content`**), or 1 to 256 `text` blocks with an optional `cache_control`, each with a nonempty string `text` (else **400 `messages.content.text`**). Any other block type (images, tool results, thinking, `tool_addition`, `tool_removal`) is **400 `messages.content.type`**. Any other field is **400** naming it (`Unknown field: clear_at`, `output_config`, a text block's `citations`).
 
 - **Not supported yet.** The fields that belong to Anthropic betas, `clear_at` and the `tool_addition` and `tool_removal` blocks (the `mid-conversation-tool-changes-2026-07-01` beta), are refused on every route, native included. Anthropic's API reference does not document their grammar, and a native route forwards only envelopes the gateway has validated. Claude Code 2.1.326 sends none of them by default.
 - **Position.** The message keeps its position in the canonical request. A leading top-level `system` precedes the first user turn, and a mid-conversation one follows a user turn, so the two are never confused.
@@ -197,7 +197,7 @@ Each adapter has one rule, which also applies to a `system` or `developer` messa
 
 | Adapter | Mid-conversation system message |
 | --- | --- |
-| Anthropic | Native Messages request: forwarded in place, as sent. Chat or Responses request: sent in place as a `role: "system"` message (a `developer` one too). Placement and model support are Anthropic's to check: a model that does not support it answers 400 upstream. |
+| Anthropic | Native Messages request: forwarded in place, as sent. Chat or Responses request: sent in place as a `role: "system"` message (a `developer` one too). Anthropic's placement rule is checked before admission, treating consecutive system turns as one group: each group follows a user turn and is last or followed by an assistant turn. Otherwise the request is refused with **400 `messages.role`**, and nothing is reserved or sent. Model support is Anthropic's to check: a model that does not support it answers 400 upstream. |
 | OpenAI (Chat and Responses wires), OpenRouter, `openai_compatible`, vLLM, SGLang, Ollama | In place, with its role, as the wire carries it. A server whose chat template requires the system message first answers with its own error. |
 | Bedrock Converse | Converse has no system turn: the text is appended to the system prompt, after any earlier system text, in order. A `developer` message is refused (no change). |
 

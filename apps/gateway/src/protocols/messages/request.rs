@@ -45,42 +45,69 @@ struct WireMessage {
     extra: Vec<String>,
 }
 /// An object `{role, content, ...}`, or the positional form `[role, content]`
-/// (exactly two items, as before). Ill-typed values fail as before (the
-/// generic 400); extra object keys are kept by name only.
+/// (exactly two items), as the derived parser read them: a repeated `role` or
+/// `content` and ill-typed values still fail (the generic 400). Other object
+/// keys are kept by name only, for `refuse_extra`.
 impl<'de> Deserialize<'de> for WireMessage {
     fn deserialize<D: serde::Deserializer<'de>>(
         deserializer: D,
     ) -> std::result::Result<Self, D::Error> {
-        use serde::de::Error;
-        match Value::deserialize(deserializer)? {
-            Value::Array(mut items) if items.len() == 2 => {
-                let content = items.pop().unwrap_or(Value::Null);
-                let role = String::deserialize(items.pop().unwrap_or(Value::Null))
-                    .map_err(D::Error::custom)?;
-                Ok(Self {
+        struct Visitor;
+        impl<'de> serde::de::Visitor<'de> for Visitor {
+            type Value = WireMessage;
+            fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+                f.write_str("a message object or a [role, content] pair")
+            }
+            fn visit_seq<A: serde::de::SeqAccess<'de>>(
+                self,
+                mut seq: A,
+            ) -> std::result::Result<WireMessage, A::Error> {
+                use serde::de::Error;
+                let role: String = seq
+                    .next_element()?
+                    .ok_or_else(|| A::Error::invalid_length(0, &self))?;
+                let content: Value = seq
+                    .next_element()?
+                    .ok_or_else(|| A::Error::invalid_length(1, &self))?;
+                if seq.next_element::<serde::de::IgnoredAny>()?.is_some() {
+                    return Err(A::Error::invalid_length(3, &self));
+                }
+                Ok(WireMessage {
                     role,
                     content,
                     extra: vec![],
                 })
             }
-            Value::Object(mut fields) => {
-                let role = fields
-                    .remove("role")
-                    .ok_or_else(|| D::Error::missing_field("role"))?;
-                let role = String::deserialize(role).map_err(D::Error::custom)?;
-                let content = fields
-                    .remove("content")
-                    .ok_or_else(|| D::Error::missing_field("content"))?;
-                Ok(Self {
-                    role,
-                    content,
-                    extra: fields.into_iter().map(|(k, _)| k).collect(),
+            fn visit_map<A: serde::de::MapAccess<'de>>(
+                self,
+                mut map: A,
+            ) -> std::result::Result<WireMessage, A::Error> {
+                use serde::de::Error;
+                let (mut role, mut content, mut extra) = (None, None, Vec::new());
+                while let Some(key) = map.next_key::<String>()? {
+                    match key.as_str() {
+                        "role" if role.is_some() => return Err(A::Error::duplicate_field("role")),
+                        "content" if content.is_some() => {
+                            return Err(A::Error::duplicate_field("content"));
+                        }
+                        "role" => role = Some(map.next_value::<String>()?),
+                        "content" => content = Some(map.next_value::<Value>()?),
+                        _ => {
+                            map.next_value::<serde::de::IgnoredAny>()?;
+                            if extra.len() < 8 {
+                                extra.push(key);
+                            }
+                        }
+                    }
+                }
+                Ok(WireMessage {
+                    role: role.ok_or_else(|| A::Error::missing_field("role"))?,
+                    content: content.ok_or_else(|| A::Error::missing_field("content"))?,
+                    extra,
                 })
             }
-            _ => Err(D::Error::custom(
-                "a message is an object or a [role, content] pair",
-            )),
         }
+        deserializer.deserialize_any(Visitor)
     }
 }
 fn present<'de, D, T>(deserializer: D) -> std::result::Result<Option<Option<T>>, D::Error>
@@ -423,11 +450,11 @@ fn system_message(
                     options.system_message_cache_control = true;
                 }
                 cache(block, options)?;
-                let text = string(&block["text"])?;
-                if text.is_empty() {
-                    return Err(invalid("messages.content"));
-                }
-                texts.push(text);
+                let text = block["text"].as_str().filter(|t| !t.is_empty());
+                texts.push(
+                    text.ok_or_else(|| invalid("messages.content.text"))?
+                        .to_owned(),
+                );
             }
             texts
         }

@@ -2615,7 +2615,25 @@
                 {
                   "type": "array",
                   "items": {
-                    "$ref": "#/components/schemas/GenTextBlock"
+                    "type": "object",
+                    "description": "A system message's text block: nonempty text (400 messages.content.text otherwise).",
+                    "properties": {
+                      "type": {
+                        "const": "text"
+                      },
+                      "text": {
+                        "type": "string",
+                        "minLength": 1
+                      },
+                      "cache_control": {
+                        "$ref": "#/components/schemas/GenCache"
+                      }
+                    },
+                    "required": [
+                      "type",
+                      "text"
+                    ],
+                    "additionalProperties": false
                   },
                   "minItems": 1,
                   "maxItems": 256
@@ -2722,7 +2740,25 @@
                 {
                   "type": "array",
                   "items": {
-                    "$ref": "#/components/schemas/GenTextBlock"
+                    "type": "object",
+                    "description": "A system message's text block: nonempty text (400 messages.content.text otherwise).",
+                    "properties": {
+                      "type": {
+                        "const": "text"
+                      },
+                      "text": {
+                        "type": "string",
+                        "minLength": 1
+                      },
+                      "cache_control": {
+                        "$ref": "#/components/schemas/GenCache"
+                      }
+                    },
+                    "required": [
+                      "type",
+                      "text"
+                    ],
+                    "additionalProperties": false
                   },
                   "minItems": 1,
                   "maxItems": 256

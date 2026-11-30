@@ -2012,7 +2012,25 @@
                   },
                   {
                     "items": {
-                      "$ref": "#/components/schemas/GenTextBlock"
+                      "additionalProperties": false,
+                      "description": "A system message's text block: nonempty text (400 messages.content.text otherwise).",
+                      "properties": {
+                        "cache_control": {
+                          "$ref": "#/components/schemas/GenCache"
+                        },
+                        "text": {
+                          "minLength": 1,
+                          "type": "string"
+                        },
+                        "type": {
+                          "const": "text"
+                        }
+                      },
+                      "required": [
+                        "type",
+                        "text"
+                      ],
+                      "type": "object"
                     },
                     "maxItems": 256,
                     "minItems": 1,
@@ -2124,7 +2142,25 @@
                   },
                   {
                     "items": {
-                      "$ref": "#/components/schemas/GenTextBlock"
+                      "additionalProperties": false,
+                      "description": "A system message's text block: nonempty text (400 messages.content.text otherwise).",
+                      "properties": {
+                        "cache_control": {
+                          "$ref": "#/components/schemas/GenCache"
+                        },
+                        "text": {
+                          "minLength": 1,
+                          "type": "string"
+                        },
+                        "type": {
+                          "const": "text"
+                        }
+                      },
+                      "required": [
+                        "type",
+                        "text"
+                      ],
+                      "type": "object"
                     },
                     "maxItems": 256,
                     "minItems": 1,
