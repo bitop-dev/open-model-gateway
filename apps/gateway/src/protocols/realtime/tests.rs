@@ -539,3 +539,51 @@ fn a_frame_that_parses_too_large_is_refused_before_it_is_parsed() {
     let text = json!({"type":"input_audio_buffer.append","audio":audio}).to_string();
     assert!(validate(&text, 100).is_ok());
 }
+
+/// The refusal comes after the body: a client that sends its body after a
+/// pause (as a streamed SDK form may) reads the 400, and the connection is
+/// still open for its next request. Answering first would close it with the
+/// body unread, which the client can see as a reset mid-request.
+#[tokio::test]
+async fn an_unsupported_route_answers_after_reading_the_body() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let app =
+        axum::Router::new().route("/v1/realtime/calls", axum::routing::post(unsupported_route));
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let mut client = tokio::net::TcpStream::connect(addr).await.unwrap();
+    let request = |len: usize| {
+        format!(
+            "POST /v1/realtime/calls HTTP/1.1\r\nhost: gateway\r\ncontent-type: application/sdp\r\ncontent-length: {len}\r\n\r\n"
+        )
+    };
+    let body = vec![b'v'; 4096];
+    client
+        .write_all(request(body.len()).as_bytes())
+        .await
+        .unwrap();
+    client.write_all(&body[..1024]).await.unwrap();
+    // No answer while the body is still coming.
+    let mut reply = [0u8; 4096];
+    let early = tokio::time::timeout(Duration::from_millis(300), client.read(&mut reply)).await;
+    assert!(
+        early.is_err(),
+        "answered before the body was read: {early:?}"
+    );
+    client.write_all(&body[1024..]).await.unwrap();
+    for round in 0..2 {
+        let n = tokio::time::timeout(Duration::from_secs(5), client.read(&mut reply))
+            .await
+            .expect("an answer")
+            .expect("no reset");
+        let text = String::from_utf8_lossy(&reply[..n]);
+        assert!(text.starts_with("HTTP/1.1 400"), "{round}: {text}");
+        assert!(text.contains("unsupported_capability"), "{round}: {text}");
+        if round == 0 {
+            // The same connection takes the next request.
+            client.write_all(request(2).as_bytes()).await.unwrap();
+            client.write_all(b"v=").await.unwrap();
+        }
+    }
+}

@@ -151,8 +151,28 @@ fn model_param(uri: &Uri) -> Result<String, &'static str> {
         .ok_or("The model query parameter is required")
 }
 
+/// How much of an unsupported request's body is read before the answer,
+/// and for how long.
+const REFUSED_BODY_BYTES: usize = 64 * 1024;
+const REFUSED_BODY_TIME: Duration = Duration::from_secs(1);
+
 /// `POST /v1/realtime/client_secrets` and `/v1/realtime/calls`: explicit.
-pub async fn unsupported_route() -> Response {
+/// The body is read and dropped first (at most [`REFUSED_BODY_BYTES`], each
+/// empty chunk counting as one byte, within [`REFUSED_BODY_TIME`]): a
+/// client still sending it, as the SDKs' streamed forms are, gets this
+/// answer rather than a connection reset. Nothing read is kept or parsed.
+pub async fn unsupported_route(body: axum::body::Body) -> Response {
+    let _ = timeout(REFUSED_BODY_TIME, async {
+        let mut chunks = body.into_data_stream();
+        let mut left = REFUSED_BODY_BYTES;
+        while let Some(Ok(chunk)) = chunks.next().await {
+            let Some(rest) = left.checked_sub(chunk.len().max(1)) else {
+                return;
+            };
+            left = rest;
+        }
+    })
+    .await;
     unsupported(
         "Ephemeral client secrets and WebRTC/SIP calls are not supported; connect to GET /v1/realtime over WebSocket with an inference key",
     )

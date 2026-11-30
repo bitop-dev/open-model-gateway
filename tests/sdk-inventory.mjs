@@ -260,8 +260,11 @@ for (const row of inventory.rows) {
     dispatched += reached;
     if (outcome.error) {
       const { error } = outcome;
-      if (!(error instanceof OpenAI.APIError)) {
-        failures.push({ ...where, problem: `not an API error: ${error?.message ?? error}` });
+      // An `APIError` without a status (`APIConnectionError`) got no HTTP
+      // answer: the connection failed, which is not a refusal.
+      if (!(error instanceof OpenAI.APIError) || error.status === undefined) {
+        const cause = error?.cause ? `: ${error.cause.code ?? ""} ${error.cause.message ?? error.cause}` : "";
+        failures.push({ ...where, problem: `not an API error: ${error?.constructor?.name ?? typeof error}: ${error?.message ?? error}${cause}` });
         continue;
       }
       // `message` is the API body's own, not the SDK's rendering of it.
