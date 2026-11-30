@@ -129,7 +129,8 @@ fn source(image: WireImage, field: &'static str) -> Result<Source> {
 /// extractor (`http::json_body`).
 pub(crate) fn parse(wire: Wire, max_response_bytes: usize) -> Result<Form> {
     use crate::protocols::omitted::{Null, NullOrZero, named};
-    let sent = [
+    // One value per name in `UNSUPPORTED`, in its order.
+    let sent: [&Option<Value>; UNSUPPORTED.len()] = [
         &wire.background,
         &wire.input_fidelity,
         &wire.output_format,

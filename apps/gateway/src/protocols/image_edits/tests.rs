@@ -158,6 +158,24 @@ fn user_is_a_label_and_partial_images_zero_its_omission() {
     )
     .unwrap();
     assert_eq!(user.as_deref(), Some("u1"));
+    // Any label the session rules keep fits: 128 characters of four bytes.
+    let long = "\u{1F600}".repeat(crate::inference::client::MAX_SESSION_CHARS);
+    let mut labelled = base();
+    labelled.push(P::Field("user", &long));
+    let (_, user) = parse_multipart(
+        &format!("multipart/form-data; boundary={BOUNDARY}"),
+        &body(&labelled),
+        1 << 20,
+    )
+    .unwrap();
+    assert_eq!(user.as_deref(), Some(long.as_str()));
+    let longer = format!("{long}x");
+    let mut labelled = base();
+    labelled.push(P::Field("user", &longer));
+    assert_eq!(
+        parse(&labelled).err(),
+        Some(InferenceError::InvalidField("user"))
+    );
     assert_eq!((request.n, request.size), (1, None));
     // Each at most once.
     parts.push(P::Field("user", "u2"));

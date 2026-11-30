@@ -754,7 +754,7 @@
         },
         "user": {
           "type": "string",
-          "description": "A client label only: a Logs session id when no X-Session-Id header was sent (as on Chat Completions); never forwarded upstream."
+          "description": "A client label only: a Logs session id when no X-Session-Id header was sent (as on Chat Completions); never forwarded upstream. At most 512 UTF-8 bytes (128 characters of four bytes, the longest label kept), else refused naming the field."
         }
       },
       "required": [

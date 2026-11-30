@@ -114,6 +114,17 @@ fn text(data: &[u8], max: usize, field: &'static str) -> Result<String> {
     String::from_utf8(data.to_vec()).map_err(|_| InferenceError::InvalidField(field))
 }
 
+/// The longest value a text field may have.
+fn max_bytes(field: &str) -> usize {
+    match field {
+        "prompt" => MAX_PROMPT_BYTES,
+        // Any label the session rules keep, at four UTF-8 bytes per
+        // character (a longer one is not recorded, as in JSON).
+        "user" => crate::inference::client::MAX_SESSION_CHARS * 4,
+        _ => MAX_FIELD_BYTES,
+    }
+}
+
 /// A canonical decimal `n` (no sign, no leading zero, no spaces).
 pub(super) fn count(value: &str) -> Result<u32> {
     let canonical = !value.is_empty()
@@ -126,8 +137,8 @@ pub(super) fn count(value: &str) -> Result<u32> {
         .ok_or(InferenceError::InvalidField("n"))
 }
 
-/// Strictly parse a multipart edit request into its canonical form.
-/// The request, and its `user` label.
+/// Strictly parse a multipart edit request into its canonical form and its
+/// `user` label.
 pub(crate) fn parse_multipart(
     content_type: &str,
     body: &Bytes,
@@ -197,12 +208,7 @@ pub(crate) fn parse_multipart(
         {
             return Err(InferenceError::InvalidField(field));
         }
-        let max = if field == "prompt" {
-            MAX_PROMPT_BYTES
-        } else {
-            MAX_FIELD_BYTES
-        };
-        let value = text(part.data, max, field)?;
+        let value = text(part.data, max_bytes(field), field)?;
         match field {
             "model" => model = Some(value),
             "prompt" => prompt = Some(value),

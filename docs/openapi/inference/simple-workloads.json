@@ -1157,7 +1157,7 @@
           ]
         }
       ],
-      "description": "Closed object {model, prompt, n?, size?, quality?, response_format?, seed?} (protocols/images.rs Request). Serde also accepts the positional struct array of the same fields (every field, null for an omitted optional one), which this schema lists as the second arm; official SDKs send the object. Unknown fields are refused with 400 invalid_request_error."
+      "description": "Closed object {model, prompt, n?, size?, quality?, response_format?, seed?, user?} and the OpenAI options outside the subset, taken only as their omission (protocols/images.rs Request). Serde also accepts the positional struct array of the same fields in that order: the first seven always (null for an omitted optional one), the label and the options after them optional, which this schema lists as the second arm; official SDKs send the object. Unknown fields are refused with 400 invalid_request_error."
     },
     "post_v1_images_generationsResponse": {
       "type": "object",
