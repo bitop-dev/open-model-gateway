@@ -7,4 +7,5 @@ pub(super) fn allowed(action: &str, key: &str, value: &serde_json::Value) -> boo
     super::guardrails::audit_field(action, key, value)
         || super::drain::audit_field(action, key, value)
         || super::deployment_video::audit_field(action, key, value)
+        || super::batch_scheduling::audit_field(action, key, value)
 }

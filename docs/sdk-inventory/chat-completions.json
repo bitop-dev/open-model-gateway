@@ -1,0 +1,382 @@
+{
+ "endpoints": ["POST /v1/chat/completions"],
+ "kind": "chat",
+ "test": "apps/gateway/src/protocols/sdk_inventory_tests.rs::openai_sdks_chat_completions",
+ "route": "An `openai` connection (the OpenAI adapter) in front of a mock upstream that echoes what it received, on a price whose output token limit is 100 (an omitted maximum is sent as 100); other adapters translate the same canonical request (docs/protocol-matrix.md).",
+ "surfaces": {
+  "openai-node": {
+   "package": "openai@7.63.0",
+   "call": "chat.completions.create",
+   "declarations": [
+    "node_modules/openai/resources/chat/completions/completions.d.ts",
+    "node_modules/openai/resources/shared.d.ts"
+   ],
+   "interfaces": {
+    "": "ChatCompletionCreateParamsBase",
+    "messages[user]": "ChatCompletionUserMessageParam",
+    "messages[assistant]": "ChatCompletionAssistantMessageParam",
+    "messages[system]": "ChatCompletionSystemMessageParam",
+    "messages[developer]": "ChatCompletionDeveloperMessageParam",
+    "messages[tool]": "ChatCompletionToolMessageParam",
+    "stream_options": "ChatCompletionStreamOptions",
+    "tools[function].function": "FunctionDefinition",
+    "messages[user].content[text]": "ChatCompletionContentPartText",
+    "messages[user].content[image_url]": "ChatCompletionContentPartImage",
+    "messages[user].content[image_url].image_url": "ChatCompletionContentPartImage.ImageURL",
+    "messages[user].content[input_audio]": "ChatCompletionContentPartInputAudio",
+    "messages[user].content[file]": "ChatCompletionContentPart.File",
+    "messages[user].content[file].file": "ChatCompletionContentPart.File.File"
+   },
+   "unions": {
+    "messages": {
+     "union": "ChatCompletionMessageParam",
+     "by": "role"
+    },
+    "messages[user].content": "ChatCompletionContentPart",
+    "tools": "ChatCompletionTool"
+   }
+  },
+  "openai-python": {
+   "package": "openai==3.51.0",
+   "call": "chat.completions.create",
+   "typeddicts": {
+    "": "openai.types.chat.completion_create_params:CompletionCreateParamsBase",
+    "messages[user]": "openai.types.chat.chat_completion_user_message_param:ChatCompletionUserMessageParam",
+    "messages[assistant]": "openai.types.chat.chat_completion_assistant_message_param:ChatCompletionAssistantMessageParam",
+    "messages[system]": "openai.types.chat.chat_completion_system_message_param:ChatCompletionSystemMessageParam",
+    "messages[developer]": "openai.types.chat.chat_completion_developer_message_param:ChatCompletionDeveloperMessageParam",
+    "messages[tool]": "openai.types.chat.chat_completion_tool_message_param:ChatCompletionToolMessageParam",
+    "stream_options": "openai.types.chat.chat_completion_stream_options_param:ChatCompletionStreamOptionsParam",
+    "tools[function].function": "openai.types.shared_params.function_definition:FunctionDefinition",
+    "messages[user].content[text]": "openai.types.chat.chat_completion_content_part_text_param:ChatCompletionContentPartTextParam",
+    "messages[user].content[image_url]": "openai.types.chat.chat_completion_content_part_image_param:ChatCompletionContentPartImageParam",
+    "messages[user].content[image_url].image_url": "openai.types.chat.chat_completion_content_part_image_param:ImageURL",
+    "messages[user].content[input_audio]": "openai.types.chat.chat_completion_content_part_input_audio_param:ChatCompletionContentPartInputAudioParam",
+    "messages[user].content[file]": "openai.types.chat.chat_completion_content_part_param:File",
+    "messages[user].content[file].file": "openai.types.chat.chat_completion_content_part_param:FileFile"
+   },
+   "unions": {
+    "messages": {
+     "union": "openai.types.chat.chat_completion_message_param:ChatCompletionMessageParam",
+     "by": "role"
+    },
+    "messages[user].content": "openai.types.chat.chat_completion_content_part_param:ChatCompletionContentPartParam",
+    "tools": "openai.types.chat.chat_completion_tool_union_param:ChatCompletionToolUnionParam"
+   }
+  }
+ },
+ "base": {"model": "company/smart", "messages": [{"role": "user", "content": "hello"}]},
+ "rows": [
+  {"field": "(required only)", "cases": [
+   {"expect": "accepted", "set": {}, "upstream": {"model": "private", "max_completion_tokens": 100, "stream": false, "messages.0.content": "hello"}},
+   {"expect": "accepted", "set": {"stream": true}, "upstream": {"stream": true}}
+  ]},
+  {"field": "model", "cases": [
+   {"expect": "accepted", "set": {"model": "company/smart"}, "upstream": {"model": "private"}},
+   {"expect": "refused", "set": {"model": "company/none"}, "error": {"status": 404, "type": "model_not_found", "code": "model_not_found", "param": null}},
+   {"expect": "refused", "set": {"model": null}, "error": {"status": 400, "type": "invalid_request_error", "code": "invalid_request_error", "param": null}}
+  ]},
+  {"field": "messages", "cases": [
+   {"expect": "accepted", "set": {"messages": [{"role": "user", "content": "hello"}]}, "upstream": {"messages": [{"role": "user", "content": "hello"}]}},
+   {"expect": "refused", "set": {"messages": []}, "error": {"status": 400, "type": "invalid_request_error", "code": "invalid_request_error", "param": null}},
+   {"expect": "refused", "set": {"messages": null}, "error": {"status": 400, "type": "invalid_request_error", "code": "invalid_request_error", "param": null}}
+  ]},
+  {"field": "messages[system].role", "cases": [
+   {"expect": "accepted", "set": {"messages": [{"role": "system", "content": "be brief"}, {"role": "user", "content": "hello"}]}, "upstream": {"messages.0.role": "system"}}
+  ]},
+  {"field": "messages[system].content", "cases": [
+   {"expect": "accepted", "set": {"messages": [{"role": "system", "content": [{"type": "text", "text": "be brief"}]}, {"role": "user", "content": "hello"}]}, "upstream": {"messages.0.content": "be brief"}}
+  ]},
+  {"field": "messages[system].name", "cases": [
+   {"expect": "refused", "set": {"messages": [{"role": "system", "content": "be brief", "name": "ops"}, {"role": "user", "content": "hello"}]}, "error": {"status": 400, "type": "invalid_request_error", "code": "invalid_request_error", "param": null}}
+  ]},
+  {"field": "messages[developer].role", "cases": [
+   {"expect": "accepted", "set": {"messages": [{"role": "developer", "content": "be brief"}, {"role": "user", "content": "hello"}]}, "upstream": {"messages.0.role": "developer"}}
+  ]},
+  {"field": "messages[developer].content", "cases": [
+   {"expect": "accepted", "set": {"messages": [{"role": "developer", "content": [{"type": "text", "text": "be brief"}]}, {"role": "user", "content": "hello"}]}, "upstream": {"messages.0.content": "be brief"}}
+  ]},
+  {"field": "messages[developer].name", "cases": [
+   {"expect": "refused", "set": {"messages": [{"role": "developer", "content": "be brief", "name": "ops"}, {"role": "user", "content": "hello"}]}, "error": {"status": 400, "type": "invalid_request_error", "code": "invalid_request_error", "param": null}}
+  ]},
+  {"field": "messages[user].role", "cases": [
+   {"expect": "accepted", "set": {"messages": [{"role": "user", "content": "hello"}]}, "upstream": {"messages.0.role": "user"}}
+  ]},
+  {"field": "messages[user].content", "cases": [
+   {"expect": "accepted", "set": {"messages": [{"role": "user", "content": [{"type": "text", "text": "hel"}, {"type": "text", "text": "lo"}]}]}, "upstream": {"messages.0.content": "hello"}},
+   {"expect": "refused", "set": {"messages": [{"role": "user", "content": null}]}, "error": {"status": 400, "type": "invalid_request_error", "code": "invalid_request_error", "param": null}}
+  ]},
+  {"field": "messages[user].name", "cases": [
+   {"expect": "refused", "set": {"messages": [{"role": "user", "content": "hello", "name": "alice"}]}, "error": {"status": 400, "type": "invalid_request_error", "code": "invalid_request_error", "param": null}}
+  ]},
+  {"field": "messages[user].content[text].text", "cases": [
+   {"expect": "accepted", "set": {"messages": [{"role": "user", "content": [{"type": "text", "text": "hello"}]}]}, "upstream": {"messages.0.content": "hello"}}
+  ]},
+  {"field": "messages[user].content[text].type", "cases": [
+   {"expect": "accepted", "set": {"messages": [{"role": "user", "content": [{"type": "text", "text": "hello"}]}]}, "upstream": {"messages.0.content": "hello"}},
+   {"expect": "refused", "set": {"messages": [{"role": "user", "content": [{"type": "refusal", "refusal": "no"}]}]}, "error": {"status": 400, "type": "invalid_request_error", "code": "invalid_request_error", "param": null}}
+  ]},
+  {"field": "messages[user].content[text].prompt_cache_breakpoint", "cases": [
+   {"expect": "refused", "set": {"messages": [{"role": "user", "content": [{"type": "text", "text": "hello", "prompt_cache_breakpoint": {"type": "ephemeral"}}]}]}, "error": {"status": 400, "type": "invalid_request_error", "code": "invalid_request_error", "param": null}}
+  ]},
+  {"field": "messages[user].content[image_url].type", "cases": [
+   {"expect": "accepted", "set": {"messages": [{"role": "user", "content": [{"type": "text", "text": "what is this?"}, {"type": "image_url", "image_url": {"url": "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg=="}}]}]}, "upstream": {"messages.0.content.1.type": "image_url"}}
+  ]},
+  {"field": "messages[user].content[image_url].image_url.url", "cases": [
+   {"expect": "accepted", "set": {"messages": [{"role": "user", "content": [{"type": "text", "text": "what is this?"}, {"type": "image_url", "image_url": {"url": "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg=="}}]}]}, "upstream": {"messages.0.content.1.image_url.url": "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg=="}},
+   {"expect": "refused", "set": {"messages": [{"role": "user", "content": [{"type": "image_url", "image_url": {"url": "https://example.invalid/a.png"}}]}]}, "error": {"status": 400, "type": "invalid_request_error", "code": "invalid_request_error", "param": null}}
+  ]},
+  {"field": "messages[user].content[image_url].image_url.detail", "cases": [
+   {"expect": "accepted", "set": {"messages": [{"role": "user", "content": [{"type": "text", "text": "what is this?"}, {"type": "image_url", "image_url": {"url": "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg==", "detail": "low"}}]}]}, "upstream": {"messages.0.content.1.image_url.detail": "low"}},
+   {"expect": "accepted", "set": {"messages": [{"role": "user", "content": [{"type": "text", "text": "what is this?"}, {"type": "image_url", "image_url": {"url": "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg==", "detail": "auto"}}]}]}, "upstream": {"messages.0.content.1.image_url.detail": "auto"}},
+   {"expect": "refused", "set": {"messages": [{"role": "user", "content": [{"type": "text", "text": "what is this?"}, {"type": "image_url", "image_url": {"url": "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg==", "detail": "original"}}]}]}, "error": {"status": 400, "type": "invalid_request_error", "code": "invalid_request_error", "param": null}}
+  ]},
+  {"field": "messages[user].content[image_url].prompt_cache_breakpoint", "cases": [
+   {"expect": "refused", "set": {"messages": [{"role": "user", "content": [{"type": "image_url", "image_url": {"url": "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg=="}, "prompt_cache_breakpoint": {"type": "ephemeral"}}]}]}, "error": {"status": 400, "type": "invalid_request_error", "code": "invalid_request_error", "param": null}}
+  ]},
+  {"field": "messages[user].content[input_audio].type", "cases": [
+   {"expect": "refused", "set": {"messages": [{"role": "user", "content": [{"type": "input_audio", "input_audio": {"data": "AAAA", "format": "wav"}}]}]}, "error": {"status": 400, "type": "invalid_request_error", "code": "invalid_request_error", "param": null}}
+  ]},
+  {"field": "messages[user].content[input_audio].input_audio", "cases": [
+   {"expect": "refused", "set": {"messages": [{"role": "user", "content": [{"type": "input_audio", "input_audio": {"data": "AAAA", "format": "mp3"}}]}]}, "error": {"status": 400, "type": "invalid_request_error", "code": "invalid_request_error", "param": null}}
+  ]},
+  {"field": "messages[user].content[input_audio].prompt_cache_breakpoint", "cases": [
+   {"expect": "refused", "set": {"messages": [{"role": "user", "content": [{"type": "input_audio", "input_audio": {"data": "AAAA", "format": "wav"}, "prompt_cache_breakpoint": {"type": "ephemeral"}}]}]}, "error": {"status": 400, "type": "invalid_request_error", "code": "invalid_request_error", "param": null}}
+  ]},
+  {"field": "messages[user].content[file].type", "test": "apps/gateway/src/protocols/file_input_http_tests.rs::a_referenced_image_reaches_the_upstream_as_an_inline_image_does", "proof": "A Chat Completions `file` part naming an uploaded image by `file_id` reaches the upstream as an inline image (raw HTTP in the SDK's wire shape); PDFs and text files: docs/protocol-matrix.md, Stored files."},
+  {"field": "messages[user].content[file].file.file_id", "test": "apps/gateway/src/protocols/file_input_http_tests.rs::a_referenced_image_reaches_the_upstream_as_an_inline_image_does", "proof": "The `file_id` of the key's own upload is read and sent as its content; every file the key may not have is one 400 `file_not_found` (every_way_a_key_may_not_have_a_file_is_one_refusal)."},
+  {"field": "messages[user].content[file].file.file_data", "cases": [
+   {"expect": "refused", "set": {"messages": [{"role": "user", "content": [{"type": "file", "file": {"file_data": "data:application/pdf;base64,JVBERi0=", "filename": "a.pdf"}}]}]}, "error": {"status": 400, "type": "invalid_request_error", "code": "invalid_request_error", "param": null}}
+  ]},
+  {"field": "messages[user].content[file].file.filename", "cases": [
+   {"expect": "refused", "set": {"messages": [{"role": "user", "content": [{"type": "file", "file": {"file_id": "file-1", "filename": "a.pdf"}}]}]}, "error": {"status": 400, "type": "invalid_request_error", "code": "invalid_request_error", "param": null}}
+  ]},
+  {"field": "messages[user].content[file].prompt_cache_breakpoint", "cases": [
+   {"expect": "refused", "set": {"messages": [{"role": "user", "content": [{"type": "file", "file": {"file_id": "file-1"}, "prompt_cache_breakpoint": {"type": "ephemeral"}}]}]}, "error": {"status": 400, "type": "invalid_request_error", "code": "invalid_request_error", "param": null}}
+  ]},
+  {"field": "messages[assistant].role", "cases": [
+   {"expect": "accepted", "set": {"messages": [{"role": "user", "content": "hello"}, {"role": "assistant", "content": "hi"}, {"role": "user", "content": "again"}]}, "upstream": {"messages.1.role": "assistant", "messages.1.content": "hi"}}
+  ]},
+  {"field": "messages[assistant].content", "cases": [
+   {"expect": "accepted", "set": {"messages": [{"role": "user", "content": "hello"}, {"role": "assistant", "content": [{"type": "text", "text": "hi"}]}, {"role": "user", "content": "again"}]}, "upstream": {"messages.1.content": "hi"}},
+   {"expect": "refused", "set": {"messages": [{"role": "user", "content": "hello"}, {"role": "assistant", "content": [{"type": "refusal", "refusal": "no"}]}, {"role": "user", "content": "again"}]}, "error": {"status": 400, "type": "invalid_request_error", "code": "invalid_request_error", "param": null}}
+  ]},
+  {"field": "messages[assistant].refusal", "cases": [
+   {"expect": "accepted", "set": {"messages": [{"role": "user", "content": "hello"}, {"role": "assistant", "content": "hi", "refusal": null}, {"role": "user", "content": "again"}]}, "upstream": {"messages.1.refusal": "$absent"}},
+   {"expect": "refused", "set": {"messages": [{"role": "user", "content": "hello"}, {"role": "assistant", "content": "hi", "refusal": "no"}, {"role": "user", "content": "again"}]}, "error": {"status": 400, "type": "invalid_request_error", "code": "invalid_request_error", "param": null}}
+  ]},
+  {"field": "messages[assistant].name", "cases": [
+   {"expect": "refused", "set": {"messages": [{"role": "user", "content": "hello"}, {"role": "assistant", "content": "hi", "name": "bot"}, {"role": "user", "content": "again"}]}, "error": {"status": 400, "type": "invalid_request_error", "code": "invalid_request_error", "param": null}}
+  ]},
+  {"field": "messages[assistant].audio", "cases": [
+   {"expect": "refused", "set": {"messages": [{"role": "user", "content": "hello"}, {"role": "assistant", "content": "hi", "audio": {"id": "a1"}}, {"role": "user", "content": "again"}]}, "error": {"status": 400, "type": "invalid_request_error", "code": "invalid_request_error", "param": null}},
+   {"expect": "accepted", "set": {"messages": [{"role": "user", "content": "hello"}, {"role": "assistant", "content": "hi", "audio": null}, {"role": "user", "content": "again"}]}, "upstream": {"messages.1.audio": "$absent"}},
+   {"expect": "refused", "set": {"messages": [{"role": "user", "content": "hello", "audio": null}]}, "error": {"status": 400, "type": "invalid_request_error", "code": "invalid_request_error", "param": null}}
+  ]},
+  {"field": "messages[assistant].function_call", "cases": [
+   {"expect": "refused", "set": {"messages": [{"role": "user", "content": "hello"}, {"role": "assistant", "content": "hi", "function_call": {"name": "f", "arguments": "{}"}}, {"role": "user", "content": "again"}]}, "error": {"status": 400, "type": "invalid_request_error", "code": "invalid_request_error", "param": null}},
+   {"expect": "accepted", "set": {"messages": [{"role": "user", "content": "hello"}, {"role": "assistant", "content": "hi", "function_call": null}, {"role": "user", "content": "again"}]}, "upstream": {"messages.1.function_call": "$absent"}},
+   {"expect": "refused", "set": {"messages": [{"role": "user", "content": "hello", "function_call": null}]}, "error": {"status": 400, "type": "invalid_request_error", "code": "invalid_request_error", "param": null}}
+  ]},
+  {"field": "messages[assistant].tool_calls", "cases": [
+   {"expect": "accepted", "set": {"tools": [{"type": "function", "function": {"name": "ping"}}], "messages": [{"role": "user", "content": "hello"}, {"role": "assistant", "content": null, "tool_calls": [{"id": "call_1", "type": "function", "function": {"name": "ping", "arguments": "{}"}}]}, {"role": "tool", "tool_call_id": "call_1", "content": "pong"}]}, "upstream": {"messages.1.tool_calls.0.id": "call_1", "messages.1.tool_calls.0.function.name": "ping"}}
+  ]},
+  {"field": "messages[tool].role", "cases": [
+   {"expect": "accepted", "set": {"tools": [{"type": "function", "function": {"name": "ping"}}], "messages": [{"role": "user", "content": "hello"}, {"role": "assistant", "content": null, "tool_calls": [{"id": "call_1", "type": "function", "function": {"name": "ping", "arguments": "{}"}}]}, {"role": "tool", "tool_call_id": "call_1", "content": "pong"}]}, "upstream": {"messages.2.role": "tool"}}
+  ]},
+  {"field": "messages[tool].tool_call_id", "cases": [
+   {"expect": "accepted", "set": {"tools": [{"type": "function", "function": {"name": "ping"}}], "messages": [{"role": "user", "content": "hello"}, {"role": "assistant", "content": null, "tool_calls": [{"id": "call_1", "type": "function", "function": {"name": "ping", "arguments": "{}"}}]}, {"role": "tool", "tool_call_id": "call_1", "content": "pong"}]}, "upstream": {"messages.2.tool_call_id": "call_1"}}
+  ]},
+  {"field": "messages[tool].content", "cases": [
+   {"expect": "accepted", "set": {"tools": [{"type": "function", "function": {"name": "ping"}}], "messages": [{"role": "user", "content": "hello"}, {"role": "assistant", "content": null, "tool_calls": [{"id": "call_1", "type": "function", "function": {"name": "ping", "arguments": "{}"}}]}, {"role": "tool", "tool_call_id": "call_1", "content": [{"type": "text", "text": "pong"}]}]}, "upstream": {"messages.2.content": "pong"}}
+  ]},
+  {"field": "messages[function]", "cases": [
+   {"expect": "refused", "set": {"messages": [{"role": "user", "content": "hello"}, {"role": "function", "name": "f", "content": "x"}]}, "error": {"status": 400, "type": "invalid_request_error", "code": "invalid_request_error", "param": null}}
+  ]},
+  {"field": "audio", "cases": [
+   {"expect": "refused", "set": {"audio": {"voice": "alloy", "format": "wav"}}, "error": {"status": 400, "type": "invalid_request_error", "code": "invalid_request_error", "param": null}},
+   {"expect": "accepted", "set": {"audio": null}, "upstream": {"audio": "$absent"}}
+  ]},
+  {"field": "frequency_penalty", "cases": [
+   {"expect": "refused", "set": {"frequency_penalty": 0.5}, "error": {"status": 400, "type": "invalid_request_error", "code": "invalid_request_error", "param": null}},
+   {"expect": "refused", "set": {"frequency_penalty": 0}, "error": {"status": 400, "type": "invalid_request_error", "code": "invalid_request_error", "param": null}},
+   {"expect": "accepted", "set": {"frequency_penalty": null}, "upstream": {"frequency_penalty": "$absent"}}
+  ]},
+  {"field": "function_call", "cases": [
+   {"expect": "refused", "set": {"function_call": "auto"}, "error": {"status": 400, "type": "invalid_request_error", "code": "invalid_request_error", "param": null}}
+  ]},
+  {"field": "functions", "cases": [
+   {"expect": "refused", "set": {"functions": [{"name": "f"}]}, "error": {"status": 400, "type": "invalid_request_error", "code": "invalid_request_error", "param": null}}
+  ]},
+  {"field": "logit_bias", "cases": [
+   {"expect": "refused", "set": {"logit_bias": {"50256": -100}}, "error": {"status": 400, "type": "invalid_request_error", "code": "invalid_request_error", "param": null}},
+   {"expect": "accepted", "set": {"logit_bias": {}}, "upstream": {"logit_bias": "$absent"}},
+   {"expect": "accepted", "set": {"logit_bias": null}, "upstream": {"logit_bias": "$absent"}}
+  ]},
+  {"field": "logprobs", "cases": [
+   {"expect": "refused", "set": {"logprobs": true}, "error": {"status": 400, "type": "invalid_request_error", "code": "invalid_request_error", "param": null}},
+   {"expect": "accepted", "set": {"logprobs": false}, "upstream": {"logprobs": "$absent"}},
+   {"expect": "accepted", "set": {"logprobs": null}, "upstream": {"logprobs": "$absent"}}
+  ]},
+  {"field": "max_completion_tokens", "cases": [
+   {"expect": "accepted", "set": {"max_completion_tokens": 32}, "upstream": {"max_completion_tokens": 32}},
+   {"expect": "accepted", "set": {"max_completion_tokens": null}, "upstream": {"max_completion_tokens": 100}},
+   {"expect": "refused", "set": {"max_completion_tokens": 0}, "error": {"status": 400, "type": "invalid_request_error", "code": "invalid_request_error", "param": null}},
+   {"expect": "refused", "set": {"max_completion_tokens": 101}, "error": {"status": 400, "type": "invalid_request_error", "code": "invalid_request_error", "param": null}}
+  ]},
+  {"field": "max_tokens", "cases": [
+   {"expect": "accepted", "set": {"max_tokens": 32}, "upstream": {"max_completion_tokens": 32, "max_tokens": "$absent"}},
+   {"expect": "accepted", "set": {"max_tokens": null}, "upstream": {"max_completion_tokens": 100}},
+   {"expect": "refused", "set": {"max_tokens": 7, "max_completion_tokens": 8}, "error": {"status": 400, "type": "invalid_request_error", "code": "invalid_request_error", "param": null}}
+  ]},
+  {"field": "metadata", "cases": [
+   {"expect": "accepted", "set": {"metadata": {"session_id": "s1"}}, "upstream": {"metadata": "$absent"}},
+   {"expect": "accepted", "set": {"metadata": null}, "upstream": {"metadata": "$absent"}}
+  ]},
+  {"field": "modalities", "cases": [
+   {"expect": "refused", "set": {"modalities": ["text", "audio"]}, "error": {"status": 400, "type": "invalid_request_error", "code": "invalid_request_error", "param": null}},
+   {"expect": "accepted", "set": {"modalities": ["text"]}, "upstream": {"modalities": "$absent"}},
+   {"expect": "accepted", "set": {"modalities": null}, "upstream": {"modalities": "$absent"}}
+  ]},
+  {"field": "moderation", "cases": [
+   {"expect": "refused", "set": {"moderation": {"model": "omni-moderation-latest"}}, "error": {"status": 400, "type": "invalid_request_error", "code": "invalid_request_error", "param": null}},
+   {"expect": "accepted", "set": {"moderation": null}, "upstream": {"moderation": "$absent"}}
+  ]},
+  {"field": "n", "cases": [
+   {"expect": "accepted", "set": {"n": 1}, "upstream": {"n": "$absent"}},
+   {"expect": "accepted", "set": {"n": null}, "upstream": {"n": "$absent"}},
+   {"expect": "refused", "set": {"n": 2}, "error": {"status": 400, "type": "invalid_request_error", "code": "invalid_request_error", "param": null}}
+  ]},
+  {"field": "parallel_tool_calls", "cases": [
+   {"expect": "refused", "set": {"parallel_tool_calls": false}, "error": {"status": 400, "type": "invalid_request_error", "code": "invalid_request_error", "param": null}},
+   {"expect": "accepted", "set": {"parallel_tool_calls": true}, "upstream": {"parallel_tool_calls": "$absent"}},
+   {"expect": "refused", "set": {"parallel_tool_calls": null}, "error": {"status": 400, "type": "invalid_request_error", "code": "invalid_request_error", "param": null}}
+  ]},
+  {"field": "prediction", "cases": [
+   {"expect": "refused", "set": {"prediction": {"type": "content", "content": "x"}}, "error": {"status": 400, "type": "invalid_request_error", "code": "invalid_request_error", "param": null}},
+   {"expect": "accepted", "set": {"prediction": null}, "upstream": {"prediction": "$absent"}}
+  ]},
+  {"field": "presence_penalty", "cases": [
+   {"expect": "refused", "set": {"presence_penalty": 0.5}, "error": {"status": 400, "type": "invalid_request_error", "code": "invalid_request_error", "param": null}},
+   {"expect": "refused", "set": {"presence_penalty": 0}, "error": {"status": 400, "type": "invalid_request_error", "code": "invalid_request_error", "param": null}},
+   {"expect": "accepted", "set": {"presence_penalty": null}, "upstream": {"presence_penalty": "$absent"}}
+  ]},
+  {"field": "prompt_cache_key", "cases": [
+   {"expect": "refused", "set": {"prompt_cache_key": "k"}, "error": {"status": 400, "type": "invalid_request_error", "code": "invalid_request_error", "param": null}},
+   {"expect": "accepted", "set": {"prompt_cache_key": null}, "upstream": {"prompt_cache_key": "$absent"}}
+  ]},
+  {"field": "prompt_cache_options", "cases": [
+   {"expect": "refused", "set": {"prompt_cache_options": {}}, "error": {"status": 400, "type": "invalid_request_error", "code": "invalid_request_error", "param": null}}
+  ]},
+  {"field": "prompt_cache_retention", "cases": [
+   {"expect": "refused", "set": {"prompt_cache_retention": "24h"}, "error": {"status": 400, "type": "invalid_request_error", "code": "invalid_request_error", "param": null}},
+   {"expect": "accepted", "set": {"prompt_cache_retention": null}, "upstream": {"prompt_cache_retention": "$absent"}}
+  ]},
+  {"field": "reasoning_effort", "cases": [
+   {"expect": "refused", "set": {"reasoning_effort": "low"}, "error": {"status": 400, "type": "invalid_request_error", "code": "invalid_request_error", "param": null}},
+   {"expect": "accepted", "set": {"reasoning_effort": null}, "upstream": {"reasoning_effort": "$absent"}}
+  ]},
+  {"field": "response_format", "cases": [
+   {"expect": "refused", "set": {"response_format": {"type": "json_object"}}, "error": {"status": 400, "type": "invalid_request_error", "code": "invalid_request_error", "param": null}},
+   {"expect": "accepted", "set": {"response_format": {"type": "text"}}, "upstream": {"response_format": "$absent"}},
+   {"expect": "refused", "set": {"response_format": null}, "error": {"status": 400, "type": "invalid_request_error", "code": "invalid_request_error", "param": null}}
+  ]},
+  {"field": "safety_identifier", "cases": [
+   {"expect": "refused", "set": {"safety_identifier": "u1"}, "error": {"status": 400, "type": "invalid_request_error", "code": "invalid_request_error", "param": null}},
+   {"expect": "accepted", "set": {"safety_identifier": null}, "upstream": {"safety_identifier": "$absent"}}
+  ]},
+  {"field": "seed", "cases": [
+   {"expect": "refused", "set": {"seed": 1}, "error": {"status": 400, "type": "invalid_request_error", "code": "invalid_request_error", "param": null}},
+   {"expect": "accepted", "set": {"seed": null}, "upstream": {"seed": "$absent"}}
+  ]},
+  {"field": "service_tier", "cases": [
+   {"expect": "refused", "set": {"service_tier": "flex"}, "error": {"status": 400, "type": "invalid_request_error", "code": "invalid_request_error", "param": null}},
+   {"expect": "accepted", "set": {"service_tier": "auto"}, "upstream": {"service_tier": "$absent"}},
+   {"expect": "accepted", "set": {"service_tier": null}, "upstream": {"service_tier": "$absent"}}
+  ]},
+  {"field": "stop", "cases": [
+   {"expect": "refused", "set": {"stop": "x"}, "error": {"status": 400, "type": "invalid_request_error", "code": "invalid_request_error", "param": null}},
+   {"expect": "accepted", "set": {"stop": null}, "upstream": {"stop": "$absent"}}
+  ]},
+  {"field": "store", "cases": [
+   {"expect": "refused", "set": {"store": true}, "error": {"status": 400, "type": "invalid_request_error", "code": "invalid_request_error", "param": null}},
+   {"expect": "accepted", "set": {"store": false}, "upstream": {"store": "$absent"}},
+   {"expect": "accepted", "set": {"store": null}, "upstream": {"store": "$absent"}}
+  ]},
+  {"field": "stream", "cases": [
+   {"expect": "accepted", "set": {"stream": true}, "upstream": {"stream": true}},
+   {"expect": "accepted", "set": {"stream": false}, "upstream": {"stream": false}},
+   {"expect": "accepted", "set": {"stream": null}, "upstream": {"stream": false}}
+  ]},
+  {"field": "stream_options", "cases": [
+   {"expect": "accepted", "set": {"stream": true, "stream_options": {"include_usage": true}}, "upstream": {"stream": true, "stream_options.include_usage": true}},
+   {"expect": "accepted", "set": {"stream_options": null}, "upstream": {"stream_options": "$absent"}},
+   {"expect": "accepted", "set": {"stream": true, "stream_options": {}}, "upstream": {"stream": true}},
+   {"expect": "refused", "set": {"stream_options": {"include_usage": true}}, "error": {"status": 400, "type": "invalid_request_error", "code": "invalid_request_error", "param": null}}
+  ]},
+  {"field": "stream_options.include_usage", "cases": [
+   {"expect": "accepted", "set": {"stream": true, "stream_options": {"include_usage": false}}, "upstream": {"stream": true, "stream_options.include_usage": true}},
+   {"expect": "refused", "set": {"stream": true, "stream_options": {"include_usage": null}}, "error": {"status": 400, "type": "invalid_request_error", "code": "invalid_request_error", "param": null}}
+  ]},
+  {"field": "stream_options.include_obfuscation", "cases": [
+   {"expect": "refused", "set": {"stream": true, "stream_options": {"include_usage": true, "include_obfuscation": false}}, "error": {"status": 400, "type": "invalid_request_error", "code": "invalid_request_error", "param": null}}
+  ]},
+  {"field": "temperature", "cases": [
+   {"expect": "accepted", "set": {"temperature": 0.5}, "upstream": {"temperature": 0.5}},
+   {"expect": "accepted", "set": {"temperature": null}, "upstream": {"temperature": "$absent"}},
+   {"expect": "refused", "set": {"temperature": 3}, "error": {"status": 400, "type": "invalid_request_error", "code": "invalid_request_error", "param": null}}
+  ]},
+  {"field": "tool_choice", "cases": [
+   {"expect": "accepted", "set": {"tools": [{"type": "function", "function": {"name": "ping"}}], "tool_choice": "auto"}, "upstream": {"tool_choice": "auto"}},
+   {"expect": "accepted", "set": {"tools": [{"type": "function", "function": {"name": "ping"}}], "tool_choice": "none"}, "upstream": {"tool_choice": "none"}},
+   {"expect": "accepted", "set": {"tools": [{"type": "function", "function": {"name": "ping"}}], "tool_choice": "required"}, "upstream": {"tool_choice": "required"}},
+   {"expect": "accepted", "set": {"tools": [{"type": "function", "function": {"name": "ping"}}], "tool_choice": {"type": "function", "function": {"name": "ping"}}}, "upstream": {"tool_choice": {"type": "function", "function": {"name": "ping"}}}}
+  ]},
+  {"field": "tools", "cases": [
+   {"expect": "accepted", "set": {"tools": [{"type": "function", "function": {"name": "ping"}}]}, "upstream": {"tools.0.function.name": "ping"}},
+   {"expect": "accepted", "set": {"tools": []}, "upstream": {"tools": "$absent"}},
+   {"expect": "refused", "set": {"tools": null}, "error": {"status": 400, "type": "invalid_request_error", "code": "invalid_request_error", "param": null}},
+   {"expect": "refused", "set": {"tools": [{"type": "custom", "custom": {"name": "c"}}]}, "error": {"status": 400, "type": "invalid_request_error", "code": "invalid_request_error", "param": null}}
+  ]},
+  {"field": "tools[function].function.name", "cases": [
+   {"expect": "accepted", "set": {"tools": [{"type": "function", "function": {"name": "ping"}}]}, "upstream": {"tools.0.function.name": "ping"}}
+  ]},
+  {"field": "tools[function].function.description", "cases": [
+   {"expect": "accepted", "set": {"tools": [{"type": "function", "function": {"name": "ping", "description": "Ping"}}]}, "upstream": {"tools.0.function.description": "Ping"}}
+  ]},
+  {"field": "tools[function].function.parameters", "cases": [
+   {"expect": "accepted", "set": {"tools": [{"type": "function", "function": {"name": "ping"}}]}, "upstream": {"tools.0.function.parameters": {"type": "object", "properties": {}, "additionalProperties": false}}},
+   {"expect": "accepted", "set": {"tools": [{"type": "function", "function": {"name": "ping", "parameters": {"type": "object", "properties": {"a": {"type": "string"}}}}}]}, "upstream": {"tools.0.function.parameters": {"type": "object", "properties": {"a": {"type": "string"}}}}}
+  ]},
+  {"field": "tools[function].function.strict", "cases": [
+   {"expect": "accepted", "set": {"tools": [{"type": "function", "function": {"name": "ping", "parameters": {"type": "object", "properties": {}, "additionalProperties": false, "required": []}, "strict": true}}]}, "upstream": {"tools.0.function.strict": true}},
+   {"expect": "accepted", "set": {"tools": [{"type": "function", "function": {"name": "ping", "strict": null}}]}, "upstream": {"tools.0.function.strict": "$absent"}}
+  ]},
+  {"field": "tools[custom]", "cases": [
+   {"expect": "refused", "set": {"tools": [{"type": "custom", "custom": {"name": "grammar"}}]}, "error": {"status": 400, "type": "invalid_request_error", "code": "invalid_request_error", "param": null}}
+  ]},
+  {"field": "top_logprobs", "cases": [
+   {"expect": "refused", "set": {"top_logprobs": 1}, "error": {"status": 400, "type": "invalid_request_error", "code": "invalid_request_error", "param": null}},
+   {"expect": "accepted", "set": {"top_logprobs": null}, "upstream": {"top_logprobs": "$absent"}}
+  ]},
+  {"field": "top_p", "cases": [
+   {"expect": "refused", "set": {"top_p": 0.5}, "error": {"status": 400, "type": "invalid_request_error", "code": "invalid_request_error", "param": null}},
+   {"expect": "refused", "set": {"top_p": 1}, "error": {"status": 400, "type": "invalid_request_error", "code": "invalid_request_error", "param": null}},
+   {"expect": "accepted", "set": {"top_p": null}, "upstream": {"top_p": "$absent"}}
+  ]},
+  {"field": "user", "cases": [
+   {"expect": "accepted", "set": {"user": "alice"}, "upstream": {"user": "$absent"}}
+  ]},
+  {"field": "verbosity", "cases": [
+   {"expect": "refused", "set": {"verbosity": "low"}, "error": {"status": 400, "type": "invalid_request_error", "code": "invalid_request_error", "param": null}},
+   {"expect": "accepted", "set": {"verbosity": null}, "upstream": {"verbosity": "$absent"}}
+  ]},
+  {"field": "web_search_options", "cases": [
+   {"expect": "refused", "set": {"web_search_options": {}}, "error": {"status": 400, "type": "invalid_request_error", "code": "invalid_request_error", "param": null}}
+  ]},
+  {"field": "(unknown field)", "cases": [
+   {"expect": "refused", "set": {"unknown": 1}, "error": {"status": 400, "type": "invalid_request_error", "code": "invalid_request_error", "param": null}},
+   {"expect": "refused", "set": {"unknown": null}, "error": {"status": 400, "type": "invalid_request_error", "code": "invalid_request_error", "param": null}}
+  ]}
+ ]
+}

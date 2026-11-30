@@ -1,4 +1,5 @@
 //! Stateless Responses frontend. Streaming snapshots are bounded and committed only on Engine Done.
+use super::omitted::*;
 use crate::http::json_body::JsonBodyRejection;
 use crate::{
     auth::Principal,
@@ -21,6 +22,9 @@ use std::{
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 pub(super) type Result<T> = std::result::Result<T, InferenceError>;
+mod checks;
+pub(super) use checks::{fields, message, name, string, validate};
+use checks::{function_tools, tool_choice};
 const OUTPUT_LIMIT: usize = 4 * 1024 * 1024;
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -41,6 +45,44 @@ pub struct Request {
     /// Client labels only (session id source for Logs); not forwarded upstream.
     user: Option<String>,
     metadata: Option<client::OpenAiMetadata>,
+    // Documented options outside this subset, taken only as their own
+    // omission (null or the documented default; `super::omitted`).
+    #[serde(default, rename = "background")]
+    _background: Omitted<NullOrFalse>,
+    #[serde(default, rename = "context_management")]
+    _context_management: Omitted<Null>,
+    #[serde(default, rename = "conversation")]
+    _conversation: Omitted<Null>,
+    #[serde(default, rename = "include")]
+    _include: Omitted<NullOrEmptyList>,
+    #[serde(default, rename = "max_tool_calls")]
+    _max_tool_calls: Omitted<Null>,
+    #[serde(default, rename = "moderation")]
+    _moderation: Omitted<Null>,
+    #[serde(default, rename = "parallel_tool_calls")]
+    _parallel_tool_calls: Omitted<NullOrTrue>,
+    #[serde(default, rename = "previous_response_id")]
+    _previous_response_id: Omitted<Null>,
+    #[serde(default, rename = "prompt")]
+    _prompt: Omitted<Null>,
+    #[serde(default, rename = "prompt_cache_key")]
+    _prompt_cache_key: Omitted<Null>,
+    #[serde(default, rename = "prompt_cache_retention")]
+    _prompt_cache_retention: Omitted<Null>,
+    #[serde(default, rename = "reasoning")]
+    _reasoning: Omitted<Null>,
+    #[serde(default, rename = "safety_identifier")]
+    _safety_identifier: Omitted<Null>,
+    #[serde(default, rename = "service_tier")]
+    _service_tier: Omitted<NullOrAuto>,
+    #[serde(default, rename = "stream_options")]
+    _stream_options: Omitted<Null>,
+    #[serde(default, rename = "top_logprobs")]
+    _top_logprobs: Omitted<Null>,
+    #[serde(default, rename = "top_p")]
+    _top_p: Omitted<Null>,
+    #[serde(default, rename = "truncation")]
+    _truncation: Omitted<Null>,
     /// Referenced PDF documents (`file_input`), set by the handler.
     #[serde(skip)]
     documents: super::file_input::Documents,
@@ -48,7 +90,9 @@ pub struct Request {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct TextConfig {
-    format: TextFormat,
+    format: Option<TextFormat>,
+    #[serde(default, rename = "verbosity")]
+    _verbosity: Omitted<Null>,
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -65,67 +109,6 @@ struct Function {
     description: Option<String>,
     parameters: Value,
     strict: Option<bool>,
-}
-pub(super) fn fields(value: &Value, allowed: &[&str]) -> Result<()> {
-    if value
-        .as_object()
-        .is_none_or(|v| v.keys().any(|k| !allowed.contains(&k.as_str())))
-    {
-        return Err(InferenceError::InvalidRequest);
-    }
-    Ok(())
-}
-pub(super) fn string(value: &Value) -> Result<String> {
-    value
-        .as_str()
-        .map(String::from)
-        .ok_or(InferenceError::InvalidRequest)
-}
-pub(super) fn name(name: &str) -> bool {
-    !name.is_empty()
-        && name.len() <= 64
-        && name
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
-}
-pub(super) fn message(role: Role, text: String) -> Message {
-    Message {
-        role,
-        content: Some(Content::Text(text)),
-        tool_calls: vec![],
-        tool_call_id: None,
-        tool_result_is_error: false,
-    }
-}
-pub(super) fn validate(request: ChatRequest) -> Result<ChatRequest> {
-    if request.model.trim().is_empty()
-        || request.model.len() > 200
-        || request.messages.is_empty()
-        || request.messages.len() > 4096
-        || request.tools.len() > 128
-        || request.max_output_tokens == Some(0)
-        || request
-            .temperature
-            .is_some_and(|t| !(0.0..=2.0).contains(&t))
-    {
-        return Err(InferenceError::InvalidRequest);
-    }
-    let mut names = std::collections::BTreeSet::new();
-    for tool in request.tools.iter() {
-        if !name(&tool.name) || !tool.parameters.is_object() || !names.insert(&tool.name) {
-            return Err(InferenceError::InvalidRequest);
-        }
-    }
-    match &request.tool_choice {
-        Some(ToolChoice::Required) if names.is_empty() => {
-            return Err(InferenceError::InvalidRequest);
-        }
-        Some(ToolChoice::Function(n)) if !names.contains(n) => {
-            return Err(InferenceError::InvalidRequest);
-        }
-        _ => {}
-    }
-    Ok(request)
 }
 /// Echoed item IDs/statuses are read-only wire metadata, not conversation
 /// references or tool correlation IDs. Validate before discarding them; only
@@ -182,8 +165,13 @@ fn message_item(
     images: &mut super::image_input::Images,
     documents: &mut super::file_input::Documents,
 ) -> Result<()> {
-    fields(&item, &["type", "role", "content", "id", "status"])?;
+    fields(&item, &["type", "role", "content", "id", "status", "phase"])?;
     item_metadata(&item, false)?;
+    // `phase` (an assistant message's commentary or final answer) is not
+    // carried by this subset: null only.
+    if item.get("phase").is_some_and(|p| !p.is_null()) {
+        return Err(InferenceError::InvalidRequest);
+    }
     if item
         .get("type")
         .is_some_and(|v| v.as_str() != Some("message"))
@@ -329,8 +317,27 @@ fn function_call_item(item: &Value, messages: &mut Vec<Message>) -> Result<()> {
     Ok(())
 }
 fn function_call_output_item(item: &Value, messages: &mut Vec<Message>) -> Result<()> {
-    fields(item, &["type", "call_id", "output", "id", "status"])?;
+    fields(
+        item,
+        &[
+            "type",
+            "call_id",
+            "output",
+            "id",
+            "status",
+            "caller",
+            "name",
+            "namespace",
+        ],
+    )?;
     item_metadata(item, true)?;
+    // Program callers and namespaced tools are not in this subset: null only.
+    if ["caller", "name", "namespace"]
+        .iter()
+        .any(|k| item.get(*k).is_some_and(|v| !v.is_null()))
+    {
+        return Err(InferenceError::InvalidRequest);
+    }
     let id = string(&item["call_id"])?;
     if id.is_empty() {
         return Err(InferenceError::InvalidRequest);
@@ -344,45 +351,13 @@ fn function_call_output_item(item: &Value, messages: &mut Vec<Message>) -> Resul
     });
     Ok(())
 }
-/// Only function tools; `validate` checks names and parameters afterwards.
-fn function_tools(tools: Vec<Function>) -> Result<Vec<FunctionTool>> {
-    tools
-        .into_iter()
-        .map(|t| {
-            if t.kind != "function" {
-                return Err(InferenceError::InvalidRequest);
-            }
-            Ok(FunctionTool {
-                name: t.name,
-                description: t.description,
-                parameters: t.parameters,
-                strict: t.strict,
-            })
-        })
-        .collect::<Result<_>>()
-}
-/// `tool_choice`: a mode string, or a named function.
-fn tool_choice(choice: Option<Value>) -> Result<Option<ToolChoice>> {
-    Ok(match choice {
-        None => None,
-        Some(Value::String(s)) => Some(match s.as_str() {
-            "auto" => ToolChoice::Auto,
-            "none" => ToolChoice::None,
-            "required" => ToolChoice::Required,
-            _ => return Err(InferenceError::InvalidRequest),
-        }),
-        Some(v) => {
-            fields(&v, &["type", "name"])?;
-            if v["type"] != "function" {
-                return Err(InferenceError::InvalidRequest);
-            }
-            Some(ToolChoice::Function(string(&v["name"])?))
-        }
-    })
-}
 impl Request {
     fn normalize(self) -> Result<ChatRequest> {
-        if self.store || self.text.is_some_and(|t| t.format.kind != "text") {
+        if self.store
+            || self
+                .text
+                .is_some_and(|t| t.format.is_some_and(|f| f.kind != "text"))
+        {
             return Err(InferenceError::InvalidRequest);
         }
         let mut messages = vec![];

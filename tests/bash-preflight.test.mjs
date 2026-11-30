@@ -344,13 +344,15 @@ test("process imports are refused regardless of their local call spelling (#597)
 // Which files under tests/ the rule reads. `names` are paths below tests/ with "/".
 // - Every JavaScript or TypeScript spelling Node or a bundler loads is read: .js .mjs .cjs
 //   .jsx .ts .mts .cts .tsx (Node 22 runs an .mts file without flags).
-// - Python tests and data files are not read, as before: .py, .json, .yaml, .yml.
+// - Python tests and data files are not read, as before: .py, .json, .yaml, .yml, and
+//   pip requirement lists named requirements-<name>.txt (names, versions and hashes,
+//   which nothing executes; any other .txt is still refused).
 // - Any other extension, or none, is refused: a script in another language, or one with a
 //   shebang, could start a shell the rule never sees. Add a data extension here on purpose.
 // - A path through node_modules is refused: a dependency is not a test file, and a file
 //   force-added there is read by nothing.
 const SCANNED_FILE = /\.[cm]?[jt]sx?$/i;
-const UNREAD_FILE = /\.(?:py|json|ya?ml)$/i;
+const UNREAD_FILE = /\.(?:py|json|ya?ml)$|(?:^|\/)requirements-[a-z0-9-]+\.txt$/i;
 function sortTestFiles(names) {
   const sorted = { scanned: [], refused: [] };
   for (const name of names) {

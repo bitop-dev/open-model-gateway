@@ -45,11 +45,11 @@ pub(crate) const ARBITRARY_JSON: &[(&str, &str)] = &[
         "Function parameter schemas are caller-owned JSON Schema objects; the gateway checks only object kind and forwards their keys and nested JSON unchanged.",
     ),
     (
-        "/components/schemas/GenResponseTool/oneOf/0/properties/parameters",
+        "/components/schemas/GenResponseTool/oneOf/0/properties/parameters/oneOf/0",
         "Function parameter schemas are caller-owned JSON Schema objects; the gateway checks only object kind and forwards their keys and nested JSON unchanged.",
     ),
     (
-        "/components/schemas/GenResponseTool/oneOf/1/prefixItems/3",
+        "/components/schemas/GenResponseTool/oneOf/1/prefixItems/3/oneOf/0",
         "Function parameter schemas are caller-owned JSON Schema objects; the gateway checks only object kind and forwards their keys and nested JSON unchanged.",
     ),
     (

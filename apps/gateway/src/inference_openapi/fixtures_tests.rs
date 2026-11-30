@@ -1831,6 +1831,27 @@ fn generation_positional(path: &str, body: &Value) -> Value {
             "tool_choice",
             "user",
             "metadata",
+            "audio",
+            "frequency_penalty",
+            "logit_bias",
+            "logprobs",
+            "modalities",
+            "moderation",
+            "parallel_tool_calls",
+            "prediction",
+            "presence_penalty",
+            "prompt_cache_key",
+            "prompt_cache_retention",
+            "reasoning_effort",
+            "response_format",
+            "safety_identifier",
+            "seed",
+            "service_tier",
+            "stop",
+            "store",
+            "top_logprobs",
+            "top_p",
+            "verbosity",
         ],
         "/v1/responses" => &[
             "model",
@@ -1845,6 +1866,24 @@ fn generation_positional(path: &str, body: &Value) -> Value {
             "text",
             "user",
             "metadata",
+            "background",
+            "context_management",
+            "conversation",
+            "include",
+            "max_tool_calls",
+            "moderation",
+            "parallel_tool_calls",
+            "previous_response_id",
+            "prompt",
+            "prompt_cache_key",
+            "prompt_cache_retention",
+            "reasoning",
+            "safety_identifier",
+            "service_tier",
+            "stream_options",
+            "top_logprobs",
+            "top_p",
+            "truncation",
         ],
         _ => &[
             "model",
@@ -1869,11 +1908,16 @@ fn generation_positional(path: &str, body: &Value) -> Value {
         fields[..length]
             .iter()
             .map(|key| {
-                body.get(key).cloned().unwrap_or_else(|| match *key {
-                    "tools" => json!([]),
-                    "stream" | "store" => json!(false),
-                    _ => Value::Null,
-                })
+                body.get(key)
+                    .cloned()
+                    .unwrap_or_else(|| match (path, *key) {
+                        (_, "tools") => json!([]),
+                        (_, "stream" | "store") => json!(false),
+                        // The two options taken only as their default, never null.
+                        ("/v1/chat/completions", "parallel_tool_calls") => json!(true),
+                        ("/v1/chat/completions", "response_format") => json!({"type":"text"}),
+                        _ => Value::Null,
+                    })
             })
             .collect(),
     )
@@ -1887,23 +1931,28 @@ fn generation_full_requests(path: &str, file: &str) -> Vec<Value> {
         "/v1/chat/completions" => json!({"model":"company/smart","messages":[
             {"role":"system","content":"instructions"},{"role":"developer","content":"instructions"},
             {"role":"user","content":"text"},
-            {"role":"assistant","content":null,"tool_calls":[{"id":"call_0","type":"function","function":{"name":"ping","arguments":"{}"}}],"refusal":null},
+            {"role":"assistant","content":null,"tool_calls":[{"id":"call_0","type":"function","function":{"name":"ping","arguments":"{}"}}],"refusal":null,"audio":null,"function_call":null},
             {"role":"tool","content":"result","tool_call_id":"call_0"},
             {"role":"assistant","content":"both","tool_calls":[]}],
             "stream":true,"stream_options":{"include_usage":true},"temperature":1,"max_completion_tokens":32,"max_tokens":32,"n":1,
             "tools":[{"type":"function","function":{"name":"ping","description":"Ping","parameters":parameters,"strict":false}}],
-            "tool_choice":{"type":"function","function":{"name":"ping"}},"user":"client-case","metadata":{"session_id":"fixture"}}),
+            "tool_choice":{"type":"function","function":{"name":"ping"}},"user":"client-case","metadata":{"session_id":"fixture"},
+            // Documented options taken as their omission (#562): each default.
+            "logit_bias":{},"logprobs":false,"modalities":["text"],"parallel_tool_calls":true,
+            "response_format":{"type":"text"},"service_tier":"auto","store":false}),
         "/v1/responses" => json!({"model":"company/smart","input":[
-            {"type":"message","role":"assistant","content":[{"type":"output_text","text":"earlier","annotations":[]}],"id":"msg_prior","status":"completed"},
+            {"type":"message","role":"assistant","content":[{"type":"output_text","text":"earlier","annotations":[]}],"id":"msg_prior","status":"completed","phase":null},
             {"type":"function_call","call_id":"call_0","name":"ping","arguments":"{}","id":"fc_prior","status":"completed"},
-            {"type":"function_call_output","call_id":"call_0","output":"result","id":null,"status":null},
+            {"type":"function_call_output","call_id":"call_0","output":"result","id":null,"status":null,"caller":null,"name":null,"namespace":null},
             {"type":"function_call","call_id":"call_1","name":"ping","arguments":"{}","id":"fc_prior_1","status":"completed"},
             {"type":"function_call_output","call_id":"call_1","output":"result","id":"result_1","status":"completed"},
             {"type":"message","role":"user","content":[{"type":"input_text","text":"earlier"}],"id":"msg_user","status":"completed"},
             {"type":"message","role":"user","content":"both","id":"msg_last","status":"completed"}],
             "instructions":"instructions","stream":true,"store":false,"max_output_tokens":32,"temperature":1,
             "tools":[{"type":"function","name":"ping","description":"Ping","parameters":parameters,"strict":false}],
-            "tool_choice":{"type":"function","name":"ping"},"text":{"format":{"type":"text"}},"user":"client-case","metadata":{"session_id":"fixture"}}),
+            "tool_choice":{"type":"function","name":"ping"},"text":{"format":{"type":"text"},"verbosity":null},"user":"client-case","metadata":{"session_id":"fixture"},
+            // Documented options taken as their omission (#562): each default.
+            "background":false,"include":[],"parallel_tool_calls":true,"service_tier":"auto"}),
         _ => json!({"model":"company/smart","messages":[
             {"role":"user","content":"earlier"}, {"role":"assistant","content":"earlier"},
             {"role":"assistant","content":[{"type":"thinking","thinking":"reasoning","signature":"opaque"},{"type":"redacted_thinking","data":"opaque"},
@@ -1999,6 +2048,25 @@ fn generation_full_requests(path: &str, file: &str) -> Vec<Value> {
             "tool_choice",
             "user",
             "metadata",
+            "audio",
+            "frequency_penalty",
+            "logit_bias",
+            "logprobs",
+            "modalities",
+            "moderation",
+            "prediction",
+            "presence_penalty",
+            "prompt_cache_key",
+            "prompt_cache_retention",
+            "reasoning_effort",
+            "safety_identifier",
+            "seed",
+            "service_tier",
+            "stop",
+            "store",
+            "top_logprobs",
+            "top_p",
+            "verbosity",
         ],
         "/v1/responses" => &[
             "instructions",
@@ -2010,6 +2078,24 @@ fn generation_full_requests(path: &str, file: &str) -> Vec<Value> {
             "text",
             "user",
             "metadata",
+            "background",
+            "context_management",
+            "conversation",
+            "include",
+            "max_tool_calls",
+            "moderation",
+            "parallel_tool_calls",
+            "previous_response_id",
+            "prompt",
+            "prompt_cache_key",
+            "prompt_cache_retention",
+            "reasoning",
+            "safety_identifier",
+            "service_tier",
+            "stream_options",
+            "top_logprobs",
+            "top_p",
+            "truncation",
         ],
         _ => &[
             "system",
@@ -2046,6 +2132,10 @@ fn generation_full_requests(path: &str, file: &str) -> Vec<Value> {
         "/v1/responses" => {
             child_nulls["tools"][0]["description"] = Value::Null;
             child_nulls["tools"][0]["strict"] = Value::Null;
+            // Null parameters are the no-parameter function; a null format
+            // is no format (#562).
+            child_nulls["tools"][0]["parameters"] = Value::Null;
+            child_nulls["text"]["format"] = Value::Null;
         }
         _ => {
             child_nulls["metadata"]["user_id"] = Value::Null;
@@ -2158,7 +2248,8 @@ fn generation_nested_positional(path: &str, mut full: Value) -> Value {
                     message["tool_call_id"].clone(),
                 ];
                 if role == "assistant" {
-                    positional.push(Value::Null);
+                    // `refusal`, `audio` and `function_call`: null only.
+                    positional.extend([Value::Null, Value::Null, Value::Null]);
                 }
                 *message = json!(positional);
             }
@@ -2179,7 +2270,15 @@ fn generation_nested_positional(path: &str, mut full: Value) -> Value {
                 f["parameters"],
                 f["strict"]
             ]]);
-            full["text"] = json!([["text"]]);
+            let format = &full["text"]["format"];
+            full["text"] = json!([
+                if format.is_null() {
+                    Value::Null
+                } else {
+                    json!([format["type"]])
+                },
+                full["text"]["verbosity"]
+            ]);
         }
         _ => {
             for message in full["messages"].as_array_mut().unwrap() {

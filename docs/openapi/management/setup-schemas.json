@@ -6781,6 +6781,17 @@
                   "type": "null"
                 }
               ]
+            },
+            "auth": {
+              "anyOf": [
+                {
+                  "$ref": "#/components/schemas/SetupMetricsAuth"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "The metrics request's credential (#58). Absent, or the shape a read returns for the stored credential (its kind and basic username), keeps the stored credential, and only while the URL is unchanged: a write that changes the URL of a gate with a stored credential this way is refused with 400. null or {\"kind\":\"none\"} removes it. Naming a credential (or keeping one while changing the URL) with an admin token needs the catalog:write scope besides governance:write (403 otherwise)."
             }
           },
           "required": [
@@ -6862,12 +6873,124 @@
                   "type": "null"
                 }
               ]
+            },
+            {
+              "anyOf": [
+                {
+                  "$ref": "#/components/schemas/SetupMetricsAuth"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            }
+          ],
+          "minItems": 1,
+          "maxItems": 5,
+          "items": false,
+          "description": "The positional array form does not carry the at-least-one-threshold rule: [url] is schema-valid and refused with 400 (\"Set at least one server load threshold\"; documented divergence, probed)."
+        }
+      ],
+      "description": "Closed serde object or existing positional struct array in declared field order. Handler semantic validation is additional."
+    },
+    "SetupMetricsAuth": {
+      "oneOf": [
+        {
+          "type": "object",
+          "properties": {
+            "kind": {
+              "enum": [
+                "none",
+                "bearer",
+                "basic"
+              ],
+              "description": "none: remove the stored credential (write only). bearer: Authorization: Bearer <token_ref's value>. basic: Authorization: Basic base64(username:<password_ref's value>)."
+            },
+            "token_ref": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "bearer only: an env:NAME reference (an upper-case variable name) on the provider allowlist, GATEWAY_SECRET_ENV_ALLOWLIST, as a provider connection's credential_ref. Never a secret value; never returned or audited."
+            },
+            "username": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "basic only: 1 to 128 characters, no colon and no control character. Configuration, shown back."
+            },
+            "password_ref": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "basic only: an env:NAME reference on the provider allowlist, as token_ref. Never returned or audited."
+            }
+          },
+          "required": [
+            "kind"
+          ],
+          "additionalProperties": false,
+          "description": "Handler semantic validation (RouteSettings::validate, 400 \"The metrics credential must be ...\"): bearer names token_ref and neither username nor password_ref; basic names username and password_ref and no token_ref; none names nothing else. A reference off the allowlist or not of the env:NAME form is refused the same way. The credential is checked before the metrics URL, so its refusal is distinguishable from the approved-origin refusal."
+        },
+        {
+          "type": "array",
+          "prefixItems": [
+            {
+              "enum": [
+                "none",
+                "bearer",
+                "basic"
+              ]
+            },
+            {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ]
             }
           ],
           "minItems": 1,
           "maxItems": 4,
           "items": false,
-          "description": "The positional array form does not carry the at-least-one-threshold rule: [url] is schema-valid and refused with 400 (\"Set at least one server load threshold\"; documented divergence, probed)."
+          "description": "The positional form does not carry the per-kind rules: they are handler validation (400)."
         }
       ],
       "description": "Closed serde object or existing positional struct array in declared field order. Handler semantic validation is additional."
@@ -7141,6 +7264,39 @@
                       "type": "null"
                     }
                   ]
+                },
+                "auth": {
+                  "anyOf": [
+                    {
+                      "type": "object",
+                      "properties": {
+                        "kind": {
+                          "const": "bearer"
+                        }
+                      },
+                      "required": [
+                        "kind"
+                      ],
+                      "additionalProperties": false
+                    },
+                    {
+                      "type": "object",
+                      "properties": {
+                        "kind": {
+                          "const": "basic"
+                        },
+                        "username": {
+                          "type": "string"
+                        }
+                      },
+                      "required": [
+                        "kind",
+                        "username"
+                      ],
+                      "additionalProperties": false
+                    }
+                  ],
+                  "description": "Present only when the gate has a credential: its kind (and a basic username); a reference or value is never returned."
                 }
               },
               "required": [

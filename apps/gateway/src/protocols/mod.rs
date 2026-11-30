@@ -8,6 +8,7 @@ pub mod image_edits;
 pub mod image_input;
 pub mod images;
 pub mod messages;
+mod omitted;
 pub mod realtime;
 pub mod rerank;
 pub mod responses;
@@ -20,6 +21,8 @@ mod file_input_http_tests;
 mod image_input_http_tests;
 #[cfg(all(test, feature = "integration-tests"))]
 mod nullable_tests;
+#[cfg(all(test, feature = "integration-tests"))]
+mod sdk_inventory_tests;
 #[cfg(all(test, feature = "integration-tests"))]
 mod streamed_413_tests;
 
