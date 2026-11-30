@@ -11,8 +11,9 @@
 //!   their reservation leases (every process sees the same count).
 //! - **Server load** (optional): a vLLM-compatible Prometheus `/metrics` on an
 //!   approved local origin, fetched with the approval's pinned client,
-//!   bounded and cached for a few seconds. A failed or incomplete reading is
-//!   treated as busy (fail closed) and surfaced as `metrics_unavailable`.
+//!   bounded and cached for a few seconds, with the route's credential when
+//!   it names one (`scrape`). A failed or incomplete reading is treated as
+//!   busy (fail closed) and surfaced as `metrics_unavailable`.
 //! - **Concurrency and fair share**: claimed under a per-route transaction
 //!   lock. The route runs at most `max_concurrency` batch lines (all batches,
 //!   all processes) and the next slot goes to the waiting batch whose
@@ -33,15 +34,18 @@ use uuid::Uuid;
 
 use super::store::job_storage;
 use crate::{
-    inference::error::InferenceError, providers::local::endpoints::ApprovedEndpoints, store::Store,
+    inference::error::InferenceError,
+    providers::{
+        local::endpoints::ApprovedEndpoints,
+        secrets::{EnvSecrets, SecretResolver},
+    },
+    store::Store,
 };
 
 /// Batch lines at once per route when it has no settings.
 pub const DEFAULT_MAX_CONCURRENCY: i32 = 2;
 /// Demand rows older than this are ignored (their runner stopped).
 const WAIT_FRESH_SECONDS: i32 = 10;
-/// Upper bound of a metrics response.
-const METRICS_MAX_BYTES: usize = 1024 * 1024;
 
 /// Why a route (or a batch on it) is not starting lines.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -114,6 +118,15 @@ pub struct MetricsGate {
     pub max_running: Option<i32>,
     #[serde(default)]
     pub max_kv_cache_percent: Option<i16>,
+    /// The metrics request's credential (references only; `scrape`). In a
+    /// write, absent keeps the stored one and `null` removes it, like
+    /// `{"kind":"none"}`. Shown only when there is one.
+    #[serde(
+        default,
+        deserialize_with = "scrape::present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub auth: Option<MetricsAuth>,
 }
 
 /// Allowed days and local hours (`HH:MM`) in an IANA time zone. `days` are
@@ -231,11 +244,13 @@ impl RouteSettings {
     /// Validate the settings for a route whose adapter accepts a priority
     /// hint or not (`accepts_priority_hint`, declared by the route's
     /// provider profile). `approvals` checks the metrics URL (approved local
-    /// origin only). Returns a fixed message.
+    /// origin only), `secrets` its credential's reference (the provider
+    /// allowlist). Returns a fixed message.
     pub fn validate(
         &self,
         accepts_priority_hint: bool,
         approvals: &ApprovedEndpoints,
+        secrets: &EnvSecrets,
     ) -> Result<(), &'static str> {
         if !(1..=256).contains(&self.max_concurrency) {
             return Err("Batch lines at once must be 1–256.");
@@ -259,6 +274,9 @@ impl RouteSettings {
                     .is_some_and(|n| !(1..=100).contains(&n))
             {
                 return Err("A server load threshold is out of range.");
+            }
+            if let Some(auth) = &m.auth {
+                auth.validate(secrets)?;
             }
             if approvals.metrics_endpoint(&m.url).is_err() {
                 return Err(
@@ -290,6 +308,9 @@ struct SettingsRow {
     metrics_max_waiting: Option<i32>,
     metrics_max_running: Option<i32>,
     metrics_max_kv_cache_percent: Option<i16>,
+    metrics_auth: Option<String>,
+    metrics_username: Option<String>,
+    metrics_secret_ref: Option<String>,
     priority: Option<i32>,
     window_timezone: Option<String>,
     window_days: Option<i16>,
@@ -325,6 +346,11 @@ impl From<SettingsRow> for RouteSettings {
                 max_waiting: r.metrics_max_waiting,
                 max_running: r.metrics_max_running,
                 max_kv_cache_percent: r.metrics_max_kv_cache_percent,
+                auth: MetricsAuth::stored(
+                    r.metrics_auth.as_deref(),
+                    r.metrics_username,
+                    r.metrics_secret_ref,
+                ),
             }),
             priority: r.priority,
             window,
@@ -337,7 +363,7 @@ pub async fn load_settings<'e, E: sqlx::PgExecutor<'e>>(
     executor: E,
     deployment: Uuid,
 ) -> Result<RouteSettings, sqlx::Error> {
-    let row: Option<SettingsRow> = sqlx::query_as("SELECT max_concurrency,yield_live_threshold,metrics_url,metrics_max_waiting,metrics_max_running,metrics_max_kv_cache_percent,priority,window_timezone,window_days,window_start_minute,window_end_minute FROM deployment_batch_scheduling WHERE deployment_id=$1")
+    let row: Option<SettingsRow> = sqlx::query_as("SELECT max_concurrency,yield_live_threshold,metrics_url,metrics_max_waiting,metrics_max_running,metrics_max_kv_cache_percent,metrics_auth,metrics_username,metrics_secret_ref,priority,window_timezone,window_days,window_start_minute,window_end_minute FROM deployment_batch_scheduling WHERE deployment_id=$1")
         .bind(deployment)
         .fetch_optional(executor)
         .await?;
@@ -353,7 +379,11 @@ pub async fn save_settings(
 ) -> Result<(), sqlx::Error> {
     let w = s.window.as_ref();
     let m = s.metrics.as_ref();
-    sqlx::query("INSERT INTO deployment_batch_scheduling(deployment_id,max_concurrency,yield_live_threshold,metrics_url,metrics_max_waiting,metrics_max_running,metrics_max_kv_cache_percent,priority,window_timezone,window_days,window_start_minute,window_end_minute,updated_by) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13) ON CONFLICT(deployment_id) DO UPDATE SET max_concurrency=excluded.max_concurrency,yield_live_threshold=excluded.yield_live_threshold,metrics_url=excluded.metrics_url,metrics_max_waiting=excluded.metrics_max_waiting,metrics_max_running=excluded.metrics_max_running,metrics_max_kv_cache_percent=excluded.metrics_max_kv_cache_percent,priority=excluded.priority,window_timezone=excluded.window_timezone,window_days=excluded.window_days,window_start_minute=excluded.window_start_minute,window_end_minute=excluded.window_end_minute,updated_at=clock_timestamp(),updated_by=excluded.updated_by")
+    // A `none` credential is settled before a write (`keep_credential`).
+    let auth = m
+        .and_then(|m| m.auth.as_ref())
+        .filter(|a| a.kind != MetricsAuthKind::None);
+    sqlx::query("INSERT INTO deployment_batch_scheduling(deployment_id,max_concurrency,yield_live_threshold,metrics_url,metrics_max_waiting,metrics_max_running,metrics_max_kv_cache_percent,metrics_auth,metrics_username,metrics_secret_ref,priority,window_timezone,window_days,window_start_minute,window_end_minute,updated_by) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16) ON CONFLICT(deployment_id) DO UPDATE SET max_concurrency=excluded.max_concurrency,yield_live_threshold=excluded.yield_live_threshold,metrics_url=excluded.metrics_url,metrics_max_waiting=excluded.metrics_max_waiting,metrics_max_running=excluded.metrics_max_running,metrics_max_kv_cache_percent=excluded.metrics_max_kv_cache_percent,metrics_auth=excluded.metrics_auth,metrics_username=excluded.metrics_username,metrics_secret_ref=excluded.metrics_secret_ref,priority=excluded.priority,window_timezone=excluded.window_timezone,window_days=excluded.window_days,window_start_minute=excluded.window_start_minute,window_end_minute=excluded.window_end_minute,updated_at=clock_timestamp(),updated_by=excluded.updated_by")
         .bind(deployment)
         .bind(s.max_concurrency)
         .bind(s.yield_live_threshold)
@@ -361,6 +391,12 @@ pub async fn save_settings(
         .bind(m.and_then(|m| m.max_waiting))
         .bind(m.and_then(|m| m.max_running))
         .bind(m.and_then(|m| m.max_kv_cache_percent))
+        .bind(auth.map(|a| match a.kind {
+            MetricsAuthKind::Bearer => "bearer",
+            _ => "basic",
+        }))
+        .bind(auth.and_then(|a| a.username.as_deref()))
+        .bind(auth.and_then(MetricsAuth::reference))
         .bind(s.priority)
         .bind(w.map(|w| w.timezone.as_str()))
         .bind(w.and_then(TimeWindow::bitmask))
@@ -370,139 +406,6 @@ pub async fn save_settings(
         .execute(&mut **tx)
         .await?;
     Ok(())
-}
-
-// -------------------------------------------------------- Server metrics ----
-
-/// One reading of a vLLM-compatible `/metrics` (`None`: not exported).
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct Reading {
-    /// `vllm:num_requests_waiting`, summed over engines.
-    pub waiting: Option<u64>,
-    /// `vllm:num_requests_running`, summed over engines.
-    pub running: Option<u64>,
-    /// `vllm:kv_cache_usage_perc` (or the older `vllm:gpu_cache_usage_perc`),
-    /// a 0–1 fraction, as the maximum over engines in permille.
-    pub kv_cache_permille: Option<u32>,
-}
-
-/// Parse Prometheus text exposition for the gauges above. Other series,
-/// comments and malformed lines are ignored; values must be finite and ≥ 0.
-pub fn parse_metrics(text: &str) -> Reading {
-    let mut r = Reading::default();
-    let (mut waiting, mut running) = (None::<f64>, None::<f64>);
-    let mut kv = None::<f64>;
-    for line in text.lines() {
-        let line = line.trim();
-        if line.is_empty() || line.starts_with('#') {
-            continue;
-        }
-        let name_end = line.find(['{', ' ', '\t']).unwrap_or(line.len());
-        let name = &line[..name_end];
-        let rest = &line[name_end..];
-        let rest = if rest.starts_with('{') {
-            // Skip the label set, honoring quoted values and escapes.
-            let (mut quoted, mut escaped, mut close) = (false, false, None);
-            for (i, c) in rest.char_indices().skip(1) {
-                match c {
-                    _ if escaped => escaped = false,
-                    '\\' if quoted => escaped = true,
-                    '"' => quoted = !quoted,
-                    '}' if !quoted => {
-                        close = Some(i);
-                        break;
-                    }
-                    _ => {}
-                }
-            }
-            match close {
-                Some(i) => &rest[i + 1..],
-                None => continue,
-            }
-        } else {
-            rest
-        };
-        let Some(value) = rest.split_whitespace().next() else {
-            continue;
-        };
-        let Ok(value) = value.parse::<f64>() else {
-            continue;
-        };
-        if !value.is_finite() || value < 0.0 {
-            continue;
-        }
-        match name {
-            "vllm:num_requests_waiting" => *waiting.get_or_insert(0.0) += value,
-            "vllm:num_requests_running" => *running.get_or_insert(0.0) += value,
-            "vllm:kv_cache_usage_perc" | "vllm:gpu_cache_usage_perc" => {
-                kv = Some(kv.map_or(value, |k: f64| k.max(value)));
-            }
-            _ => {}
-        }
-    }
-    let count = |v: f64| v.round().min(u64::MAX as f64) as u64;
-    r.waiting = waiting.map(count);
-    r.running = running.map(count);
-    r.kv_cache_permille = kv.map(|k| (k.min(1.0) * 1000.0).round() as u32);
-    r
-}
-
-impl MetricsGate {
-    /// Whether the server is busy. A threshold whose metric is missing makes
-    /// the reading unusable (`Err`): the gate fails closed.
-    pub fn busy(&self, r: &Reading) -> Result<bool, &'static str> {
-        let above = |limit: Option<i32>, value: Option<u64>| match limit {
-            None => Ok(false),
-            Some(n) => value.map(|v| v > n.max(0) as u64).ok_or("missing_metric"),
-        };
-        let kv = match self.max_kv_cache_percent {
-            None => false,
-            Some(p) => r.kv_cache_permille.ok_or("missing_metric")? > (p.max(0) as u32) * 10,
-        };
-        Ok(above(self.max_waiting, r.waiting)? || above(self.max_running, r.running)? || kv)
-    }
-}
-
-/// Fetch one reading: bounded time and size, the approval's pinned client.
-async fn fetch_reading(
-    approvals: Option<&ApprovedEndpoints>,
-    url: &str,
-    timeout: Duration,
-) -> Result<Reading, &'static str> {
-    let (client, url) = approvals
-        .ok_or("not_approved")?
-        .metrics_endpoint(url)
-        .map_err(|_| "not_approved")?;
-    let deadline = tokio::time::Instant::now() + timeout;
-    let mut response = tokio::time::timeout_at(
-        deadline,
-        client
-            .get(url)
-            .header(reqwest::header::ACCEPT, "text/plain")
-            .send(),
-    )
-    .await
-    .map_err(|_| "timeout")?
-    .map_err(ApprovedEndpoints::count_lost_then("unreachable"))?;
-    if !response.status().is_success() {
-        return Err("http_status");
-    }
-    let mut body = Vec::new();
-    loop {
-        match tokio::time::timeout_at(deadline, response.chunk()).await {
-            Err(_) => return Err("timeout"),
-            Ok(Err(_)) => return Err("unreachable"),
-            Ok(Ok(None)) => break,
-            Ok(Ok(Some(chunk))) => {
-                if body.len() + chunk.len() > METRICS_MAX_BYTES {
-                    return Err("too_large");
-                }
-                body.extend_from_slice(&chunk);
-            }
-        }
-    }
-    let text = std::str::from_utf8(&body).map_err(|_| "invalid_body")?;
-    Ok(parse_metrics(text))
 }
 
 // ------------------------------------------------------------- Scheduler ----
@@ -545,6 +448,11 @@ pub struct Gate {
 }
 
 type MetricsSlot = Arc<tokio::sync::Mutex<Option<(Instant, Result<Reading, &'static str>)>>>;
+/// A reading is shared only by gates with the same URL and credential
+/// (references, not values), so a route never reads what another route's
+/// credential fetched. A rotated value behind the same reference is read on
+/// the next fetch, after at most the cache lifetime.
+type MetricsKey = (String, Option<MetricsAuth>);
 
 /// One process's view of route gates (cached; the claim itself is durable).
 pub struct Scheduler {
@@ -554,10 +462,12 @@ pub struct Scheduler {
     pub(crate) retry_after_commit: Arc<super::FinalizeHold>,
     store: Store,
     approvals: Option<Arc<ApprovedEndpoints>>,
+    /// Resolves metrics credentials: the provider allowlist.
+    secrets: Arc<dyn SecretResolver>,
     pub(crate) timings: Timings,
     settings: Mutex<HashMap<Uuid, (Instant, Arc<Compiled>)>>,
     live: Mutex<HashMap<Uuid, (Instant, i64)>>,
-    metrics: Mutex<HashMap<String, MetricsSlot>>,
+    metrics: Mutex<HashMap<MetricsKey, MetricsSlot>>,
     signals: Mutex<HashMap<Uuid, (Instant, Option<Pause>)>>,
 }
 
@@ -589,6 +499,7 @@ fn order_sql(ready_only: bool) -> String {
 impl Scheduler {
     pub fn new(store: Store, approvals: Option<Arc<ApprovedEndpoints>>) -> Self {
         Self {
+            secrets: store.provider_secrets.clone(),
             store,
             approvals,
             timings: Timings::default(),
@@ -604,6 +515,11 @@ impl Scheduler {
     }
     pub fn with_timings(mut self, timings: Timings) -> Self {
         self.timings = timings;
+        self
+    }
+    #[cfg(all(test, feature = "integration-tests"))]
+    pub(crate) fn with_secrets(mut self, secrets: Arc<dyn SecretResolver>) -> Self {
+        self.secrets = secrets;
         self
     }
 
@@ -646,22 +562,40 @@ impl Scheduler {
         Ok(n)
     }
 
-    async fn reading(&self, url: &str) -> (Instant, Result<Reading, &'static str>) {
-        let slot = self
-            .metrics
-            .lock()
-            .expect("metrics")
-            .entry(url.to_owned())
-            .or_default()
-            .clone();
-        // One fetch per URL at a time; concurrent callers share it.
+    async fn reading(&self, gate: &MetricsGate) -> (Instant, Result<Reading, &'static str>) {
+        let slot = {
+            let mut metrics = self.metrics.lock().expect("metrics");
+            // A slot no caller holds (beyond this map) and with no fresh
+            // reading is dropped: its URL or credential changed, or its fetch
+            // was cancelled. One a caller holds is kept, so concurrent
+            // callers of one gate keep sharing one fetch.
+            let stale = self.timings.metrics.max(Duration::from_secs(60));
+            metrics.retain(|_, slot| {
+                Arc::strong_count(slot) > 1
+                    || slot
+                        .try_lock()
+                        .is_ok_and(|s| s.as_ref().is_some_and(|(at, _)| at.elapsed() < stale))
+            });
+            metrics
+                .entry((gate.url.clone(), gate.auth.clone()))
+                .or_default()
+                .clone()
+        };
+        // One fetch per URL and credential at a time; concurrent callers
+        // share it.
         let mut slot = slot.lock().await;
         if let Some((at, r)) = *slot
             && at.elapsed() < self.timings.metrics
         {
             return (at, r);
         }
-        let r = fetch_reading(self.approvals.as_deref(), url, self.timings.metrics_timeout).await;
+        let r = scrape::fetch_reading(
+            self.approvals.as_deref(),
+            &*self.secrets,
+            gate,
+            self.timings.metrics_timeout,
+        )
+        .await;
         let at = Instant::now();
         *slot = Some((at, r));
         (at, r)
@@ -696,7 +630,7 @@ impl Scheduler {
         if pause.is_none()
             && let Some(m) = &s.metrics
         {
-            let (_, r) = self.reading(&m.url).await;
+            let (_, r) = self.reading(m).await;
             reading = Some(r);
             pause = match r.and_then(|r| m.busy(&r)) {
                 Ok(false) => None,
@@ -803,6 +737,8 @@ pub async fn observe_metrics(store: &Store) -> Result<(), sqlx::Error> {
 }
 
 pub(crate) mod claims;
+mod scrape;
+pub use scrape::{MetricsAuth, MetricsAuthKind, Reading, parse_metrics};
 mod visibility;
 pub use visibility::{batch_waits, route_status, settings_document};
 
