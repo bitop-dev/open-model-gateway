@@ -182,6 +182,15 @@ fn assert_error<T>(result: Result<T>, expected: InferenceError) {
 }
 
 #[tokio::test]
+async fn a_mid_conversation_system_message_keeps_its_place_on_openai() {
+    let mock = Mock::json(complete()).await;
+    let request = super::super::contract::mid_system_cached_request();
+    mock.adapter().execute(&target(), request).await.unwrap();
+    let capture = mock.requests.lock().unwrap();
+    super::super::contract::assert_mid_system_chat_wire(&capture[0].body);
+}
+
+#[tokio::test]
 async fn messages_parallel_calls_and_results_preserve_openai_turns() {
     let mock = Mock::json(complete()).await;
     let request = super::super::contract::parallel_messages_request();
