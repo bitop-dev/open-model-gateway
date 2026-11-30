@@ -84,10 +84,10 @@ fn inference_openapi_request_schemas_match_the_real_serde_dtos() {
 #[test]
 fn inference_openapi_rejects_an_invented_request_field() {
     let good = generated();
-    // The embeddings DTO is `deny_unknown_fields` with four fields; a schema that
-    // documents a fifth (OpenAI's `user`, say) promises what the handler refuses.
+    // The embeddings DTO is `deny_unknown_fields`; a schema that documents a
+    // field it does not have promises what the handler refuses.
     let mut invented = good.clone();
-    invented["components"]["schemas"]["post_v1_embeddingsRequest"]["oneOf"][0]["properties"]["user"] =
+    invented["components"]["schemas"]["post_v1_embeddingsRequest"]["oneOf"][0]["properties"]["frobnicate"] =
         json!({"type":"string"});
     let error = vectors_in::<embeddings::Request>(
         &invented,

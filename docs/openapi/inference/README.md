@@ -94,10 +94,10 @@ extensions are part of this contract, **not covered by SDK generation**:
 - `x-omg-multipart` specifies part headers, duplicates, filenames, ordering,
   byte limits and framing that JSON Schema cannot check. Transcriptions use
   the bounded buffered audio parser; Files use a different streaming parser.
-  When purpose precedes file, file must be last and expiry fields must already
-  be complete. When file precedes purpose, expiry fields may be before or after
-  file; remaining fields are read before the provisional upload is committed,
-  moved or discarded.
+  When purpose precedes file, the file is checked for that purpose while it
+  streams, and expiry fields may be before or after it; when file precedes
+  purpose, the upload is staged provisionally. Either way the fields after the
+  file are read before the upload is committed, moved or discarded.
 - `x-omg-binary-stream` requires clean transport EOF; `x-omg-binary-variants` lists the legacy video MIME allowlists per asset variant. A late speech, file-store
   or video-provider failure truncates the body; HTTP 200 and a valid prefix are
   not proof of a successful download. `x-omg-cancellation` names the executed

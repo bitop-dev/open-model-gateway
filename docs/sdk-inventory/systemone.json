@@ -1,0 +1,13 @@
+{
+ "endpoints": [
+  "POST /v1/systemone"
+ ],
+ "kind": "none",
+ "route": "Not run through an SDK.",
+ "rows": [
+  {
+   "field": "(endpoint)",
+   "not_applicable": "No official SDK has a System One call: `/v1/systemone` is TypeSafe's own wire, forwarded to OpenRouter and the local profiles (docs/protocol-matrix.md, System One); none of the SDKs #562 covers (OpenAI Node and Python, Anthropic, Claude Code) sends it."
+  }
+ ]
+}

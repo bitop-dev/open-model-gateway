@@ -1,0 +1,13 @@
+{
+ "endpoints": [
+  "POST /v1/rerank"
+ ],
+ "kind": "none",
+ "route": "Not run through an SDK.",
+ "rows": [
+  {
+   "field": "(endpoint)",
+   "not_applicable": "No official OpenAI SDK has a rerank call: `/v1/rerank` is the Jina/Cohere request shape, served through OpenRouter and the local profiles (docs/protocol-matrix.md, Rerank), and no official SDK of that shape is among those #562 covers (OpenAI Node and Python, Anthropic, Claude Code)."
+  }
+ ]
+}
