@@ -1158,6 +1158,7 @@
                 },
                 "then": {
                   "properties": {
+                    "audio": false,
                     "content": {
                       "oneOf": [
                         {
@@ -1168,6 +1169,7 @@
                         }
                       ]
                     },
+                    "function_call": false,
                     "refusal": false,
                     "tool_calls": {
                       "const": []
@@ -1180,6 +1182,10 @@
               }
             ],
             "properties": {
+              "audio": {
+                "$comment": "An assistant's `audio` or `function_call`: null only (#562), like `refusal`.",
+                "type": "null"
+              },
               "content": {
                 "oneOf": [
                   {
@@ -1192,6 +1198,10 @@
                     "$ref": "#/components/schemas/GenChatTextParts"
                   }
                 ]
+              },
+              "function_call": {
+                "$comment": "An assistant's `audio` or `function_call`: null only (#562), like `refusal`.",
+                "type": "null"
               },
               "refusal": {
                 "type": "null"
@@ -1231,7 +1241,7 @@
           },
           {
             "items": false,
-            "maxItems": 5,
+            "maxItems": 7,
             "minItems": 4,
             "prefixItems": [
               {
@@ -1261,6 +1271,14 @@
                 "type": "null"
               },
               {
+                "type": "null"
+              },
+              {
+                "$comment": "An assistant's `audio` or `function_call`: null only (#562), like `refusal`.",
+                "type": "null"
+              },
+              {
+                "$comment": "An assistant's `audio` or `function_call`: null only (#562), like `refusal`.",
                 "type": "null"
               }
             ],
@@ -2918,6 +2936,10 @@
           "id": {
             "type": "string"
           },
+          "phase": {
+            "$comment": "A message's `phase` is not carried by this subset: null only (#562).",
+            "type": "null"
+          },
           "role": {
             "enum": [
               "user",
@@ -2988,6 +3010,10 @@
             "minLength": 1,
             "type": "string"
           },
+          "caller": {
+            "$comment": "Program callers and namespaced tools are not in this subset: null only (#562).",
+            "type": "null"
+          },
           "id": {
             "oneOf": [
               {
@@ -2997,6 +3023,14 @@
                 "type": "null"
               }
             ]
+          },
+          "name": {
+            "$comment": "Program callers and namespaced tools are not in this subset: null only (#562).",
+            "type": "null"
+          },
+          "namespace": {
+            "$comment": "Program callers and namespaced tools are not in this subset: null only (#562).",
+            "type": "null"
           },
           "output": {
             "type": "string"
@@ -3172,21 +3206,41 @@
             "additionalProperties": false,
             "properties": {
               "format": {
-                "$ref": "#/components/schemas/GenResponseFormat"
+                "oneOf": [
+                  {
+                    "$ref": "#/components/schemas/GenResponseFormat"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "verbosity": {
+                "$comment": "Taken only as its omission (#562): null or the documented default means the same as leaving it out, is never forwarded, and any other value is refused (400).",
+                "type": "null"
               }
             },
-            "required": [
-              "format"
-            ],
+            "required": [],
             "type": "object"
           },
           {
             "items": false,
-            "maxItems": 1,
+            "maxItems": 2,
             "minItems": 1,
             "prefixItems": [
               {
-                "$ref": "#/components/schemas/GenResponseFormat"
+                "oneOf": [
+                  {
+                    "$ref": "#/components/schemas/GenResponseFormat"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              {
+                "$comment": "Taken only as its omission (#562): null or the documented default means the same as leaving it out, is never forwarded, and any other value is refused (400).",
+                "type": "null"
               }
             ],
             "type": "array"
@@ -3213,8 +3267,16 @@
                 "type": "string"
               },
               "parameters": {
-                "$comment": "Function parameter schemas are caller-owned JSON Schema objects; the gateway checks only object kind and forwards their keys and nested JSON unchanged.",
-                "type": "object"
+                "oneOf": [
+                  {
+                    "$comment": "Function parameter schemas are caller-owned JSON Schema objects; the gateway checks only object kind and forwards their keys and nested JSON unchanged.",
+                    "type": "object"
+                  },
+                  {
+                    "$comment": "Null is the SDK's no-parameter function: the gateway sends the empty parameter list (`{\"type\":\"object\",\"properties\":{},\"additionalProperties\":false}`).",
+                    "type": "null"
+                  }
+                ]
               },
               "strict": {
                 "oneOf": [
@@ -3260,8 +3322,16 @@
                 ]
               },
               {
-                "$comment": "Function parameter schemas are caller-owned JSON Schema objects; the gateway checks only object kind and forwards their keys and nested JSON unchanged.",
-                "type": "object"
+                "oneOf": [
+                  {
+                    "$comment": "Function parameter schemas are caller-owned JSON Schema objects; the gateway checks only object kind and forwards their keys and nested JSON unchanged.",
+                    "type": "object"
+                  },
+                  {
+                    "$comment": "Null is the SDK's no-parameter function: the gateway sends the empty parameter list (`{\"type\":\"object\",\"properties\":{},\"additionalProperties\":false}`).",
+                    "type": "null"
+                  }
+                ]
               },
               {
                 "oneOf": [
@@ -5382,6 +5452,48 @@
           {
             "additionalProperties": false,
             "properties": {
+              "audio": {
+                "$comment": "Taken only as its omission (#562): null or the documented default means the same as leaving it out, is never forwarded, and any other value is refused (400).",
+                "type": "null"
+              },
+              "frequency_penalty": {
+                "$comment": "Taken only as its omission (#562): null or the documented default means the same as leaving it out, is never forwarded, and any other value is refused (400).",
+                "oneOf": [
+                  {
+                    "maximum": 0,
+                    "minimum": 0,
+                    "type": "number"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "logit_bias": {
+                "$comment": "Taken only as its omission (#562): null or the documented default means the same as leaving it out, is never forwarded, and any other value is refused (400).",
+                "oneOf": [
+                  {
+                    "additionalProperties": false,
+                    "properties": {},
+                    "required": [],
+                    "type": "object"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "logprobs": {
+                "$comment": "Taken only as its omission (#562): null or the documented default means the same as leaving it out, is never forwarded, and any other value is refused (400).",
+                "oneOf": [
+                  {
+                    "const": false
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
               "max_completion_tokens": {
                 "oneOf": [
                   {
@@ -5436,16 +5548,106 @@
                   }
                 ]
               },
+              "modalities": {
+                "$comment": "Taken only as its omission (#562): null or the documented default means the same as leaving it out, is never forwarded, and any other value is refused (400).",
+                "oneOf": [
+                  {
+                    "const": [
+                      "text"
+                    ]
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
               "model": {
                 "description": "Nonempty after Rust str::trim(), enforced by generation-normalization; ECMA regex whitespace differs (notably U+FEFF). UTF-8 byte limit remains enforced.",
                 "minLength": 1,
                 "type": "string",
                 "x-omg-max-bytes": 200
               },
+              "moderation": {
+                "$comment": "Taken only as its omission (#562): null or the documented default means the same as leaving it out, is never forwarded, and any other value is refused (400).",
+                "type": "null"
+              },
               "n": {
                 "oneOf": [
                   {
                     "const": 1
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "parallel_tool_calls": {
+                "$comment": "Taken only as its omission (#562): null or the documented default means the same as leaving it out, is never forwarded, and any other value is refused (400).",
+                "const": true
+              },
+              "prediction": {
+                "$comment": "Taken only as its omission (#562): null or the documented default means the same as leaving it out, is never forwarded, and any other value is refused (400).",
+                "type": "null"
+              },
+              "presence_penalty": {
+                "$comment": "Taken only as its omission (#562): null or the documented default means the same as leaving it out, is never forwarded, and any other value is refused (400).",
+                "oneOf": [
+                  {
+                    "maximum": 0,
+                    "minimum": 0,
+                    "type": "number"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "prompt_cache_key": {
+                "$comment": "Taken only as its omission (#562): null or the documented default means the same as leaving it out, is never forwarded, and any other value is refused (400).",
+                "type": "null"
+              },
+              "prompt_cache_retention": {
+                "$comment": "Taken only as its omission (#562): null or the documented default means the same as leaving it out, is never forwarded, and any other value is refused (400).",
+                "type": "null"
+              },
+              "reasoning_effort": {
+                "$comment": "Taken only as its omission (#562): null or the documented default means the same as leaving it out, is never forwarded, and any other value is refused (400).",
+                "type": "null"
+              },
+              "response_format": {
+                "$comment": "Taken only as its omission (#562): null or the documented default means the same as leaving it out, is never forwarded, and any other value is refused (400).",
+                "const": {
+                  "type": "text"
+                }
+              },
+              "safety_identifier": {
+                "$comment": "Taken only as its omission (#562): null or the documented default means the same as leaving it out, is never forwarded, and any other value is refused (400).",
+                "type": "null"
+              },
+              "seed": {
+                "$comment": "Taken only as its omission (#562): null or the documented default means the same as leaving it out, is never forwarded, and any other value is refused (400).",
+                "type": "null"
+              },
+              "service_tier": {
+                "$comment": "Taken only as its omission (#562): null or the documented default means the same as leaving it out, is never forwarded, and any other value is refused (400).",
+                "oneOf": [
+                  {
+                    "const": "auto"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "stop": {
+                "$comment": "Taken only as its omission (#562): null or the documented default means the same as leaving it out, is never forwarded, and any other value is refused (400).",
+                "type": "null"
+              },
+              "store": {
+                "$comment": "Taken only as its omission (#562): null or the documented default means the same as leaving it out, is never forwarded, and any other value is refused (400).",
+                "oneOf": [
+                  {
+                    "const": false
                   },
                   {
                     "type": "null"
@@ -5597,6 +5799,23 @@
                 "minItems": 0,
                 "type": "array"
               },
+              "top_logprobs": {
+                "$comment": "Taken only as its omission (#562): null or the documented default means the same as leaving it out, is never forwarded, and any other value is refused (400).",
+                "type": "null"
+              },
+              "top_p": {
+                "$comment": "Taken only as its omission (#562): null or the documented default means the same as leaving it out, is never forwarded, and any other value is refused (400).",
+                "oneOf": [
+                  {
+                    "maximum": 1,
+                    "minimum": 1,
+                    "type": "number"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
               "user": {
                 "oneOf": [
                   {
@@ -5606,6 +5825,10 @@
                     "type": "null"
                   }
                 ]
+              },
+              "verbosity": {
+                "$comment": "Taken only as its omission (#562): null or the documented default means the same as leaving it out, is never forwarded, and any other value is refused (400).",
+                "type": "null"
               }
             },
             "required": [
@@ -5616,7 +5839,7 @@
           },
           {
             "items": false,
-            "maxItems": 12,
+            "maxItems": 33,
             "minItems": 12,
             "prefixItems": [
               {
@@ -5843,6 +6066,159 @@
                     "type": "null"
                   }
                 ]
+              },
+              {
+                "$comment": "Taken only as its omission (#562): null or the documented default means the same as leaving it out, is never forwarded, and any other value is refused (400).",
+                "type": "null"
+              },
+              {
+                "$comment": "Taken only as its omission (#562): null or the documented default means the same as leaving it out, is never forwarded, and any other value is refused (400).",
+                "oneOf": [
+                  {
+                    "maximum": 0,
+                    "minimum": 0,
+                    "type": "number"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              {
+                "$comment": "Taken only as its omission (#562): null or the documented default means the same as leaving it out, is never forwarded, and any other value is refused (400).",
+                "oneOf": [
+                  {
+                    "additionalProperties": false,
+                    "properties": {},
+                    "required": [],
+                    "type": "object"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              {
+                "$comment": "Taken only as its omission (#562): null or the documented default means the same as leaving it out, is never forwarded, and any other value is refused (400).",
+                "oneOf": [
+                  {
+                    "const": false
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              {
+                "$comment": "Taken only as its omission (#562): null or the documented default means the same as leaving it out, is never forwarded, and any other value is refused (400).",
+                "oneOf": [
+                  {
+                    "const": [
+                      "text"
+                    ]
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              {
+                "$comment": "Taken only as its omission (#562): null or the documented default means the same as leaving it out, is never forwarded, and any other value is refused (400).",
+                "type": "null"
+              },
+              {
+                "$comment": "Taken only as its omission (#562): null or the documented default means the same as leaving it out, is never forwarded, and any other value is refused (400).",
+                "const": true
+              },
+              {
+                "$comment": "Taken only as its omission (#562): null or the documented default means the same as leaving it out, is never forwarded, and any other value is refused (400).",
+                "type": "null"
+              },
+              {
+                "$comment": "Taken only as its omission (#562): null or the documented default means the same as leaving it out, is never forwarded, and any other value is refused (400).",
+                "oneOf": [
+                  {
+                    "maximum": 0,
+                    "minimum": 0,
+                    "type": "number"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              {
+                "$comment": "Taken only as its omission (#562): null or the documented default means the same as leaving it out, is never forwarded, and any other value is refused (400).",
+                "type": "null"
+              },
+              {
+                "$comment": "Taken only as its omission (#562): null or the documented default means the same as leaving it out, is never forwarded, and any other value is refused (400).",
+                "type": "null"
+              },
+              {
+                "$comment": "Taken only as its omission (#562): null or the documented default means the same as leaving it out, is never forwarded, and any other value is refused (400).",
+                "type": "null"
+              },
+              {
+                "$comment": "Taken only as its omission (#562): null or the documented default means the same as leaving it out, is never forwarded, and any other value is refused (400).",
+                "const": {
+                  "type": "text"
+                }
+              },
+              {
+                "$comment": "Taken only as its omission (#562): null or the documented default means the same as leaving it out, is never forwarded, and any other value is refused (400).",
+                "type": "null"
+              },
+              {
+                "$comment": "Taken only as its omission (#562): null or the documented default means the same as leaving it out, is never forwarded, and any other value is refused (400).",
+                "type": "null"
+              },
+              {
+                "$comment": "Taken only as its omission (#562): null or the documented default means the same as leaving it out, is never forwarded, and any other value is refused (400).",
+                "oneOf": [
+                  {
+                    "const": "auto"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              {
+                "$comment": "Taken only as its omission (#562): null or the documented default means the same as leaving it out, is never forwarded, and any other value is refused (400).",
+                "type": "null"
+              },
+              {
+                "$comment": "Taken only as its omission (#562): null or the documented default means the same as leaving it out, is never forwarded, and any other value is refused (400).",
+                "oneOf": [
+                  {
+                    "const": false
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              {
+                "$comment": "Taken only as its omission (#562): null or the documented default means the same as leaving it out, is never forwarded, and any other value is refused (400).",
+                "type": "null"
+              },
+              {
+                "$comment": "Taken only as its omission (#562): null or the documented default means the same as leaving it out, is never forwarded, and any other value is refused (400).",
+                "oneOf": [
+                  {
+                    "maximum": 1,
+                    "minimum": 1,
+                    "type": "number"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              {
+                "$comment": "Taken only as its omission (#562): null or the documented default means the same as leaving it out, is never forwarded, and any other value is refused (400).",
+                "type": "null"
               }
             ],
             "type": "array"
@@ -7756,6 +8132,36 @@
           {
             "additionalProperties": false,
             "properties": {
+              "background": {
+                "$comment": "Taken only as its omission (#562): null or the documented default means the same as leaving it out, is never forwarded, and any other value is refused (400).",
+                "oneOf": [
+                  {
+                    "const": false
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "context_management": {
+                "$comment": "Taken only as its omission (#562): null or the documented default means the same as leaving it out, is never forwarded, and any other value is refused (400).",
+                "type": "null"
+              },
+              "conversation": {
+                "$comment": "Taken only as its omission (#562): null or the documented default means the same as leaving it out, is never forwarded, and any other value is refused (400).",
+                "type": "null"
+              },
+              "include": {
+                "$comment": "Taken only as its omission (#562): null or the documented default means the same as leaving it out, is never forwarded, and any other value is refused (400).",
+                "oneOf": [
+                  {
+                    "const": []
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
               "input": {
                 "oneOf": [
                   {
@@ -7804,6 +8210,10 @@
                   }
                 ]
               },
+              "max_tool_calls": {
+                "$comment": "Taken only as its omission (#562): null or the documented default means the same as leaving it out, is never forwarded, and any other value is refused (400).",
+                "type": "null"
+              },
               "metadata": {
                 "oneOf": [
                   {
@@ -7831,6 +8241,56 @@
                 "type": "string",
                 "x-omg-max-bytes": 200
               },
+              "moderation": {
+                "$comment": "Taken only as its omission (#562): null or the documented default means the same as leaving it out, is never forwarded, and any other value is refused (400).",
+                "type": "null"
+              },
+              "parallel_tool_calls": {
+                "$comment": "Taken only as its omission (#562): null or the documented default means the same as leaving it out, is never forwarded, and any other value is refused (400).",
+                "oneOf": [
+                  {
+                    "const": true
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "previous_response_id": {
+                "$comment": "Taken only as its omission (#562): null or the documented default means the same as leaving it out, is never forwarded, and any other value is refused (400).",
+                "type": "null"
+              },
+              "prompt": {
+                "$comment": "Taken only as its omission (#562): null or the documented default means the same as leaving it out, is never forwarded, and any other value is refused (400).",
+                "type": "null"
+              },
+              "prompt_cache_key": {
+                "$comment": "Taken only as its omission (#562): null or the documented default means the same as leaving it out, is never forwarded, and any other value is refused (400).",
+                "type": "null"
+              },
+              "prompt_cache_retention": {
+                "$comment": "Taken only as its omission (#562): null or the documented default means the same as leaving it out, is never forwarded, and any other value is refused (400).",
+                "type": "null"
+              },
+              "reasoning": {
+                "$comment": "Taken only as its omission (#562): null or the documented default means the same as leaving it out, is never forwarded, and any other value is refused (400).",
+                "type": "null"
+              },
+              "safety_identifier": {
+                "$comment": "Taken only as its omission (#562): null or the documented default means the same as leaving it out, is never forwarded, and any other value is refused (400).",
+                "type": "null"
+              },
+              "service_tier": {
+                "$comment": "Taken only as its omission (#562): null or the documented default means the same as leaving it out, is never forwarded, and any other value is refused (400).",
+                "oneOf": [
+                  {
+                    "const": "auto"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
               "store": {
                 "oneOf": [
                   {
@@ -7850,6 +8310,10 @@
                     "type": "null"
                   }
                 ]
+              },
+              "stream_options": {
+                "$comment": "Taken only as its omission (#562): null or the documented default means the same as leaving it out, is never forwarded, and any other value is refused (400).",
+                "type": "null"
               },
               "temperature": {
                 "oneOf": [
@@ -7917,6 +8381,34 @@
                 "minItems": 0,
                 "type": "array"
               },
+              "top_logprobs": {
+                "$comment": "Taken only as its omission (#562): null or the documented default means the same as leaving it out, is never forwarded, and any other value is refused (400).",
+                "type": "null"
+              },
+              "top_p": {
+                "$comment": "Taken only as its omission (#562): null or the documented default means the same as leaving it out, is never forwarded, and any other value is refused (400).",
+                "oneOf": [
+                  {
+                    "maximum": 1,
+                    "minimum": 1,
+                    "type": "number"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "truncation": {
+                "$comment": "Taken only as its omission (#562): null or the documented default means the same as leaving it out, is never forwarded, and any other value is refused (400).",
+                "oneOf": [
+                  {
+                    "const": "disabled"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
               "user": {
                 "oneOf": [
                   {
@@ -7936,7 +8428,7 @@
           },
           {
             "items": false,
-            "maxItems": 12,
+            "maxItems": 30,
             "minItems": 12,
             "prefixItems": [
               {
@@ -8104,6 +8596,122 @@
                       "type": "string"
                     },
                     "x-omg-max-pairs": 16
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              {
+                "$comment": "Taken only as its omission (#562): null or the documented default means the same as leaving it out, is never forwarded, and any other value is refused (400).",
+                "oneOf": [
+                  {
+                    "const": false
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              {
+                "$comment": "Taken only as its omission (#562): null or the documented default means the same as leaving it out, is never forwarded, and any other value is refused (400).",
+                "type": "null"
+              },
+              {
+                "$comment": "Taken only as its omission (#562): null or the documented default means the same as leaving it out, is never forwarded, and any other value is refused (400).",
+                "type": "null"
+              },
+              {
+                "$comment": "Taken only as its omission (#562): null or the documented default means the same as leaving it out, is never forwarded, and any other value is refused (400).",
+                "oneOf": [
+                  {
+                    "const": []
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              {
+                "$comment": "Taken only as its omission (#562): null or the documented default means the same as leaving it out, is never forwarded, and any other value is refused (400).",
+                "type": "null"
+              },
+              {
+                "$comment": "Taken only as its omission (#562): null or the documented default means the same as leaving it out, is never forwarded, and any other value is refused (400).",
+                "type": "null"
+              },
+              {
+                "$comment": "Taken only as its omission (#562): null or the documented default means the same as leaving it out, is never forwarded, and any other value is refused (400).",
+                "oneOf": [
+                  {
+                    "const": true
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              {
+                "$comment": "Taken only as its omission (#562): null or the documented default means the same as leaving it out, is never forwarded, and any other value is refused (400).",
+                "type": "null"
+              },
+              {
+                "$comment": "Taken only as its omission (#562): null or the documented default means the same as leaving it out, is never forwarded, and any other value is refused (400).",
+                "type": "null"
+              },
+              {
+                "$comment": "Taken only as its omission (#562): null or the documented default means the same as leaving it out, is never forwarded, and any other value is refused (400).",
+                "type": "null"
+              },
+              {
+                "$comment": "Taken only as its omission (#562): null or the documented default means the same as leaving it out, is never forwarded, and any other value is refused (400).",
+                "type": "null"
+              },
+              {
+                "$comment": "Taken only as its omission (#562): null or the documented default means the same as leaving it out, is never forwarded, and any other value is refused (400).",
+                "type": "null"
+              },
+              {
+                "$comment": "Taken only as its omission (#562): null or the documented default means the same as leaving it out, is never forwarded, and any other value is refused (400).",
+                "type": "null"
+              },
+              {
+                "$comment": "Taken only as its omission (#562): null or the documented default means the same as leaving it out, is never forwarded, and any other value is refused (400).",
+                "oneOf": [
+                  {
+                    "const": "auto"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              {
+                "$comment": "Taken only as its omission (#562): null or the documented default means the same as leaving it out, is never forwarded, and any other value is refused (400).",
+                "type": "null"
+              },
+              {
+                "$comment": "Taken only as its omission (#562): null or the documented default means the same as leaving it out, is never forwarded, and any other value is refused (400).",
+                "type": "null"
+              },
+              {
+                "$comment": "Taken only as its omission (#562): null or the documented default means the same as leaving it out, is never forwarded, and any other value is refused (400).",
+                "oneOf": [
+                  {
+                    "maximum": 1,
+                    "minimum": 1,
+                    "type": "number"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              {
+                "$comment": "Taken only as its omission (#562): null or the documented default means the same as leaving it out, is never forwarded, and any other value is refused (400).",
+                "oneOf": [
+                  {
+                    "const": "disabled"
                   },
                   {
                     "type": "null"

@@ -122,8 +122,10 @@ if (protocol === "responses") {
   await raw({ n: 2 }, 400);
   await raw({ max_tokens: 0 }, 400);
   await raw({ max_tokens: 7, max_completion_tokens: 8 }, 400);
-  // Chat store and legacy extensions are not part of the supported subset.
-  await raw({ store: null }, 400);
+  // Chat storage is not part of the supported subset: null and false (its
+  // default) mean its omission (#562), true is refused.
+  await raw({ store: null });
+  await raw({ store: true }, 400);
   await raw({ messages: [{ role: "assistant", content: "hello", refusal: null }] });
   for (const refusal of ["no", "", false, 0, [], {}]) {
     await raw({ messages: [{ role: "assistant", content: "hello", refusal }] }, 400);
@@ -145,7 +147,11 @@ await raw({ tools: Array.from({ length: 129 }, (_, i) => protocol === "chat"
   ? { type: "function", function: { name: `f${i}`, parameters: {} } }
   : { type: "function", name: `f${i}`, parameters: {} }) }, 400);
 for (const field of ["model", protocol === "chat" ? "messages" : "input"]) await raw({ [field]: null }, 400);
-for (const field of ["unknown", "response_format", "reasoning", "functions", "previous_response_id", "refusal"]) await raw({ [field]: null }, 400);
+// Undocumented fields, and documented ones that are not nullable, stay
+// refused with null; documented nullable options outside the subset take null
+// as their omission (#562, docs/sdk-inventory).
+for (const field of ["unknown", "functions", "refusal", protocol === "chat" ? "response_format" : "background_options"]) await raw({ [field]: null }, 400);
+for (const field of protocol === "chat" ? ["seed", "stop", "top_p"] : ["reasoning", "previous_response_id", "truncation"]) await raw({ [field]: null });
 for (const metadata of [{ session_id: null }, { session_id: [] }, Array(2).fill("x"), Object.fromEntries(Array.from({ length: 17 }, (_, i) => [i, "x"]))]) await raw({ metadata }, 400);
 await raw({ temperature: 3 }, 400);
 await raw({ [protocol === "chat" ? "max_completion_tokens" : "max_output_tokens"]: 101 }, 400);

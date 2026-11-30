@@ -70,6 +70,45 @@ jobs:
       - run: cargo clippy --manifest-path vendor/${{ matrix.package }}/Cargo.toml --all-targets -- -D warnings
       - run: cargo clippy --manifest-path vendor/${{ matrix.package }}/Cargo.toml --all-features --all-targets -- -D warnings
 
+  # The official OpenAI Python SDK against the SDK conformance inventory
+  # (#562, docs/sdk-inventory): the Node half runs in gateway-tests, this job
+  # runs both. Read-only like every job here; the SDK and each dependency are
+  # installed from PyPI by exact version and SHA-256, binary wheels only, and
+  # only in this job.
+  sdk-compat-python:
+    runs-on: ubuntu-24.04
+    services:
+      postgres:
+        image: mirror.gcr.io/library/postgres:17-alpine@sha256:d3244e8ce3f165ee3c93d9c4a4b1d0fe48b3a89e2287b717fdcbbde92d405065
+        env:
+          POSTGRES_USER: gateway
+          POSTGRES_PASSWORD: gateway
+          POSTGRES_DB: gateway
+        ports:
+          - 5432:5432
+        options: >-
+          --tmpfs /var/lib/postgresql/data
+          --health-cmd "pg_isready -U gateway -d gateway"
+          --health-interval 5s
+          --health-timeout 3s
+          --health-retries 10
+    env:
+      DATABASE_URL: postgres://gateway:gateway@127.0.0.1:5432/gateway
+      OMG_SDK_PYTHON: ${{ github.workspace }}/.sdk-python/bin/python
+      CARGO_PROFILE_DEV_DEBUG: "0"
+      CARGO_PROFILE_TEST_DEBUG: "0"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # v1
+        with:
+          toolchain: "1.100.0"
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - uses: ./.github/actions/setup-node
+      - run: npm ci
+      - run: python3 -m venv .sdk-python
+      - run: '.sdk-python/bin/python -m pip install --require-hashes --only-binary :all: --no-deps -r tests/requirements-openai-python.txt'
+      - run: cargo test -p open-model-gateway --lib --all-features -- protocols::sdk_inventory_tests
+
   gateway-tests:
     runs-on: ubuntu-24.04
     strategy:
@@ -196,7 +235,7 @@ jobs:
   # skipped, cancelled, missing or additional dependencies must not turn green.
   gateway:
     runs-on: ubuntu-24.04
-    needs: [gateway-lint, gateway-tests, gateway-special, sdk-compat]
+    needs: [gateway-lint, gateway-tests, gateway-special, sdk-compat, sdk-compat-python]
     if: always()
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1

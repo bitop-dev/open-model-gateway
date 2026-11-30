@@ -166,9 +166,10 @@ async fn prove_nullable_defaults(pool: sqlx::PgPool, native: bool) {
         String::from_utf8_lossy(&output.stderr)
     );
     let report: Value = serde_json::from_slice(&output.stdout).unwrap();
-    let expected: i64 = 19;
+    // Null as the omission of a documented option is a positive (#562).
+    let expected: i64 = if native { 22 } else { 23 };
     assert_eq!(report["positives"], expected);
-    assert_eq!(report["refusals"], if native { 44 } else { 49 });
+    assert_eq!(report["refusals"], if native { 42 } else { 47 });
     let records = capture.lock().unwrap().clone();
     assert_eq!(records.len(), expected as usize, "refusals cannot dispatch");
     for (path, sent) in &records {

@@ -14,7 +14,7 @@ const loadWorkflow = () => {
   assert.deepEqual([...doc.errors, ...doc.warnings], []);
   return doc.toJS({ maxAliasCount: 100 });
 };
-const dependencies = ["gateway-lint", "gateway-tests", "gateway-special", "sdk-compat"];
+const dependencies = ["gateway-lint", "gateway-tests", "gateway-special", "sdk-compat", "sdk-compat-python"];
 const runs = job => job.steps.filter(s => s.run).map(s => s.run);
 // A required job's steps must run as written: a step or job that is skipped, allowed to
 // fail, or run by a no-op interpreter or in another directory (`defaults.run`) could
@@ -47,7 +47,7 @@ function validateGraph(data) {
   assert.deepEqual(data.jobs.image.needs, ["gateway", "web", "browser"]);
   assert.equal(data.jobs["staging-image"].needs, undefined);
   for (const name of dependencies) required(data.jobs[name]);
-  for (const name of ["gateway-tests", "gateway-special"]) {
+  for (const name of ["gateway-tests", "gateway-special", "sdk-compat-python"]) {
     assert.ok(data.jobs[name].services.postgres);
     assert.equal(new URL(data.jobs[name].env.DATABASE_URL).hostname, "127.0.0.1");
     assert.ok(runs(data.jobs[name]).includes("npm ci"));
@@ -595,6 +595,37 @@ test("vendored SDK tests keep every target and all-feature/doc checks in the req
     "cargo clippy --manifest-path vendor/${{ matrix.package }}/Cargo.toml --all-targets -- -D warnings",
     "cargo clippy --manifest-path vendor/${{ matrix.package }}/Cargo.toml --all-features --all-targets -- -D warnings",
   ]);
+});
+
+test("the OpenAI Python SDK is installed by hash, binary wheels only, in one read-only required job (#562)", () => {
+  const data = loadWorkflow();
+  const job = data.jobs["sdk-compat-python"];
+  required(job);
+  assert.equal(job.permissions, undefined);
+  assert.deepEqual(data.permissions, { contents: "read" });
+  assert.equal(job.strategy, undefined);
+  assert.equal(job.env.OMG_SDK_PYTHON, "${{ github.workspace }}/.sdk-python/bin/python");
+  assert.deepEqual(runs(job), [
+    "npm ci",
+    "python3 -m venv .sdk-python",
+    ".sdk-python/bin/python -m pip install --require-hashes --only-binary :all: --no-deps -r tests/requirements-openai-python.txt",
+    "cargo test -p open-model-gateway --lib --all-features -- protocols::sdk_inventory_tests",
+  ]);
+  // The PyPI download happens nowhere else in the workflows.
+  for (const file of ["ci.yml", "image.yml", "branch-images.yml"]) {
+    const text = readFileSync(new URL(`../.github/workflows/${file}`, import.meta.url), "utf8");
+    const pip = text.split("\n").filter(line => /\bpip\b/.test(line) && !line.trim().startsWith("#"));
+    assert.deepEqual(pip.length, file === "ci.yml" ? 1 : 0, file);
+  }
+  // Every requirement is pinned exactly and hashed.
+  const lines = readFileSync(new URL("./requirements-openai-python.txt", import.meta.url), "utf8")
+    .split("\n").filter(line => line.trim() && !line.startsWith("#"));
+  const pins = lines.filter(line => !line.trim().startsWith("--hash="));
+  assert.ok(pins.some(line => line.startsWith("openai==")));
+  for (const pin of pins) assert.match(pin, /^[a-z0-9-]+==[0-9][0-9.]*[0-9] \\$/);
+  for (const hash of lines.filter(line => line.trim().startsWith("--hash="))) {
+    assert.match(hash, /^ {4}--hash=sha256:[0-9a-f]{64}( \\)?$/);
+  }
 });
 
 const promtoolCommand = `set -euo pipefail
