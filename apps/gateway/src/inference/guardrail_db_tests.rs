@@ -376,12 +376,14 @@ async fn a_personal_data_rule_looks_for_its_kinds_only(pool: PgPool) {
     assert_eq!(body["error"]["code"], "guardrail_input_blocked");
     assert_eq!(body["error"]["guardrail"]["category"], "personal_data");
     // The body names the rule set and the rule by random UUID, which can
-    // hold any four digits: the card is looked for as written and as a run
-    // of digits, neither of which a UUID can hold (no space, at most twelve
-    // characters between hyphens).
-    let refusal = body.to_string();
+    // hold any four digits: everything else in it is checked for the
+    // card's.
+    let mut shown = body.clone();
+    for id in ["policy_id", "rule_id"] {
+        assert!(shown["error"]["guardrail"][id].take().is_string());
+    }
     assert!(
-        !refusal.contains("4111 1111") && !refusal.contains("4111111111111"),
+        !shown.to_string().contains("4111"),
         "the refusal holds no matched text"
     );
     assert_eq!(w.hits.load(Ordering::SeqCst), hits, "nothing was sent");
