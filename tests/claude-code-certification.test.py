@@ -44,20 +44,25 @@ def seen(**kw):
     return base
 
 
+KEY_ID = "0190f0a0-0000-7000-8000-0000000000aa"
+
+
 class Gateway:
     """Management API fixture: a $10 lifetime budget, and the run's requests per session."""
 
-    def __init__(self, budget="10000000", cancel_state=("cancelled", "unknown", "250000", None)):
-        self.budget, self.used, self.rows, self.cancel_state = budget, 0, {}, cancel_state
+    def __init__(self, budget="10000000", cancel_state=("cancelled", "unknown", "250000", None), period="lifetime", probe_cost="1200"):
+        self.budget, self.used, self.rows, self.cancel_state, self.period, self.probe_cost = budget, 0, {}, cancel_state, period, probe_cost
+        self.workspace, self.key_id, self.model, self.policy_reads, self.drop_windows_after = WS, KEY_ID, "company/fast", 0, False
 
     def get(self, path, query=None):
         if path.endswith("/policy"):
-            windows = [{"layer": "platform", "period": "lifetime", "window_start": "2026-11-30T00:00:00Z", "amount_microusd": self.budget,
+            self.policy_reads += 1
+            windows = [{"layer": "platform", "period": self.period, "window_start": "2026-11-30T00:00:00Z", "amount_microusd": self.budget,
                         "used_microusd": str(self.used), "usage_visible": True, "unresolved_usage": False}] if self.budget else []
-            return {"budgets": windows}
+            return {"budgets": [] if self.drop_windows_after and self.policy_reads > 1 else windows}
         if path == "/api/v1/platform/logs/requests":
-            session = query["session_id"]
-            return {"data": self.rows.get(session, [])}
+            assert "workspace_id" not in query, "rows of every workspace are read"
+            return {"data": self.rows.get(query["session_id"], []), "next_cursor": None}
         root = path.rsplit("/", 1)[1]
         for rows in self.rows.values():
             for row in rows:
@@ -68,21 +73,26 @@ class Gateway:
     def record(self, session, cancel=False):
         if session.endswith("-refusal"):
             return
-        state, accounting, held, cost = self.cancel_state if cancel else ("succeeded", "settled", "0", "1200")
-        root = f"0190f0a0-0000-7000-8000-{len(self.rows):012d}"
+        state, accounting, held, cost = self.cancel_state if cancel else ("succeeded", "settled", "0", self.probe_cost if session.endswith("-probe") else "1200")
+        root = f"0190f0a0-0000-7000-8000-{sum(len(r) for r in self.rows.values()):012d}"
         attempt = {"state": state, "accounting_state": accounting, "held_microusd": held, "cost_microusd": cost,
                    "input_tokens": None if cancel else 10, "output_tokens": None if cancel else 2}
-        self.rows.setdefault(session, []).append({"root_request_id": root, "status": state, "cost_microusd": cost, "held_microusd": held, "_attempts": [attempt]})
+        self.rows.setdefault(session, []).append({"root_request_id": root, "status": state, "cost_microusd": cost, "held_microusd": held, "model": self.model,
+                                                  "workspace": {"id": self.workspace, "kind": "team"}, "key": {"id": self.key_id}, "_attempts": [attempt]})
         self.used += int(cost or 0) + (int(held) if accounting in ("pending", "unknown") else 0)
 
 
-def fake_run(gateway, outcomes=None):
+def fake_run(gateway, outcomes=None, budgets=None):
     outcomes = outcomes or {}
 
     def run(self, session, prompt, turns, tools="", resume=None, conversation=None, model=None, thinking=False, cancel=False, budget_usd=None):
         name = next(n for n in cert.SCENARIOS if session.endswith(n))
+        if budgets is not None:
+            budgets.append(budget_usd)
         gateway.record(session, cancel=cancel)
         if name in outcomes:
+            if isinstance(outcomes[name], Exception):
+                raise outcomes[name]
             return outcomes[name]
         if name == "refusal":
             return seen(text_deltas=0, blocks=set(), result={"subtype": "success", "is_error": True, "num_turns": 1, "usage_present": False,
@@ -93,9 +103,9 @@ def fake_run(gateway, outcomes=None):
             return seen(tools=["Read", "Edit"], blocks={"text", "tool_use"})
         if name == "thinking":
             return seen(blocks={"thinking", "text"}, thinking_deltas=3)
-        if name == "cache_read":
+        if name in ("cache_write", "cache_read"):
             s = seen()
-            s["result"]["cache_read_input_tokens"] = 5
+            s["result"]["cache_creation_input_tokens" if name == "cache_write" else "cache_read_input_tokens"] = 5
             return s
         if name == "compaction":
             return seen(compacted=True)
@@ -107,23 +117,36 @@ def fake_run(gateway, outcomes=None):
 
 
 class CertificationTests(unittest.TestCase):
-    def run_main(self, args, gateway=None, outcomes=None, version="2.1.326"):
+    def setUp(self):
+        # No machine-managed settings on the machine running the tests.
+        managed = patch.object(cert, "MANAGED_SETTINGS", (Path("/nonexistent/omg-cc-cert/managed"),))
+        managed.start()
+        self.addCleanup(managed.stop)
+
+    def run_main(self, args, gateway=None, outcomes=None, version="2.1.326", budgets=None):
         gateway = gateway or Gateway()
         out, err = io.StringIO(), io.StringIO()
+
+        def send_probe(origin, key, context, model, session):
+            gateway.record(session)
+            return 200
         with patch("sys.argv", args), patch.object(cert.Client, "version", lambda self: version), \
-             patch.object(cert.Client, "run", fake_run(gateway, outcomes)), patch.object(cert.Management, "get", lambda self, p, q=None: gateway.get(p, q)), \
-             patch.object(cert, "discovery", lambda *a: {"result": "pass", "reason": None, "http_status": 200}), \
-             patch.object(cert, "ACCOUNTING_WAIT", 0), contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+             patch.object(cert.Client, "run", fake_run(gateway, outcomes, budgets)), patch.object(cert.Management, "get", lambda self, p, q=None: gateway.get(p, q)), \
+             patch.object(cert, "discovery", lambda *a: {"result": "pass", "reason": None, "http_status": 200}), patch.object(cert, "send_probe", send_probe), \
+             patch.object(cert, "ACCOUNTING_WAIT", 0), patch.object(cert, "PROBE_WAIT", 0), contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
             code = cert.main()
         return code, out.getvalue() + err.getvalue()
 
     def test_no_opt_in_means_no_file_read_client_or_network(self):
         args = ["certification", "--origin", "https://gateway.invalid", "--model", "m", "--denied-model", "d", "--workspace-id", WS,
-                "--key-file", "/does-not-exist", "--admin-token-file", "/does-not-exist", "--summary", "/tmp/never.json"]
+                "--key-file", "/does-not-exist", "--admin-token-file", "/does-not-exist", "--summary", "/tmp/never.json",
+                "--claude", "/bin/true", "--route", "native"]
+        err = io.StringIO()
         with patch("sys.argv", args), patch.object(cert.subprocess, "Popen") as popen, patch.object(cert.subprocess, "run") as run, \
-             patch.object(cert.urllib.request, "build_opener") as network, contextlib.redirect_stderr(io.StringIO()):
+             patch.object(cert.urllib.request, "build_opener") as network, contextlib.redirect_stderr(err):
             with self.assertRaises(SystemExit):
                 cert.main()
+        self.assertIn("--allow-paid-request is required", err.getvalue())
         popen.assert_not_called()
         run.assert_not_called()
         network.assert_not_called()
@@ -131,7 +154,8 @@ class CertificationTests(unittest.TestCase):
     def test_preconditions_refuse_before_any_client_or_network(self):
         cases = [
             ("--origin", "http://gateway.invalid"), ("--origin", "https://user:pass@gateway.invalid"), ("--origin", "https://gateway.invalid/v1"),
-            ("--origin", "https://gateway.invalid?x=1"), ("--max-usd", "10.01"), ("--max-usd", "0"), ("--model", "has space"), ("--workspace-id", "not-a-uuid"),
+            ("--origin", "https://gateway.invalid?x=1"), ("--max-usd", "10.01"), ("--max-usd", "0"), ("--max-usd", "nan"), ("--model", "has space"),
+            ("--workspace-id", "not-a-uuid"), ("--claude", "claude"), ("--claude", "/nonexistent/claude"),
         ]
         for flag, value in cases:
             with tempfile.TemporaryDirectory() as folder, self.subTest(flag=flag, value=value):
@@ -148,10 +172,27 @@ class CertificationTests(unittest.TestCase):
                 network.assert_not_called()
 
     def test_credential_files_must_be_private_distinct_and_of_their_kind(self):
+        for mode in (0o644, 0o640, 0o604, 0o700, 0o200):
+            with tempfile.TemporaryDirectory() as folder, self.subTest(mode=oct(mode)):
+                args = argv(folder)
+                Path(args[args.index("--key-file") + 1]).chmod(mode)
+                self.assertEqual(self.run_main(args)[0], 2)
         with tempfile.TemporaryDirectory() as folder:
             args = argv(folder)
-            Path(args[args.index("--key-file") + 1]).chmod(0o644)
-            self.assertEqual(self.run_main(args)[0], 2)
+            Path(args[args.index("--key-file") + 1]).chmod(0o400)
+            self.assertEqual(self.run_main(args)[0], 0, "read-only for the owner is private too")
+        with tempfile.TemporaryDirectory() as folder:
+            # A symbolic link to a private file is refused, not followed.
+            args = argv(folder)
+            key = Path(args[args.index("--key-file") + 1])
+            link = Path(folder) / "key-link"
+            link.symlink_to(key)
+            args[args.index("--key-file") + 1] = str(link)
+            code, output = self.run_main(args)
+            self.assertEqual(code, 2)
+            self.assertIn("symbolic link", output)
+        with tempfile.TemporaryDirectory() as folder, patch.object(cert.os, "getuid", lambda uid=os.getuid(): uid + 1):
+            self.assertEqual(self.run_main(argv(folder))[0], 2, "a file another user owns")
         with tempfile.TemporaryDirectory() as folder:
             args = argv(folder)
             private_file(folder, "admin", "not-an-admin-token\n")
@@ -170,10 +211,10 @@ class CertificationTests(unittest.TestCase):
             self.assertEqual(gateway.rows, {})
             self.assertFalse((Path(folder) / "summary.json").exists())
 
-    def test_no_budget_or_a_larger_one_is_refused_before_any_request(self):
-        for budget in (None, "10000001"):
-            with tempfile.TemporaryDirectory() as folder, self.subTest(budget=budget):
-                gateway = Gateway(budget=budget)
+    def test_no_lifetime_budget_or_a_larger_one_is_refused_before_any_request(self):
+        for budget, period in ((None, "lifetime"), ("10000001", "lifetime"), ("5000000", "monthly"), ("5000000", "daily")):
+            with tempfile.TemporaryDirectory() as folder, self.subTest(budget=budget, period=period):
+                gateway = Gateway(budget=budget, period=period)
                 code, output = self.run_main(argv(folder), gateway)
                 self.assertEqual(code, 2)
                 self.assertIn("set one before the run", output)
@@ -194,6 +235,8 @@ class CertificationTests(unittest.TestCase):
             cancel = summary["accounting"]["requests"]["cancel"][0]
             self.assertEqual(cancel["cost_states"], ["unknown"])
             self.assertEqual(summary["accounting"]["requests"]["refusal"], [])
+            self.assertEqual((summary["probe"]["result"], summary["probe"]["key_id"]), ("pass", KEY_ID))
+            self.assertEqual(len(summary["accounting"]["requests"]["probe"]), 1)
             text = json.dumps(summary) + output
             for secret in (KEY, ADMIN, SECRET_TEXT, "Reply with", "Count from"):
                 self.assertNotIn(secret, text)
@@ -210,15 +253,100 @@ class CertificationTests(unittest.TestCase):
             self.assertFalse(summary["all_checks_passed"])
             self.assertFalse(any(s.endswith("-thinking") for s in gateway.rows))
 
-    def test_a_key_outside_the_budgeted_workspace_stops_after_the_first_request(self):
+    def test_the_probe_stops_a_key_outside_the_budgeted_workspace_before_claude_code_runs(self):
+        cases = {"no_request_in_a_visible_workspace": lambda g: setattr(g, "record", lambda session, cancel=False: None),
+                 "request_outside_workspace": lambda g: setattr(g, "workspace", "0190f0a0-0000-7000-8000-0000000000ff"),
+                 "another_model_recorded": lambda g: setattr(g, "model", "company/other"),
+                 "key_not_identified": lambda g: setattr(g, "key_id", None)}
+        for reason, change in cases.items():
+            with tempfile.TemporaryDirectory() as folder, self.subTest(reason=reason):
+                gateway = Gateway()
+                change(gateway)
+                code, output = self.run_main(argv(folder), gateway)
+                self.assertEqual(code, 1)
+                self.assertIn(f"FAIL probe: {reason}", output)
+                summary = json.loads((Path(folder) / "summary.json").read_text())
+                self.assertEqual(summary["probe"]["reason"], reason)
+                self.assertEqual({s["result"] for s in summary["scenarios"]}, {"not_run"})
+                self.assertEqual(set(gateway.rows) - {f"omg-cc-cert-{summary['run_id']}-probe"}, set(), "Claude Code never ran")
+                self.assertFalse(summary["all_checks_passed"])
+
+    def test_the_probe_sends_one_bounded_request_with_its_session_label(self):
+        sent = []
+
+        class Response:
+            status = 200
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *a):
+                return False
+
+            def read(self, n):
+                return b"{}"
+
+        class Opener:
+            def open(self, request, timeout):
+                sent.append(request)
+                return Response()
+        with patch.object(cert, "opener", lambda context: Opener()):
+            self.assertEqual(cert.send_probe("https://g.invalid", KEY, None, "company/fast", "omg-cc-cert-x-probe"), 200)
+        self.assertEqual(len(sent), 1)
+        body = json.loads(sent[0].data)
+        self.assertEqual((body["model"], body["max_tokens"], "stream" in body), ("company/fast", 1, False))
+        self.assertEqual(sent[0].full_url, "https://g.invalid/v1/messages")
+        self.assertEqual(sent[0].get_header("X-session-id"), "omg-cc-cert-x-probe")
+
+    def test_claude_codes_budget_is_what_is_left_rounded_down_and_the_cap_stops_the_run(self):
+        budgets = []
         with tempfile.TemporaryDirectory() as folder:
-            gateway = Gateway()
-            gateway.record = lambda session, cancel=False: None
+            self.assertEqual(self.run_main(argv(folder), budgets=budgets)[0], 0)
+        self.assertEqual(budgets[0], 9.99, "$10 less the probe's 1,200 micro-USD, rounded down to a cent")
+        self.assertTrue(all(b <= 10 for b in budgets))
+        with tempfile.TemporaryDirectory() as folder:
+            gateway = Gateway(probe_cost="9995000")
             code, output = self.run_main(argv(folder), gateway)
             self.assertEqual(code, 1)
             summary = json.loads((Path(folder) / "summary.json").read_text())
-            self.assertEqual(summary["scenarios"][0]["reason"], "requests_not_in_workspace")
-            self.assertEqual(summary["scenarios"][1]["result"], "not_run")
+            self.assertTrue(summary["stopped_at_cap"])
+            self.assertEqual({s["result"] for s in summary["scenarios"]}, {"not_run"})
+
+    def test_a_run_over_the_cap_or_a_lost_budget_window_fails(self):
+        with tempfile.TemporaryDirectory() as folder:
+            code, output = self.run_main(argv(folder), Gateway(budget="10000000", cancel_state=("cancelled", "unknown", "9995000", None)))
+            self.assertEqual(code, 1)
+            self.assertIn("run_exceeded_max_usd", output)
+        with tempfile.TemporaryDirectory() as folder:
+            gateway = Gateway()
+            gateway.drop_windows_after = True
+            code, output = self.run_main(argv(folder), gateway)
+            self.assertEqual(code, 1)
+            self.assertIn("budget_platform_lifetime:missing_after", output)
+
+    def test_a_scenario_that_raises_fails_and_the_summary_is_still_written(self):
+        with tempfile.TemporaryDirectory() as folder:
+            gateway = Gateway()
+            code, output = self.run_main(argv(folder), gateway, outcomes={"tool_use": cert.ClientFailed("output_exceeded_bound")})
+            self.assertEqual(code, 1)
+            summary = json.loads((Path(folder) / "summary.json").read_text())
+            results = {s["name"]: (s["result"], s.get("reason")) for s in summary["scenarios"]}
+            self.assertEqual(results["tool_use"], ("fail", "error_output_exceeded_bound"))
+            self.assertEqual(results["thinking"], ("not_run", None))
+            self.assertIsNotNone(summary["accounting"])
+            self.assertEqual(len(summary["accounting"]["requests"]["tool_use"]), 1, "its request is still accounted for")
+
+    def test_each_scenario_needs_its_own_evidence(self):
+        cases = {
+            "refusal": seen(text_deltas=0, result=dict(seen()["result"], is_error=True, api_error_status=400)),
+            "cache_write": seen(),
+            "compaction": seen(compacted=True, result=dict(seen()["result"], subtype="error_during_execution", is_error=True)),
+        }
+        for name, outcome in cases.items():
+            with tempfile.TemporaryDirectory() as folder, self.subTest(name=name):
+                code, output = self.run_main(argv(folder), outcomes={name: outcome})
+                self.assertEqual(code, 1)
+                self.assertIn(f"FAIL {name}", output)
 
     def test_a_cancelled_turn_settled_as_zero_without_usage_fails(self):
         with tempfile.TemporaryDirectory() as folder:
@@ -236,7 +364,15 @@ class CertificationTests(unittest.TestCase):
         self.assertEqual(cert.accounting_findings({"stream_text": [request()]}, False, {"stream_text": "pass"}), [])
         self.assertIn("not_terminal_or_still_held", cert.accounting_findings({}, True, {}))
         self.assertIn("refusal_was_dispatched", cert.accounting_findings({"refusal": [request()]}, False, {}))
-        self.assertIn("stream_text:no_requests_in_workspace", cert.accounting_findings({"stream_text": []}, False, {"stream_text": "pass"}))
+        self.assertIn("stream_text:no_requests_recorded", cert.accounting_findings({"stream_text": []}, False, {"stream_text": "pass"}))
+        self.assertIn("stream_text:request_outside_workspace", cert.accounting_findings({"stream_text": [request(in_workspace=False)]}, False, {}))
+        self.assertIn("stream_text:another_model_recorded", cert.accounting_findings({"stream_text": [request(model_matches=False)]}, False, {}))
+        self.assertIn("stream_text:another_key_recorded", cert.accounting_findings({"stream_text": [request(key_id="other")]}, False, {}, key_id=KEY_ID))
+        self.assertIn("stream_text:not_succeeded", cert.accounting_findings({"stream_text": [request(status="failed")]}, False, {}))
+        self.assertIn("stream_text:no_attempt_recorded", cert.accounting_findings({"stream_text": [request(attempts=0)]}, False, {}))
+        self.assertIn("accounting_incomplete", cert.accounting_findings({}, True, {}, complete=False))
+        failed = request(status="cancelled", attempt_states=["failed"], cost_states=["unknown"], held_microusd=5)
+        self.assertIn("cancel:not_recorded_as_cancelled", cert.accounting_findings({"cancel": [failed]}, False, {}))
         self.assertIn("thinking:unknown_usage", cert.accounting_findings({"thinking": [request(cost_states=["unknown"], held_microusd=5)]}, False, {}))
         self.assertIn("cancel:unknown_cost_without_hold", cert.accounting_findings({"cancel": [request(status="cancelled", attempt_states=["cancelled"], cost_states=["unknown"], unknown_without_hold=True)]}, False, {}))
         self.assertIn("cancel:not_recorded_as_cancelled", cert.accounting_findings({"cancel": [request()]}, False, {}))
@@ -272,20 +408,86 @@ class CertificationTests(unittest.TestCase):
         self.assertTrue(env["HTTPS_PROXY"].startswith("http://127.0.0.1:"))
         self.assertIn("X-Session-Id: omg-cc-cert-x-stream_text", env["ANTHROPIC_CUSTOM_HEADERS"])
         self.assertEqual(env["CLAUDE_CODE_MAX_OUTPUT_TOKENS"], str(cert.MAX_OUTPUT_TOKENS))
+        self.assertEqual(env["CLAUDE_CODE_MAX_RETRIES"], "0")
         self.assertNotIn("MAX_THINKING_TOKENS", env)
+
+    def test_the_version_check_runs_without_the_gateway_or_the_key_and_is_sanitized(self):
+        calls = []
+
+        def fake(argv, env, **kw):
+            calls.append(env)
+            return cert.subprocess.CompletedProcess(argv, 0, stdout=b"2.1.326<b>\x1b[31m (Claude Code)\n")
+        with tempfile.TemporaryDirectory() as folder, patch.object(cert.subprocess, "run", fake):
+            guard = cert.EgressGuard()
+            version = cert.Client("/c", "https://g.invalid", "g.invalid", KEY, "m", Path(folder), guard, None).version()
+            guard.close()
+        self.assertEqual(version, "2.1.326b31m")
+        self.assertFalse(any(KEY in value or "g.invalid/" in value or name.startswith("ANTHROPIC") for name, value in calls[0].items()))
+
+    def test_machine_managed_claude_code_settings_refuse_the_run(self):
+        with tempfile.TemporaryDirectory() as folder:
+            managed = Path(folder) / "etc-claude-code"
+            managed.mkdir()
+            with patch.object(cert, "MANAGED_SETTINGS", (managed,)):
+                self.assertEqual(self.run_main(argv(folder))[0], 0, "an empty directory sets nothing")
+                (managed / "managed-settings.json").write_text("{}")
+                gateway = Gateway()
+                code, output = self.run_main(argv(folder), gateway)
+            self.assertEqual(code, 2)
+            self.assertIn("Machine-managed Claude Code settings", output)
+            self.assertEqual(gateway.rows, {})
+
+    def test_the_client_bounds_lines_and_skips_events_that_are_not_objects(self):
+        with tempfile.TemporaryDirectory() as folder:
+            fake = Path(folder) / "fake-claude"
+            guard = cert.EgressGuard()
+            fake.write_text('#!/bin/sh\nprintf \'[1,2]\\n"text"\\n{"type":"stream_event","event":[]}\\n{"type":"assistant","message":{"content":[{"type":"tool_use","name":"Bash"}]}}\\n{"type":"result","subtype":"success","is_error":false}\\n\'\n')
+            fake.chmod(0o700)
+            client = cert.Client(str(fake), "https://g.invalid", "g.invalid", KEY, "m", Path(folder) / "w", guard, None)
+            observed = client.run("s", "p", 1)
+            self.assertTrue(cert.succeeded(observed))
+            self.assertEqual(observed["tools"], ["other"], "an unknown tool name is never repeated")
+            fake.write_text("#!/bin/sh\nhead -c 1100000 /dev/zero\nsleep 30\n")
+            with patch.object(cert, "SCENARIO_TIMEOUT", 20), self.assertRaises(cert.ClientFailed):
+                client.run("s", "p", 1)
+            guard.close()
+
+    def test_logs_are_read_across_every_page_within_a_bound(self):
+        class Pages:
+            def __init__(self, pages):
+                self.pages, self.queries = pages, []
+
+            def get(self, path, query=None):
+                self.queries.append(dict(query))
+                return self.pages[len(self.queries) - 1]
+        row = lambda n: {"root_request_id": f"0190f0a0-0000-7000-8000-{n:012d}"}
+        two = Pages([{"data": [row(1)], "next_cursor": "c1"}, {"data": [row(2), {"root_request_id": "not-a-uuid"}], "next_cursor": None}])
+        self.assertEqual(len(cert.session_requests(two, "s", cert.datetime.date(2026, 11, 30))), 2)
+        self.assertEqual(two.queries[1]["cursor"], "c1")
+        endless = Pages([{"data": [row(n)], "next_cursor": f"c{n}"} for n in range(cert.LOG_PAGES + 1)])
+        with self.assertRaises(cert.Refused):
+            cert.session_requests(endless, "s", cert.datetime.date(2026, 11, 30))
+
+    def test_the_accounting_wait_is_bounded_inside_a_pass(self):
+        gateway = Gateway()
+        gateway.record("omg-cc-cert-x-stream_text")
+        with patch.object(cert, "ACCOUNTING_WAIT", 0), patch.object(cert, "ACCOUNTING_GRACE", -1):
+            report, pending, complete = cert.account(gateway, {"stream_text": "omg-cc-cert-x-stream_text"}, cert.datetime.date(2026, 11, 30), WS, "company/fast")
+        self.assertEqual((pending, complete), (True, False))
 
     def test_stream_events_keep_counts_and_types_never_text(self):
         state = seen(text_deltas=0, blocks=set(), result=None)
         for event in [
             {"type": "stream_event", "event": {"type": "content_block_delta", "delta": {"type": "text_delta", "text": SECRET_TEXT}}},
             {"type": "stream_event", "event": {"type": "content_block_delta", "delta": {"type": "thinking_delta", "thinking": SECRET_TEXT}}},
-            {"type": "assistant", "message": {"content": [{"type": "text", "text": SECRET_TEXT}, {"type": "tool_use", "name": "Edit", "input": {"new_string": SECRET_TEXT}}]}},
+            {"type": "assistant", "message": {"content": [{"type": "text", "text": SECRET_TEXT}, {"type": "tool_use", "name": "Edit", "input": {"new_string": SECRET_TEXT}},
+                                                          {"type": "tool_use", "name": SECRET_TEXT}]}},
             {"type": "system", "subtype": "compact_boundary"},
             {"type": "result", "subtype": "success", "is_error": True, "result": f"API Error: 403 {SECRET_TEXT}", "usage": {"input_tokens": 3}},
         ]:
             cert.observe(event, state)
         self.assertNotIn(SECRET_TEXT, json.dumps(state, default=sorted))
-        self.assertEqual((state["text_deltas"], state["thinking_deltas"], state["tools"], state["compacted"]), (1, 1, ["Edit"], True))
+        self.assertEqual((state["text_deltas"], state["thinking_deltas"], state["tools"], state["compacted"]), (1, 1, ["Edit", "other"], True))
         self.assertEqual(state["result"]["api_error_status"], 403)
 
     def test_the_egress_guard_refuses_and_records_only_the_host(self):
@@ -299,7 +501,7 @@ class CertificationTests(unittest.TestCase):
         self.assertEqual(guard.blocked, {"statsig.anthropic.com"})
 
     def test_a_translated_route_only_records_thinking_and_cache(self):
-        missing = {"thinking": seen(blocks={"text"}), "cache_read": seen()}
+        missing = {"thinking": seen(blocks={"text"}), "cache_write": seen(), "cache_read": seen()}
         with tempfile.TemporaryDirectory() as folder:
             args = argv(folder)
             args[args.index("--route") + 1] = "translated"
@@ -307,7 +509,7 @@ class CertificationTests(unittest.TestCase):
             self.assertEqual(code, 0, output)
             summary = json.loads((Path(folder) / "summary.json").read_text())
             results = {s["name"]: s["result"] for s in summary["scenarios"]}
-            self.assertEqual((results["thinking"], results["cache_read"]), ("not_observed", "not_observed"))
+            self.assertEqual((results["thinking"], results["cache_write"], results["cache_read"]), ("not_observed",) * 3)
             self.assertEqual(results["compaction"], "pass", "the run went on")
             self.assertTrue(summary["all_checks_passed"])
             self.assertFalse(summary["experimental_betas_disabled"], "the default request shape")

@@ -79,7 +79,7 @@ This is the runbook for the paid real-client run. **It has not been run, and no 
 
   Confirm each exact provider model id from the provider's model list before any paid call.
 - **Cap: $10 in total**, as a lifetime budget of $10 on the one gateway key Claude Code uses, covering all four runs.
-  - The dedicated workspace also carries a budget of at most $10. The script refuses to start unless the workspace budget it can see is at most `--max-usd`, which defaults to 10 and cannot be set higher.
+  - The dedicated workspace also carries a **lifetime** budget of at most $10. The script refuses to start unless it sees a lifetime workspace budget of at most `--max-usd` (default 10, and it cannot be set higher) and no exhausted workspace budget. A daily or monthly window alone does not count: it renews.
   - Prices are entered from the providers' pricing pages and checked before the first paid call. A missing price makes a budgeted request fail closed.
   - The key's budget cannot be read with an admin token, so it is set and checked by hand (below).
 - **Where:** a short-lived cluster dev environment, removed after the run. Which environment is the owner's decision (open).
@@ -93,9 +93,10 @@ This is the runbook for the paid real-client run. **It has not been run, and no 
 1. **Environment:** the gateway image under test, migrations applied, runtime grants applied, and one provider connection each for Anthropic, OpenAI and OpenRouter. Each connection's credential is a cluster Secret reference.
 2. **Models.** For each of the four models: one deployment, a price from the provider's pricing page, and `messages` in its supported protocols. Anthropic routes need cache reads and both cache-write TTLs priced. Also add one more model alias that the key is **not** granted; it is the refusal control's `--denied-model`.
 3. **Workspace.** Create a dedicated Team workspace, grant it the four models, and set a lifetime budget of at most $10 on it.
-4. **Inference key.** Issue one short-lived workspace key (1 day), restricted to the four models, with a lifetime budget of $10. Save it in a private file (`chmod 600`).
+4. **Inference key.** Issue one short-lived key of that Team workspace (1 day), restricted to the four models, with a lifetime budget of $10. A personal key is refused by the probe (below). Save it in a private file you own (`chmod 600`, or `400`); a symbolic link or a file anyone else can read is refused.
 5. **Admin API token.** Create one with the `platform:read` scope only (1 day, IP allowlist of the operator's address), in another private file. The script reads accounting with it: Logs request detail, attempts, holds and the workspace budget. It never uses it for inference, and never uses the inference key for management.
-6. **Claude Code.** Install exactly 2.1.326 (`claude --version` must print `2.1.326 (Claude Code)`). The script refuses any other version.
+6. **Claude Code.** Install exactly 2.1.326 from the official source (Anthropic's installer or the `@anthropic-ai/claude-code` npm package) and pass its absolute path as `--claude`. `claude --version` must print `2.1.326 (Claude Code)`; the script refuses any other version, and asks it without the gateway origin or the key in the environment.
+7. **The machine.** Use one without machine-managed Claude Code settings: the script refuses to run while `/etc/claude-code` or `/Library/Application Support/ClaudeCode` holds anything, because those settings apply whatever the home directory.
 
 ### The command (once per model)
 
@@ -107,6 +108,7 @@ python3 -I scripts/claude-code-certification.py \
   --workspace-id THE-WORKSPACE-UUID \
   --key-file /PRIVATE/PATH/inference-key \
   --admin-token-file /PRIVATE/PATH/admin-token \
+  --claude /ABSOLUTE/PATH/TO/claude \
   --summary /PRIVATE/PATH/summary-THE-MODEL.json \
   --allow-paid-request
 ```
@@ -118,23 +120,28 @@ python3 -I scripts/claude-code-certification.py \
 
 Without `--allow-paid-request` the script exits before reading either credential. It then runs as follows.
 
-- **Client.** It runs the pinned CLI headless in a throwaway directory, with an environment built from nothing: no operator settings, credentials or MCP servers, and non-essential traffic, telemetry and auto-update disabled. Its own management and discovery calls use no ambient proxy and no redirect. A local proxy refuses every destination except the gateway host, and names any it refused in the summary.
-- **Scenarios**, each a separate invocation with its own `X-Session-Id` (`omg-cc-cert-<run>-<scenario>`): discovery (`GET /v1/models`), a streamed text turn, the refusal control (the denied alias), a tool turn that reads and edits a file in the throwaway directory, a thinking turn, a cache write, a cache read, `/compact`, and a turn cancelled mid-stream.
-- **Bounds.** At most 11 turns in all and 1,024 output tokens per turn (thinking 512). The run stops at the first unexpected result. After each scenario it reads the run's spend from the gateway and stops at `--max-usd`.
+- **Client.** It runs the pinned CLI headless in a throwaway directory, with an environment built from nothing: no operator settings, credentials or MCP servers, and non-essential traffic, telemetry and auto-update disabled. Its own management, discovery and probe calls use no ambient proxy and no redirect.
+- **Egress record.** Claude Code's proxy settings point at a local proxy that refuses every destination except the gateway host (reached directly), and the summary names any it refused. It records what goes through proxy settings; it is not a sandbox, and a direct socket would bypass it. Run on a machine whose own egress you trust.
+- **Probe**, before Claude Code runs: one non-streamed Messages request of at most one output token, sent once. The run goes on only if Logs shows that request in `--workspace-id` (a Team or Project workspace), for `--model`, under one key. A key of another workspace, or a personal key (whose requests a platform reader never sees), stops the run here.
+- **Scenarios**, each a separate invocation with its own `X-Session-Id` (`omg-cc-cert-<run>-<scenario>`): discovery (`GET /v1/models`), the probe, a streamed text turn, the refusal control (the denied alias), a tool turn that reads and edits a file in the throwaway directory, a thinking turn, a cache write, a cache read, `/compact`, and a turn cancelled mid-stream.
+- **Evidence per scenario.** The refusal control needs a 403 or 404 status. The cache write needs `cache_creation_input_tokens` and the cache read `cache_read_input_tokens`. `/compact` needs a compaction boundary and a successful result. A scenario whose client run fails or exceeds its output bounds fails, and the accounting check and summary still follow.
+- **Bounds.** At most 11 turns in all and 1,024 output tokens per turn (thinking 512). Claude Code's retries are off (`CLAUDE_CODE_MAX_RETRIES=0`). The run stops at the first unexpected result. After each scenario it reads the run's spend from the gateway: it stops once less than one cent of `--max-usd` is left, and passes Claude Code's own `--max-budget-usd` as what is left, rounded down to a cent.
 - **Accounting check**, after every request is terminal, up to three minutes:
   - every attempt is terminal and no reservation is left pending;
+  - every request of the run is in the workspace, for the model, under the probe's key, with at least one attempt, and every request but the cancelled turn succeeded;
   - no unknown cost without a hold;
-  - the cancelled turn is settled from reported usage, or keeps its hold as unknown (never zero);
+  - the cancelled turn has a `cancelled` attempt, and is settled from reported usage or keeps its hold as unknown (never zero);
   - the refusal control left no request;
-  - the workspace budget moved by exactly the run's known cost plus holds.
+  - the run's known cost plus holds is at most `--max-usd`;
+  - every workspace budget window seen before the run is still there and moved by exactly the run's known cost plus holds.
 - **Summary.** It writes one JSON summary: versions, the route, scenario results, request ids, usage-present flags, cost states and budget windows. Neither the summary nor the terminal ever shows a key, token, prompt, response text or upstream error body. Exit 0 means every required check passed, 1 means one failed, and 2 means a precondition refused the run.
 
 ### What each run must show
 
 | Run | Required | Recorded only |
 | --- | --- | --- |
-| Claude Sonnet, Claude Haiku (`--route native`) | Every scenario and the accounting check pass. The thinking turn returns a thinking block, and the cache read reports `cache_read_input_tokens`. | |
-| `gpt-6-luna`, `kimi-k3` (`--route translated`) | Every other scenario and the accounting check pass. | Thinking and the cache read (`not_observed` is not a failure): OpenAI Chat returns no reasoning text, OpenRouter may return unsigned thinking, and either provider may or may not report a cache read. |
+| Claude Sonnet, Claude Haiku (`--route native`) | The probe, every scenario and the accounting check pass. The thinking turn returns a thinking block, the cache write reports `cache_creation_input_tokens` and the cache read `cache_read_input_tokens`. | |
+| `gpt-6-luna`, `kimi-k3` (`--route translated`) | Every other scenario and the accounting check pass. | Thinking, the cache write and the cache read (`not_observed` is not a failure): OpenAI Chat returns no reasoning text, OpenRouter may return unsigned thinking, Chat Completions usage reports no cache write, and either provider may or may not report a cache read. |
 
 Run them in the order above. Stop at the first run that does not pass: keep its summary and do not start the next. Before each run, check the key's remaining lifetime budget in the dashboard (Workspace › Keys).
 
