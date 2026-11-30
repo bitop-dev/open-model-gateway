@@ -280,7 +280,17 @@ pub(crate) fn batch_request(body: Value) -> Result<ChatRequest> {
     {
         return Err(InferenceError::InvalidRequest);
     }
-    wire.normalize()
+    let request = wire.normalize()?;
+    // A line carries no `anthropic-beta`, so a system message's beta part
+    // (#562) is the line's own refusal, never a dispatched error.
+    match request
+        .messages_options
+        .as_ref()
+        .and_then(|o| o.mid_conversation.first())
+    {
+        Some((field, _)) => Err(InferenceError::InvalidField(field)),
+        None => Ok(request),
+    }
 }
 /// `/v1/batches` line result body (an Anthropic `message`).
 pub(crate) fn batch_response(id: &str, model: &str, response: &ChatResponse) -> Result<Value> {

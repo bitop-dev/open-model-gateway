@@ -120,9 +120,13 @@ fn effort_only(m: &WireMessage) -> bool {
 /// canonical turns. (Anthropic also allows one after an assistant turn
 /// ending in server-tool use; server tools are refused here, so that turn
 /// never occurs.) A message removing a tool stands right before an
-/// assistant turn or last.
+/// assistant turn or last. `messages` made of efforts alone is refused.
 pub(super) fn check_placement(wire: &[WireMessage]) -> Result<()> {
     wire.iter().try_for_each(refuse_extra)?;
+    // Efforts alone are no conversation: one needs a turn.
+    if wire.iter().all(effort_only) {
+        return Err(invalid("messages.role"));
+    }
     let mut i = 0;
     while i < wire.len() {
         if wire[i].role != "system" {

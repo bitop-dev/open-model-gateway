@@ -160,6 +160,11 @@ fn next_to_a_system_message_with_content_both_follow_the_placement_rules() {
             "{messages}"
         );
     }
+    // Efforts alone are no conversation.
+    assert_eq!(
+        native(json!([effort("low"), effort("high")]), &[EFFORT]).map(|_| ()),
+        Err("messages.role".to_owned())
+    );
     // Two system messages with content stay refused side by side.
     assert_eq!(
         native(json!([user("hi"), text.clone(), text]), &[EFFORT]).map(|_| ()),
@@ -370,6 +375,31 @@ fn a_count_takes_the_same_grammar() {
     on(r, ProviderClass::Anthropic, &[TOOLS]).unwrap();
 }
 
+/// A Message Batches line carries no `anthropic-beta`: each part is the
+/// line's own refusal, by name.
+#[test]
+fn a_batch_line_refuses_each_part_by_name() {
+    for (messages, named) in [
+        (json!([user("hi"), effort("low")]), "output_config"),
+        (
+            json!([user("hi"), {"role":"system","content":"x","clear_at":"never"}]),
+            "clear_at",
+        ),
+        (
+            json!([user("hi"), {"role":"system","content":[change("tool_removal", "lookup")]}]),
+            "tool_removal",
+        ),
+    ] {
+        assert_eq!(
+            super::batch_request(body(messages))
+                .map(|_| ())
+                .map_err(field),
+            Err(named.to_owned())
+        );
+    }
+    assert!(super::batch_request(body(json!([user("hi")]))).is_ok());
+}
+
 #[test]
 fn guardrails_and_the_estimate_see_what_they_saw_before() {
     let r = native(
@@ -388,6 +418,14 @@ fn guardrails_and_the_estimate_see_what_they_saw_before() {
     // declared tool, whose definition is read as before.
     assert!(input.segments.iter().any(|s| s.text.contains("turn-note")));
     assert!(input.segments.iter().any(|s| s.text.contains("lookup")));
+    // The tool change itself is read, as system content.
+    assert!(
+        input
+            .segments
+            .iter()
+            .any(|s| s.text == "tool_reference"
+                && s.part == crate::guardrails::detector::Part::System)
+    );
     let plain = native(
         json!([user("hi"), {"role":"system","content":[{"type":"text","text":"turn-note"}]}]),
         &[],
