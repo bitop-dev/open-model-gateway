@@ -31,8 +31,10 @@
 //!   provider added to an enum is refused without a list to update.
 //!
 //! A fifth rule: the only items the scanned files may take from `providers`
-//! are `ProviderAdapter`, `ProviderRegistry` and the items of a shared
-//! submodule (below).
+//! are `ProviderAdapter`, `ProviderRegistry`, the provider-neutral
+//! `providers::secrets::{EnvSecrets, SecretResolver}` (reference allowlist
+//! and resolver, exactly those two) and the items of a shared submodule
+//! (below).
 //!
 //! The provider ids, adapter types, provider modules and provider-kind enums
 //! are read from the tree: ids from `ProviderAdapter::id` bodies and the
@@ -101,8 +103,14 @@ const STRICT: &[&str] = &[
 ];
 
 /// The only items the scanned files may take from `providers`, besides the
-/// items of a shared submodule.
+/// items of a shared submodule and [`SECRET_ITEMS`].
 const PROVIDER_ITEMS: &[&str] = &["ProviderAdapter", "ProviderRegistry"];
+/// The exact items of `providers::secrets` the scanned files may name: the
+/// provider-neutral reference allowlist and its resolver trait (a batch
+/// route's metrics credential; SMTP shares them). Resolving an allowlisted
+/// `env:` reference names no provider. Any other item of the module, a glob
+/// or the module itself is refused, so a new one is a reviewed change.
+const SECRET_ITEMS: &[&str] = &["EnvSecrets", "SecretResolver"];
 
 /// Spellings a model name starts with (lowercase), pinned.
 const MODEL_PREFIXES: &[&str] = &[
@@ -644,7 +652,11 @@ impl Finder<'_> {
                 let shared = segments
                     .get(at + 2)
                     .is_some_and(|sub| self.names.shared.contains(&(pair[1].clone(), sub.clone())));
-                if !shared {
+                let secret_item = pair[1] == "secrets"
+                    && segments
+                        .get(at + 2)
+                        .is_some_and(|item| SECRET_ITEMS.contains(&item.as_str()));
+                if !shared && !secret_item {
                     if self.names.modules.contains(&pair[1]) {
                         self.hit(format!("provider module providers::{}", pair[1]));
                     } else if !PROVIDER_ITEMS.contains(&pair[1].as_str()) {
@@ -1047,6 +1059,22 @@ pub fn line() {}",
         for path in ["governance.rs", "jobs/schedule.rs"] {
             let found = problems(&[parse_fixture(path, import)], &names);
             assert_eq!(found.len(), 1, "{path}: {found:?}");
+        }
+        // The provider-neutral reference allowlist and resolver name no
+        // provider; any other item of `providers::secrets`, a glob or the
+        // module itself is refused.
+        let secrets = "use crate::providers::secrets::{EnvSecrets, SecretResolver};\n\
+                       fn f(s: &crate::providers::secrets::EnvSecrets) { let _ = crate::providers::secrets::EnvSecrets::default(); }";
+        assert!(problems(&[parse_fixture("jobs/schedule.rs", secrets)], &names).is_empty());
+        for code in [
+            "use crate::providers::secrets::reserved_env_name;",
+            "fn f() { let _ = crate::providers::secrets::SECRET_POINTERS; }",
+            "use crate::providers::secrets::Secret;",
+            "use crate::providers::secrets;",
+            "use crate::providers::secrets::*;",
+        ] {
+            let found = problems(&[parse_fixture("jobs/schedule.rs", code)], &names);
+            assert_eq!(found.len(), 1, "{code}: {found:?}");
         }
         let other = problems(
             &[parse_fixture("management/batch_scheduling.rs", import)],

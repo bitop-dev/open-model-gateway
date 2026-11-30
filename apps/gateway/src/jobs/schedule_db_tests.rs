@@ -52,6 +52,10 @@ struct Server {
     hold_until_in_flight: AtomicUsize,
     /// Prometheus text; `None` answers 500.
     metrics: Mutex<Option<String>>,
+    /// The `Authorization` value `/metrics` requires (401 otherwise).
+    metrics_auth: Mutex<Option<String>>,
+    /// Every `Authorization` header (or none) of the inference requests.
+    chat_auth: Mutex<Vec<Option<String>>>,
 }
 impl Server {
     fn bodies(&self) -> Vec<Value> {
@@ -76,7 +80,16 @@ impl Server {
         *self.metrics.lock().unwrap() = text.map(str::to_owned);
     }
 }
-async fn chat(State(s): State<Arc<Server>>, Json(body): Json<Value>) -> Json<Value> {
+async fn chat(
+    State(s): State<Arc<Server>>,
+    headers: axum::http::HeaderMap,
+    Json(body): Json<Value>,
+) -> Json<Value> {
+    s.chat_auth.lock().unwrap().push(
+        headers
+            .get(axum::http::header::AUTHORIZATION)
+            .map(|v| v.to_str().unwrap_or_default().to_owned()),
+    );
     let text = body["messages"][0]["content"]
         .as_str()
         .unwrap_or_default()
@@ -102,7 +115,17 @@ async fn chat(State(s): State<Arc<Server>>, Json(body): Json<Value>) -> Json<Val
     }
     Json(v)
 }
-async fn metrics(State(s): State<Arc<Server>>) -> Result<String, StatusCode> {
+async fn metrics(
+    State(s): State<Arc<Server>>,
+    headers: axum::http::HeaderMap,
+) -> Result<String, StatusCode> {
+    if let Some(required) = s.metrics_auth.lock().unwrap().as_deref()
+        && headers
+            .get(axum::http::header::AUTHORIZATION)
+            .is_none_or(|v| v.as_bytes() != required.as_bytes())
+    {
+        return Err(StatusCode::UNAUTHORIZED);
+    }
     s.metrics
         .lock()
         .unwrap()
@@ -227,18 +250,23 @@ impl World {
     }
     /// A runner with fast polling and no gate caching (tests change gates).
     fn runner(&self) -> Runner {
+        self.runner_with(Arc::new(EnvSecrets::default()))
+    }
+    /// [`Self::runner`] whose scheduler resolves metrics credentials with
+    /// `secrets`.
+    fn runner_with(&self, secrets: Arc<dyn crate::providers::secrets::SecretResolver>) -> Runner {
         let mut r = Runner::new(self.jobs.clone());
         r.poll = Duration::from_millis(20);
         r.scheduler = Arc::new(
-            Scheduler::new(self.f.store.clone(), self.jobs.approvals.clone()).with_timings(
-                Timings {
+            Scheduler::new(self.f.store.clone(), self.jobs.approvals.clone())
+                .with_secrets(secrets)
+                .with_timings(Timings {
                     settings: Duration::ZERO,
                     live: Duration::ZERO,
                     metrics: Duration::from_millis(50),
                     metrics_timeout: Duration::from_secs(2),
                     signal: Duration::ZERO,
-                },
-            ),
+                }),
         );
         r
     }
@@ -457,6 +485,7 @@ async fn server_metrics_busy_or_unreadable_pause_the_route(pool: PgPool) {
         max_waiting: Some(0),
         max_running: None,
         max_kv_cache_percent: Some(90),
+        auth: None,
     };
     w.server.set_metrics(Some(
         "# TYPE vllm:num_requests_waiting gauge\nvllm:num_requests_waiting{engine=\"0\",model_name=\"google/gemma-4\"} 3\nvllm:kv_cache_usage_perc{engine=\"0\",model_name=\"google/gemma-4\"} 0.2\n",
@@ -809,4 +838,88 @@ async fn longer_completion_windows_run_gateway_side(pool: PgPool) {
     .await
     .unwrap();
     assert!(lease > job.created_at + gateway_datetime_compat::SignedDuration::hours(74));
+}
+
+/// References resolved from a map the test changes (no process environment).
+#[derive(Default)]
+struct Rotating(Mutex<std::collections::HashMap<String, String>>);
+impl crate::providers::secrets::SecretResolver for Rotating {
+    fn resolve(
+        &self,
+        reference: &str,
+    ) -> Result<crate::providers::secrets::Secret, InferenceError> {
+        let value = self.0.lock().unwrap().get(reference).cloned();
+        crate::providers::secrets::Secret::new(value.ok_or(InferenceError::Configuration)?)
+    }
+}
+
+/// A `/metrics` behind an auth proxy (#58): a wrong token pauses the route as
+/// `metrics_unavailable` (`unauthorized`), an unresolvable reference too
+/// (`credential_unavailable`, nothing sent), the right one reads the load
+/// signal and the lines run. The token reaches no signal, wait row, log line
+/// or inference request.
+#[dbtest::test]
+async fn server_metrics_behind_an_auth_proxy_use_the_route_credential(pool: PgPool) {
+    const TOKEN: &str = "route-metrics-token-5d1e";
+    let w = world(pool).await;
+    *w.server.metrics_auth.lock().unwrap() = Some(format!("Bearer {TOKEN}"));
+    w.server.set_metrics(Some("vllm:num_requests_waiting 3\n"));
+    let secrets = Arc::new(Rotating::default());
+    secrets
+        .0
+        .lock()
+        .unwrap()
+        .insert("env:ROUTE_TOKEN".into(), "not-the-token".into());
+    w.settings(RouteSettings {
+        metrics: Some(MetricsGate {
+            url: w.metrics_url(),
+            max_waiting: Some(0),
+            max_running: None,
+            max_kv_cache_percent: None,
+            auth: Some(schedule::MetricsAuth {
+                kind: schedule::MetricsAuthKind::Bearer,
+                token_ref: Some("env:ROUTE_TOKEN".into()),
+                username: None,
+                password_ref: None,
+            }),
+        }),
+        ..RouteSettings::default()
+    })
+    .await;
+    let capture = crate::log_capture_test::Capture::start();
+    let job = w.batch(w.f.principal, &lines("m", 2)).await;
+    let runner = w.runner_with(secrets.clone());
+    let run = tokio::spawn(async move { runner.run_next().await.unwrap() });
+    eventually!(w.reason(&job).await.as_deref() == Some("metrics_unavailable"));
+    eventually!(w.status().await["metrics"]["error"] == "unauthorized");
+    assert_eq!(w.status().await["metrics"]["ok"], false);
+    // The reference no longer resolves: nothing is sent.
+    secrets.0.lock().unwrap().clear();
+    eventually!(w.status().await["metrics"]["error"] == "credential_unavailable");
+    // The right token: the server is busy, then idle, and the lines run.
+    secrets
+        .0
+        .lock()
+        .unwrap()
+        .insert("env:ROUTE_TOKEN".into(), TOKEN.into());
+    eventually!(w.status().await["metrics"]["waiting"] == 3);
+    eventually!(w.reason(&job).await.as_deref() == Some("server_busy"));
+    assert_eq!(w.server.requests(), 0);
+    w.server.set_metrics(Some("vllm:num_requests_waiting 0\n"));
+    run.await.unwrap();
+    assert_eq!(w.reload(&job).await.request_completed, Some(2));
+    let signals: String = sqlx::query_scalar(
+        "SELECT coalesce((SELECT row_to_json(s)::text FROM deployment_batch_signals s WHERE deployment_id=$1),'')||coalesce((SELECT json_agg(b)::text FROM batch_route_waits b WHERE deployment_id=$1),'')",
+    )
+    .bind(w.route)
+    .fetch_one(&w.f.store.pool)
+    .await
+    .unwrap();
+    assert!(!signals.contains(TOKEN), "{signals}");
+    assert!(!w.status().await.to_string().contains(TOKEN));
+    assert!(!capture.text().contains(TOKEN), "a log line has the token");
+    drop(capture);
+    // The inference requests carry no credential (the connection names none).
+    let chat = w.server.chat_auth.lock().unwrap().clone();
+    assert_eq!(chat, [None, None]);
 }

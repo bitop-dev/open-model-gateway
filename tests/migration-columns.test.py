@@ -208,11 +208,13 @@ REVIEWED = (
     ("0001_enterprise.sql", "browser_sessions", "token_hash", "bytea"),
     ("0001_enterprise.sql", "workspace_invitations", "token_hash", "bytea"),
     ("0051_admin_api_tokens.sql", "admin_api_tokens", "secret_hash", "bytea"),
-    # Configuration references for provider authentication, SMTP or webhook signing.
+    # Configuration references for provider authentication, SMTP, webhook signing or a
+    # batch route's metrics credential.
     ("0001_enterprise.sql", "provider_connections", "credential_ref", "text"),
     ("0010_installation_settings.sql", "installation_settings", "smtp_password_ref", "text"),
     ("0057_alert_webhooks.sql", "alert_webhook_destinations", "current_secret_ref", "text"),
     ("0057_alert_webhooks.sql", "alert_webhook_destinations", "previous_secret_ref", "text"),
+    ("0107_batch_metrics_credential.sql", "deployment_batch_scheduling", "metrics_secret_ref", "text"),
     # Model token quantities, rate limits and usage aggregation counts.
     ("0001_enterprise.sql", "deployment_prices", "input_token_limit", "bigint"),
     ("0001_enterprise.sql", "deployment_prices", "output_token_limit", "bigint"),
