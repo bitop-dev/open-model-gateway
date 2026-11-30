@@ -16,7 +16,7 @@ use crate::{
     http,
     inference::{Engine, EngineLimits, error::InferenceError},
     providers::{
-        ProviderAdapter, ProviderRegistry,
+        ProviderRegistry,
         anthropic::AnthropicAdapter,
         openai::OpenAiAdapter,
         secrets::{Secret, SecretResolver},

@@ -136,7 +136,7 @@ fn video(id: &str, request: &Value) -> Value {
 
 /// The answer to one upstream request, or `None` for a path no route of
 /// this harness sends to.
-fn answer(
+pub(super) fn answer(
     method: &Method,
     path: &str,
     request: &Value,
