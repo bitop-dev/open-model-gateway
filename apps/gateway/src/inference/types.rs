@@ -175,6 +175,9 @@ pub struct MessagesOptions {
     pub native_tools: Vec<serde_json::Value>,
     pub system: Option<serde_json::Value>,
     pub cache_controls: Vec<serde_json::Value>,
+    /// The top-level `cache_control` (automatic prompt caching): one of
+    /// `cache_controls` too, kept for the native envelope.
+    pub cache_control: Option<serde_json::Value>,
     pub thinking: Option<serde_json::Value>,
     pub history_thinking: Vec<serde_json::Value>,
     /// The canonical images parsed so far, so the parser can bound their
@@ -200,7 +203,9 @@ impl ChatRequest {
         self.messages_options
             .as_ref()
             .and_then(|o| o.thinking.as_ref())
-            .is_some_and(|t| t["type"] != "disabled" && t["display"] != "omitted")
+            .is_some_and(|t| {
+                !crate::providers::messages::thinking_off(t) && t["display"] != "omitted"
+            })
     }
     /// Whether any message carries an image part.
     pub fn has_images(&self) -> bool {

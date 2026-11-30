@@ -197,6 +197,15 @@ pub(crate) fn validate(request: &ChatRequest, class: ProviderClass) -> Result<()
         .map_err(|_| InferenceError::InvalidField("anthropic-beta"))
 }
 
+/// Whether `thinking` turns thinking off: `disabled`, or `between_tools`
+/// (#562), which translated routes treat as `disabled`.
+pub(crate) fn thinking_off(thinking: &serde_json::Value) -> bool {
+    matches!(
+        thinking["type"].as_str(),
+        Some("disabled" | "between_tools")
+    )
+}
+
 /// Translated reasoning text follows Anthropic's rule for thinking text: it is
 /// returned only when the client asked for thinking (`enabled` or `adaptive`)
 /// without `display:"omitted"`. Otherwise it is withheld, as a native route

@@ -1146,6 +1146,13 @@ async fn messages_reasoning_and_structured_output_use_openai_chat_controls() {
             false,
             None,
         ),
+        // `between_tools` is dropped as `disabled` is (#562).
+        (
+            json!({"thinking":{"type":"between_tools"},"output_config":{"effort":"low"}}),
+            Some("low"),
+            false,
+            None,
+        ),
         (
             json!({"output_config":{"effort":"xhigh"}}),
             Some("xhigh"),

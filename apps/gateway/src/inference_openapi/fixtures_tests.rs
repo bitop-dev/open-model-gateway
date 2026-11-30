@@ -2215,9 +2215,18 @@ fn generation_full_requests(path: &str, file: &str) -> Vec<Value> {
         // Anthropic's defaults, each its omission (#562).
         automatic["service_tier"] = json!("auto");
         automatic["speed"] = json!("standard");
+        // Automatic prompt caching: a top-level cache hint (#562).
+        automatic["cache_control"] = json!({"type":"ephemeral","ttl":"1h"});
     }
     cases.push(automatic.clone());
     cases.push(generation_positional(path, &automatic));
+    if path == "/v1/messages" {
+        // Thinking turned off the `between_tools` way (#562).
+        let mut off = automatic.clone();
+        off["thinking"] = json!({"type":"between_tools"});
+        cases.push(generation_positional(path, &off));
+        cases.push(off);
+    }
     for variant in variants {
         cases.push(variant.clone());
         cases.push(generation_positional(path, &variant));

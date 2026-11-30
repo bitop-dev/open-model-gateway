@@ -3135,6 +3135,19 @@
             "budget_tokens"
           ],
           "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "description": "Turns thinking off on models that take it (Claude Sonnet 5.5, #562); it takes no other field. Forwarded on native Anthropic routes; translated routes treat it as disabled. Model support is the upstream's.",
+          "properties": {
+            "type": {
+              "const": "between_tools"
+            }
+          },
+          "required": [
+            "type"
+          ],
+          "additionalProperties": false
         }
       ]
     },
@@ -4800,8 +4813,15 @@
               ]
             },
             "cache_control": {
-              "type": "null",
-              "$comment": "Taken only as its omission (#562): null means the same as leaving it out, is never forwarded, and any other value is refused (400, naming the field)."
+              "oneOf": [
+                {
+                  "$ref": "#/components/schemas/GenCache"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "Automatic prompt caching (#562): a cache hint under the same rule as a block's cache_control. A native Anthropic route forwards it, and the route's pinned price must explicitly price cache reads and the requested write TTL (400 cache_control otherwise, before any reservation). OpenAI-style and local routes validate and drop it; Bedrock refuses it (400 cache_control). A null cache_control is its omission."
             },
             "container": {
               "type": "null",
@@ -5213,8 +5233,15 @@
               ]
             },
             {
-              "type": "null",
-              "$comment": "Taken only as its omission (#562): null means the same as leaving it out, is never forwarded, and any other value is refused (400, naming the field)."
+              "oneOf": [
+                {
+                  "$ref": "#/components/schemas/GenCache"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "Automatic prompt caching (#562): a cache hint under the same rule as a block's cache_control. A native Anthropic route forwards it, and the route's pinned price must explicitly price cache reads and the requested write TTL (400 cache_control otherwise, before any reservation). OpenAI-style and local routes validate and drop it; Bedrock refuses it (400 cache_control). A null cache_control is its omission."
             },
             {
               "type": "null",
@@ -6903,8 +6930,15 @@
               ]
             },
             "cache_control": {
-              "type": "null",
-              "$comment": "Taken only as its omission (#562): null means the same as leaving it out, is never forwarded, and any other value is refused (400, naming the field)."
+              "oneOf": [
+                {
+                  "$ref": "#/components/schemas/GenCache"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "Automatic prompt caching (#562): a cache hint under the same rule as a block's cache_control. A native Anthropic route forwards it, and the route's pinned price must explicitly price cache reads and the requested write TTL (400 cache_control otherwise, before any reservation). OpenAI-style and local routes validate and drop it; Bedrock refuses it (400 cache_control). A null cache_control is its omission."
             },
             "speed": {
               "oneOf": [
@@ -7099,8 +7133,15 @@
               ]
             },
             {
-              "type": "null",
-              "$comment": "Taken only as its omission (#562): null means the same as leaving it out, is never forwarded, and any other value is refused (400, naming the field)."
+              "oneOf": [
+                {
+                  "$ref": "#/components/schemas/GenCache"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "Automatic prompt caching (#562): a cache hint under the same rule as a block's cache_control. A native Anthropic route forwards it, and the route's pinned price must explicitly price cache reads and the requested write TTL (400 cache_control otherwise, before any reservation). OpenAI-style and local routes validate and drop it; Bedrock refuses it (400 cache_control). A null cache_control is its omission."
             },
             {
               "oneOf": [

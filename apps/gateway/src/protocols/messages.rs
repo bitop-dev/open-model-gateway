@@ -620,6 +620,8 @@ fn error_response(e: InferenceError) -> Response {
     response
 }
 #[cfg(test)]
+mod automatic_cache_tests;
+#[cfg(test)]
 mod frontend_tests;
 #[cfg(test)]
 mod mid_conversation_tests;
