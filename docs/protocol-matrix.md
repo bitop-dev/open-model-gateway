@@ -171,6 +171,7 @@ Deliveries 1–2 validate the field grammar into `ChatRequest.messages_options`;
 | `anthropic-beta` (including repeated values) | Forward original values verbatim except denied prefixes below; never add betas | Same denylist/bounds; not forwarded | Same denylist/bounds; not forwarded | Same denylist/bounds; not forwarded |
 | String/block `system`, text blocks | Preserve system form, block order and content | Keep text | Keep text | Keep text |
 | Mid-conversation `system` message ([#931](#mid-conversation-system-messages-931)): a string or text blocks | Forward in place, as Anthropic's `role: "system"` message | In place, as a Chat `system` message | Appended to the Converse system prompt, in order | In place, as a Chat `system` message |
+| Its beta parts ([#562](#beta-parts-of-a-mid-conversation-system-message-562)): per-message `output_config`, `clear_at`, `tool_addition`/`tool_removal` | Forward in place when `anthropic-beta` carries the part's beta; else **400** naming the part | **400** naming the part | **400** naming the part | **400** naming the part |
 | `cache_control` on system/message/tool/result blocks (a mid-conversation `system` message's text blocks included) and tools; `ttl:5m/1h` | Preserve exactly; pinned v2/v3 price must explicitly price cache reads and every requested write TTL | Validate then drop hints | **400 `cache_control`** | Validate then drop hints |
 | `thinking` (`adaptive`, `enabled` with budget, `disabled`; optional `display`) | Forward | OpenAI: validate then drop (Chat has no budget or on/off control). OpenRouter: `reasoning` object, see [below](#reasoning-and-structured-output-on-openai-style-routes) | **400 `thinking`** | Validate then drop: no pinned local reasoning control |
 | `output_config.effort` (`low/medium/high/xhigh/max`) | Forward | OpenAI: `reasoning_effort`, same value. OpenRouter: `reasoning.effort`, same value | Validate then drop | Validate then drop |
@@ -211,14 +212,8 @@ Claude Code 2.1.326 sends one on every request. On `/v1/messages`, `/v1/messages
 - directly follows a `user` message (Anthropic also allows one after an assistant turn that ends in server-tool use; server tools are refused here, so that turn never occurs);
 - is the last message, or is followed by an `assistant` message.
 
-Anything else is refused with **400 `messages.role`**. Content is a nonempty string (else **400 `messages.content`**), or 1 to 256 `text` blocks with an optional `cache_control`, each with a nonempty string `text` (else **400 `messages.content.text`**). Any other block type (images, tool results, thinking, `tool_addition`, `tool_removal`) is **400 `messages.content.type`**. Any other field is **400** naming it (`Unknown field: clear_at`, `output_config`, a text block's `citations`).
+Adjacent system messages are judged as one group: at most one of them has content, and the group stands where that one message may. A per-message effort ([below](#beta-parts-of-a-mid-conversation-system-message-562)) has no content and may stand anywhere, first included. Anything else is refused with **400 `messages.role`**. Content is a nonempty string (else **400 `messages.content`**), or 1 to 256 blocks: `text` blocks with an optional `cache_control`, each with a nonempty string `text` (else **400 `messages.content.text`**), and the beta tool changes below. Any other block type (images, tool results, thinking) is **400 `messages.content.type`**. Any other field is **400** naming it (a text block's `citations`, `Unknown field: name`).
 
-- **Not supported yet.** The parts that belong to Anthropic betas are refused on every route, native included:
-  - `clear_at` (beta `mid-conversation-system-clear-at-2026-08-21`);
-  - a system message's own `output_config` (beta `mid-conversation-output-config-2026-07-01`);
-  - the `tool_addition` and `tool_removal` blocks (beta `mid-conversation-tool-changes-2026-07-01`).
-
-  Anthropic's public API reference does not give their grammar, and a native route forwards only envelopes the gateway has validated. Claude Code 2.1.326 contains code that builds them. Its default requests, recorded on a loopback stub (a text turn, with and without experimental betas), carried none of them. A session that changes tools or effort mid-way may send one, and is then refused with 400 naming the field.
 - **Position.** The message keeps its position in the canonical request. A leading top-level `system` precedes the first user turn, and a mid-conversation one follows a user turn, so the two are never confused.
 - **Guardrails, estimates and holds.** Guardrail input rules read its text as system text, in both the canonical request and the native envelope, and read every system text of the request joined too. Bedrock sends them next to each other. A redact rule never rewrites it. The token estimate counts it, and holds use the route's full input ceiling as for any request.
 
@@ -235,6 +230,22 @@ The system text is preserved on every route. A cache hint on the message's text 
 - **Native Anthropic:** preserved. Generation prices it before any reservation. A token count sends it to Anthropic's count endpoint without a price check, since a count is never billed.
 - **OpenAI-style and local routes:** validated and dropped.
 - **Bedrock:** refused with **400 `cache_control`**. On a Message Batches line, the batch report gives such a line as `invalid_body` without naming the field. Claude Code 2.1.326 adds one by default; with `CLAUDE_CODE_DISABLE_EXPERIMENTAL_BETAS=1` it sends the message as a plain string.
+
+#### Beta parts of a mid-conversation system message (#562)
+
+Three parts of a mid-conversation system message belong to Anthropic betas. Each is accepted only on a native Anthropic route (`/v1/messages` and `/v1/messages/count_tokens`), only when the request's `anthropic-beta` carries its beta (one value or several; comma-separated tokens compared exactly), and only in the shape below. Without its beta, or on any translated route (OpenAI-style, OpenRouter, local, Bedrock), it is refused before admission with **400 naming the part** (`output_config`, `clear_at`, `tool_addition`, `tool_removal`), so nothing is reserved or sent. Message Batches lines carry no `anthropic-beta`, so a line holding one is refused (`invalid_body`).
+
+A native route forwards the message in place, with its `output_config` and `clear_at` as sent (a string content as one text block), and the client's `anthropic-beta` values as always. Model support is Anthropic's to check: a model that does not support a part answers 400 upstream.
+
+| Part | Beta | Accepted | Refused with 400 naming |
+| --- | --- | --- | --- |
+| Per-message effort | `mid-conversation-output-config-2026-07-01` | `{"role":"system","content":[],"output_config":{"effort":E}}`, `E` one of `low`, `medium`, `high`, `xhigh`, `max`. Alone, it stands anywhere in `messages`, first included; next to a system message with content, the group follows the placement rules above. It makes no canonical turn. | `output_config` with content, or without `effort` (`output_config`); another effort or `null` (`output_config.effort`); any other key (`Unknown field: format`); with `clear_at` (`clear_at`). An `output_config: null` is its omission. |
+| Turn-scoped message | `mid-conversation-system-clear-at-2026-08-21` | A text system message with `clear_at` `"never"` or `"next_user_message"`, under the placement rules above. With `next_user_message` its text blocks take no `cache_control`. | Another value (`clear_at`); `next_user_message` with a cache hint (`cache_control`); with tool changes or `output_config` (`clear_at`). A `clear_at: null` is its omission. |
+| Tool changes by reference | `mid-conversation-tool-changes-2026-07-01` | Blocks `{"type":"tool_addition","tool":{"type":"tool_reference","name":N}}` and `{"type":"tool_removal","tool":{…}}` in the content, beside text or not, `N` a tool declared in the request's `tools`. The message follows the placement rules above, and one holding a `tool_removal` stands right before an `assistant` message or last. | An undeclared or empty name (`messages.content.tool.name`); the by-value `tool_definition` (its own beta, `inline-tools-2026-09-15`) and MCP tool or toolset references (`messages.content.tool.type`); a missing tool (`messages.content.tool`); any other key, `cache_control` included (`Unknown field`); a removal elsewhere (`tool_removal`). |
+
+Where Anthropic's reference leaves a case open, the gateway refuses it by name: `output_config` on a message with content, or without `effort` (the SDK types allow both); `cache_control` on a tool-change block (also in the SDK types); MCP references; `clear_at` on a message with tool changes, `never` included; and two system messages with content side by side.
+
+Guardrail input rules, the token estimate and the hold see what they saw before. Inspection reads the message's text as system text and every string of a tool-change block (so the tool name); the referenced tool is one of `tools`, whose definition is read and counted as before. An effort and a `clear_at` hold no text, and the hold still uses the route's full input ceiling.
 
 #### Structured output and strict tools on Anthropic and Bedrock routes
 

@@ -612,6 +612,8 @@ fn error_response(e: InferenceError) -> Response {
 #[cfg(test)]
 mod frontend_tests;
 #[cfg(test)]
+mod mid_conversation_tests;
+#[cfg(test)]
 mod system_message_tests;
 #[cfg(test)]
 mod tests;
