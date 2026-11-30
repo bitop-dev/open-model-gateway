@@ -203,7 +203,8 @@ fn every_inventory_row_is_proven_or_not_applicable() {
     }
 }
 
-mod upstream;
+mod upstream_tests;
+use upstream_tests as upstream;
 
 struct Resolver;
 impl SecretResolver for Resolver {

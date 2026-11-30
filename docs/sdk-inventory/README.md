@@ -90,6 +90,6 @@ A field in parentheses, such as `(required only)` or `(unknown field)`, is not a
    - an accepted case with what the upstream must receive, and a refused case for each value outside what the gateway takes;
    - for a nullable field, a null case;
    - for a field with a default, a case at the default.
-3. A new `kind` of reply (Messages, for example) is one more branch in three places: the mock upstream's `answer` in `sdk_inventory_tests/upstream.rs` and `result` in each runner. A new group of files is one more `#[dbtest::test]` there, and one more name in CI's `sdk-compat-python` step.
+3. A new `kind` of reply (Messages, for example) is one more branch in three places: the mock upstream's `answer` in `sdk_inventory_tests/upstream_tests.rs` and `result` in each runner. A new group of files is one more `#[dbtest::test]` there, and one more name in CI's `sdk-compat-python` step.
 4. Run `cargo test -p open-model-gateway --lib --all-features protocols::sdk_inventory_tests`, with `DATABASE_URL` and, for the Python half, `OMG_SDK_PYTHON`. A failure lists the row, the case and what happened instead.
 5. Update `docs/protocol-matrix.md` when the change alters what an endpoint accepts.
