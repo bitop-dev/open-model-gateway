@@ -38782,7 +38782,7 @@
                     "type": "null"
                   }
                 ],
-                "description": "The metrics request's credential (#58). Absent, or the shape a read returns for the stored credential (its kind and basic username), keeps the stored credential, and only while the URL is unchanged: a write that changes the URL of a gate with a stored credential this way is refused with 400. null or {\"kind\":\"none\"} removes it."
+                "description": "The metrics request's credential (#58). Absent, or the shape a read returns for the stored credential (its kind and basic username), keeps the stored credential, and only while the URL is unchanged: a write that changes the URL of a gate with a stored credential this way is refused with 400. null or {\"kind\":\"none\"} removes it. Naming a credential (or keeping one while changing the URL) with an admin token needs the catalog:write scope besides governance:write (403 otherwise)."
               },
               "max_kv_cache_percent": {
                 "anyOf": [

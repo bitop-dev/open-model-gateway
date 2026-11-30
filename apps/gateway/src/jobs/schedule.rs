@@ -565,12 +565,16 @@ impl Scheduler {
     async fn reading(&self, gate: &MetricsGate) -> (Instant, Result<Reading, &'static str>) {
         let slot = {
             let mut metrics = self.metrics.lock().expect("metrics");
-            // A slot no gate has read for a while (its URL or credential
-            // changed) is dropped; one in use or not yet filled is kept.
+            // A slot no caller holds (beyond this map) and with no fresh
+            // reading is dropped: its URL or credential changed, or its fetch
+            // was cancelled. One a caller holds is kept, so concurrent
+            // callers of one gate keep sharing one fetch.
             let stale = self.timings.metrics.max(Duration::from_secs(60));
-            metrics.retain(|_, slot| match slot.try_lock() {
-                Ok(s) => s.as_ref().is_none_or(|(at, _)| at.elapsed() < stale),
-                Err(_) => true,
+            metrics.retain(|_, slot| {
+                Arc::strong_count(slot) > 1
+                    || slot
+                        .try_lock()
+                        .is_ok_and(|s| s.as_ref().is_some_and(|(at, _)| at.elapsed() < stale))
             });
             metrics
                 .entry((gate.url.clone(), gate.auth.clone()))
