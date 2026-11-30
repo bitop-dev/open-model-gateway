@@ -154,6 +154,41 @@ pub fn parallel_messages_request() -> ChatRequest {
     })).unwrap()
 }
 
+/// #931: a Messages request with a leading top-level system and a
+/// mid-conversation system message after the first user turn.
+pub fn mid_system_messages_request() -> ChatRequest {
+    crate::protocols::messages::batch_request(serde_json::json!({
+        "model":"public", "max_tokens":32, "system":"leading",
+        "messages":[
+            {"role":"user","content":"hello"},
+            {"role":"system","content":"mid"},
+            {"role":"assistant","content":"ok"},
+            {"role":"user","content":"again"}
+        ]
+    }))
+    .unwrap()
+}
+
+/// A Chat wire carries the mid-conversation system message in place.
+pub fn assert_mid_system_chat_wire(body: &serde_json::Value) {
+    let turns: Vec<(&str, &str)> = body["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|m| (m["role"].as_str().unwrap(), m["content"].as_str().unwrap()))
+        .collect();
+    assert_eq!(
+        turns,
+        [
+            ("system", "leading"),
+            ("user", "hello"),
+            ("system", "mid"),
+            ("assistant", "ok"),
+            ("user", "again")
+        ]
+    );
+}
+
 pub fn assert_parallel_chat_wire(body: &serde_json::Value) {
     use serde_json::json;
     let messages = body["messages"].as_array().unwrap();

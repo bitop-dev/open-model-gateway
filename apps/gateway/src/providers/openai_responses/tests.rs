@@ -567,3 +567,17 @@ async fn inline_images_reach_the_responses_wire_as_input_image_parts() {
         ])
     );
 }
+
+/// #931: the Responses wire takes a system item at any position, in place.
+#[test]
+fn a_mid_conversation_system_message_keeps_its_place_on_the_responses_wire() {
+    let request = super::super::contract::mid_system_messages_request();
+    let body = super::encode("private", &request);
+    let roles: Vec<&str> = body["input"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|i| i["role"].as_str().unwrap())
+        .collect();
+    assert_eq!(roles, ["system", "user", "system", "assistant", "user"]);
+}

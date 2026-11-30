@@ -978,3 +978,35 @@ fn sqlstate(r: Result<(), sqlx::Error>) -> String {
         other => format!("{other:?}"),
     }
 }
+
+/// #931: a pattern in a mid-conversation system message is found like any
+/// system text, before anything is sent: on Messages and on a token count,
+/// on a native route (which forwards the message in place) and a translated
+/// one.
+#[dbtest::test]
+async fn a_mid_conversation_system_message_is_inspected_on_a_native_route(pool: PgPool) {
+    system_message_inspected_on(pool, "anthropic").await;
+}
+#[dbtest::test]
+async fn a_mid_conversation_system_message_is_inspected_on_a_translated_route(pool: PgPool) {
+    system_message_inspected_on(pool, "openai").await;
+}
+async fn system_message_inspected_on(pool: PgPool, provider: &str) {
+    let w = world_on(pool, "'messages'", provider).await;
+    type_default(&w, "block", "{secret}", &[]).await;
+    let mut body = json!({"model":"company/smart","max_tokens":16,"messages":[
+        {"role":"user","content":"hello"},
+        {"role":"system","content":[{"type":"text","text":format!("use {}", secret())}]}]});
+    for path in ["/v1/messages", "/v1/messages/count_tokens"] {
+        if path.ends_with("count_tokens") {
+            body.as_object_mut().unwrap().remove("max_tokens");
+        }
+        let (status, _, response) = send(&w, path, body.clone()).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{path}: {response}");
+        assert_eq!(
+            response["error"]["guardrail"]["category"], "secret",
+            "{path}"
+        );
+    }
+    assert_eq!(w.hits.load(Ordering::SeqCst), 0, "nothing was sent");
+}

@@ -175,6 +175,9 @@ pub struct MessagesOptions {
     pub native_tools: Vec<serde_json::Value>,
     pub system: Option<serde_json::Value>,
     pub cache_controls: Vec<serde_json::Value>,
+    /// A mid-conversation system message carries a cache hint (#931): a
+    /// native route forwards it, a translated route refuses it by name.
+    pub system_message_cache_control: bool,
     pub thinking: Option<serde_json::Value>,
     pub history_thinking: Vec<serde_json::Value>,
     /// The canonical images parsed so far, so the parser can bound their

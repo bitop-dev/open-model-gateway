@@ -37,11 +37,51 @@ pub struct Request {
 pub(super) struct WireMetadata {
     pub(super) user_id: Option<String>,
 }
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
 struct WireMessage {
     role: String,
     content: Value,
+    /// The names of any other fields, refused by name (`refuse_extra`): never
+    /// forwarded, and never a generic refusal that hides which field it was.
+    extra: Vec<String>,
+}
+/// An object `{role, content, ...}`, or the positional form `[role, content]`
+/// (exactly two items, as before). Ill-typed values fail as before (the
+/// generic 400); extra object keys are kept by name only.
+impl<'de> Deserialize<'de> for WireMessage {
+    fn deserialize<D: serde::Deserializer<'de>>(
+        deserializer: D,
+    ) -> std::result::Result<Self, D::Error> {
+        use serde::de::Error;
+        match Value::deserialize(deserializer)? {
+            Value::Array(mut items) if items.len() == 2 => {
+                let content = items.pop().unwrap_or(Value::Null);
+                let role = String::deserialize(items.pop().unwrap_or(Value::Null))
+                    .map_err(D::Error::custom)?;
+                Ok(Self {
+                    role,
+                    content,
+                    extra: vec![],
+                })
+            }
+            Value::Object(mut fields) => {
+                let role = fields
+                    .remove("role")
+                    .ok_or_else(|| D::Error::missing_field("role"))?;
+                let role = String::deserialize(role).map_err(D::Error::custom)?;
+                let content = fields
+                    .remove("content")
+                    .ok_or_else(|| D::Error::missing_field("content"))?;
+                Ok(Self {
+                    role,
+                    content,
+                    extra: fields.into_iter().map(|(k, _)| k).collect(),
+                })
+            }
+            _ => Err(D::Error::custom(
+                "a message is an object or a [role, content] pair",
+            )),
+        }
+    }
 }
 fn present<'de, D, T>(deserializer: D) -> std::result::Result<Option<Option<T>>, D::Error>
 where
@@ -334,6 +374,68 @@ fn system_messages(
     }
     Ok(())
 }
+/// A field of a wire message beyond `role` and `content`, refused by name.
+fn refuse_extra(wire: &WireMessage) -> Result<()> {
+    match wire.extra.first() {
+        None => Ok(()),
+        Some(name) => Err(crate::inference::error::FieldName::parse(name)
+            .map_or_else(|| invalid("messages"), InferenceError::UnknownField)),
+    }
+}
+/// Where a mid-conversation `system` message may stand (#931, Anthropic's
+/// `SystemMessageParam`): never first, right after a user turn, and either
+/// last or followed by an assistant turn. A leading top-level `system` and
+/// one of these therefore never share a position in the canonical turns.
+/// (Anthropic also allows one after an assistant turn ending in server-tool
+/// use; server tools are refused here, so that turn never occurs.)
+fn check_placement(wire: &[WireMessage]) -> Result<()> {
+    for (i, m) in wire.iter().enumerate() {
+        refuse_extra(m)?;
+        if m.role != "system" {
+            continue;
+        }
+        let after_user = i > 0 && wire[i - 1].role == "user";
+        let before = wire.get(i + 1).is_none_or(|next| next.role == "assistant");
+        if !after_user || !before {
+            return Err(invalid("messages.role"));
+        }
+    }
+    Ok(())
+}
+/// A mid-conversation system message: a nonempty string, or text blocks
+/// (each with an optional cache hint, which only a native route forwards).
+/// Each text is its own canonical system message, at this position.
+fn system_message(
+    wire: WireMessage,
+    options: &mut MessagesOptions,
+    messages: &mut Vec<Message>,
+) -> Result<()> {
+    let texts = match &wire.content {
+        Value::String(s) if !s.is_empty() => vec![s.clone()],
+        Value::Array(blocks) if !blocks.is_empty() && blocks.len() <= 256 => {
+            let mut texts = vec![];
+            for block in blocks {
+                if block["type"] != "text" {
+                    return Err(invalid("messages.content.type"));
+                }
+                object(block, &["type", "text", "cache_control"], "text")?;
+                if block.get("cache_control").is_some() {
+                    options.system_message_cache_control = true;
+                }
+                cache(block, options)?;
+                let text = string(&block["text"])?;
+                if text.is_empty() {
+                    return Err(invalid("messages.content"));
+                }
+                texts.push(text);
+            }
+            texts
+        }
+        _ => return Err(invalid("messages.content")),
+    };
+    messages.extend(texts.into_iter().map(|t| message(Role::System, t)));
+    Ok(())
+}
 /// One wire message; may append several canonical messages.
 fn wire_message(
     wire: WireMessage,
@@ -343,6 +445,7 @@ fn wire_message(
     let role = match wire.role.as_str() {
         "user" => Role::User,
         "assistant" => Role::Assistant,
+        "system" => return system_message(wire, options, messages),
         _ => return Err(invalid("messages.role")),
     };
     if let Value::String(s) = wire.content {
@@ -619,6 +722,7 @@ impl Request {
             native_messages: native_messages(&self.messages),
             ..Default::default()
         };
+        check_placement(&self.messages)?;
         let mut messages = vec![];
         system_messages(self.system.as_ref(), &mut options, &mut messages)?;
         // Kept as the native envelope: moved, not copied (#872).

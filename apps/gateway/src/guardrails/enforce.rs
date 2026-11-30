@@ -672,9 +672,16 @@ pub fn texts_inspection<'a>(texts: impl IntoIterator<Item = &'a String>) -> Insp
 
 /// A native Messages message: `{role, content}`.
 fn message<'a>(m: &'a Value, input: &mut Inspection<'a>) {
+    // A mid-conversation system message (#931) is system text here too, as
+    // its canonical copy is: never user content a redact rule rewrites.
+    let part = if m["role"] == "system" {
+        Part::System
+    } else {
+        Part::Content
+    };
     match m.get("content") {
-        Some(c) => content(c, Part::Content, input),
-        None => json(m, Part::Content, input),
+        Some(c) => content(c, part, input),
+        None => json(m, part, input),
     }
 }
 

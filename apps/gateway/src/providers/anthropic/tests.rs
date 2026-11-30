@@ -820,3 +820,56 @@ fn a_request_with_documents_alone_is_held_to_the_32_mb_request() {
         Some(InferenceError::InvalidField("document"))
     );
 }
+
+/// #931: a system message after the conversation started (a Chat or
+/// Responses request on an Anthropic route) goes upstream in place, as a
+/// `role: "system"` message; a leading one stays in the top-level `system`.
+#[test]
+fn a_mid_conversation_system_message_is_sent_in_place() {
+    let text = |role: Role, t: &str| Message {
+        role,
+        content: Some(t.into()),
+        tool_calls: vec![],
+        tool_call_id: None,
+        tool_result_is_error: false,
+    };
+    let mut req = request(false);
+    req.messages = vec![
+        text(Role::System, "leading"),
+        text(Role::User, "hello"),
+        text(Role::System, "mid"),
+        text(Role::Developer, "late developer"),
+        text(Role::Assistant, "ok"),
+    ];
+    let body = encode("upstream", &req).unwrap();
+    assert_eq!(body["system"], json!([{"type":"text","text":"leading"}]));
+    assert_eq!(
+        body["messages"],
+        json!([
+            {"role":"user","content":[{"type":"text","text":"hello"}]},
+            {"role":"system","content":[{"type":"text","text":"mid"}]},
+            {"role":"system","content":[{"type":"text","text":"late developer"}]},
+            {"role":"assistant","content":[{"type":"text","text":"ok"}]},
+        ])
+    );
+}
+
+/// #931: on a native route, the Messages request's own envelope goes
+/// upstream: the mid-conversation system message in place.
+#[test]
+fn a_native_mid_conversation_system_message_is_forwarded_in_place() {
+    let request = super::super::contract::mid_system_messages_request();
+    let body = encode("upstream", &request).unwrap();
+    assert_eq!(body["system"], "leading");
+    let roles: Vec<&str> = body["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|m| m["role"].as_str().unwrap())
+        .collect();
+    assert_eq!(roles, ["user", "system", "assistant", "user"]);
+    assert_eq!(
+        body["messages"][1]["content"],
+        json!([{"type":"text","text":"mid"}])
+    );
+}

@@ -1,0 +1,206 @@
+//! #931: mid-conversation `role: "system"` messages on the Messages frontend
+//! (Anthropic's `SystemMessageParam`: a string or text blocks, after a user
+//! turn, last or followed by an assistant turn, never first).
+use super::*;
+use crate::inference::error::FieldName;
+use crate::inference::types::Role;
+use crate::providers::messages::{ProviderClass, validate};
+use serde_json::json;
+
+fn parse(v: Value) -> Result<ChatRequest> {
+    request::parse_request(v)
+}
+fn count(v: Value) -> Result<ChatRequest> {
+    serde_json::from_value::<CountRequest>(v)
+        .map_err(|_| InferenceError::InvalidRequest)?
+        .normalize()
+}
+fn body(messages: Value) -> Value {
+    json!({"model":"m","max_tokens":32,"system":"leading","messages":messages})
+}
+fn roles(r: &ChatRequest) -> Vec<&'static str> {
+    r.messages
+        .iter()
+        .map(|m| match m.role {
+            Role::System => "system",
+            Role::Developer => "developer",
+            Role::User => "user",
+            Role::Assistant => "assistant",
+            Role::Tool => "tool",
+        })
+        .collect()
+}
+fn field(e: InferenceError) -> String {
+    match e {
+        InferenceError::InvalidField(f) => f.to_owned(),
+        InferenceError::UnknownField(f) => format!("unknown:{}", f.as_str()),
+        other => format!("{:?}", other.message()),
+    }
+}
+
+#[test]
+fn a_system_message_after_a_user_turn_keeps_its_place() {
+    for system in [json!("mid"), json!([{"type":"text","text":"mid"}])] {
+        for tail in [json!([]), json!([{"role":"assistant","content":"ok"}])] {
+            let mut messages = vec![
+                json!({"role":"user","content":"hi"}),
+                json!({"role":"system","content":system}),
+            ];
+            messages.extend(tail.as_array().unwrap().iter().cloned());
+            let r = parse(body(Value::Array(messages.clone()))).unwrap();
+            // The leading top-level system comes first; the mid-conversation
+            // one stays after the user turn it follows.
+            let mut expected = vec!["system", "user", "system"];
+            if messages.len() == 3 {
+                expected.push("assistant");
+            }
+            assert_eq!(roles(&r), expected);
+            assert_eq!(
+                r.messages[2].content.as_ref().and_then(|c| c.text()),
+                Some("mid")
+            );
+            // The native envelope carries it in place, as a system message.
+            let native = &r.messages_options.as_ref().unwrap().native_messages;
+            assert_eq!(native[1]["role"], "system");
+            assert_eq!(native[1]["content"], json!([{"type":"text","text":"mid"}]));
+            // count_tokens takes the same grammar.
+            let mut counted = body(Value::Array(messages));
+            counted.as_object_mut().unwrap().remove("max_tokens");
+            assert_eq!(roles(&count(counted).unwrap()), expected);
+        }
+    }
+}
+
+#[test]
+fn a_misplaced_system_message_is_refused_naming_the_role() {
+    for messages in [
+        // First.
+        json!([{"role":"system","content":"x"},{"role":"user","content":"hi"}]),
+        // After an assistant turn.
+        json!([{"role":"user","content":"hi"},{"role":"assistant","content":"ok"},{"role":"system","content":"x"}]),
+        // Followed by a user turn.
+        json!([{"role":"user","content":"hi"},{"role":"system","content":"x"},{"role":"user","content":"again"}]),
+        // After another system message.
+        json!([{"role":"user","content":"hi"},{"role":"system","content":"x"},{"role":"system","content":"y"}]),
+    ] {
+        assert_eq!(field(parse(body(messages)).err().unwrap()), "messages.role");
+    }
+    assert_eq!(
+        field(
+            parse(body(json!([{"role":"tool","content":"x"}])))
+                .err()
+                .unwrap()
+        ),
+        "messages.role"
+    );
+}
+
+#[test]
+fn only_text_content_is_accepted_and_anything_else_is_named() {
+    let at = |system: Value| {
+        parse(body(json!([{"role":"user","content":"hi"},system])))
+            .map(|_| ())
+            .map_err(field)
+    };
+    assert_eq!(
+        at(json!({"role":"system","content":[]})),
+        Err("messages.content".into())
+    );
+    assert_eq!(
+        at(json!({"role":"system","content":""})),
+        Err("messages.content".into())
+    );
+    for block in [
+        json!({"type":"image","source":{"type":"base64","media_type":"image/png","data":"AA=="}}),
+        json!({"type":"tool_result","tool_use_id":"t","content":"x"}),
+        json!({"type":"tool_addition","tools":[]}),
+        json!({"type":"tool_removal","tool_names":["x"]}),
+        json!({"type":"thinking","thinking":"x","signature":"s"}),
+    ] {
+        assert_eq!(
+            at(json!({"role":"system","content":[block]})),
+            Err("messages.content.type".into())
+        );
+    }
+    assert_eq!(
+        at(json!({"role":"system","content":[{"type":"text","text":"x","citations":[]}]})),
+        Err("unknown:citations".into())
+    );
+    // Fields beyond role and content on the message itself are named.
+    for extra in ["clear_at", "output_config"] {
+        let mut m = json!({"role":"system","content":"x"});
+        m[extra] = json!({});
+        assert_eq!(at(m), Err(format!("unknown:{extra}")));
+    }
+    let mut user = json!({"role":"user","content":"hi","name":"x"});
+    assert_eq!(
+        parse(body(json!([user.take()]))).map(|_| ()).map_err(field),
+        Err("unknown:name".into())
+    );
+}
+
+#[test]
+fn a_cache_hint_on_a_system_message_goes_only_to_a_native_route() {
+    let r = parse(body(json!([{"role":"user","content":"hi"},{"role":"system","content":[{"type":"text","text":"x","cache_control":{"type":"ephemeral"}}]}]))).unwrap();
+    let options = r.messages_options.as_ref().unwrap();
+    assert!(options.system_message_cache_control);
+    assert_eq!(options.cache_controls, vec![json!({"type":"ephemeral"})]);
+    assert!(validate(&r, ProviderClass::Anthropic).is_ok());
+    for class in [ProviderClass::OpenAi, ProviderClass::Local] {
+        assert_eq!(
+            field(validate(&r, class).err().unwrap()),
+            "messages.content.cache_control"
+        );
+    }
+    // Bedrock refuses every cache hint, as before.
+    assert_eq!(
+        field(validate(&r, ProviderClass::Bedrock).err().unwrap()),
+        "cache_control"
+    );
+    // A text-only system message passes every translated route.
+    let plain = parse(body(
+        json!([{"role":"user","content":"hi"},{"role":"system","content":"x"}]),
+    ))
+    .unwrap();
+    for class in [
+        ProviderClass::OpenAi,
+        ProviderClass::Local,
+        ProviderClass::Bedrock,
+        ProviderClass::Anthropic,
+    ] {
+        assert!(validate(&plain, class).is_ok());
+    }
+    let _ = FieldName::parse("x");
+}
+
+/// Guardrails read a mid-conversation system message as system text, in its
+/// canonical form and in the native envelope a native route forwards.
+#[test]
+fn guardrails_read_a_system_message_as_system_text() {
+    use crate::guardrails::detector::Part;
+    let r = parse(body(json!([{"role":"user","content":"hi"},{"role":"system","content":[{"type":"text","text":"mid-note"}]}]))).unwrap();
+    let input = crate::guardrails::enforce::chat_inspection(&r);
+    let parts: Vec<Part> = input
+        .segments
+        .iter()
+        .filter(|s| s.text.contains("mid-note"))
+        .map(|s| s.part)
+        .collect();
+    assert!(!parts.is_empty());
+    assert!(parts.iter().all(|p| *p == Part::System), "{parts:?}");
+}
+
+/// The gateway's token estimate counts a mid-conversation system message's
+/// text, like every other message's.
+#[test]
+fn the_token_estimate_counts_a_system_message() {
+    let without = parse(body(json!([{"role":"user","content":"hi"}]))).unwrap();
+    let with = parse(body(
+        json!([{"role":"user","content":"hi"},{"role":"system","content":"x".repeat(400)}]),
+    ))
+    .unwrap();
+    assert_eq!(
+        crate::inference::count::estimate(&with) - crate::inference::count::estimate(&without),
+        100
+    );
+}

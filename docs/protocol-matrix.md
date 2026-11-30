@@ -73,7 +73,7 @@ One choice (`n` absent or 1); messages with system/developer/user/assistant/tool
 
 **Output maximum.** `max_tokens` (still sent by many OpenAI-compatible clients and older SDK code) is accepted as an alias of `max_completion_tokens`. Sending both is accepted only when they are equal; different values (or 0) are 400 `invalid_request_error`. The one value is the admission reservation's output bound and the upstream maximum: OpenAI and OpenRouter receive `max_completion_tokens`; local profiles (`openai_compatible`, `vllm`, `sglang`, `ollama`) receive `max_tokens`; Anthropic receives Messages `max_tokens` and Bedrock Converse `maxTokens`. Batch lines follow the same rule. Responses keeps `max_output_tokens` and rejects both Chat names.
 
-Local transports translate the accepted maximum to upstream `max_tokens`. All local profiles reject strict function guarantees. Ollama rejects explicit tool choice; generic compatible rejects required/named choice. Anthropic Chat accepts leading system/developer text but rejects strict schemas, temperature above 1 and non-object tool arguments. Chat Completions and Responses maxima are optional, including for priced generation. When omitted, admission pins the selected price's positive output ceiling as both the reservation bound and the maximum sent upstream. Each failover attempt resolves its own price and cap. Invalid explicit maxima return 400 without dispatch; an unusable server default returns 503. Native Messages still requires `max_tokens`.
+Local transports translate the accepted maximum to upstream `max_tokens`. All local profiles reject strict function guarantees. Ollama rejects explicit tool choice; generic compatible rejects required/named choice. Anthropic Chat sends leading system/developer text as its top-level `system`, and a later one in place as a `role: "system"` message ([#931](#mid-conversation-system-messages-931)); it rejects strict schemas, temperature above 1 and non-object tool arguments. Chat Completions and Responses maxima are optional, including for priced generation. When omitted, admission pins the selected price's positive output ceiling as both the reservation bound and the maximum sent upstream. Each failover attempt resolves its own price and cap. Invalid explicit maxima return 400 without dispatch; an unusable server default returns 503. Native Messages still requires `max_tokens`.
 
 ```json
 {"model":"company/smart","messages":[{"role":"user","content":"Hello"}],"max_completion_tokens":32,"stream":false}
@@ -140,7 +140,7 @@ A user message may reference a file uploaded through the Files API (#51) instead
 
 ## Messages
 
-Requires exactly one `anthropic-version` header: `2023-06-01` or `2026-10-21` (the version current Anthropic SDKs send, #430). Under `2026-10-21` the gateway applies that version's request rules: `temperature`, `top_p` and `top_k` are refused with **400** (a well-typed value or `null` names the field and the version; an ill-typed value gets the generic 400), even at their default value. The version's other two rules are already met under both versions: `document` blocks and `citations` are not part of the supported grammar and are refused. A `system`-role message (a stable Messages API feature that the current SDKs' message types include) is refused with **400 `messages.role`** under both versions; use top-level `system`. Native Anthropic routes therefore send `2023-06-01` upstream for either client version, because the forwarded request means the same under both. `/v1/batches` lines with the `/v1/messages` endpoint carry no version header and follow the `2023-06-01` rules. `/v1/messages?beta=true` uses the same exact method/path policy as `/v1/messages`; queries do not create another authorization route. All generation adapters can serve Messages when the model declares `messages`. See [Claude Code setup](claude-code.md).
+Requires exactly one `anthropic-version` header: `2023-06-01` or `2026-10-21` (the version current Anthropic SDKs send, #430). Under `2026-10-21` the gateway applies that version's request rules: `temperature`, `top_p` and `top_k` are refused with **400** (a well-typed value or `null` names the field and the version; an ill-typed value gets the generic 400), even at their default value. The version's other two rules are already met under both versions: `document` blocks and `citations` are not part of the supported grammar and are refused. A `system`-role message inside `messages` (Anthropic's `SystemMessageParam`, generally available) is accepted under both versions, with the API's placement rules ([below](#mid-conversation-system-messages-931)). Native Anthropic routes therefore send `2023-06-01` upstream for either client version, because the forwarded request means the same under both. `/v1/batches` lines with the `/v1/messages` endpoint carry no version header and follow the `2023-06-01` rules. `/v1/messages?beta=true` uses the same exact method/path policy as `/v1/messages`; queries do not create another authorization route. All generation adapters can serve Messages when the model declares `messages`. See [Claude Code setup](claude-code.md).
 
 ### Claude Code field rules
 
@@ -152,6 +152,8 @@ Deliveries 1–2 validate the field grammar into `ChatRequest.messages_options`;
 | `anthropic-version` | Validated exact supported version (`2023-06-01` or `2026-10-21`); sent upstream as `2023-06-01` | Accepted, not forwarded | Accepted, not forwarded | Accepted, not forwarded |
 | `anthropic-beta` (including repeated values) | Forward original values verbatim except denied prefixes below; never add betas | Same denylist/bounds; not forwarded | Same denylist/bounds; not forwarded | Same denylist/bounds; not forwarded |
 | String/block `system`, text blocks | Preserve system form, block order and content | Keep text | Keep text | Keep text |
+| Mid-conversation `system` message ([#931](#mid-conversation-system-messages-931)): a string or text blocks | Forward in place, as Anthropic's `role: "system"` message | In place, as a Chat `system` message | Appended to the Converse system prompt, in order | In place, as a Chat `system` message |
+| `cache_control` on a mid-conversation `system` message's text block | Preserve exactly (priced as other cache hints) | **400 `messages.content.cache_control`** | **400 `cache_control`** | **400 `messages.content.cache_control`** |
 | `cache_control` on system/message/tool/result blocks and tools; `ttl:5m/1h` | Preserve exactly; pinned v2/v3 price must explicitly price cache reads and every requested write TTL | Validate then drop hints | **400 `cache_control`** | Validate then drop hints |
 | `thinking` (`adaptive`, `enabled` with budget, `disabled`; optional `display`) | Forward | OpenAI: validate then drop (Chat has no budget or on/off control). OpenRouter: `reasoning` object, see [below](#reasoning-and-structured-output-on-openai-style-routes) | **400 `thinking`** | Validate then drop: no pinned local reasoning control |
 | `output_config.effort` (`low/medium/high/xhigh/max`) | Forward | OpenAI: `reasoning_effort`, same value. OpenRouter: `reasoning.effort`, same value | Validate then drop | Validate then drop |
@@ -176,6 +178,30 @@ Deliveries 1–2 validate the field grammar into `ChatRequest.messages_options`;
 | Unknown fields, including nested fields and unknown fields set to null | **400**, naming the field | **400**, naming the field | **400**, naming the field | **400**, naming the field |
 
 On a Bedrock-only Messages route, unsupported thinking, caching, context management and deferred tool loading return HTTP 400 before any reservation or provider call, including when `stream:true`. The Messages frontend also refuses hosted tool types and server-tool history before routing. Ordinary custom tool definitions, calls and correlated results are translated to Converse.
+
+#### Mid-conversation system messages (#931)
+
+Claude Code 2.1.326 sends one on every request. On `/v1/messages`, `/v1/messages/count_tokens` and Message Batches lines, a `role: "system"` message in `messages` is accepted when it:
+
+- is not the first message;
+- directly follows a `user` message (Anthropic also allows one after an assistant turn that ends in server-tool use; server tools are refused here, so that turn never occurs);
+- is the last message, or is followed by an `assistant` message.
+
+Anything else is refused with **400 `messages.role`**. Content is a nonempty string, or 1 to 256 nonempty `text` blocks with an optional `cache_control`. Any other block type (images, tool results, thinking, `tool_addition`, `tool_removal`) is **400 `messages.content.type`**. Any other field is **400** naming it (`Unknown field: clear_at`, `output_config`, a text block's `citations`).
+
+- **Not supported yet.** The fields that belong to Anthropic betas, `clear_at` and the `tool_addition` and `tool_removal` blocks (the `mid-conversation-tool-changes-2026-07-01` beta), are refused on every route, native included. Anthropic's API reference does not document their grammar, and a native route forwards only envelopes the gateway has validated. Claude Code 2.1.326 sends none of them by default.
+- **Position.** The message keeps its position in the canonical request. A leading top-level `system` precedes the first user turn, and a mid-conversation one follows a user turn, so the two are never confused.
+- **Guardrails, estimates and holds.** Guardrail input rules read its text as system text, in both the canonical request and the native envelope; a redact rule never rewrites it. The token estimate counts it, and holds use the route's full input ceiling as for any request.
+
+Each adapter has one rule, which also applies to a `system` or `developer` message after the conversation started on Chat Completions and Responses:
+
+| Adapter | Mid-conversation system message |
+| --- | --- |
+| Anthropic | Native Messages request: forwarded in place, as sent. Chat or Responses request: sent in place as a `role: "system"` message (a `developer` one too). Placement and model support are Anthropic's to check: a model that does not support it answers 400 upstream. |
+| OpenAI (Chat and Responses wires), OpenRouter, `openai_compatible`, vLLM, SGLang, Ollama | In place, with its role, as the wire carries it. A server whose chat template requires the system message first answers with its own error. |
+| Bedrock Converse | Converse has no system turn: the text is appended to the system prompt, after any earlier system text, in order. A `developer` message is refused (no change). |
+
+Nothing is dropped. With `CLAUDE_CODE_DISABLE_EXPERIMENTAL_BETAS=1`, Claude Code 2.1.326 sends the message as a plain string, which every route accepts. By default it adds `cache_control` to the message's text block. That works on a native Anthropic route, and is refused by name on every translated route.
 
 #### Structured output and strict tools on Anthropic and Bedrock routes
 

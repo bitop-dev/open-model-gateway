@@ -104,6 +104,25 @@ fn request(stream: bool) -> ChatRequest {
     }
 }
 #[tokio::test]
+async fn a_mid_conversation_system_message_keeps_its_place_on_every_local_profile() {
+    for profile in [
+        Profile::OpenAiCompatible,
+        Profile::Vllm,
+        Profile::Sglang,
+        Profile::Ollama,
+    ] {
+        let mock = Mock::new(200, false).await;
+        let adapter = mock.adapter(profile, Arc::new(Resolver(AtomicUsize::new(0))));
+        let request = super::super::contract::mid_system_messages_request();
+        adapter
+            .execute(&mock.target(profile), request)
+            .await
+            .unwrap();
+        let capture = mock.capture.lock().unwrap();
+        super::super::contract::assert_mid_system_chat_wire(&capture[0].2);
+    }
+}
+#[tokio::test]
 async fn messages_parallel_calls_and_results_preserve_all_local_profile_turns() {
     for profile in [
         Profile::OpenAiCompatible,

@@ -2001,6 +2001,36 @@
             "type": "object"
           },
           {
+            "additionalProperties": false,
+            "description": "#931: a mid-conversation system message (Anthropic's SystemMessageParam): never first, right after a user message, and last or followed by an assistant message; a misplaced one is 400 messages.role. Text only; a text block's cache_control goes only to a native Anthropic route (translated routes: 400 messages.content.cache_control).",
+            "properties": {
+              "content": {
+                "oneOf": [
+                  {
+                    "minLength": 1,
+                    "type": "string"
+                  },
+                  {
+                    "items": {
+                      "$ref": "#/components/schemas/GenTextBlock"
+                    },
+                    "maxItems": 256,
+                    "minItems": 1,
+                    "type": "array"
+                  }
+                ]
+              },
+              "role": {
+                "const": "system"
+              }
+            },
+            "required": [
+              "role",
+              "content"
+            ],
+            "type": "object"
+          },
+          {
             "items": false,
             "maxItems": 2,
             "minItems": 2,
@@ -2068,6 +2098,33 @@
                           "$ref": "#/components/schemas/GenRedactedBlock"
                         }
                       ]
+                    },
+                    "maxItems": 256,
+                    "minItems": 1,
+                    "type": "array"
+                  }
+                ]
+              }
+            ],
+            "type": "array"
+          },
+          {
+            "items": false,
+            "maxItems": 2,
+            "minItems": 2,
+            "prefixItems": [
+              {
+                "const": "system"
+              },
+              {
+                "oneOf": [
+                  {
+                    "minLength": 1,
+                    "type": "string"
+                  },
+                  {
+                    "items": {
+                      "$ref": "#/components/schemas/GenTextBlock"
                     },
                     "maxItems": 256,
                     "minItems": 1,

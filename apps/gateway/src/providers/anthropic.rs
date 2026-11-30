@@ -283,11 +283,19 @@ fn system_and_messages(request: &ChatRequest) -> Result<(Vec<Value>, Vec<Value>)
     let mut images = 0;
     for message in &request.messages {
         if matches!(message.role, Role::System | Role::Developer) {
-            if conversation || !message.tool_calls.is_empty() {
+            if !message.tool_calls.is_empty() {
                 return Err(InferenceError::Unsupported);
             }
             if let Some(text) = &message.content {
-                system.push(json!({"type":"text","text":text.require_text()?}));
+                let block = json!({"type":"text","text":text.require_text()?});
+                if conversation {
+                    // After the conversation started: in place, as Anthropic's
+                    // mid-conversation system message (#931). Its placement
+                    // rules and model support are the upstream's to apply.
+                    messages.push(json!({"role":"system","content":[block]}));
+                } else {
+                    system.push(block);
+                }
             }
             continue;
         }
