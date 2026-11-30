@@ -463,7 +463,11 @@ async fn user_is_a_label_and_the_omissions_are_never_forwarded(pool: PgPool) {
     let (status, _, value, _) = send(&w, body).await;
     assert_eq!(status, StatusCode::OK, "{value}");
     // The provider gets the gateway's own form: no label, no omitted option.
-    let (_, upstream) = w.upstream.requests.lock().unwrap().last().unwrap().clone();
+    let (path, upstream) = w.upstream.requests.lock().unwrap().last().unwrap().clone();
+    assert!(
+        !path.contains(&label),
+        "the label reached the provider's path"
+    );
     let text = String::from_utf8_lossy(&upstream);
     for absent in [
         label.as_str(),

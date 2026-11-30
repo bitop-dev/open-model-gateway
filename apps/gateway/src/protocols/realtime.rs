@@ -151,16 +151,18 @@ fn model_param(uri: &Uri) -> Result<String, &'static str> {
         .ok_or("The model query parameter is required")
 }
 
-/// How much of an unsupported request's body is read before the answer,
-/// and for how long.
+/// How much of an unsupported request's body is read before the answer.
 const REFUSED_BODY_BYTES: usize = 64 * 1024;
+/// How long an unsupported request's body is read before the answer.
 const REFUSED_BODY_TIME: Duration = Duration::from_secs(1);
 
 /// `POST /v1/realtime/client_secrets` and `/v1/realtime/calls`: explicit.
 /// The body is read and dropped first (at most [`REFUSED_BODY_BYTES`], each
 /// empty chunk counting as one byte, within [`REFUSED_BODY_TIME`]): a
 /// client still sending it, as the SDKs' streamed forms are, gets this
-/// answer rather than a connection reset. Nothing read is kept or parsed.
+/// answer rather than a connection reset. A body past that bound, or still
+/// arriving after that time, is answered with the rest unread, and the
+/// connection then closes. Nothing read is kept or parsed.
 pub async fn unsupported_route(body: axum::body::Body) -> Response {
     let _ = timeout(REFUSED_BODY_TIME, async {
         let mut chunks = body.into_data_stream();
