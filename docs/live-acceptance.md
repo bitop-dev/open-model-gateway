@@ -91,11 +91,11 @@ This is the runbook for the paid real-client run. **It has not been run, and no 
 ### Before the first paid call
 
 1. **Environment:** the gateway image under test, migrations applied, runtime grants applied, and one provider connection each for Anthropic, OpenAI and OpenRouter. Each connection's credential is a cluster Secret reference.
-2. **Models.** For each of the four models: one deployment, a price from the provider's pricing page, and `messages` in its supported protocols. Anthropic routes need cache reads and both cache-write TTLs priced. Also add one more model alias that the key is **not** granted; it is the refusal control's `--denied-model`.
+2. **Models.** For each of the four models: one deployment, a price from the provider's pricing page with an output token limit of at least 4,096, and `messages` in its supported protocols. Anthropic routes need cache reads and both cache-write TTLs priced. Also add one more model alias that the key is **not** granted; it is the refusal control's `--denied-model`.
 3. **Workspace.** Create a dedicated Team workspace, grant it the four models, and set a lifetime budget of at most $10 on it.
 4. **Inference key.** Issue one short-lived key of that Team workspace (1 day), restricted to the four models, with a lifetime budget of $10. A personal key is refused by the probe (below). Save it in a private file you own (`chmod 600`, or `400`); a symbolic link or a file anyone else can read is refused.
 5. **Admin API token.** Create one with the `platform:read` scope only (1 day, IP allowlist of the operator's address), in another private file. The script reads accounting with it: Logs request detail, attempts, holds and the workspace budget. It never uses it for inference, and never uses the inference key for management.
-6. **Claude Code.** Install exactly 2.1.326 from the official source (Anthropic's installer or the `@anthropic-ai/claude-code` npm package) and pass its absolute path as `--claude`. `claude --version` must print `2.1.326 (Claude Code)`; the script refuses any other version, and asks it without the gateway origin or the key in the environment.
+6. **Claude Code.** Install exactly 2.1.326 with Anthropic's native installer and pass the absolute path of the installed binary as `--claude` (an npm-installed CLI needs Node.js on a `PATH` the script does not provide). The summary records the binary's SHA-256. `claude --version` must print `2.1.326 (Claude Code)`; the script refuses any other version, and asks it without the gateway origin or the key in the environment.
 7. **The machine.** Use one without machine-managed Claude Code settings: the script refuses to run while `/etc/claude-code` or `/Library/Application Support/ClaudeCode` holds anything, because those settings apply whatever the home directory.
 
 ### The command (once per model)
@@ -125,16 +125,16 @@ Without `--allow-paid-request` the script exits before reading either credential
 - **Probe**, before Claude Code runs: one non-streamed Messages request of at most one output token, sent once. The run goes on only if Logs shows that request in `--workspace-id` (a Team or Project workspace), for `--model`, under one key. A key of another workspace, or a personal key (whose requests a platform reader never sees), stops the run here.
 - **Scenarios**, each a separate invocation with its own `X-Session-Id` (`omg-cc-cert-<run>-<scenario>`): discovery (`GET /v1/models`), the probe, a streamed text turn, the refusal control (the denied alias), a tool turn that reads and edits a file in the throwaway directory, a thinking turn, a cache write, a cache read, `/compact`, and a turn cancelled mid-stream.
 - **Evidence per scenario.** The refusal control needs a 403 or 404 status. The cache write needs `cache_creation_input_tokens` and the cache read `cache_read_input_tokens`. `/compact` needs a compaction boundary and a successful result. A scenario whose client run fails or exceeds its output bounds fails, and the accounting check and summary still follow.
-- **Bounds.** At most 11 turns in all and 1,024 output tokens per turn (thinking 512). Claude Code's retries are off (`CLAUDE_CODE_MAX_RETRIES=0`). The run stops at the first unexpected result. After each scenario it reads the run's spend from the gateway: it stops once less than one cent of `--max-usd` is left, and passes Claude Code's own `--max-budget-usd` as what is left, rounded down to a cent.
+- **Bounds.** At most 11 turns in all and 4,096 output tokens per turn. Claude Code asks for thinking on every turn; its budget is set to 1,024 (it must stay below the output cap). Claude Code's retries are off (`CLAUDE_CODE_MAX_RETRIES=0`). The run stops at the first unexpected result. After each scenario it reads the run's spend from the gateway: it stops once less than one cent of `--max-usd` is left, and passes Claude Code's own `--max-budget-usd` as what is left, rounded down to a cent.
 - **Accounting check**, after every request is terminal, up to three minutes:
   - every attempt is terminal and no reservation is left pending;
   - every request of the run is in the workspace, for the model, under the probe's key, with at least one attempt, and every request but the cancelled turn succeeded;
-  - no unknown cost without a hold;
-  - the cancelled turn has a `cancelled` attempt, and is settled from reported usage or keeps its hold as unknown (never zero);
+  - every attempt has a reservation, and no unknown cost is without a hold;
+  - the cancelled turn is one streamed request with a `cancelled` attempt, settled from reported usage (input tokens above zero) or keeping its hold as unknown, never zero; any other request of that session must have succeeded;
   - the refusal control left no request;
   - the run's known cost plus holds is at most `--max-usd`;
   - every workspace budget window seen before the run is still there and moved by exactly the run's known cost plus holds.
-- **Summary.** It writes one JSON summary: versions, the route, scenario results, request ids, usage-present flags, cost states and budget windows. Neither the summary nor the terminal ever shows a key, token, prompt, response text or upstream error body. Exit 0 means every required check passed, 1 means one failed, and 2 means a precondition refused the run.
+- **Summary.** It writes one JSON summary: versions, the route, scenario results, request ids, usage-present flags, cost states and budget windows. Neither the summary nor the terminal ever shows a key, token, prompt, response text or upstream error body. Exit 0 means every required check passed, 1 means one failed, and 2 means a precondition refused the run before anything was sent. If the run stops after a request was sent (an interrupt, or a management call that fails), the summary is still written, marked `aborted`, and the exit is not 0.
 
 ### What each run must show
 

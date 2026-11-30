@@ -75,9 +75,10 @@ class Gateway:
             return
         state, accounting, held, cost = self.cancel_state if cancel else ("succeeded", "settled", "0", self.probe_cost if session.endswith("-probe") else "1200")
         root = f"0190f0a0-0000-7000-8000-{sum(len(r) for r in self.rows.values()):012d}"
-        attempt = {"state": state, "accounting_state": accounting, "held_microusd": held, "cost_microusd": cost,
-                   "input_tokens": None if cancel else 10, "output_tokens": None if cancel else 2}
+        attempt = {"state": state, "accounting_state": accounting, "held_microusd": held, "cost_microusd": cost, "error_message": SECRET_TEXT,
+                   "input_tokens": None if cancel else "10", "output_tokens": None if cancel else "2"}
         self.rows.setdefault(session, []).append({"root_request_id": root, "status": state, "cost_microusd": cost, "held_microusd": held, "model": self.model,
+                                                  "streamed": True, "upstream_model": SECRET_TEXT, "app": SECRET_TEXT,
                                                   "workspace": {"id": self.workspace, "kind": "team"}, "key": {"id": self.key_id}, "_attempts": [attempt]})
         self.used += int(cost or 0) + (int(held) if accounting in ("pending", "unknown") else 0)
 
@@ -91,7 +92,7 @@ def fake_run(gateway, outcomes=None, budgets=None):
             budgets.append(budget_usd)
         gateway.record(session, cancel=cancel)
         if name in outcomes:
-            if isinstance(outcomes[name], Exception):
+            if isinstance(outcomes[name], BaseException):
                 raise outcomes[name]
             return outcomes[name]
         if name == "refusal":
@@ -237,6 +238,8 @@ class CertificationTests(unittest.TestCase):
             self.assertEqual(summary["accounting"]["requests"]["refusal"], [])
             self.assertEqual((summary["probe"]["result"], summary["probe"]["key_id"]), ("pass", KEY_ID))
             self.assertEqual(len(summary["accounting"]["requests"]["probe"]), 1)
+            self.assertEqual(summary["claude_code_sha256"], cert.sha256("/bin/true"))
+            self.assertFalse(summary["aborted"])
             text = json.dumps(summary) + output
             for secret in (KEY, ADMIN, SECRET_TEXT, "Reply with", "Count from"):
                 self.assertNotIn(secret, text)
@@ -371,11 +374,46 @@ class CertificationTests(unittest.TestCase):
         self.assertIn("stream_text:not_succeeded", cert.accounting_findings({"stream_text": [request(status="failed")]}, False, {}))
         self.assertIn("stream_text:no_attempt_recorded", cert.accounting_findings({"stream_text": [request(attempts=0)]}, False, {}))
         self.assertIn("accounting_incomplete", cert.accounting_findings({}, True, {}, complete=False))
-        failed = request(status="cancelled", attempt_states=["failed"], cost_states=["unknown"], held_microusd=5)
+        failed = request(status="failed", attempt_states=["failed"], cost_states=["unknown"], held_microusd=5)
         self.assertIn("cancel:not_recorded_as_cancelled", cert.accounting_findings({"cancel": [failed]}, False, {}))
+        self.assertIn("stream_text:attempt_without_reservation", cert.accounting_findings({"stream_text": [request(cost_states=["missing"], attempt_known_cost_microusd=[None])]}, False, {}))
+        cut = request(status="cancelled", attempt_states=["cancelled"], cost_states=["unknown"], held_microusd=5, usage_present=[False], attempt_known_cost_microusd=[None])
+        self.assertEqual(cert.accounting_findings({"cancel": [cut, request()]}, False, {}), [], "another request of the session is judged on its own")
+        self.assertIn("cancel:not_recorded_as_cancelled", cert.accounting_findings({"cancel": [dict(cut, streamed=False)]}, False, {}))
+        self.assertIn("cancel:not_succeeded", cert.accounting_findings({"cancel": [cut, request(status="failed")]}, False, {}))
         self.assertIn("thinking:unknown_usage", cert.accounting_findings({"thinking": [request(cost_states=["unknown"], held_microusd=5)]}, False, {}))
         self.assertIn("cancel:unknown_cost_without_hold", cert.accounting_findings({"cancel": [request(status="cancelled", attempt_states=["cancelled"], cost_states=["unknown"], unknown_without_hold=True)]}, False, {}))
         self.assertIn("cancel:not_recorded_as_cancelled", cert.accounting_findings({"cancel": [request()]}, False, {}))
+
+    def test_zero_reported_tokens_are_not_usage(self):
+        gateway = Gateway(cancel_state=("cancelled", "settled", "0", "0"))
+        gateway.record("omg-cc-cert-x-cancel", cancel=True)
+        gateway.rows["omg-cc-cert-x-cancel"][0]["_attempts"][0].update(input_tokens="0", output_tokens="0")
+        report, _, _ = cert.account(gateway, {"cancel": "omg-cc-cert-x-cancel"}, cert.datetime.date(2026, 11, 30), WS, "company/fast")
+        self.assertEqual(report["cancel"][0]["usage_present"], [False])
+        self.assertIn("cancel:settled_as_zero_without_usage", cert.accounting_findings(report, False, {}))
+
+    def test_the_accounting_poll_waits_for_pending_attempts(self):
+        gateway = Gateway(cancel_state=("started", "pending", "500", None))
+        gateway.record("omg-cc-cert-x-cancel", cancel=True)
+        attempt = gateway.rows["omg-cc-cert-x-cancel"][0]["_attempts"][0]
+        settle = lambda seconds: attempt.update(state="cancelled", accounting_state="unknown")
+        with patch.object(cert.time, "sleep", settle):
+            report, pending, complete = cert.account(gateway, {"cancel": "omg-cc-cert-x-cancel"}, cert.datetime.date(2026, 11, 30), WS, "company/fast")
+        self.assertEqual((pending, complete, report["cancel"][0]["attempt_states"]), (False, True, ["cancelled"]))
+
+    def test_a_run_stopped_after_a_request_still_writes_its_summary(self):
+        with tempfile.TemporaryDirectory() as folder:
+            with self.assertRaises(KeyboardInterrupt):
+                self.run_main(argv(folder), outcomes={"thinking": KeyboardInterrupt()})
+            summary = json.loads((Path(folder) / "summary.json").read_text())
+            self.assertTrue(summary["aborted"])
+            self.assertFalse(summary["all_checks_passed"])
+            self.assertEqual(summary["probe"]["result"], "pass")
+        with tempfile.TemporaryDirectory() as folder, patch.object(cert, "accounting", lambda *a: (_ for _ in ()).throw(cert.Refused("x"))):
+            code, output = self.run_main(argv(folder))
+            self.assertEqual(code, 1, "a refusal after requests were sent is a failed run, not a precondition")
+            self.assertTrue(json.loads((Path(folder) / "summary.json").read_text())["aborted"])
 
     def test_a_budget_that_moved_by_other_than_the_run_fails(self):
         with tempfile.TemporaryDirectory() as folder:
@@ -409,7 +447,8 @@ class CertificationTests(unittest.TestCase):
         self.assertIn("X-Session-Id: omg-cc-cert-x-stream_text", env["ANTHROPIC_CUSTOM_HEADERS"])
         self.assertEqual(env["CLAUDE_CODE_MAX_OUTPUT_TOKENS"], str(cert.MAX_OUTPUT_TOKENS))
         self.assertEqual(env["CLAUDE_CODE_MAX_RETRIES"], "0")
-        self.assertNotIn("MAX_THINKING_TOKENS", env)
+        self.assertEqual(env["MAX_THINKING_TOKENS"], str(cert.THINKING_TOKENS))
+        self.assertLess(cert.THINKING_TOKENS, cert.MAX_OUTPUT_TOKENS, "Claude Code's thinking budget must stay below max_tokens")
 
     def test_the_version_check_runs_without_the_gateway_or_the_key_and_is_sanitized(self):
         calls = []
@@ -563,6 +602,70 @@ class CertificationTests(unittest.TestCase):
 
     def test_redirects_never_forward_credentials(self):
         self.assertIsNone(cert.NoRedirect().redirect_request(None, None, 302, "redirect", {}, "https://elsewhere.invalid"))
+        for built in (cert.Management("https://g.invalid", ADMIN, cert.ssl.create_default_context()).opener, cert.opener(cert.ssl.create_default_context())):
+            redirects = [h for h in built.handlers if isinstance(h, cert.urllib.request.HTTPRedirectHandler)]
+            self.assertEqual([type(h) for h in redirects], [cert.NoRedirect], "every opener replaces the default redirect handler")
+
+    def test_management_errors_never_repeat_the_body_and_responses_are_bounded(self):
+        class Opener:
+            def __init__(self, outcome):
+                self.outcome = outcome
+
+            def open(self, request, timeout):
+                if isinstance(self.outcome, Exception):
+                    raise self.outcome
+                return contextlib.nullcontext(io.BytesIO(self.outcome))
+        management = cert.Management("https://g.invalid", ADMIN, cert.ssl.create_default_context())
+        error = cert.urllib.error.HTTPError("https://g.invalid/x", 500, "boom", {}, io.BytesIO(SECRET_TEXT.encode()))
+        self.addCleanup(error.close)
+        for outcome, message in ((error, "HTTP 500"), (b"x" * (cert.MANAGEMENT_LIMIT + 1), "exceeded its bound"), (b"[1]", "not an object")):
+            management.opener = Opener(outcome)
+            with self.assertRaises(cert.Refused) as refused:
+                management.get("/api/v1/platform/logs/requests", {"session_id": "s"})
+            self.assertIn(message, str(refused.exception))
+            self.assertNotIn(SECRET_TEXT, str(refused.exception))
+
+    def test_discovery_needs_the_alias_listed(self):
+        class Response(io.BytesIO):
+            status = 200
+        for body, result in ((b'{"data":[{"id":"company/fast"}]}', "pass"), (b'{"data":[{"id":"company/other"}]}', "fail"), (b'{"data":"company/fast"}', "fail")):
+            with patch.object(cert, "opener", lambda context, body=body: type("O", (), {"open": lambda self, r, timeout: Response(body)})()):
+                self.assertEqual(cert.discovery("https://g.invalid", KEY, None, "company/fast")["result"], result, body)
+
+    def test_token_files_are_bounded_ascii(self):
+        with tempfile.TemporaryDirectory() as folder:
+            for text in ("", "\n", "a" * 4097, "tök", "two words"):
+                with self.subTest(text=text[:10]), self.assertRaises(cert.Refused):
+                    cert.read_token(private_file(folder, "t", text), "key")
+            self.assertEqual(cert.read_token(private_file(folder, "t", "abc\n"), "key"), "abc")
+
+    def test_the_client_runs_headless_with_bounds_and_cancels_after_the_first_delta(self):
+        with tempfile.TemporaryDirectory() as folder:
+            guard = cert.EgressGuard()
+            record = Path(folder) / "argv"
+            fake = Path(folder) / "fake-claude"
+            fake.write_text(f"""#!/bin/sh
+printf '%s\\n' "$@" > {record}
+trap 'kill $!; exit 130' INT
+printf '{{"type":"stream_event","event":{{"delta":{{"type":"text_delta","text":"1"}}}}}}\\n'
+sleep 20 >/dev/null & wait
+printf '{{"type":"result","subtype":"success","is_error":false}}\\n'
+""")
+            fake.chmod(0o700)
+            client = cert.Client(str(fake), "https://g.invalid", "g.invalid", KEY, "company/fast", Path(folder) / "w", guard, None)
+            observed = client.run("omg-cc-cert-x-cancel", "PROMPT", 1, cancel=True, budget_usd=9.99)
+            self.assertTrue(observed["cancelled"])
+            self.assertIsNone(observed["result"], "nothing after the cancel is taken as a result")
+            argv = record.read_text().splitlines()
+            for flag, value in (("--max-turns", "1"), ("--max-budget-usd", "9.99"), ("--model", "company/fast"), ("--permission-prompts", "none"), ("--tools", "")):
+                self.assertEqual(argv[argv.index(flag) + 1], value, flag)
+            self.assertIn("--strict-mcp-config", argv)
+            self.assertEqual(argv[-1], "PROMPT")
+            self.assertNotIn(KEY, " ".join(argv), "the key is in the environment only")
+            fake.write_text("#!/bin/sh\nsleep 20\n")
+            with patch.object(cert, "SCENARIO_TIMEOUT", 1):
+                self.assertTrue(client.run("s", "p", 1)["timed_out"])
+            guard.close()
 
 
 if __name__ == "__main__":

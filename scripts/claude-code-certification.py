@@ -18,6 +18,7 @@ certification".
 """
 import argparse
 import datetime
+import hashlib
 import json
 import math
 import os
@@ -42,8 +43,11 @@ import uuid
 PINNED_CLAUDE_CODE = "2.1.326"
 SCHEMA = "omg.claude-code-certification.v1"
 MAX_USD = 10
-MAX_OUTPUT_TOKENS = 1024
-THINKING_TOKENS = 512
+# Claude Code sends thinking on every turn, with budget_tokens =
+# max(1024, min(max_tokens - 1, MAX_THINKING_TOKENS)): the budget must stay
+# below the output cap, so 1024 thinking needs an output cap above 1024.
+MAX_OUTPUT_TOKENS = 4096
+THINKING_TOKENS = 1024
 SCENARIO_TIMEOUT = 300
 PROBE_WAIT = 30
 ACCOUNTING_WAIT = 180
@@ -178,6 +182,13 @@ class Management:
         return data
 
 
+def count(value):
+    """A token count (an integer or a decimal string), or None."""
+    if isinstance(value, int) and not isinstance(value, bool) and value >= 0:
+        return value
+    return int(value) if isinstance(value, str) and re.fullmatch(r"\d{1,20}", value) else None
+
+
 def micro(value):
     """An integer micro-USD decimal string, or None."""
     if isinstance(value, str) and re.fullmatch(r"-?\d{1,20}", value):
@@ -266,7 +277,7 @@ class Client:
             values["NODE_EXTRA_CA_CERTS"] = str(self.ca_file)
         return values
 
-    def env(self, session, model=None, thinking=False):
+    def env(self, session, model=None):
         model = model or self.model
         values = self.base_env()
         values.update({
@@ -278,11 +289,10 @@ class Client:
             # each scenario's requests are found by their session id.
             "ANTHROPIC_CUSTOM_HEADERS": f"X-Session-Id: {session}\nX-Title: omg-claude-code-certification",
             "CLAUDE_CODE_MAX_OUTPUT_TOKENS": str(MAX_OUTPUT_TOKENS),
+            "MAX_THINKING_TOKENS": str(THINKING_TOKENS),
             # Every attempt is paid: Claude Code never repeats a failed request.
             "CLAUDE_CODE_MAX_RETRIES": "0",
         })
-        if thinking:
-            values["MAX_THINKING_TOKENS"] = str(THINKING_TOKENS)
         if self.no_experimental_betas:
             values["CLAUDE_CODE_DISABLE_EXPERIMENTAL_BETAS"] = "1"
         return values
@@ -294,7 +304,7 @@ class Client:
         first = output[:200].decode("utf-8", "replace").strip().split(" ", 1)[0]
         return re.sub(r"[^0-9A-Za-z.]", "", first)[:40]
 
-    def run(self, session, prompt, turns, tools="", resume=None, conversation=None, model=None, thinking=False, cancel=False, budget_usd=None):
+    def run(self, session, prompt, turns, tools="", resume=None, conversation=None, model=None, cancel=False, budget_usd=None):
         """One headless invocation. Returns what was observed: counts, block
         types, tool names, the result's flags and usage numbers. Never text."""
         argv = [self.binary, "-p", "--output-format", "stream-json", "--verbose", "--include-partial-messages",
@@ -306,7 +316,7 @@ class Client:
         argv.append(prompt)
         seen = {"text_deltas": 0, "thinking_deltas": 0, "blocks": set(), "tools": [], "compacted": False,
                 "result": None, "cancelled": False, "timed_out": False}
-        process = subprocess.Popen(argv, env=self.env(session, model, thinking), cwd=self.cwd, stdin=subprocess.DEVNULL,
+        process = subprocess.Popen(argv, env=self.env(session, model), cwd=self.cwd, stdin=subprocess.DEVNULL,
                                    stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, start_new_session=True)
         timers = [threading.Timer(SCENARIO_TIMEOUT, lambda: (seen.update(timed_out=True), stop(process, signal.SIGKILL)))]
         timers[0].start()
@@ -420,7 +430,7 @@ def scenarios(client, denied_model, budget_usd):
         return ok, None if ok else ("edit_not_applied" if succeeded(seen) else "not_successful"), seen
 
     def thinking(session):
-        seen = client.run(session, "Think it through, then answer with the number only: what is 17 times 23?", SCENARIOS["thinking"], thinking=True, budget_usd=budget_usd())
+        seen = client.run(session, "Think it through step by step, then answer with the number only: what is 4817 times 3923?", SCENARIOS["thinking"], budget_usd=budget_usd())
         ok = succeeded(seen) and ("thinking" in seen["blocks"] or "redacted_thinking" in seen["blocks"])
         return ok, None if ok else ("no_thinking" if succeeded(seen) else "not_successful"), seen
 
@@ -566,16 +576,16 @@ def account(management, sessions, day, workspace, model):
                         pending = True
                     key_id = obj(row.get("key")).get("id")
                     requests.append({
-                        "request_id": row["root_request_id"], "status": word(row.get("status"), 20), "attempts": len(attempts),
+                        "request_id": row["root_request_id"], "status": word(row.get("status"), 20), "attempts": len(attempts), "streamed": row.get("streamed") is True,
                         "in_workspace": obj(row.get("workspace")).get("id") == workspace, "model_matches": row.get("model") == model,
                         "key_id": key_id if isinstance(key_id, str) and UUID.fullmatch(key_id) else None,
                         "attempt_states": states, "cost_states": costs,
-                        "usage_present": [a.get("input_tokens") is not None and a.get("output_tokens") is not None for a in attempts],
+                        # Reported usage: input tokens above zero (a dispatched request always has some) and an output count.
+                        "usage_present": [(count(a.get("input_tokens")) or 0) > 0 and count(a.get("output_tokens")) is not None for a in attempts],
                         "attempt_known_cost_microusd": [str(micro(a.get("cost_microusd"))) if micro(a.get("cost_microusd")) is not None else None for a in attempts],
                         "known_cost_microusd": sum(micro(a.get("cost_microusd")) or 0 for a in attempts),
                         "held_microusd": sum(micro(a.get("held_microusd")) or 0 for a in attempts if word(a.get("accounting_state")) in ("pending", "unknown")),
                         "unknown_without_hold": any(word(a.get("accounting_state")) == "unknown" and (micro(a.get("held_microusd")) or 0) <= 0 for a in attempts),
-                        "cost_unknown": any(a.get("cost_microusd") is None for a in attempts),
                     })
                 current[name] = requests
         except Late:
@@ -600,6 +610,11 @@ def accounting_findings(report, pending, outcomes, key_id=None, complete=True):
             continue
         if outcomes.get(name) in ("pass", "not_observed") and not requests:
             findings.append(f"{name}:no_requests_recorded")
+        # The cancelled turn: one streamed request with a cancelled attempt. Any
+        # other request of that session is judged like every other request.
+        cut = [r for r in requests if name == "cancel" and "cancelled" in r["attempt_states"] and r.get("streamed", True)]
+        if name == "cancel" and requests and not cut:
+            findings.append("cancel:not_recorded_as_cancelled")
         for r in requests:
             if not r.get("in_workspace", True):
                 findings.append(f"{name}:request_outside_workspace")
@@ -611,19 +626,20 @@ def accounting_findings(report, pending, outcomes, key_id=None, complete=True):
                 findings.append(f"{name}:no_attempt_recorded")
             if r["unknown_without_hold"]:
                 findings.append(f"{name}:unknown_cost_without_hold")
-            if name != "cancel":
+            if "missing" in r["cost_states"]:
+                # An attempt with no reservation was dispatched outside the budget.
+                findings.append(f"{name}:attempt_without_reservation")
+            if r not in cut:
                 if r["status"] != "succeeded":
                     findings.append(f"{name}:not_succeeded")
                 if "unknown" in r["cost_states"]:
                     findings.append(f"{name}:unknown_usage")
-            else:
-                # Conservative: an attempt cut short is settled from usage the
-                # provider reported, or keeps its hold as unknown; never zero.
-                for state, usage, cost in zip(r["cost_states"], r["usage_present"], r["attempt_known_cost_microusd"]):
-                    if state == "settled" and not usage and cost in (None, "0"):
-                        findings.append("cancel:settled_as_zero_without_usage")
-                if "cancelled" not in r["attempt_states"]:
-                    findings.append("cancel:not_recorded_as_cancelled")
+                continue
+            # Conservative: an attempt cut short is settled from usage the
+            # provider reported, or keeps its hold as unknown; never zero.
+            for state, usage, cost in zip(r["cost_states"], r["usage_present"], r["attempt_known_cost_microusd"]):
+                if state == "settled" and not usage and cost in (None, "0"):
+                    findings.append("cancel:settled_as_zero_without_usage")
     return list(dict.fromkeys(findings))
 
 
@@ -684,6 +700,14 @@ def preconditions(args):
     return origin, host, str(binary)
 
 
+def sha256(path):
+    digest = hashlib.sha256()
+    with open(path, "rb") as source:
+        while chunk := source.read(1 << 20):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
 def run(args):
     origin, host, binary = preconditions(args)
     key = read_token(args.key_file, "key")
@@ -718,17 +742,36 @@ def certify(args, origin, host, binary, key, context, management, cap, started, 
         raise Refused("A workspace budget is already exhausted")
     run_id = uuid.uuid4().hex[:12]
     summary = {
-        "schema": SCHEMA, "claude_code_version": version, "pinned_claude_code_version": PINNED_CLAUDE_CODE,
+        "schema": SCHEMA, "claude_code_version": version, "pinned_claude_code_version": PINNED_CLAUDE_CODE, "claude_code_sha256": sha256(binary),
         "model": args.model, "route": args.route, "experimental_betas_disabled": args.disable_experimental_betas,
         "origin_transport": "http-loopback" if origin.startswith("http://") else "https",
         "denied_model": args.denied_model, "workspace_id": args.workspace_id,
-        "max_usd": args.max_usd, "max_output_tokens_per_turn": MAX_OUTPUT_TOKENS, "max_turns": sum(SCENARIOS.values()),
+        "max_usd": args.max_usd, "max_output_tokens_per_turn": MAX_OUTPUT_TOKENS, "max_thinking_tokens_per_turn": THINKING_TOKENS, "max_turns": sum(SCENARIOS.values()),
         "run_id": run_id, "started_at": started.isoformat(timespec="seconds"), "discovery": None, "probe": None, "scenarios": [],
-        "stopped_at_cap": False, "accounting": None, "egress_refused_hosts": [], "all_checks_passed": False,
+        "stopped_at_cap": False, "aborted": False, "accounting": None, "egress_refused_hosts": [], "all_checks_passed": False,
     }
+    sessions = {}
+    try:
+        return exercise(args, origin, key, context, management, cap, started, guard, client, summary, before, sessions)
+    except BaseException as error:
+        # Once anything was sent, the run's ids are kept: the summary is written
+        # whatever stopped it, and a refusal is a failed run, not a precondition.
+        if not args.summary.exists():
+            summary.update(aborted=True, egress_refused_hosts=sorted(guard.blocked), all_checks_passed=False,
+                           finished_at=datetime.datetime.now(datetime.timezone.utc).isoformat(timespec="seconds"))
+            write_summary(args.summary, summary)
+            print(f"Run aborted; partial summary written to {args.summary}.", file=sys.stderr)
+        if isinstance(error, Refused):
+            print(f"Refused: {error}", file=sys.stderr)
+            return 1
+        raise
+
+
+def exercise(args, origin, key, context, management, cap, started, guard, client, summary, before, sessions):
+    run_id = summary["run_id"]
     summary["discovery"] = discovery(origin, key, context, args.model)
     print(f"{'PASS' if summary['discovery']['result'] == 'pass' else 'FAIL'} discovery")
-    sessions, outcomes, spent = {}, {}, [0]
+    outcomes, spent = {}, [0]
 
     def charge(session):
         # The run's spend so far, from the gateway (known cost plus holds).
