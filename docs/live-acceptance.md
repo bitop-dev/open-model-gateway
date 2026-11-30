@@ -64,3 +64,85 @@ Each real inference test can incur charges. Agree a total request/spend envelope
 Disable test deployments, revoke test keys, remove test credential mounts when finished, and preserve accounting/audit history. Record only sanitized request IDs, status, observed usage/cost states, image/schema versions and pass/fail outcomes. Do not erase unknown holds or mutate old price versions to make the report look clean.
 
 Production approval still requires security/abuse and multi-replica load testing, monitoring/alerts, off-host encrypted backups and restore/cutover rehearsal. Provider-invoice reconciliation, internal chargeback and customer billing are distinct from this gateway's configured-rate estimates; their scope must be agreed separately.
+
+## 6. Claude Code certification (#73)
+
+This is the runbook for the paid real-client run. **It has not been run, and no Claude Code certification has passed.** The owner starts the run. Nothing in the repository runs it automatically.
+
+### Scope (owner decisions of 2026-10-12 and 2026-11-13)
+
+- **Four runs, one model each, in this order:**
+  1. Claude Sonnet: one first validation run.
+  2. Claude Haiku: the main run (thinking, caching, beta headers).
+  3. `gpt-6-luna` through OpenAI.
+  4. `kimi-k3` through OpenRouter.
+
+  Confirm each exact provider model id from the provider's model list before any paid call.
+- **Cap: $10 in total**, as a lifetime budget of $10 on the one gateway key Claude Code uses, covering all four runs.
+  - The dedicated workspace also carries a budget of at most $10. The script refuses to start unless the workspace budget it can see is at most `--max-usd`, which defaults to 10 and cannot be set higher.
+  - Prices are entered from the providers' pricing pages and checked before the first paid call. A missing price makes a budgeted request fail closed.
+  - The key's budget cannot be read with an admin token, so it is set and checked by hand (below).
+- **Where:** a short-lived cluster dev environment, removed after the run. Which environment is the owner's decision (open).
+  - Claude Code only ever receives the gateway inference key.
+  - Provider API keys are cluster Secrets referenced by the gateway's connections, never forwarded, printed or committed.
+  - The gateway is reached at an **HTTPS origin** (pass `--ca-file` for a private CA), or through a `kubectl port-forward` at the literal `http://127.0.0.1:<port>` or `http://[::1]:<port>` with `--loopback-http`. Every other `http://` origin is refused.
+- **On mocks only:** costly edge cases such as "prompt is too long".
+
+### Before the first paid call
+
+1. **Environment:** the gateway image under test, migrations applied, runtime grants applied, and one provider connection each for Anthropic, OpenAI and OpenRouter. Each connection's credential is a cluster Secret reference.
+2. **Models.** For each of the four models: one deployment, a price from the provider's pricing page, and `messages` in its supported protocols. Anthropic routes need cache reads and both cache-write TTLs priced. Also add one more model alias that the key is **not** granted; it is the refusal control's `--denied-model`.
+3. **Workspace.** Create a dedicated Team workspace, grant it the four models, and set a lifetime budget of at most $10 on it.
+4. **Inference key.** Issue one short-lived workspace key (1 day), restricted to the four models, with a lifetime budget of $10. Save it in a private file (`chmod 600`).
+5. **Admin API token.** Create one with the `platform:read` scope only (1 day, IP allowlist of the operator's address), in another private file. The script reads accounting with it: Logs request detail, attempts, holds and the workspace budget. It never uses it for inference, and never uses the inference key for management.
+6. **Claude Code.** Install exactly 2.1.326 (`claude --version` must print `2.1.326 (Claude Code)`). The script refuses any other version.
+
+### The command (once per model)
+
+```sh
+python3 -I scripts/claude-code-certification.py \
+  --origin https://YOUR-GATEWAY-HOST \
+  --model THE-MODEL-ALIAS --route native|translated \
+  --denied-model THE-UNGRANTED-ALIAS \
+  --workspace-id THE-WORKSPACE-UUID \
+  --key-file /PRIVATE/PATH/inference-key \
+  --admin-token-file /PRIVATE/PATH/admin-token \
+  --summary /PRIVATE/PATH/summary-THE-MODEL.json \
+  --allow-paid-request
+```
+
+`--route native` is for the Anthropic models and `--route translated` for `gpt-6-luna` and `kimi-k3`.
+
+- **Default request shape.** Claude Code runs with its default request shape: its mid-conversation system message carries a cache hint, which a translated route validates and drops ([#931](protocol-matrix.md#mid-conversation-system-messages-931)). `--disable-experimental-betas` runs it with `CLAUDE_CODE_DISABLE_EXPERIMENTAL_BETAS=1` instead, and the summary records which shape ran.
+- **Port-forward.** For a `kubectl port-forward`, use `--origin http://127.0.0.1:<port> --loopback-http`.
+
+Without `--allow-paid-request` the script exits before reading either credential. It then runs as follows.
+
+- **Client.** It runs the pinned CLI headless in a throwaway directory, with an environment built from nothing: no operator settings, credentials or MCP servers, and non-essential traffic, telemetry and auto-update disabled. Its own management and discovery calls use no ambient proxy and no redirect. A local proxy refuses every destination except the gateway host, and names any it refused in the summary.
+- **Scenarios**, each a separate invocation with its own `X-Session-Id` (`omg-cc-cert-<run>-<scenario>`): discovery (`GET /v1/models`), a streamed text turn, the refusal control (the denied alias), a tool turn that reads and edits a file in the throwaway directory, a thinking turn, a cache write, a cache read, `/compact`, and a turn cancelled mid-stream.
+- **Bounds.** At most 11 turns in all and 1,024 output tokens per turn (thinking 512). The run stops at the first unexpected result. After each scenario it reads the run's spend from the gateway and stops at `--max-usd`.
+- **Accounting check**, after every request is terminal, up to three minutes:
+  - every attempt is terminal and no reservation is left pending;
+  - no unknown cost without a hold;
+  - the cancelled turn is settled from reported usage, or keeps its hold as unknown (never zero);
+  - the refusal control left no request;
+  - the workspace budget moved by exactly the run's known cost plus holds.
+- **Summary.** It writes one JSON summary: versions, the route, scenario results, request ids, usage-present flags, cost states and budget windows. Neither the summary nor the terminal ever shows a key, token, prompt, response text or upstream error body. Exit 0 means every required check passed, 1 means one failed, and 2 means a precondition refused the run.
+
+### What each run must show
+
+| Run | Required | Recorded only |
+| --- | --- | --- |
+| Claude Sonnet, Claude Haiku (`--route native`) | Every scenario and the accounting check pass. The thinking turn returns a thinking block, and the cache read reports `cache_read_input_tokens`. | |
+| `gpt-6-luna`, `kimi-k3` (`--route translated`) | Every other scenario and the accounting check pass. | Thinking and the cache read (`not_observed` is not a failure): OpenAI Chat returns no reasoning text, OpenRouter may return unsigned thinking, and either provider may or may not report a cache read. |
+
+Run them in the order above. Stop at the first run that does not pass: keep its summary and do not start the next. Before each run, check the key's remaining lifetime budget in the dashboard (Workspace › Keys).
+
+### Record, then close out
+
+- **Record:** the four summaries, the image digest, the migration version, each route's price version id, and the Claude Code version. Then check the request ids against the dashboard: Logs filtered by session `omg-cc-cert-<run>-*`, each request's attempts and cost state; Usage & costs for the workspace; Holds.
+- **Close out:** revoke the inference key and the admin token, disable the deployments and connections, remove the provider Secrets, and remove the environment. Keep accounting and audit history. Never edit holds or prices to make the record look clean. Attach the sanitized summaries to #73. Only then may the docs say what passed.
+
+### Rehearsal
+
+To rehearse without a paid call, point the script at a loopback gateway whose upstream is a mock OpenAI-compatible (vLLM-style) server, behind a local TLS front with its CA passed by `--ca-file`, and use `--route translated`. Release builds send Anthropic routes only to `api.anthropic.com`, so a rehearsal cannot exercise a native Anthropic route: signed thinking, native cache pricing and beta forwarding upstream are checked only by the paid run.
