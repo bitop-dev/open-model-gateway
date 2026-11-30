@@ -1280,7 +1280,7 @@
           "unknown_parts": "reject",
           "duplicate_fields": "reject",
           "field_bytes": 64,
-          "ordering": "When purpose precedes file, file must be the last part and all expiry fields must precede it. When file precedes purpose, expiry fields may precede or follow the file; trailing purpose/expiry fields are read before the provisional upload is committed, moved or discarded.",
+          "ordering": "When purpose precedes file, the file is checked for that purpose while it streams; expiry fields may precede or follow the file (trailing ones are read before the upload is committed), and a purpose repeated after it is a duplicate field. When file precedes purpose, expiry fields may precede or follow the file; trailing purpose/expiry fields are read before the provisional upload is committed, moved or discarded.",
           "expiry": "anchor=created_at and seconds must appear together; seconds in 3600..2592000",
           "file_content_rules": {
             "non_empty": true,

@@ -1,8 +1,9 @@
 """Runs one SDK inventory file (docs/sdk-inventory, #562) through the official
-OpenAI Python SDK against a loopback gateway whose mock upstream echoes the
-request it received as the reply's text. Prints one JSON report on stdout; a
-failure lists the row, the case and what happened instead. Never run against
-a provider: the base URL must be an explicit loopback fixture.
+OpenAI Python SDK against a loopback gateway in front of a recording mock
+upstream. Prints one JSON report on stdout; a failure lists the row, the case
+and what happened instead. Never run against a provider: both URLs must be
+explicit loopback fixtures. The format and its semantics are the Node
+runner's (tests/sdk-inventory.mjs); the two agree case by case.
 
 The SDK comes from tests/requirements-openai-python.txt
 (exact versions and hashes); the gateway test that runs this script
@@ -17,16 +18,19 @@ import os
 import sys
 import typing
 import urllib.parse
+import urllib.request
 
 import openai
 
 SDK = "openai-python"
 base = os.environ.get("SDK_TEST_BASE_URL", "")
+upstream = os.environ.get("SDK_TEST_UPSTREAM_URL", "")
 key = os.environ.get("SDK_TEST_API_KEY", "")
 path = os.environ.get("SDK_INVENTORY_FILE", "")
-assert base and key and path, "explicit fixture URL, key and inventory file required"
-url = urllib.parse.urlsplit(base)
-assert url.scheme == "http" and url.hostname == "127.0.0.1" and url.port
+assert base and upstream and key and path, "explicit fixture URLs, key and inventory file required"
+for fixture_url in (base, upstream):
+    url = urllib.parse.urlsplit(fixture_url)
+    assert url.scheme == "http" and url.hostname == "127.0.0.1" and url.port
 
 with open(path, encoding="utf-8") as f:
     inventory = json.load(f)
@@ -38,6 +42,7 @@ client = openai.OpenAI(api_key=key, base_url=f"{base}/v1", max_retries=0)
 failures = []
 accepted = 0
 refused = 0
+dispatched = 0
 
 
 def resolve(name):
@@ -46,7 +51,7 @@ def resolve(name):
 
 
 def literal(hint):
-    """The first string literal in a `type` annotation (Required, Optional)."""
+    """The first string literal in an annotation (Required, Optional)."""
     for arg in typing.get_args(hint) or ():
         found = literal(arg)
         if found:
@@ -55,9 +60,9 @@ def literal(hint):
 
 
 # The SDK's documented request surface: the keys of each params TypedDict the
-# inventory names, and the `type` of each member of each union it names. An
-# SDK update that documents something new fails here until the inventory has a
-# row for it.
+# inventory names (inherited keys included), and the discriminator of each
+# member of each union it names. An SDK update that documents something new
+# fails here until the inventory has a row for it.
 fields = [row["field"] for row in inventory["rows"]]
 
 
@@ -80,19 +85,21 @@ for field, name in required:
     if not covers(field):
         failures.append({"row": field, "problem": f"{SDK} documents `{field}` ({name}); the inventory has no row for it"})
 
+MISSING = inspect.Parameter.empty
+
 
 def at(value, dotted):
     for part in dotted.split("."):
         if isinstance(value, list):
             if not (part.isdigit() and int(part) < len(value)):
-                return inspect.Parameter.empty
+                return MISSING
             value = value[int(part)]
         elif isinstance(value, dict):
-            value = value.get(part, inspect.Parameter.empty)
-            if value is inspect.Parameter.empty:
-                return inspect.Parameter.empty
+            if part not in value:
+                return MISSING
+            value = value[part]
         else:
-            return inspect.Parameter.empty
+            return MISSING
     return value
 
 
@@ -109,67 +116,120 @@ def same(a, b):
     return type(a) is type(b) and a == b
 
 
-def check_upstream(sent, expected):
+def compare(label, actual, expected):
+    """`expected`: dotted paths into `actual` and the value each must have;
+    "$absent" means the key is not there, "$present" that it is."""
     for dotted, want in (expected or {}).items():
-        got = at(sent, dotted)
+        got = at(actual, dotted)
+        missing = got is MISSING
         if want == "$absent":
-            if got is not inspect.Parameter.empty:
-                return f"upstream {dotted}: expected $absent, got {json.dumps(got)}"
-        elif got is inspect.Parameter.empty or not same(got, want):
-            shown = "undefined" if got is inspect.Parameter.empty else json.dumps(got)
-            return f"upstream {dotted}: expected {json.dumps(want)}, got {shown}"
+            ok = missing
+        elif want == "$present":
+            ok = not missing
+        else:
+            ok = not missing and same(got, want)
+        if not ok:
+            shown = "undefined" if missing else json.dumps(got)
+            return f"{label} {dotted}: expected {json.dumps(want)}, got {shown}"
     return None
 
 
-owner = client
-for part in surface["call"].split(".")[:-1]:
-    owner = getattr(owner, part)
-method = getattr(owner, surface["call"].split(".")[-1])
+def received():
+    """What the mock upstream has received: how many requests, and the last body."""
+    with urllib.request.urlopen(f"{upstream}/__inventory/received") as reply:
+        assert reply.status == 200
+        return json.load(reply)
+
+
+def method_of(call):
+    owner = client
+    for part in call.split(".")[:-1]:
+        owner = getattr(owner, part)
+    return getattr(owner, call.split(".")[-1])
+
+
+# `fixtures`: requests made once, before the cases, whose results the cases
+# name ("$file" stands for the created object's `take` field). An argument
+# {"$upload": {"name", "text"}} is a file of that name and content.
+bound = {}
+
+
+def substitute(value):
+    if isinstance(value, dict):
+        if "$upload" in value:
+            return (value["$upload"]["name"], value["$upload"]["text"].encode("utf-8"))
+        return {k: substitute(v) for k, v in value.items()}
+    if isinstance(value, list):
+        return [substitute(v) for v in value]
+    return bound.get(value, value) if isinstance(value, str) else value
+
+
+for fixture in inventory.get("fixtures", []):
+    made = method_of(fixture["call"])(**substitute(fixture["args"]))
+    bound[fixture["bind"]] = getattr(made, fixture["take"])
+    assert bound[fixture["bind"]], f"fixture {fixture['bind']}: no {fixture['take']}"
+
+method = method_of(surface["call"])
 parameters = set(inspect.signature(method).parameters)
+reads = inventory["endpoints"][0].startswith("GET ")
 
 
 def call(body):
-    """SDK parameters as keyword arguments; anything else (a field the SDK
-    does not document) in `extra_body`, as a Python caller would send it."""
+    """Path parameters and SDK parameters as keyword arguments; anything else
+    (a field the SDK does not document) in `extra_body`, or `extra_query` for a
+    GET, as a Python caller would send it."""
     known = {k: v for k, v in body.items() if k in parameters}
     extra = {k: v for k, v in body.items() if k not in parameters}
-    return method(**known, **({"extra_body": extra} if extra else {}))
+    if extra:
+        known["extra_query" if reads else "extra_body"] = extra
+    return method(**known)
 
 
-def received(value, streamed):
-    """The upstream request the reply echoes, after the SDK parsed the reply."""
-    if inventory["kind"] == "chat":
-        if not streamed:
-            assert value.object == "chat.completion"
-            assert value.choices[0].finish_reason == "stop"
-            return json.loads(value.choices[0].message.content)
-        text, finished = "", 0
-        for chunk in value:
-            if chunk.choices:
-                text += chunk.choices[0].delta.content or ""
-                finished += chunk.choices[0].finish_reason == "stop"
+def as_json(value):
+    return value.to_dict() if hasattr(value, "to_dict") else value
+
+
+def result(value, streamed):
+    """The SDK's parsed result as JSON, after reading a stream to its end."""
+    kind = inventory["kind"]
+    if kind == "chat" and streamed:
+        finished = sum(1 for chunk in value if chunk.choices and chunk.choices[0].finish_reason == "stop")
         assert finished == 1, "one terminal chunk"
-        return json.loads(text)
-    if not streamed:
-        assert value.object == "response" and value.status == "completed"
-        return json.loads(value.output_text)
-    text, completed = "", 0
-    for event in value:
-        assert event.type not in ("error", "response.failed"), event.type
-        if event.type == "response.output_text.delta":
-            text += event.delta
-        completed += event.type == "response.completed"
-    assert completed == 1, "one response.completed"
-    return json.loads(text)
+        return {"stream": "ended"}
+    if kind == "responses" and streamed:
+        completed = 0
+        for event in value:
+            assert event.type not in ("error", "response.failed"), event.type
+            completed += event.type == "response.completed"
+        assert completed == 1, "one response.completed"
+        return {"stream": "ended"}
+    if kind == "page":
+        return {"data": [as_json(item) for item in value.data], "has_more": getattr(value, "has_more", None)}
+    if kind == "content":
+        return {"text": value.text}
+    return as_json(value)
 
 
 for row in inventory["rows"]:
     for index, case in enumerate(row.get("cases", [])):
-        body = copy.deepcopy({**inventory["base"], **case.get("set", {})})
+        body = substitute(copy.deepcopy({**inventory["base"], **case.get("set", {})}))
         where = {"row": row["field"], "case": index, "set": case.get("set")}
+        before = received()["count"]
+        error = value = None
         try:
-            sent = received(call(body), body.get("stream") is True)
-        except openai.APIStatusError as error:
+            value = result(call(body), body.get("stream") is True)
+        except Exception as failure:  # noqa: BLE001 - classified below, never hidden
+            error = failure
+        after = received()
+        reached = after["count"] - before
+        expected_reach = 1 if case.get("upstream") else 0
+        if reached != expected_reach:
+            failures.append({**where, "problem": f"{reached} upstream requests; the inventory says {expected_reach}"})
+        dispatched += reached
+        if error is not None:
+            if not isinstance(error, openai.APIStatusError):
+                failures.append({**where, "problem": f"not an API error: {type(error).__name__}: {error}"[:300]})
+                continue
             observed = {
                 "status": error.status_code,
                 "type": getattr(error, "type", None),
@@ -185,15 +245,17 @@ for row in inventory["rows"]:
             if any(observed[k] != want[k] for k in ("status", "type", "code", "param")):
                 failures.append({**where, "problem": "refused with another error", "expected": want, "observed": observed})
             continue
-        except Exception as error:  # noqa: BLE001 - reported, not hidden
-            failures.append({**where, "problem": f"not an API error: {type(error).__name__}: {error}"[:300]})
-            continue
         if case["expect"] != "accepted":
-            failures.append({**where, "problem": "accepted; the inventory says refused", "upstream": sent})
+            failures.append({**where, "problem": "accepted; the inventory says refused", "response": value})
             continue
         accepted += 1
-        problem = check_upstream(sent, case.get("upstream"))
+        problem = (case.get("upstream") and compare("upstream", after["last"], case["upstream"])) or compare(
+            "response", value, substitute(case.get("response"))
+        )
         if problem:
             failures.append({**where, "problem": problem})
 
-json.dump({"sdk": SDK, "accepted": accepted, "refused": refused, "failures": failures}, sys.stdout)
+json.dump(
+    {"sdk": SDK, "accepted": accepted, "refused": refused, "dispatched": dispatched, "failures": failures},
+    sys.stdout,
+)

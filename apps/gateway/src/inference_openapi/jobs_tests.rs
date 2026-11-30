@@ -251,9 +251,9 @@ mod fixtures {
         assert_eq!(file.status, StatusCode::OK, "file upload status");
         fixtures.observe(&file);
         let file_id = id(&file);
-        // A known purpose switches receive() to into_last_part: unlike the
-        // file-before-purpose control below, no trailing expiry is accepted.
-        let invalid_order = format!(
+        // A known purpose still reads the fields after the file: the Node SDK
+        // sends `{purpose, file, expires_after}` in that order.
+        let trailing_expiry = format!(
             "--B\r\nContent-Disposition: form-data; name=\"purpose\"\r\n\r\nbatch\r\n--B\r\nContent-Disposition: form-data; name=\"file\"; filename=\"input.jsonl\"\r\n\r\n{line}\r\n--B\r\nContent-Disposition: form-data; name=\"expires_after[anchor]\"\r\n\r\ncreated_at\r\n--B\r\nContent-Disposition: form-data; name=\"expires_after[seconds]\"\r\n\r\n3600\r\n--B--\r\n"
         );
         let c = capture(
@@ -266,25 +266,19 @@ mod fixtures {
                         .uri("/v1/files")
                         .header("authorization", format!("Bearer {key}"))
                         .header("content-type", "multipart/form-data; boundary=B")
-                        .body(Body::from(invalid_order))
+                        .body(Body::from(trailing_expiry))
                         .unwrap(),
                 )
                 .await
                 .unwrap(),
         )
         .await;
-        assert_eq!(
-            c.status,
-            StatusCode::BAD_REQUEST,
-            "purpose-first trailing expiry status"
-        );
-        let error: Value =
-            serde_json::from_slice(&c.bytes).expect("validated ordering refusal JSON kind");
+        assert_eq!(c.status, StatusCode::OK, "purpose-first trailing expiry status");
+        let stored: Value = serde_json::from_slice(&c.bytes).expect("uploaded file JSON kind");
         assert!(
-            error["error"]["code"] == "invalid_request_error"
-                && error["error"]["param"].is_null()
-                && error["error"]["message"] == "Malformed multipart body",
-            "purpose-first trailing expiry refusal kind"
+            stored["purpose"] == "batch"
+                && stored["expires_at"].as_i64() == stored["created_at"].as_i64().map(|t| t + 3600),
+            "purpose-first trailing expiry applies"
         );
         fixtures.observe(&c);
 
@@ -1125,7 +1119,7 @@ fn inference_openapi_followup_video_multipart_matches_json_bounds() {
     }
 }
 
-const FILE_UPLOAD_ORDERING: &str = "When purpose precedes file, file must be the last part and all expiry fields must precede it. When file precedes purpose, expiry fields may precede or follow the file; trailing purpose/expiry fields are read before the provisional upload is committed, moved or discarded.";
+const FILE_UPLOAD_ORDERING: &str = "When purpose precedes file, the file is checked for that purpose while it streams; expiry fields may precede or follow the file (trailing ones are read before the upload is committed), and a purpose repeated after it is a duplicate field. When file precedes purpose, expiry fields may precede or follow the file; trailing purpose/expiry fields are read before the provisional upload is committed, moved or discarded.";
 
 fn exact_file_ordering(doc: &serde_json::Value) -> bool {
     doc["paths"]["/v1/files"]["post"]["x-omg-multipart"]["ordering"].as_str()

@@ -42,8 +42,8 @@ The File object:
 
 The upload streams straight into the store. The gateway holds one network chunk plus the first 4 KiB of the file (for type checks) in memory, never the whole file.
 
-- **Field order.** OpenAI's Python SDK sends `purpose` before `file`; its Node SDK sends `file` first. Both work:
-  - **Purpose first:** the purpose is checked before any byte is stored, and the type check runs while streaming.
+- **Field order.** OpenAI's Python SDK sends `purpose` before `file`; its Node SDK sends the fields in the caller's order, `file` first in its examples. Every order works:
+  - **Purpose first:** the purpose is checked before any byte is stored, and the type check runs while streaming. An `expires_after` sent after the file (the Node SDK's `{purpose, file, expires_after}`) is read once the file is staged; a `purpose` sent again after it is a duplicate field (400).
   - **File first:** the file is staged under a provisional purpose (batch input for `.jsonl` names, otherwise a user file), the trailing fields are read, and then the file is committed, moved to the right purpose (a streamed re-encryption, never buffered) or discarded. Either way only the final file remains.
 - **Size.** At most `GATEWAY_FILES_MAX_BYTES` (default 200 MiB, 1 KiB–8 GiB). Larger uploads return `413 file_too_large`.
 - **Filename.** Only the last path segment is kept. Control and bidirectional-override characters are dropped, and the name is bounded to 255 characters.

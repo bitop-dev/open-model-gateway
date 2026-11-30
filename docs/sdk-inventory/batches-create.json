@@ -1,0 +1,60 @@
+{
+ "endpoints": ["POST /v1/batches"],
+ "kind": "object",
+ "test": "apps/gateway/src/protocols/sdk_inventory_tests.rs::openai_sdks_batches",
+ "route": "Gateway-run batches (metadata.omg_mode=gateway) of an uploaded line file; creating, listing, reading and cancelling one calls no upstream.",
+ "surfaces": {
+  "openai-node": {
+   "package": "openai@7.63.0",
+   "call": "batches.create",
+   "declarations": [
+    "node_modules/openai/resources/batches.d.ts",
+    "node_modules/openai/resources/shared.d.ts",
+    "node_modules/openai/core/pagination.d.ts"
+   ],
+   "interfaces": {
+    "": "BatchCreateParams",
+    "output_expires_after": "BatchCreateParams.OutputExpiresAfter"
+   }
+  },
+  "openai-python": {
+   "package": "openai==3.51.0",
+   "call": "batches.create",
+   "typeddicts": {
+    "": "openai.types.batch_create_params:BatchCreateParams",
+    "output_expires_after": "openai.types.batch_create_params:OutputExpiresAfter"
+   }
+  }
+ },
+ "base": {"input_file_id": "$input", "endpoint": "/v1/chat/completions", "completion_window": "24h", "metadata": {"omg_mode": "gateway"}},
+ "fixtures": [{"bind": "$input", "call": "files.create", "args": {"purpose": "batch", "file": {"$upload": {"name": "lines.jsonl", "text": "{\"custom_id\": \"a\", \"method\": \"POST\", \"url\": \"/v1/chat/completions\", \"body\": {\"model\": \"company/smart\", \"messages\": [{\"role\": \"user\", \"content\": \"hi\"}], \"max_tokens\": 5}}\n"}}}, "take": "id"}],
+ "rows": [
+  {"field": "input_file_id", "cases": [
+   {"expect": "accepted", "set": {}, "response": {"object": "batch", "input_file_id": "$input", "endpoint": "/v1/chat/completions"}},
+   {"expect": "refused", "set": {"input_file_id": "file-00000000000000000000000000"}, "error": {"status": 404, "type": "invalid_request_error", "code": "not_found", "param": null}}
+  ]},
+  {"field": "endpoint", "cases": [
+   {"expect": "refused", "set": {"endpoint": "/v1/completions"}, "error": {"status": 400, "type": "unsupported_capability", "code": "unsupported_capability", "param": null}},
+   {"expect": "refused", "set": {"endpoint": "/v1/moderations"}, "error": {"status": 400, "type": "unsupported_capability", "code": "unsupported_capability", "param": null}}
+  ]},
+  {"field": "completion_window", "cases": [
+   {"expect": "refused", "set": {"completion_window": "1h"}, "error": {"status": 400, "type": "invalid_request_error", "code": "invalid_request_error", "param": null}}
+  ]},
+  {"field": "metadata", "cases": [
+   {"expect": "accepted", "set": {"metadata": {"omg_mode": "gateway", "team": "a"}}, "response": {"metadata": null, "input_file_id": "$input"}},
+   {"expect": "refused", "set": {"metadata": {"omg_mode": "elsewhere"}}, "error": {"status": 400, "type": "invalid_request_error", "code": "invalid_metadata", "param": null}}
+  ]},
+  {"field": "output_expires_after", "cases": [
+   {"expect": "refused", "set": {"output_expires_after": {"anchor": "created_at", "seconds": 3600}}, "error": {"status": 400, "type": "unsupported_capability", "code": "unsupported_capability", "param": null}}
+  ]},
+  {"field": "output_expires_after.anchor", "cases": [
+   {"expect": "refused", "set": {"output_expires_after": {"anchor": "created_at", "seconds": 86400}}, "error": {"status": 400, "type": "unsupported_capability", "code": "unsupported_capability", "param": null}}
+  ]},
+  {"field": "output_expires_after.seconds", "cases": [
+   {"expect": "refused", "set": {"output_expires_after": {"anchor": "created_at", "seconds": 7200}}, "error": {"status": 400, "type": "unsupported_capability", "code": "unsupported_capability", "param": null}}
+  ]},
+  {"field": "(unknown field)", "cases": [
+   {"expect": "refused", "set": {"unknown": 1}, "error": {"status": 400, "type": "invalid_request_error", "code": "invalid_request_error", "param": null}}
+  ]}
+ ]
+}

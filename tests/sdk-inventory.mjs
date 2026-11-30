@@ -1,23 +1,26 @@
 // Runs one SDK inventory file (docs/sdk-inventory, #562) through the official
-// OpenAI Node SDK against a loopback gateway whose mock upstream echoes the
-// request it received as the reply's text. Prints one JSON report on stdout;
-// a failure lists the row, the case and what happened instead. Never run
-// against a provider: the base URL must be an explicit loopback fixture.
+// OpenAI Node SDK against a loopback gateway in front of a recording mock
+// upstream. Prints one JSON report on stdout; a failure lists the row, the
+// case and what happened instead. Never run against a provider: both URLs must
+// be explicit loopback fixtures.
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
-import OpenAI from "openai";
+import OpenAI, { toFile } from "openai";
 
 const root = join(dirname(fileURLToPath(import.meta.url)), "..");
 const base = process.env.SDK_TEST_BASE_URL;
+const upstream = process.env.SDK_TEST_UPSTREAM_URL;
 const key = process.env.SDK_TEST_API_KEY;
 const file = process.env.SDK_INVENTORY_FILE;
-assert.ok(base && key && file, "explicit fixture URL, key and inventory file required");
-const url = new URL(base);
-assert.equal(url.protocol, "http:");
-assert.equal(url.hostname, "127.0.0.1");
-assert.ok(url.port);
+assert.ok(base && upstream && key && file, "explicit fixture URLs, key and inventory file required");
+for (const fixture of [base, upstream]) {
+  const url = new URL(fixture);
+  assert.equal(url.protocol, "http:");
+  assert.equal(url.hostname, "127.0.0.1");
+  assert.ok(url.port);
+}
 
 const SDK = "openai-node";
 const inventory = JSON.parse(readFileSync(file, "utf8"));
@@ -30,16 +33,18 @@ const client = new OpenAI({ apiKey: key, baseURL: `${base}/v1`, maxRetries: 0 })
 const failures = [];
 let accepted = 0;
 let refused = 0;
+let dispatched = 0;
 
 // The SDK's documented request surface, read from its installed type
 // declarations: the members of each params interface the inventory names
 // (`interfaces`: a field prefix → one or more interfaces, `Namespace.Name`
-// for a nested one) and the discriminator of each member of each union it
-// names (`unions`: a field → a union type, or `{union, by}` when members are
-// told apart by another field than `type`, such as a message's `role`; one row
-// `field[value]` per member). An SDK update that documents something new fails
-// here until the inventory has a row for it. Comments are removed first: their
-// text holds braces and colons that are not declarations.
+// for a nested one, members of the interfaces it `extends` included) and the
+// discriminator of each member of each union it names (`unions`: a field → a
+// union type, or `{union, by}` when members are told apart by another field
+// than `type`, such as a message's `role`; one row `field[value]` per member).
+// An SDK update that documents something new fails here until the inventory
+// has a row for it. Comments are removed first: their text holds braces and
+// colons that are not declarations.
 const sources = surface.declarations.map((f) => readFileSync(join(root, f), "utf8")
   .replace(/\/\*[\s\S]*?\*\//g, "").replace(/^\s*\/\/.*$/gm, ""));
 function block(source, from) {
@@ -47,7 +52,7 @@ function block(source, from) {
   let depth = 0;
   for (let i = open; i < source.length; i++) {
     if (source[i] === "{") depth++;
-    if (source[i] === "}" && --depth === 0) return source.slice(open, i + 1);
+    if (source[i] === "}" && --depth === 0) return [source.slice(from, open), source.slice(open, i + 1)];
   }
   throw new Error("unbalanced declarations");
 }
@@ -59,17 +64,19 @@ function find(name) {
     for (const scope of scopes) {
       const at = text.search(new RegExp(`(export )?(declare )?namespace ${scope} \\{`));
       if (at < 0) continue search;
-      text = block(text, at);
+      text = block(text, at)[1];
     }
-    const at = text.search(new RegExp(`(export )?interface ${inner} \\{`));
+    const at = text.search(new RegExp(`(export )?interface ${inner}( extends [^{]+)? \\{`));
     if (at >= 0) return block(text, at);
   }
   throw new Error(`${name} is in none of ${surface.declarations}`);
 }
 function members(name) {
-  const fields = [];
+  const [head, body] = find(name);
+  const parents = head.match(/ extends ([^{]+)/)?.[1].split(",").map((p) => p.trim().replace(/<.*$/, "")) ?? [];
+  const fields = parents.flatMap(members);
   let depth = 0;
-  for (const line of find(name).split("\n")) {
+  for (const line of body.split("\n")) {
     const member = depth === 1 && line.match(/^\s*([a-z0-9_]+)\??:\s*(.*)$/);
     if (member) fields.push([member[1], member[2]]);
     for (const c of line) {
@@ -114,72 +121,110 @@ function at(value, path) {
   }
   return value;
 }
-// `upstream`: dotted paths into the body the provider received; "$absent"
-// means the key is not there.
 // JSON with sorted keys: object member order is not part of the contract.
 const canonical = (v) => JSON.stringify(v, (_, x) => x && typeof x === "object" && !Array.isArray(x)
   ? Object.fromEntries(Object.entries(x).sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0))) : x);
-function checkUpstream(sent, expected) {
+// `expected`: dotted paths into `actual` and the value each must have;
+// "$absent" means the key is not there, "$present" that it is.
+function compare(label, actual, expected) {
   for (const [path, want] of Object.entries(expected ?? {})) {
-    const got = at(sent, path);
-    if (want === "$absent" ? got !== undefined : canonical(got) !== canonical(want)) {
-      return `upstream ${path}: expected ${JSON.stringify(want)}, got ${JSON.stringify(got)}`;
-    }
+    const got = at(actual, path);
+    const ok = want === "$absent" ? got === undefined
+      : want === "$present" ? got !== undefined : canonical(got) === canonical(want);
+    if (!ok) return `${label} ${path}: expected ${JSON.stringify(want)}, got ${JSON.stringify(got)}`;
   }
   return null;
 }
-const path = surface.call.split(".");
-const owner = path.slice(0, -1).reduce((o, k) => o[k], client);
-const call = (body) => owner[path.at(-1)](body);
 
-// The upstream request the reply echoes, after the SDK parsed the reply.
-async function received(value, streamed) {
-  if (inventory.kind === "chat") {
-    if (!streamed) {
-      assert.equal(value.object, "chat.completion");
-      assert.equal(value.choices[0].finish_reason, "stop");
-      return JSON.parse(value.choices[0].message.content);
-    }
-    let text = "";
-    let finished = 0;
-    for await (const chunk of value) {
-      text += chunk.choices[0]?.delta?.content ?? "";
-      if (chunk.choices[0]?.finish_reason === "stop") finished++;
-    }
-    assert.equal(finished, 1, "one terminal chunk");
-    return JSON.parse(text);
-  }
-  if (!streamed) {
-    assert.equal(value.object, "response");
-    assert.equal(value.status, "completed");
-    return JSON.parse(value.output_text);
-  }
-  let text = "";
-  let completed = 0;
-  for await (const event of value) {
-    assert.ok(!["error", "response.failed"].includes(event.type), event.type);
-    if (event.type === "response.output_text.delta") text += event.delta;
-    if (event.type === "response.completed") completed++;
-  }
-  assert.equal(completed, 1, "one response.completed");
-  return JSON.parse(text);
+// What the mock upstream has received: how many requests, and the last body.
+async function received() {
+  const reply = await fetch(`${upstream}/__inventory/received`);
+  assert.equal(reply.status, 200);
+  return reply.json();
 }
+
+// `fixtures`: requests made once, before the cases, whose results the cases
+// name: `{"bind": "$file", "call": "files.create", "args": {…}, "take": "id"}`
+// makes "$file" in a case stand for the created object's `id`. An argument
+// `{"$upload": {"name", "text"}}` is a file of that name and content.
+const bound = {};
+const owner = (call) => call.split(".").slice(0, -1).reduce((o, k) => o[k], client);
+async function upload(value) {
+  if (Array.isArray(value)) return Promise.all(value.map(upload));
+  if (!value || typeof value !== "object") return typeof value === "string" && value in bound ? bound[value] : value;
+  if (value.$upload) return toFile(Buffer.from(value.$upload.text, "utf8"), value.$upload.name);
+  return Object.fromEntries(await Promise.all(Object.entries(value).map(async ([k, v]) => [k, await upload(v)])));
+}
+for (const fixture of inventory.fixtures ?? []) {
+  const made = await owner(fixture.call)[fixture.call.split(".").at(-1)](await upload(fixture.args));
+  bound[fixture.bind] = made[fixture.take];
+  assert.ok(bound[fixture.bind], `fixture ${fixture.bind}: no ${fixture.take}`);
+}
+
+// One call of the endpoint's SDK method: path parameters (`path`, in order)
+// first, then the body or query, as the SDK takes them.
+const method = surface.call.split(".").at(-1);
+async function call(body) {
+  const args = (surface.path ?? []).map((name) => {
+    const value = body[name];
+    delete body[name];
+    return value;
+  });
+  const rest = Object.keys(body).length > 0 ? [body] : [];
+  return owner(surface.call)[method](...args, ...rest);
+}
+
+// The SDK's parsed result as JSON, after reading a stream to its end.
+async function result(value, streamed) {
+  switch (inventory.kind) {
+    case "chat":
+      if (!streamed) return JSON.parse(JSON.stringify(value));
+      {
+        let finished = 0;
+        for await (const chunk of value) if (chunk.choices[0]?.finish_reason === "stop") finished++;
+        assert.equal(finished, 1, "one terminal chunk");
+        return { stream: "ended" };
+      }
+    case "responses":
+      if (!streamed) return JSON.parse(JSON.stringify(value));
+      {
+        let completed = 0;
+        for await (const event of value) {
+          assert.ok(!["error", "response.failed"].includes(event.type), event.type);
+          if (event.type === "response.completed") completed++;
+        }
+        assert.equal(completed, 1, "one response.completed");
+        return { stream: "ended" };
+      }
+    case "page":
+      return { data: JSON.parse(JSON.stringify(value.data)), has_more: value.has_more ?? null };
+    case "content":
+      return { text: await value.text() };
+    default:
+      return JSON.parse(JSON.stringify(value));
+  }
+}
+const substitute = (value) => JSON.parse(JSON.stringify(value), (_, v) => (typeof v === "string" && v in bound ? bound[v] : v));
 
 for (const row of inventory.rows) {
   for (const [index, c] of (row.cases ?? []).entries()) {
-    const body = structuredClone({ ...inventory.base, ...c.set });
+    const body = await upload(substitute({ ...inventory.base, ...c.set }));
     const where = { row: row.field, case: index, set: c.set };
+    const before = (await received()).count;
+    let outcome;
     try {
-      const value = await call(body);
-      const sent = await received(value, body.stream === true);
-      if (c.expect !== "accepted") {
-        failures.push({ ...where, problem: "accepted; the inventory says refused", upstream: sent });
-        continue;
-      }
-      accepted++;
-      const problem = checkUpstream(sent, c.upstream);
-      if (problem) failures.push({ ...where, problem });
+      outcome = { value: await result(await call(body), body.stream === true) };
     } catch (error) {
+      outcome = { error };
+    }
+    const after = await received();
+    const reached = after.count - before;
+    if (reached !== (c.upstream ? 1 : 0)) {
+      failures.push({ ...where, problem: `${reached} upstream requests; the inventory says ${c.upstream ? 1 : 0}` });
+    }
+    dispatched += reached;
+    if (outcome.error) {
+      const { error } = outcome;
       if (!(error instanceof OpenAI.APIError)) {
         failures.push({ ...where, problem: `not an API error: ${error?.message ?? error}` });
         continue;
@@ -195,7 +240,16 @@ for (const row of inventory.rows) {
           || observed.code !== want.code || (observed.param ?? null) !== want.param) {
         failures.push({ ...where, problem: "refused with another error", expected: want, observed });
       }
+      continue;
     }
+    if (c.expect !== "accepted") {
+      failures.push({ ...where, problem: "accepted; the inventory says refused", response: outcome.value });
+      continue;
+    }
+    accepted++;
+    const problem = (c.upstream && compare("upstream", after.last, c.upstream))
+      || compare("response", outcome.value, c.response && substitute(c.response));
+    if (problem) failures.push({ ...where, problem });
   }
 }
-process.stdout.write(JSON.stringify({ sdk: SDK, accepted, refused, failures }));
+process.stdout.write(JSON.stringify({ sdk: SDK, accepted, refused, dispatched, failures }));

@@ -1,0 +1,42 @@
+{
+ "endpoints": ["GET /v1/batches"],
+ "kind": "page",
+ "test": "apps/gateway/src/protocols/sdk_inventory_tests.rs::openai_sdks_batches",
+ "route": "Gateway-run batches (metadata.omg_mode=gateway) of an uploaded line file; creating, listing, reading and cancelling one calls no upstream.",
+ "surfaces": {
+  "openai-node": {
+   "package": "openai@7.63.0",
+   "call": "batches.list",
+   "declarations": [
+    "node_modules/openai/resources/batches.d.ts",
+    "node_modules/openai/resources/shared.d.ts",
+    "node_modules/openai/core/pagination.d.ts"
+   ],
+   "interfaces": {
+    "": "BatchListParams"
+   }
+  },
+  "openai-python": {
+   "package": "openai==3.51.0",
+   "call": "batches.list",
+   "typeddicts": {
+    "": "openai.types.batch_list_params:BatchListParams"
+   }
+  }
+ },
+ "base": {},
+ "fixtures": [{"bind": "$input", "call": "files.create", "args": {"purpose": "batch", "file": {"$upload": {"name": "lines.jsonl", "text": "{\"custom_id\": \"a\", \"method\": \"POST\", \"url\": \"/v1/chat/completions\", \"body\": {\"model\": \"company/smart\", \"messages\": [{\"role\": \"user\", \"content\": \"hi\"}], \"max_tokens\": 5}}\n"}}}, "take": "id"}, {"bind": "$batch", "call": "batches.create", "args": {"input_file_id": "$input", "endpoint": "/v1/chat/completions", "completion_window": "24h", "metadata": {"omg_mode": "gateway"}}, "take": "id"}],
+ "rows": [
+  {"field": "(no parameters)", "cases": [
+   {"expect": "accepted", "set": {}, "response": {"data.0.object": "batch"}}
+  ]},
+  {"field": "limit", "cases": [
+   {"expect": "accepted", "set": {"limit": 1}, "response": {"data.1": "$absent"}},
+   {"expect": "refused", "set": {"limit": 0}, "error": {"status": 400, "type": "invalid_request_error", "code": "invalid_request_error", "param": null}}
+  ]},
+  {"field": "after", "cases": [
+   {"expect": "accepted", "set": {"after": "$batch"}, "response": {"data.0.object": "batch"}},
+   {"expect": "refused", "set": {"after": "nope"}, "error": {"status": 404, "type": "invalid_request_error", "code": "not_found", "param": null}}
+  ]}
+ ]
+}

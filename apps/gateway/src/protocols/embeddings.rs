@@ -62,6 +62,9 @@ pub struct Request {
     input: Input,
     encoding_format: Option<Encoding>,
     dimensions: Option<u32>,
+    /// A client label only (a Logs session id when no `X-Session-Id` header
+    /// was sent, as on Chat Completions); never forwarded upstream.
+    user: Option<String>,
 }
 #[derive(Clone, Copy, Default, Deserialize, PartialEq)]
 #[serde(rename_all = "lowercase")]
@@ -149,16 +152,20 @@ pub async fn handle(
     Extension(request_id): Extension<RequestId>,
     input: Result<crate::http::json_body::JsonBody<Request>, JsonBodyRejection>,
 ) -> Response {
-    let request = match input {
-        Ok(crate::http::json_body::JsonBody(wire)) => match wire.normalize() {
-            Ok(request) => request,
-            Err(e) => return super::chat_completions::error_response(e),
-        },
+    let wire = match input {
+        Ok(crate::http::json_body::JsonBody(wire)) => wire,
         Err(e) if e.status() == StatusCode::PAYLOAD_TOO_LARGE => return super::payload_too_large(),
         Err(_) => return super::chat_completions::error_response(InferenceError::InvalidRequest),
     };
-    match engine
-        .execute_workload(principal, request, request_id.0)
+    let labels = crate::inference::client::current().with_body_session(
+        crate::inference::client::openai_session(None, wire.user.as_deref()),
+    );
+    let request = match wire.normalize() {
+        Ok(request) => request,
+        Err(e) => return super::chat_completions::error_response(e),
+    };
+    match labels
+        .scope(engine.execute_workload(principal, request, request_id.0))
         .await
     {
         Ok(PreparedResponse {

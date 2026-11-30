@@ -1,14 +1,15 @@
 //! The SDK conformance inventory (#562, `docs/sdk-inventory`): every public
 //! `/v1` route has an entry, every row names a test that exists, and the
 //! rows of each executable inventory hold when the official client SDKs send
-//! them to a priced loopback gateway in front of an echoing mock upstream.
+//! them to a priced loopback gateway in front of a recording mock upstream.
 //!
-//! The mock upstream answers every request with the JSON it received as the
-//! assistant's text, so a runner (`tests/sdk-inventory.mjs`,
-//! `tests/sdk_inventory.py`) sees what reached the provider through the
-//! SDK's own response parsing: an accepted field is proven forwarded or
-//! withheld, and a refused one never reaches it (the upstream call count
-//! equals the accepted cases).
+//! The mock upstream answers like an OpenAI server (a Chat or Responses reply
+//! whose text is the request it received, embeddings of the right count) and
+//! keeps the last body it was sent, which a runner (`tests/sdk-inventory.mjs`,
+//! `tests/sdk_inventory.py`) reads back after each case at
+//! `/__inventory/received`: an accepted field is proven forwarded, rewritten
+//! or withheld, and a refused one never reaches the provider (each case
+//! states whether it reaches it, and the runner checks the count).
 use crate::{
     bootstrap,
     config::Environment,
@@ -26,10 +27,7 @@ use serde_json::{Value, json};
 use std::{
     collections::{BTreeMap, BTreeSet},
     path::{Path, PathBuf},
-    sync::{
-        Arc,
-        atomic::{AtomicUsize, Ordering},
-    },
+    sync::{Arc, Mutex},
 };
 
 fn root() -> PathBuf {
@@ -154,26 +152,30 @@ fn every_inventory_row_is_proven_or_not_applicable() {
                 let cases = cases.as_array().expect("cases: an array");
                 assert!(!cases.is_empty(), "{file}: `{field}`: no cases");
                 for case in cases {
-                    let known = ["expect", "set", "upstream", "error"];
+                    let known = ["expect", "set", "upstream", "response", "error"];
                     assert!(
                         case.as_object()
                             .is_some_and(|c| c.keys().all(|k| known.contains(&k.as_str())))
                             && case["set"].is_object(),
-                        "{file}: `{field}`: a case is {{expect, set, upstream | error}}"
+                        "{file}: `{field}`: a case is {{expect, set, upstream | response | error}}"
                     );
+                    let stated = |k: &str| case[k].as_object().is_some_and(|u| !u.is_empty());
                     match case["expect"].as_str() {
-                        // What reached the provider is part of every acceptance:
-                        // a field forwarded, rewritten or withheld (`$absent`).
+                        // Every acceptance states what it did: what reached the
+                        // provider (a field forwarded, rewritten or withheld,
+                        // `$absent`), or for a route that reaches none (files,
+                        // models) what the SDK parsed from the gateway's answer.
                         Some("accepted") => assert!(
                             case.get("error").is_none()
-                                && case["upstream"].as_object().is_some_and(|u| !u.is_empty()),
-                            "{file}: `{field}`: an accepted case states what the upstream receives"
+                                && (stated("upstream") || stated("response")),
+                            "{file}: `{field}`: an accepted case states what the upstream receives or what the SDK returns"
                         ),
                         // The OpenAI error shape the SDK raises, whole.
                         Some("refused") => {
                             let error = &case["error"];
                             assert!(
                                 case.get("upstream").is_none()
+                                    && case.get("response").is_none()
                                     && error["status"].is_u64()
                                     && error["type"].is_string()
                                     && error["code"].is_string()
@@ -259,19 +261,27 @@ fn echo(path: &str, request: &Value) -> (bool, String) {
                 .collect()
             }
         }
+        ("/v1/embeddings", _) => {
+            let count = request["input"].as_array().map_or(1, Vec::len);
+            json!({"object":"list","model":"private",
+                "data":(0..count).map(|i| json!({"object":"embedding","index":i,"embedding":[0.25,-0.5,1.0]})).collect::<Vec<_>>(),
+                "usage":{"prompt_tokens":3,"total_tokens":3}})
+            .to_string()
+        }
         _ => panic!("unexpected upstream path {path}"),
     };
     (stream, body)
 }
 
 /// One runner over one inventory file: its JSON report.
-async fn run(runner: &[String], gateway: &str, key: &str, file: &str) -> Value {
+async fn run(runner: &[String], gateway: &str, upstream: &str, key: &str, file: &str) -> Value {
     let (program, args) = runner.split_first().unwrap();
     let output = tokio::time::timeout(
         std::time::Duration::from_secs(120),
         tokio::process::Command::new(program)
             .args(args)
             .env("SDK_TEST_BASE_URL", gateway)
+            .env("SDK_TEST_UPSTREAM_URL", upstream)
             .env("SDK_TEST_API_KEY", key)
             .env("SDK_INVENTORY_FILE", inventory_dir().join(file))
             .kill_on_drop(true)
@@ -328,23 +338,45 @@ fn runners() -> Vec<(&'static str, Vec<String>)> {
     runners
 }
 
-async fn prove_inventory(pool: sqlx::PgPool, file: &str) {
-    let calls = Arc::new(AtomicUsize::new(0));
-    let counted = calls.clone();
-    let upstream = Server::start(Router::new().fallback(move |uri: Uri, bytes: Bytes| {
-        let counted = counted.clone();
-        async move {
-            counted.fetch_add(1, Ordering::SeqCst);
-            let request: Value = serde_json::from_slice(&bytes).unwrap();
-            let (stream, body) = echo(uri.path(), &request);
-            let media = if stream {
-                "text/event-stream"
-            } else {
-                "application/json"
-            };
-            ([("content-type", media)], body).into_response()
-        }
-    }))
+/// What the mock upstream has received: how many requests, and the last
+/// body.
+#[derive(Default)]
+struct Received {
+    count: usize,
+    last: Value,
+}
+
+async fn prove_inventory(pool: sqlx::PgPool, files: &[&str]) {
+    let received = Arc::new(Mutex::new(Received::default()));
+    let (recorder, reader) = (received.clone(), received.clone());
+    let upstream = Server::start(
+        Router::new()
+            .route(
+                "/__inventory/received",
+                axum::routing::get(move || {
+                    let r = reader.lock().unwrap();
+                    std::future::ready(axum::Json(json!({"count": r.count, "last": r.last})))
+                }),
+            )
+            .fallback(move |uri: Uri, bytes: Bytes| {
+                let recorder = recorder.clone();
+                async move {
+                    let request: Value = serde_json::from_slice(&bytes).unwrap();
+                    let (stream, body) = echo(uri.path(), &request);
+                    {
+                        let mut r = recorder.lock().unwrap();
+                        r.count += 1;
+                        r.last = request;
+                    }
+                    let media = if stream {
+                        "text/event-stream"
+                    } else {
+                        "application/json"
+                    };
+                    ([("content-type", media)], body).into_response()
+                }
+            }),
+    )
     .await;
     let store = Store::new(pool.clone());
     let keys = bootstrap::seed(&store, Environment::Development)
@@ -352,19 +384,28 @@ async fn prove_inventory(pool: sqlx::PgPool, file: &str) {
         .unwrap()
         .unwrap();
     let endpoint = format!("{}/v1", upstream.base);
-    sqlx::query("UPDATE provider_connections SET provider='openai',enabled=true,credential_ref='env:FIXTURE_ONLY'")
-        .execute(&pool)
-        .await
-        .unwrap();
-    sqlx::query("UPDATE deployments SET enabled=true,upstream_model='private',image_input=true")
-        .execute(&pool)
-        .await
-        .unwrap();
-    sqlx::query("UPDATE models SET supported_protocols=ARRAY['chat_completions','responses']")
-        .execute(&pool)
-        .await
-        .unwrap();
-    sqlx::query("INSERT INTO deployment_prices(id,deployment_id,input_microusd_per_million,output_microusd_per_million,input_token_limit,output_token_limit,pricing_version) SELECT gen_random_uuid(),id,1000000,1000000,100000,100,1 FROM deployments").execute(&pool).await.unwrap();
+    // One `openai` connection; `company/smart` generates and `company/embed`
+    // embeds, both priced (an omitted output maximum is sent as 100). The
+    // Files API on an encrypted in-memory store, with batch and user-file
+    // purposes allowed, and room for every batch the runners create.
+    sqlx::raw_sql(
+        "UPDATE provider_connections SET provider='openai',enabled=true,credential_ref='env:FIXTURE_ONLY';
+         UPDATE deployments SET enabled=true,upstream_model='private',image_input=true;
+         UPDATE models SET supported_protocols=ARRAY['chat_completions','responses'];
+         INSERT INTO models(id,public_name,supported_protocols) VALUES(gen_random_uuid(),'company/embed',ARRAY['embeddings']);
+         INSERT INTO deployments(id,model_id,provider_connection_id,upstream_model,enabled)
+          SELECT gen_random_uuid(),m.id,d.provider_connection_id,'private-embed',true FROM models m
+          CROSS JOIN (SELECT provider_connection_id FROM deployments LIMIT 1) d WHERE m.public_name='company/embed';
+         INSERT INTO workspace_model_grants(workspace_id,model_id,source)
+          SELECT w.id,m.id,'direct' FROM workspaces w CROSS JOIN models m WHERE m.public_name='company/embed';
+         INSERT INTO deployment_prices(id,deployment_id,input_microusd_per_million,output_microusd_per_million,input_token_limit,output_token_limit,pricing_version)
+          SELECT gen_random_uuid(),id,1000000,1000000,100000,100,1 FROM deployments;
+         UPDATE installation_settings SET file_batch_enabled=true,file_user_files_enabled=true;
+         UPDATE workspace_type_policies SET concurrent_jobs=100;",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
     let mut registry = ProviderRegistry::default();
     registry
         .register(Arc::new(OpenAiAdapter::for_test(
@@ -373,26 +414,76 @@ async fn prove_inventory(pool: sqlx::PgPool, file: &str) {
         )))
         .unwrap();
     let engine = Engine::new(Arc::new(store.clone()), registry, EngineLimits::default()).unwrap();
-    let gateway = Server::start(http::router_with_engine(store, None, engine)).await;
-    for (sdk, runner) in runners() {
-        let before = calls.load(Ordering::SeqCst);
-        let report = run(&runner, &gateway.base, &keys.personal_key.token, file).await;
-        assert_eq!(report["sdk"], sdk);
-        let accepted = report["accepted"].as_u64().unwrap();
-        assert!(accepted > 0 && report["refused"].as_u64().unwrap() > 0);
-        assert_eq!(
-            (calls.load(Ordering::SeqCst) - before) as u64,
-            accepted,
-            "{sdk} {file}: a refused case reached the upstream, or an accepted one did not"
-        );
+    let runtime = crate::filestore::FileStoreRuntime::memory();
+    let gateway = Server::start(
+        http::router_with_engine(store, None, engine).layer(axum::Extension(runtime)),
+    )
+    .await;
+    for &file in files {
+        for (sdk, runner) in runners() {
+            let before = received.lock().unwrap().count;
+            let report = run(
+                &runner,
+                &gateway.base,
+                &upstream.base,
+                &keys.personal_key.token,
+                file,
+            )
+            .await;
+            assert_eq!(report["sdk"], sdk);
+            assert!(
+                report["accepted"].as_u64().unwrap() > 0,
+                "{sdk} {file}: nothing accepted"
+            );
+            assert_eq!(
+                (received.lock().unwrap().count - before) as u64,
+                report["dispatched"].as_u64().unwrap(),
+                "{sdk} {file}: the upstream saw requests the runner did not account for"
+            );
+        }
     }
 }
 
 #[dbtest::test]
 async fn openai_sdks_chat_completions(pool: sqlx::PgPool) {
-    prove_inventory(pool, "chat-completions.json").await;
+    prove_inventory(pool, &["chat-completions.json"]).await;
 }
 #[dbtest::test]
 async fn openai_sdks_responses(pool: sqlx::PgPool) {
-    prove_inventory(pool, "responses.json").await;
+    prove_inventory(pool, &["responses.json"]).await;
+}
+#[dbtest::test]
+async fn openai_sdks_embeddings(pool: sqlx::PgPool) {
+    prove_inventory(pool, &["embeddings.json"]).await;
+}
+#[dbtest::test]
+async fn openai_sdks_models(pool: sqlx::PgPool) {
+    prove_inventory(pool, &["models-list.json"]).await;
+}
+#[dbtest::test]
+async fn openai_sdks_files(pool: sqlx::PgPool) {
+    prove_inventory(
+        pool,
+        &[
+            "files-create.json",
+            "files-list.json",
+            "files-retrieve.json",
+            "files-content.json",
+            "files-delete.json",
+        ],
+    )
+    .await;
+}
+#[dbtest::test]
+async fn openai_sdks_batches(pool: sqlx::PgPool) {
+    prove_inventory(
+        pool,
+        &[
+            "batches-create.json",
+            "batches-list.json",
+            "batches-retrieve.json",
+            "batches-cancel.json",
+        ],
+    )
+    .await;
 }

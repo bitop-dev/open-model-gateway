@@ -382,11 +382,11 @@ where
     let failure: Failure = Arc::default();
     let head: Arc<Mutex<Vec<u8>>> = Arc::default();
     let rest = Arc::new(Mutex::new(None));
-    let part: futures::stream::BoxStream<'static, Result<Bytes, FormError>> = if known.is_some() {
-        form.into_last_part().boxed()
-    } else {
-        form.into_part(rest.clone()).boxed()
-    };
+    // Fields may also follow the file (the official SDKs send body fields in
+    // the caller's order, so `{purpose, file, expires_after}` puts the expiry
+    // last): the reader is kept for them either way.
+    let part: futures::stream::BoxStream<'static, Result<Bytes, FormError>> =
+        form.into_part(rest.clone()).boxed();
     let body = checked_body(part, known.map(|k| k.0), failure.clone(), head.clone());
     let new = NewFile {
         created_by_api_key_id: who.api_key_id,
@@ -420,13 +420,8 @@ where
         }
     };
     let finished = async {
-        if known.is_some() {
-            return files
-                .commit(staged, None, None)
-                .await
-                .map_err(|_| UploadError::Unavailable);
-        }
-        // The file came first: read the fields that follow, then decide.
+        // Read the fields that follow the file (a field given twice, before
+        // and after it, is refused as a duplicate), then decide.
         let decided = async {
             let mut form = rest
                 .lock()
@@ -440,6 +435,12 @@ where
                 read_field(&mut form, &mut fields, &part.name).await?;
             }
             let (api, purpose, expires_after) = fields.validate()?;
+            if let Some((_, known, _)) = known {
+                // The purpose came first: the file was checked and staged
+                // for it, and only an expiry can still follow.
+                debug_assert!(purpose == known);
+                return Ok((api, purpose, expires_after));
+            }
             accepts(files, purpose).await?;
             let head = head.lock().map(|h| h.clone()).unwrap_or_default();
             sniff(api, &head)?;
