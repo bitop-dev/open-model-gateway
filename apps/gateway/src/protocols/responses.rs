@@ -80,9 +80,9 @@ pub struct Request {
     #[serde(default, rename = "top_logprobs")]
     _top_logprobs: Omitted<Null>,
     #[serde(default, rename = "top_p")]
-    _top_p: Omitted<NullOrOne>,
+    _top_p: Omitted<Null>,
     #[serde(default, rename = "truncation")]
-    _truncation: Omitted<NullOrDisabled>,
+    _truncation: Omitted<Null>,
     /// Referenced PDF documents (`file_input`), set by the handler.
     #[serde(skip)]
     documents: super::file_input::Documents,

@@ -1,8 +1,12 @@
 //! Documented request options outside a protocol's supported subset, taken
 //! only as their own omission (#562). The official SDKs document these
-//! options as nullable, or with a fixed default; a client that sends null,
-//! or that default, asks for nothing the request would not do without it, so
-//! the request is served exactly as if the option were absent. Any other
+//! options as nullable; a client that sends null asks for nothing the request
+//! would not do without it, so the request is served exactly as if the
+//! option were absent. A non-null default is taken too only where it states
+//! what this gateway does on every route whatever the provider (text output,
+//! no log probabilities, no background run): a sampling or penalty default
+//! is a provider's, and a local server's or Bedrock model's can differ, so
+//! those take null only. Any other
 //! value fails the request's parse like any unsupported field (400): an
 //! option the gateway does not run is refused, never dropped. Nothing here
 //! is kept or forwarded upstream.
@@ -45,10 +49,6 @@ macro_rules! omissions {
 omissions! {
     /// Null only: an option with no documented default value.
     Null: |v| v.is_null();
-    /// Null or 0 (penalties).
-    NullOrZero: |v| v.is_null() || v.as_f64() == Some(0.0);
-    /// Null or 1 (`top_p`).
-    NullOrOne: |v| v.is_null() || v.as_f64() == Some(1.0);
     /// Null or `false` (`logprobs`, `store`, `background`).
     NullOrFalse: |v| v.is_null() || *v == Value::Bool(false);
     /// `true` (Chat's `parallel_tool_calls`, which the SDK does not make
@@ -58,8 +58,6 @@ omissions! {
     NullOrTrue: |v| v.is_null() || *v == Value::Bool(true);
     /// Null or `"auto"` (`service_tier`: the project's own tier).
     NullOrAuto: |v| v.is_null() || v == "auto";
-    /// Null or `"disabled"` (Responses' `truncation`).
-    NullOrDisabled: |v| v.is_null() || v == "disabled";
     /// Null or `["text"]` (Chat's `modalities`).
     NullOrText: |v| v.is_null() || v.as_array().is_some_and(|a| a.len() == 1 && a[0] == "text");
     /// Null or an empty list (Responses' `include`).
@@ -86,14 +84,6 @@ mod tests {
         for v in [json!(0), json!(""), json!({}), json!(false)] {
             assert!(!takes::<Null>(v));
         }
-        for v in [json!(null), json!(0), json!(0.0), json!(-0.0)] {
-            assert!(takes::<NullOrZero>(v));
-        }
-        for v in [json!(0.1), json!("0"), json!(false), json!([0])] {
-            assert!(!takes::<NullOrZero>(v));
-        }
-        assert!(takes::<NullOrOne>(json!(1)) && takes::<NullOrOne>(json!(1.0)));
-        assert!(!takes::<NullOrOne>(json!(0.99)) && !takes::<NullOrOne>(json!(true)));
         assert!(takes::<NullOrFalse>(json!(false)) && !takes::<NullOrFalse>(json!(true)));
         assert!(!takes::<NullOrFalse>(json!(0)));
         assert!(takes::<True>(json!(true)) && !takes::<True>(json!(null)));
@@ -101,9 +91,6 @@ mod tests {
         assert!(takes::<NullOrTrue>(json!(null)) && !takes::<NullOrTrue>(json!(false)));
         assert!(takes::<NullOrAuto>(json!("auto")) && !takes::<NullOrAuto>(json!("flex")));
         assert!(!takes::<NullOrAuto>(json!("AUTO")));
-        assert!(
-            takes::<NullOrDisabled>(json!("disabled")) && !takes::<NullOrDisabled>(json!("auto"))
-        );
         assert!(takes::<NullOrText>(json!(["text"])));
         for v in [
             json!([]),

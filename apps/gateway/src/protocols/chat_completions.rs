@@ -48,7 +48,7 @@ pub struct Request {
     #[serde(default, rename = "audio")]
     _audio: Omitted<Null>,
     #[serde(default, rename = "frequency_penalty")]
-    _frequency_penalty: Omitted<NullOrZero>,
+    _frequency_penalty: Omitted<Null>,
     #[serde(default, rename = "logit_bias")]
     _logit_bias: Omitted<NullOrEmptyMap>,
     #[serde(default, rename = "logprobs")]
@@ -62,7 +62,7 @@ pub struct Request {
     #[serde(default, rename = "prediction")]
     _prediction: Omitted<Null>,
     #[serde(default, rename = "presence_penalty")]
-    _presence_penalty: Omitted<NullOrZero>,
+    _presence_penalty: Omitted<Null>,
     #[serde(default, rename = "prompt_cache_key")]
     _prompt_cache_key: Omitted<Null>,
     #[serde(default, rename = "prompt_cache_retention")]
@@ -84,7 +84,7 @@ pub struct Request {
     #[serde(default, rename = "top_logprobs")]
     _top_logprobs: Omitted<Null>,
     #[serde(default, rename = "top_p")]
-    _top_p: Omitted<NullOrOne>,
+    _top_p: Omitted<Null>,
     #[serde(default, rename = "verbosity")]
     _verbosity: Omitted<Null>,
     /// Referenced PDF documents (`file_input`), set by the handler.

@@ -70,11 +70,12 @@ for prefix, names in surface.get("typeddicts", {}).items():
     for name in names if isinstance(names, list) else [names]:
         for member in resolve(name).__annotations__:
             required.append((f"{prefix}.{member}" if prefix else member, name))
-for field, name in surface.get("unions", {}).items():
+for field, spec in surface.get("unions", {}).items():
+    name, by = (spec, "type") if isinstance(spec, str) else (spec["union"], spec.get("by", "type"))
     for member in typing.get_args(resolve(name)):
-        kind = literal(typing.get_type_hints(member, include_extras=True).get("type"))
-        assert kind, f"{member}: no type literal"
-        required.append((f"{field}[{kind}]", member.__name__))
+        value = literal(typing.get_type_hints(member, include_extras=True).get(by))
+        assert value, f"{member}: no {by} literal"
+        required.append((f"{field}[{value}]", member.__name__))
 for field, name in required:
     if not covers(field):
         failures.append({"row": field, "problem": f"{SDK} documents `{field}` ({name}); the inventory has no row for it"})
@@ -83,7 +84,9 @@ for field, name in required:
 def at(value, dotted):
     for part in dotted.split("."):
         if isinstance(value, list):
-            value = value[int(part)] if part.isdigit() and int(part) < len(value) else None
+            if not (part.isdigit() and int(part) < len(value)):
+                return inspect.Parameter.empty
+            value = value[int(part)]
         elif isinstance(value, dict):
             value = value.get(part, inspect.Parameter.empty)
             if value is inspect.Parameter.empty:
@@ -162,11 +165,7 @@ def received(value, streamed):
 
 for row in inventory["rows"]:
     for index, case in enumerate(row.get("cases", [])):
-        if "sdks" in case and SDK not in case["sdks"]:
-            continue
         body = copy.deepcopy({**inventory["base"], **case.get("set", {})})
-        for k in case.get("unset", []):
-            body.pop(k, None)
         where = {"row": row["field"], "case": index, "set": case.get("set")}
         try:
             sent = received(call(body), body.get("stream") is True)
@@ -183,9 +182,7 @@ for row in inventory["rows"]:
                 continue
             refused += 1
             want = case["error"]
-            if observed["status"] != want["status"] or observed["type"] != want["type"] or any(
-                k in want and observed[k] != want[k] for k in ("code", "param")
-            ):
+            if any(observed[k] != want[k] for k in ("status", "type", "code", "param")):
                 failures.append({**where, "problem": "refused with another error", "expected": want, "observed": observed})
             continue
         except Exception as error:  # noqa: BLE001 - reported, not hidden

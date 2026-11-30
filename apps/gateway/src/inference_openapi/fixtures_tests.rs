@@ -1938,8 +1938,8 @@ fn generation_full_requests(path: &str, file: &str) -> Vec<Value> {
             "tools":[{"type":"function","function":{"name":"ping","description":"Ping","parameters":parameters,"strict":false}}],
             "tool_choice":{"type":"function","function":{"name":"ping"}},"user":"client-case","metadata":{"session_id":"fixture"},
             // Documented options taken as their omission (#562): each default.
-            "frequency_penalty":0,"logit_bias":{},"logprobs":false,"modalities":["text"],"parallel_tool_calls":true,"presence_penalty":0,
-            "response_format":{"type":"text"},"service_tier":"auto","store":false,"top_p":1}),
+            "logit_bias":{},"logprobs":false,"modalities":["text"],"parallel_tool_calls":true,
+            "response_format":{"type":"text"},"service_tier":"auto","store":false}),
         "/v1/responses" => json!({"model":"company/smart","input":[
             {"type":"message","role":"assistant","content":[{"type":"output_text","text":"earlier","annotations":[]}],"id":"msg_prior","status":"completed","phase":null},
             {"type":"function_call","call_id":"call_0","name":"ping","arguments":"{}","id":"fc_prior","status":"completed"},
@@ -1952,7 +1952,7 @@ fn generation_full_requests(path: &str, file: &str) -> Vec<Value> {
             "tools":[{"type":"function","name":"ping","description":"Ping","parameters":parameters,"strict":false}],
             "tool_choice":{"type":"function","name":"ping"},"text":{"format":{"type":"text"},"verbosity":null},"user":"client-case","metadata":{"session_id":"fixture"},
             // Documented options taken as their omission (#562): each default.
-            "background":false,"include":[],"parallel_tool_calls":true,"service_tier":"auto","top_p":1,"truncation":"disabled"}),
+            "background":false,"include":[],"parallel_tool_calls":true,"service_tier":"auto"}),
         _ => json!({"model":"company/smart","messages":[
             {"role":"user","content":"earlier"}, {"role":"assistant","content":"earlier"},
             {"role":"assistant","content":[{"type":"thinking","thinking":"reasoning","signature":"opaque"},{"type":"redacted_thinking","data":"opaque"},

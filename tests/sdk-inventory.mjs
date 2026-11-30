@@ -34,10 +34,14 @@ let refused = 0;
 // The SDK's documented request surface, read from its installed type
 // declarations: the members of each params interface the inventory names
 // (`interfaces`: a field prefix → one or more interfaces, `Namespace.Name`
-// for a nested one) and the `type` of each member of each union it names (`unions`: a
-// field → a union type, one row `field[type]` per member). An SDK update that
-// documents something new fails here until the inventory has a row for it.
-const sources = surface.declarations.map((f) => readFileSync(join(root, f), "utf8"));
+// for a nested one) and the discriminator of each member of each union it
+// names (`unions`: a field → a union type, or `{union, by}` when members are
+// told apart by another field than `type`, such as a message's `role`; one row
+// `field[value]` per member). An SDK update that documents something new fails
+// here until the inventory has a row for it. Comments are removed first: their
+// text holds braces and colons that are not declarations.
+const sources = surface.declarations.map((f) => readFileSync(join(root, f), "utf8")
+  .replace(/\/\*[\s\S]*?\*\//g, "").replace(/^\s*\/\/.*$/gm, ""));
 function block(source, from) {
   const open = source.indexOf("{", from);
   let depth = 0;
@@ -66,7 +70,7 @@ function members(name) {
   const fields = [];
   let depth = 0;
   for (const line of find(name).split("\n")) {
-    const member = depth === 1 && line.match(/^\s*([a-z_]+)\??:\s*(.*)$/);
+    const member = depth === 1 && line.match(/^\s*([a-z0-9_]+)\??:\s*(.*)$/);
     if (member) fields.push([member[1], member[2]]);
     for (const c of line) {
       if (c === "{") depth++;
@@ -91,11 +95,12 @@ for (const [prefix, names] of Object.entries(surface.interfaces ?? {})) {
     for (const [member] of members(name)) required.push([prefix ? `${prefix}.${member}` : member, name]);
   }
 }
-for (const [field, name] of Object.entries(surface.unions ?? {})) {
+for (const [field, spec] of Object.entries(surface.unions ?? {})) {
+  const { union: name, by = "type" } = typeof spec === "string" ? { union: spec } : spec;
   for (const member of union(name)) {
-    const type = members(member).find(([k]) => k === "type")?.[1].match(/'([a-z_0-9]+)'/)?.[1];
-    assert.ok(type, `${member}: no type literal`);
-    required.push([`${field}[${type}]`, member]);
+    const value = members(member).find(([k]) => k === by)?.[1].match(/'([a-z_0-9]+)'/)?.[1];
+    assert.ok(value, `${member}: no ${by} literal`);
+    required.push([`${field}[${value}]`, member]);
   }
 }
 for (const [field, name] of required) {
@@ -162,9 +167,7 @@ async function received(value, streamed) {
 
 for (const row of inventory.rows) {
   for (const [index, c] of (row.cases ?? []).entries()) {
-    if (c.sdks && !c.sdks.includes(SDK)) continue;
     const body = structuredClone({ ...inventory.base, ...c.set });
-    for (const k of c.unset ?? []) delete body[k];
     const where = { row: row.field, case: index, set: c.set };
     try {
       const value = await call(body);
@@ -189,8 +192,7 @@ for (const row of inventory.rows) {
       refused++;
       const want = c.error;
       if (observed.status !== want.status || observed.type !== want.type
-          || (want.code !== undefined && observed.code !== want.code)
-          || (want.param !== undefined && observed.param !== want.param)) {
+          || observed.code !== want.code || (observed.param ?? null) !== want.param) {
         failures.push({ ...where, problem: "refused with another error", expected: want, observed });
       }
     }

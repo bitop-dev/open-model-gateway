@@ -27,7 +27,6 @@
   "GET /v1/realtime": "pending",
   "POST /v1/realtime/client_secrets": "pending",
   "POST /v1/realtime/calls": "pending",
-
   "POST /v1/messages": "pending",
   "POST /v1/messages/count_tokens": "pending"
  }

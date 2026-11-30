@@ -609,7 +609,10 @@ test("the OpenAI Python SDK is installed by hash, binary wheels only, in one rea
     "npm ci",
     "python3 -m venv .sdk-python",
     ".sdk-python/bin/python -m pip install --require-hashes --only-binary :all: --no-deps -r tests/requirements-openai-python.txt",
-    "cargo test -p open-model-gateway --lib --all-features -- protocols::sdk_inventory_tests",
+    `set -euo pipefail
+cargo test -p open-model-gateway --lib --all-features -- --exact protocols::sdk_inventory_tests::openai_sdks_chat_completions protocols::sdk_inventory_tests::openai_sdks_responses | tee "\${RUNNER_TEMP}/sdk-inventory.log"
+grep -q '^test result: ok. 2 passed' "\${RUNNER_TEMP}/sdk-inventory.log"
+`,
   ]);
   // The PyPI download happens nowhere else in the workflows.
   for (const file of ["ci.yml", "image.yml", "branch-images.yml"]) {

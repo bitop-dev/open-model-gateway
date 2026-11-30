@@ -100,20 +100,17 @@ fn every_v1_route_has_an_inventory_entry() {
     }
 }
 
-/// A row's `test` names a test that exists: `path/to/file::name`, where the
-/// file is in the repository and defines `fn name(` (Rust) or mentions
-/// `name` (a runner script's label).
+/// A row's `test` names a Rust test that exists: `path/to/file.rs::name`,
+/// where the file is in the repository and defines `fn name(`.
 fn test_exists(reference: &str) -> bool {
     let Some((file, name)) = reference.rsplit_once("::") else {
         return false;
     };
-    std::fs::read_to_string(root().join(file)).is_ok_and(|source| {
-        if Path::new(file).extension().is_some_and(|e| e == "rs") {
-            source.contains(&format!("fn {name}("))
-        } else {
-            source.contains(name)
-        }
-    })
+    Path::new(file).extension().is_some_and(|e| e == "rs")
+        && !name.is_empty()
+        && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+        && std::fs::read_to_string(root().join(file))
+            .is_ok_and(|source| source.contains(&format!("fn {name}(")))
 }
 
 #[test]
@@ -134,6 +131,12 @@ fn every_inventory_row_is_proven_or_not_applicable() {
             let field = row["field"]
                 .as_str()
                 .unwrap_or_else(|| panic!("{file}: a row without `field`"));
+            let keys = ["field", "cases", "test", "proof", "not_applicable"];
+            assert!(
+                row.as_object()
+                    .is_some_and(|r| r.keys().all(|k| keys.contains(&k.as_str()))),
+                "{file}: `{field}`: a row has only {keys:?}"
+            );
             assert!(fields.insert(field), "{file}: `{field}` listed twice");
             if let Some(reason) = row.get("not_applicable") {
                 assert!(
@@ -151,17 +154,34 @@ fn every_inventory_row_is_proven_or_not_applicable() {
                 let cases = cases.as_array().expect("cases: an array");
                 assert!(!cases.is_empty(), "{file}: `{field}`: no cases");
                 for case in cases {
+                    let known = ["expect", "set", "upstream", "error"];
+                    assert!(
+                        case.as_object()
+                            .is_some_and(|c| c.keys().all(|k| known.contains(&k.as_str())))
+                            && case["set"].is_object(),
+                        "{file}: `{field}`: a case is {{expect, set, upstream | error}}"
+                    );
                     match case["expect"].as_str() {
+                        // What reached the provider is part of every acceptance:
+                        // a field forwarded, rewritten or withheld (`$absent`).
                         Some("accepted") => assert!(
-                            case.get("error").is_none(),
-                            "{file}: `{field}`: an accepted case has no error"
+                            case.get("error").is_none()
+                                && case["upstream"].as_object().is_some_and(|u| !u.is_empty()),
+                            "{file}: `{field}`: an accepted case states what the upstream receives"
                         ),
-                        Some("refused") => assert!(
-                            case["error"]["status"].is_u64()
-                                && case["error"]["type"].is_string()
-                                && case.get("upstream").is_none(),
-                            "{file}: `{field}`: a refused case states its status and type"
-                        ),
+                        // The OpenAI error shape the SDK raises, whole.
+                        Some("refused") => {
+                            let error = &case["error"];
+                            assert!(
+                                case.get("upstream").is_none()
+                                    && error["status"].is_u64()
+                                    && error["type"].is_string()
+                                    && error["code"].is_string()
+                                    && (error["param"].is_null() || error["param"].is_string())
+                                    && error.as_object().is_some_and(|e| e.len() == 4),
+                                "{file}: `{field}`: a refused case states status, type, code and param"
+                            );
+                        }
                         other => panic!("{file}: `{field}`: expect {other:?}"),
                     }
                 }
@@ -284,8 +304,8 @@ async fn run(runner: &[String], gateway: &str, key: &str, file: &str) -> Value {
 
 /// The runners for the official SDKs present: the Node SDK always (`npm
 /// ci`), the Python SDK when `OMG_SDK_PYTHON` names an interpreter that has
-/// it (`tests/requirements-openai-python.txt`; CI's
-/// `sdk-compat (openai-python)` leg sets it).
+/// it (`tests/requirements-openai-python.txt`; CI's `sdk-compat-python`
+/// job sets it).
 fn runners() -> Vec<(&'static str, Vec<String>)> {
     let mut runners = vec![(
         "openai-node",

@@ -19,8 +19,8 @@ What each public `/v1` endpoint does with every request field the official clien
   - Python: `tests/sdk_inventory.py`, when `OMG_SDK_PYTHON` names an interpreter that has the SDK.
 
   The runner reads the reply through the SDK's own parsing, and checks the outcome:
-  - an accepted case must succeed, streamed or not, and the upstream body must match `upstream`;
-  - a refused case must fail with exactly the stated `error`.
+  - an accepted case must succeed, streamed or not, and the upstream body must match `upstream`, which every accepted case states;
+  - a refused case must fail with the stated `error`: its status, `type`, `code` and `param` are compared (not the human-readable message).
 
   The test also checks that the upstream was called once per accepted case and never for a refused one.
 - **The SDK's surface is complete.** Before sending anything, each runner reads the request fields its SDK documents from the installed SDK:
@@ -29,7 +29,7 @@ What each public `/v1` endpoint does with every request field the official clien
 
   It fails when the SDK documents a field, or a member of a union such as an input item or tool type, that has no row. An SDK update therefore cannot add an unreviewed field.
 
-The Python SDK is installed by CI's `sdk-compat (openai-python)` job from `tests/requirements-openai-python.txt`, by exact versions and hashes, as binary wheels. Locally, `OMG_SDK_PYTHON` is any Python 3.11 or later with those packages installed. Without it, the Node half runs alone and the test says so.
+The Python SDK is installed by CI's read-only `sdk-compat-python` job from `tests/requirements-openai-python.txt`, by exact versions and hashes, as binary wheels. Locally, `OMG_SDK_PYTHON` is a CPython 3.11, 3.12 or 3.14 (the versions whose wheels the file lists) with those packages installed. Without it, the Node half runs alone and the test says so; on the Spark test platform it is not set, so only the Node half runs there.
 
 ## The format
 
@@ -52,7 +52,7 @@ The Python SDK is installed by CI's `sdk-compat (openai-python)` job from `tests
   - the package version, which must equal the installed one;
   - the call, such as `chat.completions.create`;
   - the request types whose fields must all have rows: `interfaces` (Node, from `declarations`) or `typeddicts` (Python, `module:Name`), each keyed by the field prefix its members get. For example, `messages[user]` makes the user message's `name` the row `messages[user].name`.
-  - `unions`, keyed by field: one row `field[type]` per member of the union.
+  - `unions`, keyed by field: one row `field[value]` per member of the union, told apart by its `type` (a union type's name) or by another field (`{"union": "…", "by": "role"}`, as Chat messages are).
 
 **A row** is one field of one endpoint. `field` is the field's path:
 - `temperature`;
@@ -61,16 +61,14 @@ The Python SDK is installed by CI's `sdk-compat (openai-python)` job from `tests
 
 A row is one of three kinds:
 - **Executable:** `"cases": [...]`, each case one request.
-- **Proven elsewhere:** `"test": "<repo path>::<test function>"` and a `"proof"` sentence saying what that test shows.
+- **Proven elsewhere:** `"test": "<repo path>.rs::<test function>"` (a Rust test the check finds by `fn name(`) and a `"proof"` sentence saying what that test shows.
 - **Not applicable:** `"not_applicable": "<reason>"`, with no cases and no test.
 
-`"sdk_field": false` marks a row that is not an SDK field, such as `(required only)` or `(unknown field)`.
+A field in parentheses, such as `(required only)` or `(unknown field)`, is not an SDK field: it probes the base request or a field no SDK documents.
 
-**A case** is the `base` request with the case's `set` fields replaced (`unset` removes fields) and one of two outcomes:
+**A case** is the `base` request with the case's `set` fields replaced (top-level keys), and one of two outcomes:
 - `"expect": "accepted"`, with `upstream`: dotted paths into the body the provider received and the value each must have. `"$absent"` means the key is not sent.
-- `"expect": "refused"`, with `error`: `{status, type, code?, param?}`, the documented OpenAI error shape the SDK raises.
-
-A case may be limited to some SDKs with `"sdks": ["openai-node"]`.
+- `"expect": "refused"`, with `error`: `{status, type, code, param}`, the documented OpenAI error shape the SDK raises. This gateway's refusals name no `param` (null).
 
 **Accepted options that are not run.** A documented option the gateway does not run may be accepted when it is null or the documented default, because either means the same as leaving it out (`apps/gateway/src/protocols/omitted.rs`). Such an option is never forwarded, and any other value is refused. The cases for each option show both.
 
@@ -81,5 +79,6 @@ A case may be limited to some SDKs with `"sdks": ["openai-node"]`.
    - an accepted case with what the upstream must receive, and a refused case for each value outside what the gateway takes;
    - for a nullable field, a null case;
    - for a field with a default, a case at the default.
-3. Run `cargo test -p open-model-gateway --lib --all-features protocols::sdk_inventory_tests`, with `DATABASE_URL` and, for the Python half, `OMG_SDK_PYTHON`. A failure lists the row, the case and what happened instead.
-4. Update `docs/protocol-matrix.md` when the change alters what an endpoint accepts.
+3. A new `kind` of reply (Messages, for example) is one more branch in three places: the mock upstream's `echo` in `sdk_inventory_tests.rs` and `received` in each runner.
+4. Run `cargo test -p open-model-gateway --lib --all-features protocols::sdk_inventory_tests`, with `DATABASE_URL` and, for the Python half, `OMG_SDK_PYTHON`. A failure lists the row, the case and what happened instead.
+5. Update `docs/protocol-matrix.md` when the change alters what an endpoint accepts.

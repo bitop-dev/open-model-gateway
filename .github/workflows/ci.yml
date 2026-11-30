@@ -107,7 +107,12 @@ jobs:
       - run: npm ci
       - run: python3 -m venv .sdk-python
       - run: '.sdk-python/bin/python -m pip install --require-hashes --only-binary :all: --no-deps -r tests/requirements-openai-python.txt'
-      - run: cargo test -p open-model-gateway --lib --all-features -- protocols::sdk_inventory_tests
+      # Both inventory tests by exact name, and nothing passes vacuously: a
+      # renamed or ungated test runs zero tests, which the count refuses.
+      - run: |
+          set -euo pipefail
+          cargo test -p open-model-gateway --lib --all-features -- --exact protocols::sdk_inventory_tests::openai_sdks_chat_completions protocols::sdk_inventory_tests::openai_sdks_responses | tee "${RUNNER_TEMP}/sdk-inventory.log"
+          grep -q '^test result: ok. 2 passed' "${RUNNER_TEMP}/sdk-inventory.log"
 
   gateway-tests:
     runs-on: ubuntu-24.04

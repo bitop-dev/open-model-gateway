@@ -1,8 +1,8 @@
 # The official OpenAI Python SDK for the SDK conformance inventory (#562,
 # docs/sdk-inventory, tests/sdk_inventory.py), with every dependency it needs,
 # by exact version and hash. Installed only by CI's read-only
-# `sdk-compat (openai-python)` job, as binary wheels:
-#   python3 -m pip install --require-hashes --only-binary :all: --no-deps -r tests/requirements-openai-python.txt
+# `sdk-compat-python` job, as binary wheels:
+#   .sdk-python/bin/python -m pip install --require-hashes --only-binary :all: --no-deps -r tests/requirements-openai-python.txt
 # The hashes are PyPI's SHA-256 of the py3-none-any wheels and of the CPython
 # 3.11, 3.12 and 3.14 manylinux x86_64 wheels of jiter and pydantic-core.
 # Update like any dependency (AGENTS.md, Supply chain): read the changelog and
