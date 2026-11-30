@@ -864,6 +864,9 @@ enum Labels {
     OpenAi,
     /// Anthropic `metadata.user_id` only.
     Anthropic,
+    /// OpenAI `user` only (embeddings): a client label, never forwarded;
+    /// `metadata` is an unknown field.
+    User,
 }
 
 struct Target {
@@ -944,30 +947,42 @@ fn targets() -> Vec<Target> {
             embeds,
             "t/local-embed",
             embed,
-            Labels::No,
+            Labels::User,
         ),
-        t("embeddings/vllm", embeds, "t/vllm-embed", embed, Labels::No),
+        t(
+            "embeddings/vllm",
+            embeds,
+            "t/vllm-embed",
+            embed,
+            Labels::User,
+        ),
         t(
             "embeddings/sglang",
             embeds,
             "t/sglang-embed",
             embed,
-            Labels::No,
+            Labels::User,
         ),
         t(
             "embeddings/ollama",
             embeds,
             "t/ollama-embed",
             embed,
-            Labels::No,
+            Labels::User,
         ),
-        t("embeddings/openai", embeds, "t/oa-embed", embed, Labels::No),
+        t(
+            "embeddings/openai",
+            embeds,
+            "t/oa-embed",
+            embed,
+            Labels::User,
+        ),
         t(
             "embeddings/openrouter",
             embeds,
             "t/or-embed",
             embed,
-            Labels::No,
+            Labels::User,
         ),
         t(
             "images/openai",
@@ -1861,6 +1876,14 @@ async fn no_json_inference_input_can_steer_the_upstream(pool: PgPool) {
                 ("user", json!({"user": attacker_url}), t.invalid()),
                 (
                     "metadata.api_base",
+                    json!({"metadata": {"api_base": attacker_url}}),
+                    t.invalid(),
+                ),
+            ],
+            Labels::User => vec![
+                ("user", json!({"user": attacker_url}), Forwarded),
+                (
+                    "metadata",
                     json!({"metadata": {"api_base": attacker_url}}),
                     t.invalid(),
                 ),
