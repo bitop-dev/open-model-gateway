@@ -251,7 +251,6 @@ impl Fields {
         Ok(slot)
     }
 
-    /// `(OpenAI purpose, store purpose, expires_after)`.
     /// `(OpenAI purpose, store purpose)`.
     fn purpose(&self) -> Result<(&'static str, Purpose), UploadError> {
         let requested = self
@@ -266,6 +265,7 @@ impl Fields {
         Ok((api_purpose, store_purpose))
     }
 
+    /// `(OpenAI purpose, store purpose, expires_after)`.
     fn validate(&self) -> Result<(&'static str, Purpose, Option<TimeDelta>), UploadError> {
         let (api_purpose, store_purpose) = self.purpose()?;
         let expires_after = match (self.anchor.as_deref(), self.seconds.as_deref()) {
