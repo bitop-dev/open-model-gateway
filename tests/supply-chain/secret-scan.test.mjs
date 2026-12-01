@@ -157,22 +157,52 @@ raw = bytearray(member.getvalue())
 at = raw.index(b"bad.txt") + len(b"bad.txt") + 5
 raw[at] ^= 0xFF
 broken_pyz = b"#!/usr/bin/env python3\\n" + bytes(raw)
-# A tar whose size field starts with a NUL (Python reads 0 and takes the member's zero
-# bytes for the end, Go reads the digits after it and the member), and a
-# tar with a block after its members that is neither a header nor the end (Python stops
-# there quietly).
+# Tars read as Go's reader reads them, where Python's tarfile reads them differently: a size
+# field that starts with a NUL, a block after the members that is not a header, a member of
+# type X, a global pax size, a trailing slash from a pax path, a V7 tar named with ".tar"
+# inside its name, a tar cut inside a member.
 def tar_of(*members):
     out = io.BytesIO()
     with __import__("tarfile").open(fileobj=out, mode="w", format=__import__("tarfile").USTAR_FORMAT) as t:
         for name, body in members:
             info = __import__("tarfile").TarInfo(name); info.size = len(body); t.addfile(info, io.BytesIO(body))
     return out.getvalue()
-nul_size = bytearray(tar_of(("a.txt", bytes(512))))
+nul_size = bytearray(tar_of(("a.txt", b"hidden after a NUL\\n".ljust(512, b"."))))
 nul_size[124:136] = b"\\0" + b"%011o" % 512
 nul_size[148:156] = b"        "
 nul_size[148:156] = b"%06o\\0 " % sum(nul_size[:512])
 stopped = tar_of(("a.txt", b"first\\n"))
 stopped = stopped[:1024] + b"not a header".ljust(512, b"!") + stopped[1024:]
+# A member of type X (Go: a file; Python: Solaris pax metadata, empty when its data starts
+# with a NUL) holding a zip, then an ordinary member.
+inner_zip = io.BytesIO()
+with zipfile.ZipFile(inner_zip, "w") as z:
+    z.writestr("k.txt", "inside\\n")
+x_member = b"\\0" + inner_zip.getvalue()
+def header(name, size, kind):
+    info = __import__("tarfile").TarInfo(name); info.size = size; info.type = kind
+    return info.tobuf(__import__("tarfile").USTAR_FORMAT)
+pad = lambda b: b + bytes(-len(b) % 512)
+x_typed = header("inner.zip", len(x_member), b"X") + pad(x_member) + header("other.txt", 6, b"0") + pad(b"hello\\n") + bytes(1024)
+def v7_header(name, size):
+    block = bytearray(512)
+    block[:len(name)] = name
+    for at, value in ((100, b"0000644\\0"), (108, b"0000000\\0"), (116, b"0000000\\0"), (124, b"%011o\\0" % size), (136, b"%011o\\0" % 0)):
+        block[at:at + len(value)] = value
+    block[148:156], block[156] = b" " * 8, ord("0")
+    block[148:156] = b"%06o\\0 " % sum(block)
+    return bytes(block)
+tarfile_ = __import__("tarfile")
+global_size = io.BytesIO()
+with tarfile_.open(fileobj=global_size, mode="w", format=tarfile_.PAX_FORMAT, pax_headers={"size": "0"}) as t:
+    info = tarfile_.TarInfo("s.txt"); info.size = 17; t.addfile(info, io.BytesIO(b"global said zero\\n"))
+def pax_entry(name, kind, records, body):
+    info = tarfile_.TarInfo(name); info.type = kind; info.size = len(body); info.pax_headers = records
+    return info.tobuf(tarfile_.PAX_FORMAT) + pad(body)
+inner = b"after a directory\\n"
+pax_slash = pax_entry("x", tarfile_.AREGTYPE, {"path": "d/"}, v7_header(b"s.txt", len(inner)) + pad(inner)) + bytes(1024)
+sparse = pax_entry("sp.txt", tarfile_.REGTYPE, {"GNU.sparse.realsize": "0"}, b"sparse\\n") + bytes(1024)
+v7_tar = v7_header(b"in.txt", 7) + pad(b"old v7\\n") + bytes(1024)
 # Two tars in one stream: both readers stop at the first one's end, so this is read.
 both = sd.Copies(work, "q", 2, set())
 both.add("two.tar", "two.tar", tar_of(("a.txt", b"first\\n")) + tar_of(("b.txt", b"second\\n")))
@@ -185,7 +215,7 @@ broken_zz[len(broken_zz) // 2] ^= 0xFF
 # refused. Only a signature, without the name (text after "PK"), is read as it is.
 for name, data in (("f", b"7z\\xbc\\xaf\\x27\\x1c rest"), ("f.zip", b"PK\\x03\\x04 not a zip"), ("f", b"PK\\x03\\x04 not a zip"),
                    ("g.tar", b"not a tar"), ("h.dat", __import__("gzip").compress(b"x") + b"junk"), ("t.pyz", broken_pyz),
-                   ("n.tar", bytes(nul_size)), ("s.tar", stopped), ("c.dat", cut_tar), ("g2.tar", __import__("bz2").compress(b"") + __import__("bz2").compress(tar_of(("a.txt", b"x\\n")))),
+                   ("sp.tar", sparse), ("g2.tar", __import__("bz2").compress(b"") + __import__("bz2").compress(tar_of(("a.txt", b"x\\n")))),
                    ("broken.zz", bytes(broken_zz)), ("cut.zz", zlib.compress(os.urandom(3000))[:1000]), ("o.zz", b"x^2\\n")):
     try:
         sd.Copies(work, "y", 2, set()).add(name, name, data)
@@ -204,9 +234,17 @@ with __import__("tarfile").open(fileobj=tar, mode="w") as t:
     info = __import__("tarfile").TarInfo("odd.txt"); info.type = b"Z"; info.size = 12
     t.addfile(info, io.BytesIO(b"typed oddly\\n"))
 z.add("odd.tar", "odd.tar", tar.getvalue())
+for name, data in (("n.tar", bytes(nul_size)), ("s.tar", stopped), ("x.tar", x_typed), ("c.dat", cut_tar), ("gs.tar", global_size.getvalue()),
+                   ("ps.tar", pax_slash), ("a.tar.txt", v7_tar), ("a.zz.txt", zlib.compress(b"zz inside\\n"))):
+    z.add(name, name, data)
 texts = {v[0]: open(os.path.join(z.root(0), p), "rb").read()[len(sd.PREFIX):] for p, v in z.passes[0].items()}
 assert texts["trail.zz!trail"] == b"inflated\\n", texts.keys()
 assert texts["odd.tar!odd.txt"] == b"typed oddly\\n"
+assert texts["n.tar!a.txt"].startswith(b"hidden after a NUL") and texts["s.tar!a.txt"] == b"first\\n", texts.keys()
+assert texts["x.tar!inner.zip!k.txt"] == b"inside\\n" and texts["x.tar!other.txt"] == b"hello\\n", texts.keys()
+assert texts["c.dat!a.txt"] == b"x" * (1200 - 512), "a member cut short, as far as it goes"
+assert texts["gs.tar!s.txt"] == b"global said zero\\n" and texts["ps.tar!s.txt"] == inner, texts.keys()
+assert texts["a.tar.txt!in.txt"] == b"old v7\\n" and texts["a.zz.txt!a.zz.txt"] == b"zz inside\\n", texts.keys()
 # More copies than MAX_COPIES: refused.
 sd.MAX_COPIES, many = 5, sd.Copies(work, "r", 2, set())
 try:

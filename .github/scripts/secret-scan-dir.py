@@ -31,24 +31,27 @@ So this script copies every file under TARGET and has gitleaks scan the copies:
 - piece k of every file is scanned in pass k under the file's own relative path, so the
   config's and the scanner's path allowlists still apply;
 - archives (zip and jar, also behind other bytes, tar, gzip, bzip2, xz and zlib, also
-  compressed tar) are opened here, to the depth --max-archive-depth gives, every member
-  with data (of any tar type) cut the same way and shown as `archive!member`, as
-  gitleaks names them; each file is also read as its own bytes, and each decompressed
-  stream too (data a reader does not consume: text before or after a zip, after a bzip2
-  or xz stream, a second tar in one gzip);
-- zlib is read in a file named `.zz` only, as gitleaks reads it; another sign without the
-  name (a zip directory at the end, `ustar` in text) counts only if the archive opens;
+  compressed tar) are opened here, every way gitleaks may open one (by an archive
+  extension anywhere in a name, `.zz` and `.tar` included, or by a signature; a tar also
+  by a first header Go's reader accepts), to the depth --max-archive-depth gives. Every
+  entry with data is cut the same way and shown as `archive!member`, as gitleaks names
+  them; tars are read by go_tar, which reads entries as Go's archive/tar does (the reader
+  gitleaks uses; Python's tarfile reads some tars differently). Each file is also read as
+  its own bytes, and each decompressed stream too (data a reader does not consume: text
+  before or after a zip, after a bzip2 or xz stream, a second tar in one gzip); a sign
+  other than the name's extension or a signature (a zip directory at the end, `.tar`
+  inside a name) counts only when the archive opens;
 - UTF-16 text (a byte order mark, or a NUL in most odd or even bytes), also an archive's
   own bytes, is read as UTF-8 as well as raw, as the extras step does for blobs, and
   anything with NULs is also read without them (ASCII in UTF-16 or UTF-32 of any shape);
 - a file named with an UNREAD part or ending in UNREAD_FINAL (brotli, zstd, lz4, 7z, rar
   and others gitleaks may decode and this script does not) fails the scan whatever its
   content; so do an archive named or signed so that does not open (also gzip data with
-  bytes after its end, a zlib stream that breaks or does not end), a member of an opened archive that cannot be read, a tar header
-  whose size Go's reader and Python's read differently, a tar whose headers stop before
-  its data does, a 7z, rar, zstd, lz4, lzip, snappy or s2 signature, nesting deeper than
-  the depth, a file needing more than MAX_PIECES pieces, input needing more than
-  MAX_COPIES copies, and an input it cannot read, rather than leave content unread;
+  bytes after its end, a zlib stream that breaks or does not end), a member of an opened
+  archive that cannot be read, a sparse tar member, a 7z, rar, zstd, lz4, lzip,
+  snappy or s2 signature, nesting deeper than the depth, a file needing more than
+  MAX_PIECES pieces, input needing more than MAX_COPIES copies, and an input it cannot
+  read, rather than leave content unread;
 - archive members, decoded or NUL-stripped copies, files named like archives, names that
   are not ASCII and `.gitleaksignore` (which the scanner would obey) are copied in a
   directory no input path uses, under the input's own name and folders with archive
@@ -83,7 +86,6 @@ import shutil
 import stat
 import subprocess
 import sys
-import tarfile
 import tempfile
 import uuid
 import zipfile
@@ -225,38 +227,41 @@ def decode16(data):
     return data.decode("utf-16-be" if big else "utf-16-le", "replace").encode()
 
 
-def archive_kind(name, data):
-    """(kind, sure). Sure when the name or the format's own signature says it is an archive:
-    one that does not open then fails the scan. A file taken for one only by a weaker sign
-    (`ustar` in text, a zip directory at its end) is read as the file it is if it does not
-    open."""
+def zlib_header(data):
+    return len(data) > 1 and data[0] & 0x0F == 8 and data[0] >> 4 <= 7 and (data[0] * 256 + data[1]) % 31 == 0
+
+
+def archive_kinds(name, data):
+    """[(kind, sure)]: every way gitleaks may open `data` (it matches an archive extension
+    anywhere in a name, and a tar by a first header Go's reader accepts), each read here.
+    Sure when the name's extension or the format's own signature says so: one that does not
+    open then fails the scan. Any other is read when it opens."""
     lower = os.path.basename(name.rsplit("!", 1)[-1]).lower()
-    if data[:4] in (b"PK\x03\x04", b"PK\x05\x06") or lower.endswith((".zip", ".jar")):
-        return "zip", True
-    if data[:2] == b"\x1f\x8b" or lower.endswith((".gz", ".tgz")):
-        return "gzip", True
-    if re.match(rb"BZh[1-9]1AY&SY", data[:10]) or lower.endswith(".bz2"):
-        return "bzip2", True
-    if data[:6] == b"\xfd7zXZ\x00" or lower.endswith(".xz"):
-        return "xz", True
-    if lower.endswith(".tar"):
-        return "tar", True
-    if lower.endswith(".zz"):
-        return "zlib", True
     for magic, kind in UNOPENABLE:
         if data.startswith(magic):
             raise Unsafe(f"a {kind} archive")
-    if data[257:262] == b"ustar":
-        return "tar", False
-    if b"PK\x05\x06" in data[-65_557:] and zipfile.is_zipfile(io.BytesIO(data)):
-        return "zip", False  # a zip behind other bytes, such as a shebang (.pyz)
-    return None, False
+    kinds = []
+    if data[:4] in (b"PK\x03\x04", b"PK\x05\x06") or lower.endswith((".zip", ".jar")):
+        kinds.append(("zip", True))
+    elif b"PK\x05\x06" in data[-65_557:] and zipfile.is_zipfile(io.BytesIO(data)):
+        kinds.append(("zip", False))  # a zip behind other bytes, such as a shebang (.pyz)
+    if data[:2] == b"\x1f\x8b" or lower.endswith((".gz", ".tgz")):
+        kinds.append(("gzip", True))
+    if re.match(rb"BZh[1-9]", data[:4]) or lower.endswith(".bz2"):
+        kinds.append(("bzip2", True))
+    if data[:6] == b"\xfd7zXZ\x00" or lower.endswith(".xz"):
+        kinds.append(("xz", True))
+    if ".zz" in lower and (lower.endswith(".zz") or zlib_header(data)):
+        kinds.append(("zlib", True))  # gitleaks inflates zlib by name only
+    if ".tar" in lower or tar_format(data[:512]):
+        kinds.append(("tar", lower.endswith(".tar")))
+    return kinds
 
 
 # What reading an archive can raise: before it opens, a weak sign is read as a plain file;
 # after it opens, a member that cannot be read fails the scan.
-MEMBER_ERRORS = (zipfile.BadZipFile, tarfile.TarError, OSError, EOFError, lzma.LZMAError, zlib.error, ValueError,
-                 NotImplementedError, RuntimeError)
+MEMBER_ERRORS = (zipfile.BadZipFile, OSError, EOFError, lzma.LZMAError, zlib.error, ValueError, NotImplementedError,
+                 RuntimeError)
 
 
 def bounded(read, what):
@@ -285,61 +290,159 @@ def members(kind, name, data):
                     raise Unsafe(f"a zip member that cannot be read ({type(error).__name__})") from None
                 yield info.filename, content, False
         return
-    if kind in ("gzip", "bzip2", "xz", "zlib"):
-        if kind == "zlib":
-            inflate = zlib.decompressobj()
-            data = inflate.decompress(data, MAX_MEMBER + 1)
-            if len(data) > MAX_MEMBER:
-                raise Unsafe(f"a zlib stream expands past {MAX_MEMBER} bytes")
-            if not inflate.eof:
-                # A stream is read whole or not at all: where one breaks, Go's reader may
-                # pass on output that Python's discards.
-                raise Unsafe("a zlib stream that does not end")
-        else:
-            opener = {"gzip": lambda f: gzip.GzipFile(fileobj=f), "bzip2": bz2.BZ2File, "xz": lzma.LZMAFile}[kind]
-            with opener(io.BytesIO(data)) as stream:
-                data = bounded(stream.read, f"a {kind} stream")
-        stripped = re.sub(r"\.(gz|tgz|bz2|xz|zz)$", "", name.rsplit("/", 1)[-1].rsplit("!", 1)[-1], flags=re.I) or "content"
-        if data[257:262] != b"ustar":
-            yield stripped, data, False
-            return
-        yield stripped, data, True
-    with tarfile.open(fileobj=io.BytesIO(data), mode="r:") as archive:  # never decompressed here
-        try:
-            for info in archive:
-                # Every member with data, whatever its type: Go's reader gives a member of a
-                # type Python does not know (`D`, `Z`) as a file.
-                header = data[info.offset_data - 512:info.offset_data]
-                if not info.issparse() and len(header) == 512 and go_number(header[124:136]) not in (None, tarfile.nti(header[124:136])):
-                    raise Unsafe("a tar header whose size Go and Python read differently")
-                # Types Go reads as a header alone, with no data after it.
-                if info.size <= 0 or info.isdir() or info.issym() or info.islnk() or info.isfifo() \
-                        or info.ischr() or info.isblk():
-                    continue
-                if info.size > MAX_MEMBER:
-                    raise Unsafe("a tar member is too large")
-                if info.isreg():
-                    content = archive.extractfile(info).read()
-                else:
-                    content = data[info.offset_data:info.offset_data + info.size]
-                yield info.name, content, False
-        except MEMBER_ERRORS as error:
-            raise Unsafe(f"a tar member that cannot be read ({type(error).__name__})") from None
-        # Python stops quietly at a header it cannot parse after the first, where Go fails
-        # or reads on; both stop at a zero block (Go at a second one, or fails).
-        if data[archive.offset:archive.offset + 512].strip(b"\0"):
-            raise Unsafe("a tar whose headers end before its data does")
+    if kind == "tar":
+        entries = list(go_tar(data))
+        if not entries and data.strip(b"\0"):
+            raise ValueError("no tar header")
+        for member, content in entries:
+            if content:
+                yield member, content, False
+        return
+    if kind == "zlib":
+        inflate = zlib.decompressobj()
+        data = inflate.decompress(data, MAX_MEMBER + 1)
+        if len(data) > MAX_MEMBER:
+            raise Unsafe(f"a zlib stream expands past {MAX_MEMBER} bytes")
+        if not inflate.eof:
+            # A stream is read whole or not at all: where one breaks, Go's reader may pass
+            # on output that Python's discards.
+            raise Unsafe("a zlib stream that does not end")
+    else:
+        opener = {"gzip": lambda f: gzip.GzipFile(fileobj=f), "bzip2": bz2.BZ2File, "xz": lzma.LZMAFile}[kind]
+        with opener(io.BytesIO(data)) as stream:
+            data = bounded(stream.read, f"a {kind} stream")
+    stripped = re.sub(r"\.(gz|tgz|bz2|xz|zz)$", "", name.rsplit("/", 1)[-1].rsplit("!", 1)[-1], flags=re.I) or "content"
+    entries = list(go_tar(data))
+    yield stripped, data, bool(entries)  # a tar's stream is read as bytes, its entries below
+    for member, content in entries:
+        if content:
+            yield member, content, False
 
 
-def go_number(field):
+# Tar entry types Go's reader takes for a header alone, with no data after it.
+TAR_HEADER_ONLY = (b"1", b"2", b"3", b"4", b"5", b"6")
+
+
+def cstr(field):
+    return field.split(b"\0", 1)[0]
+
+
+def go_octal(field):
     """An octal tar field as Go's reader reads it (NULs and spaces around it trimmed, cut at
-    a NUL), or None where Go reads base-256 as Python does, or fails."""
-    if field[:1] and field[0] & 0x80:
-        return None
-    digits = field.strip(b" \0").split(b"\0", 1)[0]
+    a NUL), or None where Go fails."""
+    digits = cstr(field.strip(b" \0"))
     if not digits:
         return 0
-    return int(digits, 8) if re.fullmatch(rb"[0-7]+", digits) else None
+    if not re.fullmatch(rb"[0-7]+", digits) or int(digits, 8) >= 1 << 63:
+        return None
+    return int(digits, 8)
+
+
+def go_numeric(field):
+    """A tar number field as Go reads it: base-256 when its first bit is set, else octal."""
+    if not field or not field[0] & 0x80:
+        return go_octal(field)
+    invert, value = 0xFF if field[0] & 0x40 else 0, 0
+    for i, byte in enumerate(field):
+        byte ^= invert
+        if i == 0:
+            byte &= 0x7F
+        if value >> 56:
+            return None
+        value = value << 8 | byte
+    if value >> 63:
+        return None
+    return ~value if invert else value
+
+
+def tar_format(block):
+    """The format Go's reader takes a header block for, or None (a checksum that does not
+    match, the way Go's reader stops)."""
+    if len(block) < 512:
+        return None
+    value = go_octal(block[148:156])
+    summed = block[:148] + b" " * 8 + block[156:]
+    if value is None or value not in (sum(summed), sum(c - 256 if c > 127 else c for c in summed)):
+        return None
+    if block[257:263] == b"ustar\0":
+        return "star" if block[508:512] == b"tar\0" else "ustar"
+    return "gnu" if block[257:265] == b"ustar  \0" else "v7"
+
+
+def tar_name(block, form):
+    name, prefix = cstr(block[:100]), b""
+    if form == "ustar":
+        prefix = cstr(block[345:500])
+    elif form == "star":
+        prefix = cstr(block[345:476])
+    elif form == "gnu" and any(f[0] != 0 and go_numeric(f) is None for f in (block[345:357], block[357:369])):
+        prefix = cstr(block[345:500]) if cstr(block[345:500]).isascii() else b""
+    return prefix + b"/" + name if prefix else name
+
+
+def pax_records(body):
+    """The records of a pax header as Go's reader parses them, or None where it fails."""
+    records = {}
+    while body:
+        size = re.match(rb"([+-]?[0-9]+) ", body)
+        if not size or not 5 <= int(size.group(1)) <= len(body):
+            return None
+        record, body = body[:int(size.group(1))], body[int(size.group(1)):]
+        key, equals, value = record[size.end():-1].partition(b"=")
+        if record[-1:] != b"\n" or not equals or not key \
+                or b"\0" in (value if key in (b"path", b"linkpath", b"uname", b"gname") else key):
+            return None
+        records[key] = value
+    return records
+
+
+def go_tar(data):
+    """The entries of a tar as (name, bytes), as Go's archive/tar reads them (the reader
+    gitleaks uses), stopping where it stops. Python's tarfile reads some tars differently
+    (a Solaris `X` header, global pax records, a number after a NUL, a trailing slash from
+    a pax path), and an entry one reader sees and the other does not can hide an archive."""
+    at, pax, long_name = 0, {}, b""
+    while True:
+        block = data[at:at + 512]
+        form = tar_format(block)
+        if not form:
+            return  # the end, a zero block or a header that is not one: Go stops there
+        kind, size, start = block[156:157], go_numeric(block[124:136]), at + 512
+        if size is None or size < 0 and kind not in TAR_HEADER_ONLY:
+            return
+        if kind in (b"x", b"g", b"L", b"K"):
+            body = data[start:start + size]
+            if size > 1 << 20 or len(body) < size:
+                return
+            at = start + size + -size % 512
+            if kind == b"L":
+                long_name = cstr(body)
+            elif kind in (b"x", b"g"):
+                records = pax_records(body)
+                if records is None:
+                    return
+                if kind == b"g":  # an entry of its own: nothing carries over to the next
+                    pax, long_name = {}, b""
+                    yield "", b""
+                    continue
+                pax = records
+            continue
+        if kind == b"S" or any(key.startswith(b"GNU.sparse.") for key in pax):
+            raise Unsafe("a sparse tar member")
+        name = pax.get(b"path") or tar_name(block, form)
+        if pax.get(b"size"):
+            if not re.fullmatch(rb"[+-]?[0-9]+", pax[b"size"]):
+                return
+            size = int(pax[b"size"])
+        name = long_name or name
+        if kind == b"\0":
+            kind = b"5" if name.endswith(b"/") else b"0"
+        length = 0 if kind in TAR_HEADER_ONLY else size
+        if length < 0:
+            return
+        at = start + length + -length % 512
+        pax, long_name = {}, b""
+        yield name.decode("utf-8", "surrogateescape"), data[start:start + length]
 
 
 class Copies:
@@ -378,9 +481,8 @@ class Copies:
         name = os.path.basename(shown.rsplit("!", 1)[-1]).lower()
         if any(part in name for part in UNREAD) or name.endswith(UNREAD_FINAL):
             raise Unsafe("a file named like a compressed format this script cannot open")
-        kind, sure = archive_kind(shown, data) if self.depth > 0 else (None, False)
-        if kind:
-            if level >= self.depth:
+        for kind, sure in archive_kinds(shown, data) if self.depth > 0 else []:
+            if sure and level >= self.depth:
                 raise Unsafe(f"an archive nested deeper than --max-archive-depth {self.depth}")
             try:
                 content, size = [], 0
@@ -392,14 +494,15 @@ class Copies:
             except MEMBER_ERRORS as error:
                 if sure:
                     raise Unsafe(f"an archive that cannot be opened ({type(error).__name__})") from None
-                content = None  # only a weak sign (`ustar` in text): read it as the file it is
-            if content is not None:
-                for member, member_data, as_bytes in content:
-                    inner = f"{shown}!{member}"
-                    if as_bytes:
-                        self.as_bytes(self.generated_path(inner), inner, member_data)
-                    else:
-                        self.add(self.generated_path(inner), inner, member_data, level + 1, True)
+                continue  # only a weak sign (a zip directory at the end, `.tar` inside a name)
+            if content and level >= self.depth:
+                raise Unsafe(f"an archive nested deeper than --max-archive-depth {self.depth}")
+            for member, member_data, as_bytes in content:
+                inner = f"{shown}!{member}"
+                if as_bytes:
+                    self.as_bytes(self.generated_path(inner), inner, member_data)
+                else:
+                    self.add(self.generated_path(inner), inner, member_data, level + 1, True)
         # The file's own bytes too, as a plain file (an archive's: data its reader does not
         # consume, such as text after a zip or UTF-16 before one).
         if not generated and (hidden_by_name(os.path.basename(copy_path)) or shown_text(copy_path) != copy_path

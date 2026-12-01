@@ -700,6 +700,53 @@ open(f"{sys.argv[1]}/typed.tar", "wb").write(out.getvalue())
     noLeak(r, ...Object.values(keys));
   }));
 
+  test("real: tar entries as Go's reader gives them, and archive names matched anywhere, are found by the tree scan (#944)", real(repo => {
+    // Each key is compressed, so the archive's own bytes do not show it: only reading the
+    // entry the way gitleaks does finds it.
+    const keys = {};
+    const put = (name, key) => { keys[name] = key; return key; };
+    writeFileSync(join(repo.base, "keys.json"), JSON.stringify({
+      x: `aws = ${put("x.tar!inner.zip!k.txt", fakes.aws())}\n`, g: `aws = ${put("gs.tar!s.gz!s", fakes.aws())}\n`,
+      v7: `aws = ${put("old.tar.txt!s.gz!s", fakes.aws())}\n`, zz: `aws = ${put("a.zz.txt!a.zz.txt", fakes.aws())}\n`,
+    }));
+    pyWrite(repo.dir, `
+import gzip, io, json, sys, tarfile, zipfile, zlib
+dir, keys = sys.argv[1], json.load(open(sys.argv[2]))
+pad = lambda b: b + bytes(-len(b) % 512)
+def header(name, size, kind):
+    info = tarfile.TarInfo(name); info.size = size; info.type = kind
+    return info.tobuf(tarfile.USTAR_FORMAT)
+def v7_header(name, size):
+    block = bytearray(512); block[:len(name)] = name
+    for at, value in ((100, b"0000644\\0"), (108, b"0000000\\0"), (116, b"0000000\\0"), (124, b"%011o\\0" % size), (136, b"%011o\\0" % 0)):
+        block[at:at + len(value)] = value
+    block[148:156], block[156] = b" " * 8, ord("0")
+    block[148:156] = b"%06o\\0 " % sum(block)
+    return bytes(block)
+# A member of type X (Python: Solaris pax metadata; Go: a file) holding a zip after a NUL.
+inner = io.BytesIO()
+with zipfile.ZipFile(inner, "w", zipfile.ZIP_DEFLATED) as z: z.writestr("k.txt", keys["x"])
+member = b"\\0" + inner.getvalue()
+open(f"{dir}/x.tar", "wb").write(header("inner.zip", len(member), b"X") + pad(member) + header("other.txt", 6, b"0") + pad(b"hello\\n") + bytes(1024))
+# A global pax size of 0 (Python applies it to every member; Go to none).
+out = io.BytesIO()
+with tarfile.open(fileobj=out, mode="w", format=tarfile.PAX_FORMAT, pax_headers={"size": "0"}) as t:
+    body = gzip.compress(keys["g"].encode()); info = tarfile.TarInfo("s.gz"); info.size = len(body); t.addfile(info, io.BytesIO(body))
+open(f"{dir}/gs.tar", "wb").write(out.getvalue())
+# A V7 tar (no ustar mark) named with ".tar" inside its name.
+body = gzip.compress(keys["v7"].encode())
+open(f"{dir}/old.tar.txt", "wb").write(v7_header(b"s.gz", len(body)) + pad(body) + bytes(1024))
+# zlib named with ".zz" inside its name.
+open(f"{dir}/a.zz.txt", "wb").write(zlib.compress(keys["zz"].encode()))
+`, join(repo.base, "keys.json"));
+    const head = commitAll(repo.dir, "tars");
+    const r = runStep(repo, treeOnly(repo, head));
+    failsWith(r, "aws-access-token");
+    const reported = new Set([...r.stdout.matchAll(/^finding rule=aws-access-token file=(.*) line=\d+ commit=$/gm)].map(m => m[1]));
+    assert.deepEqual(Object.keys(keys).filter(name => !reported.has(name)), [], "files whose key was not reported");
+    noLeak(r, ...Object.values(keys));
+  }));
+
   test("real: compressed data with text after it fails the scan, naming it (#944)", real(repo => {
     // gzip stops at the end of its members; what follows is neither compressed nor read as
     // text by the scanner, so the scan stops rather than skip it.
