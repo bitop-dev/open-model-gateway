@@ -456,7 +456,7 @@ The chart sets the four settings in `gateway.env`. Streams, slow uploads and Web
   - you open `networkPolicy.ingress.metrics`. With empty `fromPodLabels`, that admits every pod in `fromNamespace`, so name your scraper's labels there.
 
   The boundary is pods in the cluster, not only the public: keep 9464 to scrapers.
-- **Sizing the cap.** Size `GATEWAY_MAX_CONNECTIONS` above what the ingress opens to one pod: its idle pool plus the requests in flight, so that real traffic never reaches the cap.
+- **Sizing the cap.** Size `GATEWAY_MAX_CONNECTIONS` above what the ingress opens to one pod: its idle pool plus the requests in flight, so that real traffic never reaches the cap. Startup refuses a cap that is not greater than `GATEWAY_MAX_CONCURRENT_REQUESTS`, so raise both together.
 
 ## Scaling
 

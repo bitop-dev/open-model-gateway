@@ -502,7 +502,6 @@ fn metrics_otlp_refusals_use_the_real_startup_path_without_disclosure() {
     }
 }
 
-#[cfg(unix)]
 /// The connection cap must be above the inference concurrency limit; startup
 /// names both settings otherwise, before any database access.
 #[test]
@@ -541,6 +540,7 @@ fn a_connection_cap_not_above_the_concurrency_limit_stops_startup() {
     assert!(!text(&output.stderr).contains("must be greater than GATEWAY_MAX_CONCURRENT_REQUESTS"));
 }
 
+#[cfg(unix)]
 #[test]
 fn non_unicode_metrics_settings_fail_real_startup() {
     use std::os::unix::ffi::OsStringExt;
