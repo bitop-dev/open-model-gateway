@@ -5,11 +5,12 @@
 // are made up at run time.
 import assert from "node:assert/strict";
 import { spawnSync } from "../process.mjs";
-import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { test } from "node:test";
 import { bashPath, runBash } from "../bash-preflight.mjs";
-import { CONFIG_FILE, EXTRAS, HOOK, RULES_IN_CANARY, ZEROS, commitAll, copy, fakes, gitEnv, git, makeRepo, pinOf, readCalls, scanStep } from "./secret-scan-lib.mjs";
+import { CONFIG_FILE, EXTRAS, HOOK, RULES_IN_CANARY, SKIPPED_AWS, ZEROS, commitAll, copy, fakes, gitEnv, git, makeRepo, pinOf, readCalls, scanStep } from "./secret-scan-lib.mjs";
 import { root } from "./lib.mjs";
 
 bashPath();
@@ -378,6 +379,30 @@ if (REAL) {
   const noLeak = (r, ...values) => {
     for (const v of values) for (const piece of [v, v.slice(4, 30)]) { assert.ok(!r.stdout.includes(piece) && !r.stderr.includes(piece), "a secret reached the log"); }
   };
+
+  test("real: every made-up AWS key is reported, and the skipped shapes the generator avoids are not", () => {
+    const dir = mkdtempSync(join(tmpdir(), "secret-scan-aws-"));
+    try {
+      // Small files, ten keys each: the made-up keys themselves are under test, not the
+      // scanner's handling of large files.
+      const keys = Array.from({ length: 1000 }, () => fakes.aws());
+      mkdirSync(join(dir, "made"));
+      for (let i = 0; i < keys.length; i += 10) writeFileSync(join(dir, "made", `k${i}.txt`), keys.slice(i, i + 10).map(k => `aws = ${k}\n`).join(""));
+      mkdirSync(join(dir, "skipped"));
+      writeFileSync(join(dir, "skipped", "k.txt"), SKIPPED_AWS.map(k => `aws = ${k}\n`).join(""));
+      const reported = sub => {
+        const report = join(dir, `${sub}.json`);
+        spawnSync(REAL, ["dir", join(dir, sub), "--config", join(root, CONFIG_FILE), "--no-banner", "--log-level", "error", "--report-format", "json", "--report-path", report], { encoding: "utf8" });
+        return new Set(JSON.parse(readFileSync(report, "utf8")).filter(f => f.RuleID === "aws-access-token").map(f => f.Secret));
+      };
+      const made = reported("made");
+      assert.equal(keys.filter(k => !made.has(k)).length, 0, "made-up keys the scanner did not report");
+      const skipped = reported("skipped");
+      assert.equal(SKIPPED_AWS.filter(k => skipped.has(k)).length, 0, "a skipped shape was reported: the generator's rule is out of date");
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
 
   test("real: a clean range passes with the canaries", real(repo => {
     const r = runStep(repo, prEnv(repo));

@@ -10,7 +10,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 import { readLocalFromRepo, root, stepsOf } from "./lib.mjs";
-import { CONFIG_FILE, FETCH, commitAll, copy, copyHistory, fakes, git, gitEnv, installStep, jobOf, pinOf, readConfig, scanStep } from "./secret-scan-lib.mjs";
+import { CONFIG_FILE, FETCH, SKIPPED_AWS, awsReported, commitAll, copy, copyHistory, entropy, fakes, git, gitEnv, installStep, jobOf, pinOf, readConfig, scanStep } from "./secret-scan-lib.mjs";
 
 // ---- the CI job ----
 
@@ -425,6 +425,19 @@ test("a rule-level allowlist and the legacy table are checked too", () => {
 
 const rule = id => config().rules.find(r => r.id === id);
 const jsRegExp = r => new RegExp(r.regex.replace(/^\(\?i\)/, ""), r.regex.startsWith("(?i)") ? "i" : "");
+
+test("a made-up AWS key ID is always one the pinned scanner reports", () => {
+  assert.equal(entropy(SKIPPED_AWS[0]).toFixed(6), "2.928213", "the entropy gitleaks reported for it");
+  for (const key of SKIPPED_AWS) {
+    assert.match(key, /^AKIA[A-Z2-7]{16}$/);
+    assert.equal(awsReported(key), false, key.slice(0, 8));
+  }
+  for (let i = 0; i < 20_000; i++) {
+    const key = fakes.aws();
+    assert.match(key, /^AKIA[A-Z2-7]{16}$/);
+    assert.ok(awsReported(key), key.slice(0, 8));
+  }
+});
 
 test("omg-gateway-key matches inference keys and admin tokens, also fused to other text, and nothing looser", () => {
   const re = jsRegExp(rule("omg-gateway-key"));
