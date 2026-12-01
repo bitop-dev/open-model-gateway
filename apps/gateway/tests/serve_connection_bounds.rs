@@ -55,6 +55,8 @@ impl Serve {
             )
             .env("GATEWAY_IDLE_TIMEOUT_SECONDS", IDLE.as_secs().to_string())
             .env("GATEWAY_MAX_CONNECTIONS", CAP.to_string())
+            // The cap must stay above the concurrency limit.
+            .env("GATEWAY_MAX_CONCURRENT_REQUESTS", (CAP - 1).to_string())
             // A port of its own: `serve` refuses the same port as
             // GATEWAY_LISTEN, which `0` would be.
             .env("GATEWAY_METRICS_ADDR", free_port())

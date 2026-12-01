@@ -125,6 +125,22 @@ impl Bounds {
     }
 }
 
+impl Bounds {
+    /// Fails unless the connection cap is above the per-replica inference
+    /// concurrency limit: the cap counts idle connections as well as requests
+    /// in flight, so at or below that limit new connections would be refused
+    /// `503` at the cap before the gateway's own `429` for concurrency.
+    pub fn fits(&self, max_concurrent_requests: usize) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            self.max_connections > max_concurrent_requests,
+            "GATEWAY_MAX_CONNECTIONS ({}) must be greater than GATEWAY_MAX_CONCURRENT_REQUESTS ({}): the connection cap counts idle connections and requests in flight, so at or below the concurrency limit new connections are refused 503 at the cap before the gateway's own 429",
+            self.max_connections,
+            max_concurrent_requests
+        );
+        Ok(())
+    }
+}
+
 /// Where a connection is between its requests.
 #[derive(Clone, Copy, Debug)]
 enum Phase {

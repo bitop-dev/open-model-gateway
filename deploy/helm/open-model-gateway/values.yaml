@@ -38,7 +38,9 @@ gateway:
     # timeout (Traefik 90 s), so the ingress closes first; a connection whose
     # peer reads nothing for 60 s is closed; past 512 open connections a new
     # one is answered 503 and closed (readiness included: a full pod leaves
-    # rotation; liveness is asked on the metrics listener, below).
+    # rotation; liveness is asked on the metrics listener, below). The cap
+    # must stay greater than GATEWAY_MAX_CONCURRENT_REQUESTS, or startup
+    # fails naming both: raise it whenever you raise the concurrency limit.
     GATEWAY_HEADER_READ_TIMEOUT_SECONDS: "30"
     GATEWAY_IDLE_TIMEOUT_SECONDS: "120"
     GATEWAY_WRITE_STALL_TIMEOUT_SECONDS: "60"

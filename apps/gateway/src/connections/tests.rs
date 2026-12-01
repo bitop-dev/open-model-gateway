@@ -183,6 +183,29 @@ fn settings_have_safe_defaults_and_refuse_bad_values() {
 }
 
 #[test]
+fn the_cap_must_be_above_the_concurrency_limit() {
+    let cap = |max_connections| Bounds {
+        max_connections,
+        ..BOUNDS
+    };
+    assert!(cap(129).fits(128).is_ok());
+    assert!(cap(512).fits(128).is_ok());
+    for (max_connections, concurrency) in [(128, 128), (64, 128), (1, 1)] {
+        let error = cap(max_connections)
+            .fits(concurrency)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            error.contains("GATEWAY_MAX_CONNECTIONS")
+                && error.contains("GATEWAY_MAX_CONCURRENT_REQUESTS")
+                && error.contains(&format!("({max_connections})"))
+                && error.contains(&format!("({concurrency})")),
+            "{error}"
+        );
+    }
+}
+
+#[test]
 fn the_refusal_states_its_length() {
     let text = std::str::from_utf8(REFUSED).unwrap();
     let (head, body) = text.split_once("\r\n\r\n").unwrap();
