@@ -6,7 +6,11 @@ The project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html). 
 
 ## [Unreleased]
 
-Changes after v0.21.0: [unreleased notes](docs/releases/unreleased.md).
+Changes after v0.22.0: [unreleased notes](docs/releases/unreleased.md).
+
+## [0.22.0]
+
+Claude Code 2.1.326's requests are accepted: v0.21.0 refused every one, because each carries a mid-conversation system message. Those messages are now taken, with their beta parts on native Anthropic routes, and so are a top-level `cache_control` and `thinking: between_tools`. The SDK conformance pass inventories every public `/v1` route and runs each route an official OpenAI or Anthropic SDK covers through those SDKs. The gateway bounds its own connections (head, idle and write-stall timeouts, a connection cap) and serves HTTP/1 only; the chart asks liveness on the metrics port. Early refusals are answered after a bounded read of the body, and batch scheduling reads `/metrics` behind an auth proxy. No Claude Code certification has been run (#73). Drain replicas, apply migration **0107**, and apply the runtime grants before starting the new binary. [Notes](docs/releases/v0.22.0.md).
 
 ## [0.21.0]
 
@@ -138,7 +142,8 @@ Alerts, key safety, model compare, SCIM, JWKS refresh, metrics and backup toolin
 
 The single-enterprise rebuild: Team, Project and personal workspaces, OIDC platform roles, catalogs, multimodal workloads across five provider families, immutable micro-USD accounting, logs and Admin settings. Migrations `0001` to `0010`. Notes: [`docs/releases/v0.1.0.md`](docs/releases/v0.1.0.md).
 
-[Unreleased]: https://github.com/bitop-dev/open-model-gateway/compare/v0.21.0...HEAD
+[Unreleased]: https://github.com/bitop-dev/open-model-gateway/compare/v0.22.0...HEAD
+[0.22.0]: https://github.com/bitop-dev/open-model-gateway/compare/v0.21.0...v0.22.0
 [0.21.0]: https://github.com/bitop-dev/open-model-gateway/compare/v0.20.0...v0.21.0
 [0.20.0]: https://github.com/bitop-dev/open-model-gateway/compare/v0.19.0...v0.20.0
 [0.19.0]: https://github.com/bitop-dev/open-model-gateway/compare/v0.18.0...v0.19.0

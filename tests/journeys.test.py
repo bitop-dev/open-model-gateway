@@ -288,6 +288,24 @@ class RecorderTests(unittest.TestCase):
                 session.get(path)
         self.assertEqual(fake.requests, [])
 
+    def test_the_report_window_is_at_least_one_day_on_every_day_of_the_month(self):
+        import datetime
+        from journeys.suite import common
+
+        def span(query):
+            start, end = (datetime.date.fromisoformat(part.split("=")[1]) for part in query.split("&"))
+            return start, end
+        for day in (datetime.date(2026, 12, 1), datetime.date(2026, 12, 2), datetime.date(2026, 12, 31),
+                    datetime.date(2028, 2, 29), datetime.date(2027, 1, 1)):
+            start, end = span(common.window(day))
+            self.assertEqual(start, day.replace(day=1))
+            # The end is exclusive: today is in the window, and the window is never empty.
+            self.assertEqual(end, day + datetime.timedelta(days=1))
+            self.assertGreaterEqual((end - start).days, 1)
+            self.assertLessEqual((end - start).days, 93)
+        start, end = span(common.reversed_window())
+        self.assertGreater(start, end)
+
     def test_a_failed_list_call_is_not_an_empty_list(self):
         self.assertIsNone(rows(Response(503, {}, [], b'{"data": []}')))
         self.assertIsNone(rows(Response(200, {}, [], b'{"data": "x"}')))

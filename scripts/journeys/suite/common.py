@@ -20,10 +20,12 @@ def today():
     return datetime.datetime.now(datetime.timezone.utc).date()
 
 
-def window():
-    """A date window for report queries: the first of this month through today (UTC)."""
-    t = today()
-    return f"start_date={t.replace(day=1).isoformat()}&end_date={t.isoformat()}"
+def window(day=None):
+    """A date window for report queries: this month so far, today included (UTC). The
+    reports take `[start_date, end_date)` with at least one day and an end no later than
+    tomorrow, so the end is tomorrow: on the 1st the window is that one day."""
+    t = day or today()
+    return f"start_date={t.replace(day=1).isoformat()}&end_date={(t + datetime.timedelta(days=1)).isoformat()}"
 
 
 def reversed_window():
