@@ -135,8 +135,8 @@ d.add("formula.txt", "formula.txt", b"x^2\\n")  # a zlib header, but text
 d.add("mixed.txt", "mixed.txt", "\\ufeffwide\\n".encode("utf-16-le") + b"narrow\\n")
 d.add("n.z\\u0130p.txt", "n.z\\u0130p.txt", b"dotted capital\\n")
 shown = {v[0] for v in d.passes[0].values()}
-assert {"formula.txt", "mixed.txt", "n.z\\u0130p.txt"} <= shown and all(v in ("formula.txt", "mixed.txt", "n.z\\u0130p.txt") or v.startswith("formula.txt!") for v in shown), shown
-assert "formula.txt" in d.passes[0], "text with a zlib header is read as the file it is, at its own path"
+assert shown == {"formula.txt", "mixed.txt", "n.z\\u0130p.txt"}, shown
+assert [p for p, v in d.passes[0].items() if v[0] == "formula.txt"] == ["formula.txt"], "text is not taken for zlib (gitleaks reads zlib only named .zz)"
 assert all(p.startswith(d.generated_dir) and not sd.hidden_by_name(os.path.basename(p)) for p, v in d.passes[0].items() if v[0] == "n.z\\u0130p.txt")
 copies = [open(os.path.join(d.root(0), p), "rb").read() for p, v in d.passes[0].items() if v[0] == "mixed.txt"]
 assert any(b"wide" in c and b"narrow" not in c for c in copies), "UTF-16 decoded"
@@ -157,10 +157,36 @@ raw = bytearray(member.getvalue())
 at = raw.index(b"bad.txt") + len(b"bad.txt") + 5
 raw[at] ^= 0xFF
 broken_pyz = b"#!/usr/bin/env python3\\n" + bytes(raw)
+# A tar whose size field starts with a NUL (Python reads 0 and takes the member's zero
+# bytes for the end, Go reads the digits after it and the member), and a
+# tar with a block after its members that is neither a header nor the end (Python stops
+# there quietly).
+def tar_of(*members):
+    out = io.BytesIO()
+    with __import__("tarfile").open(fileobj=out, mode="w", format=__import__("tarfile").USTAR_FORMAT) as t:
+        for name, body in members:
+            info = __import__("tarfile").TarInfo(name); info.size = len(body); t.addfile(info, io.BytesIO(body))
+    return out.getvalue()
+nul_size = bytearray(tar_of(("a.txt", bytes(512))))
+nul_size[124:136] = b"\\0" + b"%011o" % 512
+nul_size[148:156] = b"        "
+nul_size[148:156] = b"%06o\\0 " % sum(nul_size[:512])
+stopped = tar_of(("a.txt", b"first\\n"))
+stopped = stopped[:1024] + b"not a header".ljust(512, b"!") + stopped[1024:]
+# Two tars in one stream: both readers stop at the first one's end, so this is read.
+both = sd.Copies(work, "q", 2, set())
+both.add("two.tar", "two.tar", tar_of(("a.txt", b"first\\n")) + tar_of(("b.txt", b"second\\n")))
+# A tar cut inside a member; a compressed file named .tar (never decompressed by tarfile);
+# zlib that breaks or is cut short.
+cut_tar = tar_of(("a.txt", b"x" * 2000))[:1200]
+broken_zz = bytearray(zlib.compress(b"broken " * 500))
+broken_zz[len(broken_zz) // 2] ^= 0xFF
 # A format this script does not read, or a file named as an archive that does not open:
 # refused. Only a signature, without the name (text after "PK"), is read as it is.
 for name, data in (("f", b"7z\\xbc\\xaf\\x27\\x1c rest"), ("f.zip", b"PK\\x03\\x04 not a zip"), ("f", b"PK\\x03\\x04 not a zip"),
-                   ("g.tar", b"not a tar"), ("h.dat", __import__("gzip").compress(b"x") + b"junk"), ("t.pyz", broken_pyz)):
+                   ("g.tar", b"not a tar"), ("h.dat", __import__("gzip").compress(b"x") + b"junk"), ("t.pyz", broken_pyz),
+                   ("n.tar", bytes(nul_size)), ("s.tar", stopped), ("c.dat", cut_tar), ("g2.tar", __import__("bz2").compress(b"") + __import__("bz2").compress(tar_of(("a.txt", b"x\\n")))),
+                   ("broken.zz", bytes(broken_zz)), ("cut.zz", zlib.compress(os.urandom(3000))[:1000]), ("o.zz", b"x^2\\n")):
     try:
         sd.Copies(work, "y", 2, set()).add(name, name, data)
     except sd.Unsafe:
@@ -169,20 +195,17 @@ for name, data in (("f", b"7z\\xbc\\xaf\\x27\\x1c rest"), ("f.zip", b"PK\\x03\\x
 plain = sd.Copies(work, "t", 2, set())
 plain.add("u.txt", "u.txt", b"x" * 257 + b"ustar text\\n")
 assert {v[0] for v in plain.passes[0].values()} == {"u.txt"}
-# zlib data is read as far as it inflates, whatever follows (gitleaks reads no more), and
-# as its own bytes; a tar member of a type Python does not know is read too.
+# A zlib stream is read whole, whatever follows it (gitleaks reads no more), and as its own
+# bytes; a tar member of a type Python does not know is read too.
 z = sd.Copies(work, "s", 2, set())
 z.add("trail.zz", "trail.zz", zlib.compress(b"inflated\\n") + b"more")
-z.add("o.dat", "o.dat", zlib.compress(b"also inflated\\n") + b"\\n")
-z.add("cut.dat", "cut.dat", zlib.compress(b"cut short " * 1000)[:200])
 tar = io.BytesIO()
 with __import__("tarfile").open(fileobj=tar, mode="w") as t:
     info = __import__("tarfile").TarInfo("odd.txt"); info.type = b"Z"; info.size = 12
     t.addfile(info, io.BytesIO(b"typed oddly\\n"))
 z.add("odd.tar", "odd.tar", tar.getvalue())
 texts = {v[0]: open(os.path.join(z.root(0), p), "rb").read()[len(sd.PREFIX):] for p, v in z.passes[0].items()}
-assert texts["trail.zz!trail"] == b"inflated\\n" and texts["o.dat!o.dat"] == b"also inflated\\n", texts.keys()
-assert texts["cut.dat!cut.dat"].startswith(b"cut short cut short"), "a truncated stream, as far as it goes"
+assert texts["trail.zz!trail"] == b"inflated\\n", texts.keys()
 assert texts["odd.tar!odd.txt"] == b"typed oddly\\n"
 # More copies than MAX_COPIES: refused.
 sd.MAX_COPIES, many = 5, sd.Copies(work, "r", 2, set())

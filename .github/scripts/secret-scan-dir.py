@@ -36,19 +36,19 @@ So this script copies every file under TARGET and has gitleaks scan the copies:
   gitleaks names them; each file is also read as its own bytes, and each decompressed
   stream too (data a reader does not consume: text before or after a zip, after a bzip2
   or xz stream, a second tar in one gzip);
-- data with a zlib header is also read as what it inflates to, up to the end of the
-  stream or the byte where it breaks; another sign without the name (a zip directory at
-  the end, `ustar` in text) counts only if the archive opens;
+- zlib is read in a file named `.zz` only, as gitleaks reads it; another sign without the
+  name (a zip directory at the end, `ustar` in text) counts only if the archive opens;
 - UTF-16 text (a byte order mark, or a NUL in most odd or even bytes), also an archive's
   own bytes, is read as UTF-8 as well as raw, as the extras step does for blobs, and
   anything with NULs is also read without them (ASCII in UTF-16 or UTF-32 of any shape);
 - a file named with an UNREAD part or ending in UNREAD_FINAL (brotli, zstd, lz4, 7z, rar
   and others gitleaks may decode and this script does not) fails the scan whatever its
   content; so do an archive named or signed so that does not open (also gzip data with
-  bytes after its end), a member of an opened archive that cannot be read, a 7z, rar,
-  zstd, lz4, lzip, snappy or s2 signature, nesting deeper than the depth, a file needing
-  more than MAX_PIECES pieces, input needing more than MAX_COPIES copies, and an input
-  it cannot read, rather than leave content unread;
+  bytes after its end, a zlib stream that breaks or does not end), a member of an opened archive that cannot be read, a tar header
+  whose size Go's reader and Python's read differently, a tar whose headers stop before
+  its data does, a 7z, rar, zstd, lz4, lzip, snappy or s2 signature, nesting deeper than
+  the depth, a file needing more than MAX_PIECES pieces, input needing more than
+  MAX_COPIES copies, and an input it cannot read, rather than leave content unread;
 - archive members, decoded or NUL-stripped copies, files named like archives, names that
   are not ASCII and `.gitleaksignore` (which the scanner would obey) are copied in a
   directory no input path uses, under the input's own name and folders with archive
@@ -225,30 +225,6 @@ def decode16(data):
     return data.decode("utf-16-be" if big else "utf-16-le", "replace").encode()
 
 
-def zlib_header(data):
-    return len(data) > 2 and data[0] & 0x0F == 8 and data[0] >> 4 <= 7 and (data[0] * 256 + data[1]) % 31 == 0
-
-
-def inflate_prefix(data):
-    """What `data` inflates to as zlib, up to the end of the stream or the byte where it
-    breaks: a reader passes on that much before it fails. Empty when nothing comes of it
-    (text such as `x^2`). More than MAX_MEMBER bytes fails the scan."""
-    inflate, out, at, step = zlib.decompressobj(), bytearray(), 0, 1 << 16
-    while at < len(data) and not inflate.eof:
-        saved = inflate.copy()
-        try:
-            out += inflate.decompress(data[at:at + step], MAX_MEMBER + 1 - len(out))
-        except zlib.error:
-            if step == 1:
-                break
-            inflate, step = saved, max(1, step // 16)  # again from the same byte, in smaller steps
-            continue
-        if len(out) > MAX_MEMBER:
-            raise Unsafe(f"a zlib stream expands past {MAX_MEMBER} bytes")
-        at += step
-    return bytes(out)
-
-
 def archive_kind(name, data):
     """(kind, sure). Sure when the name or the format's own signature says it is an archive:
     one that does not open then fails the scan. A file taken for one only by a weaker sign
@@ -270,8 +246,6 @@ def archive_kind(name, data):
     for magic, kind in UNOPENABLE:
         if data.startswith(magic):
             raise Unsafe(f"a {kind} archive")
-    if zlib_header(data) and inflate_prefix(data):
-        return "zlib", False
     if data[257:262] == b"ustar":
         return "tar", False
     if b"PK\x05\x06" in data[-65_557:] and zipfile.is_zipfile(io.BytesIO(data)):
@@ -313,7 +287,14 @@ def members(kind, name, data):
         return
     if kind in ("gzip", "bzip2", "xz", "zlib"):
         if kind == "zlib":
-            data = inflate_prefix(data)
+            inflate = zlib.decompressobj()
+            data = inflate.decompress(data, MAX_MEMBER + 1)
+            if len(data) > MAX_MEMBER:
+                raise Unsafe(f"a zlib stream expands past {MAX_MEMBER} bytes")
+            if not inflate.eof:
+                # A stream is read whole or not at all: where one breaks, Go's reader may
+                # pass on output that Python's discards.
+                raise Unsafe("a zlib stream that does not end")
         else:
             opener = {"gzip": lambda f: gzip.GzipFile(fileobj=f), "bzip2": bz2.BZ2File, "xz": lzma.LZMAFile}[kind]
             with opener(io.BytesIO(data)) as stream:
@@ -323,12 +304,17 @@ def members(kind, name, data):
             yield stripped, data, False
             return
         yield stripped, data, True
-    with tarfile.open(fileobj=io.BytesIO(data)) as archive:
+    with tarfile.open(fileobj=io.BytesIO(data), mode="r:") as archive:  # never decompressed here
         try:
             for info in archive:
                 # Every member with data, whatever its type: Go's reader gives a member of a
                 # type Python does not know (`D`, `Z`) as a file.
-                if info.size <= 0 or info.isdir() or info.issym() or info.islnk():
+                header = data[info.offset_data - 512:info.offset_data]
+                if not info.issparse() and len(header) == 512 and go_number(header[124:136]) not in (None, tarfile.nti(header[124:136])):
+                    raise Unsafe("a tar header whose size Go and Python read differently")
+                # Types Go reads as a header alone, with no data after it.
+                if info.size <= 0 or info.isdir() or info.issym() or info.islnk() or info.isfifo() \
+                        or info.ischr() or info.isblk():
                     continue
                 if info.size > MAX_MEMBER:
                     raise Unsafe("a tar member is too large")
@@ -339,6 +325,21 @@ def members(kind, name, data):
                 yield info.name, content, False
         except MEMBER_ERRORS as error:
             raise Unsafe(f"a tar member that cannot be read ({type(error).__name__})") from None
+        # Python stops quietly at a header it cannot parse after the first, where Go fails
+        # or reads on; both stop at a zero block (Go at a second one, or fails).
+        if data[archive.offset:archive.offset + 512].strip(b"\0"):
+            raise Unsafe("a tar whose headers end before its data does")
+
+
+def go_number(field):
+    """An octal tar field as Go's reader reads it (NULs and spaces around it trimmed, cut at
+    a NUL), or None where Go reads base-256 as Python does, or fails."""
+    if field[:1] and field[0] & 0x80:
+        return None
+    digits = field.strip(b" \0").split(b"\0", 1)[0]
+    if not digits:
+        return 0
+    return int(digits, 8) if re.fullmatch(rb"[0-7]+", digits) else None
 
 
 class Copies:
