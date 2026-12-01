@@ -34,11 +34,12 @@ const prEnv = (repo, over = {}) => ({ EVENT_NAME: "pull_request", BASE_SHA: repo
 const pushEnv = (repo, over = {}) => ({ EVENT_NAME: "push", BASE_SHA: "", HEAD_SHA: "", BEFORE_SHA: repo.c1, AFTER_SHA: repo.c3, ...over });
 // The range scan (git) and the tree scan (dir ".") are the calls on "."; the others are canaries.
 const rangeScan = calls => calls.filter(c => c.argv[0] === "git" && c.argv.at(-1) === ".");
-const treeScan = calls => calls.filter(c => c.argv[0] === "dir" && c.argv.at(-1) === ".");
+// secret-scan-dir.py's extra passes over pieces of long text files scan "." in its own
+// temporary directory.
+const passScan = c => c.argv.at(-1) === "." && /\/secret-scan-dir-[^/]+\/\d+$/.test(c.cwd);
+const treeScan = calls => calls.filter(c => c.argv[0] === "dir" && c.argv.at(-1) === "." && !passScan(c));
 const extrasScan = calls => calls.filter(c => c.argv[0] === "dir" && c.argv.at(-1).endsWith("/extras"));
-// secret-scan-dir.py's extra passes over pieces of long text files, in its own temporary directory.
-const passScan = c => /\/secret-scan-dir-[^/]+\/\d+$/.test(c.argv.at(-1));
-const canaryScans = calls => calls.filter(c => c.argv.at(-1) !== "." && !c.argv.at(-1).endsWith("/extras") && !passScan(c));
+const canaryScans = calls => calls.filter(c => c.argv.at(-1) !== "." && !c.argv.at(-1).endsWith("/extras"));
 const BASE_CONFIG = /\/base-config\.toml$/;
 const logOpts = call => call.argv.find(a => a.startsWith("--log-opts="));
 
@@ -435,7 +436,8 @@ if (REAL) {
   const acrossTheCut = key => `${FILLER.repeat(4629)}aws = ${key}\n${FILLER.repeat(200)}`; // the key at bytes 124,989-125,008, line 4630
   const keyLines = n => Array.from({ length: n }, () => `aws = ${fakes.aws()}\n`).join("");
   // The lines reported for the files whose printed name matches `file`.
-  const linesOf = (stdout, file) => new Set([...stdout.matchAll(/^finding rule=aws-access-token file=(.*) line=(\d+) commit=/gm)].filter(m => file.test(m[1])).map(m => Number(m[2])));
+  // Every line a finding is printed at, in order, so a finding printed twice shows.
+  const linesOf = (stdout, file) => [...stdout.matchAll(/^finding rule=aws-access-token file=(.*) line=(\d+) commit=/gm)].filter(m => file.test(m[1])).map(m => Number(m[2]));
   const allLines = n => Array.from({ length: n }, (_, i) => i + 1);
   // Only the tree is scanned: the change's commits are the base, so the range is empty.
   const treeOnly = (repo, head) => prEnv(repo, { BASE_SHA: head, HEAD_SHA: head, AFTER_SHA: head });
@@ -451,19 +453,20 @@ if (REAL) {
     noLeak(r, key);
   }));
 
-  test("real: keys across read boundaries inside one very long line are found, on that line (#944)", real(repo => {
-    const [key, cut] = [fakes.aws(), fakes.aws()];
-    // One line of 200 KB, no newline: one key across byte 125,000 (gitleaks' own cut) and one
-    // across byte 98,304 (where secret-scan-dir.py cuts the line into its first piece).
+  test("real: keys across read boundaries inside one very long line are found, on that line, once each (#944)", real(repo => {
+    const [key, cut, after] = [fakes.aws(), fakes.aws(), fakes.aws()];
+    // One line of 200 KB, no newline: one key across byte 125,000 (gitleaks' own cut), one
+    // across byte 98,304 (where secret-scan-dir.py cuts the line into its first piece), and one
+    // after gitleaks' cut (which its own read reports with a column counted from the cut).
     const words = n => "word ".repeat(n / 5);
-    writeFileSync(join(repo.dir, "minified.txt"), `${words(98_290)}aws ${cut} ${words(26_670)}aws ${key} ${words(75_000)}`);
+    writeFileSync(join(repo.dir, "minified.txt"), `${words(98_290)}aws ${cut} ${words(26_670)}aws ${key} ${words(25_000)}aws ${after} ${words(50_000)}`);
     const text = readFileSync(join(repo.dir, "minified.txt"), "utf8");
     assert.ok(text.indexOf(cut) < 98_304 && text.indexOf(cut) + 20 > 98_304 && text.indexOf(key) < 125_000 && text.indexOf(key) + 20 > 125_000);
     const head = commitAll(repo.dir, "minified");
     const r = runStep(repo, treeOnly(repo, head));
     failsWith(r, "aws-access-token");
-    assert.equal([...r.stdout.matchAll(/^finding rule=aws-access-token file=minified\.txt line=1 commit=$/gm)].length, 2, "both keys, on line 1");
-    noLeak(r, key, cut);
+    assert.equal([...r.stdout.matchAll(/^finding rule=aws-access-token file=minified\.txt line=1 commit=$/gm)].length, 3, "the three keys, on line 1, once each");
+    noLeak(r, key, cut, after);
   }));
 
   test("real: every key of a UTF-16 file named like an archive, and of a long path list, is found in the extras (#944)", real(repo => {
@@ -477,9 +480,10 @@ if (REAL) {
     assert.ok(git(repo.dir, "ls-files", "named").length > 125_000, "the path list passes the first read boundary");
     const r = runStep(repo, prEnv(repo, { HEAD_SHA: head, AFTER_SHA: head }));
     failsWith(r, "aws-access-token");
-    assert.equal(linesOf(r.stdout, /./).size > 0 && [...r.stdout.matchAll(/commit=[0-9a-f]{40}$/gm)].length, 0, "the history scan found nothing");
-    assert.deepEqual([...linesOf(r.stdout, /\/extras\/utf16\/\d+-wide_zip_txt\.txt/)].sort((x, y) => x - y), allLines(lines), "every line of the decoded UTF-16 file");
-    assert.equal(linesOf(r.stdout, /\/extras\/names\.txt$/).size, lines, "every key-named path");
+    assert.equal(linesOf(r.stdout, /./).length > 0 && [...r.stdout.matchAll(/commit=[0-9a-f]{40}$/gm)].length, 0, "the history scan found nothing");
+    assert.deepEqual(linesOf(r.stdout, /\/extras\/utf16\/\d+-wide_zip_txt\.txt/).sort((x, y) => x - y), allLines(lines), "every line of the decoded UTF-16 file, once");
+    const names = linesOf(r.stdout, /\/extras\/names\.txt$/);
+    assert.ok(names.length === lines && new Set(names).size === lines, "every key-named path, once");
   }));
 
   test("real: a clean range passes with the canaries", real(repo => {
@@ -774,8 +778,8 @@ if (REAL) {
     git(repo.dir, "add", "staged.txt");
     const r = hook(repo, ["staged"]);
     assert.equal(r.status, 1, r.stderr);
-    const found = new Set([...r.stdout.matchAll(/^finding rule=aws-access-token file=staged\.txt line=(\d+) /gm)].map(m => Number(m[1])));
-    assert.deepEqual([...found].sort((a, b) => a - b), Array.from({ length: lines }, (_, i) => i + 1));
+    const found = [...r.stdout.matchAll(/^finding rule=aws-access-token file=staged\.txt line=(\d+) /gm)].map(m => Number(m[1]));
+    assert.deepEqual(found.sort((a, b) => a - b), Array.from({ length: lines }, (_, i) => i + 1), "every line, once");
   }, { real: REAL }));
 
   test("real: the hook blocks a staged secret in a -diff file and prints no part of the value", () => withRepo(repo => {

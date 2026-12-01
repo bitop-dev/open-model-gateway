@@ -14,10 +14,13 @@ a PEM block over several) lies whole in one piece. A piece ends at a line end wh
 falls in its second half and starts at a line start when one is near; a line longer than
 that is cut mid-line with the same overlap. A copy keeps the file's path relative to
 TARGET, and the scanner reads the copies from their own directory (`.`), so a path
-allowlist sees the same relative path as in a scan of `.`.
+allowlist sees the same relative path as in a scan of `.` (with another TARGET the scanner
+matches the whole file by the path it was given).
 
 Smaller files and files with NUL bytes (archives, UTF-16, binaries) are read by the scanner
-as before; a text member of an archive is still cut by the scanner.
+as before; a text member of an archive is still cut by the scanner. A file that is cut is
+reported from its pieces only: they cover all of it, and the scanner's own read reports a
+column relative to its cut.
 
 Each run writes a JSON report (the secret redacted with --redact) to a temporary directory
 that is removed. Findings are printed once each, at their file and line in the original,
@@ -30,6 +33,7 @@ import json
 import os
 import re
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
@@ -67,7 +71,9 @@ def options_and_template(options):
             if i + 1 == len(options):
                 fail(f"{options[i]} needs a value")
             report[options[i]], i = options[i + 1], i + 2
-        elif options[i] in ("--config", "-c") and i + 1 < len(options):
+        elif options[i] in ("--config", "-c"):
+            if i + 1 == len(options):
+                fail(f"{options[i]} needs a value")
             # The extra passes run in another directory: the config is named absolutely.
             rest += [options[i], os.path.abspath(options[i + 1])]
             i += 2
@@ -96,8 +102,12 @@ def main(argv):
     work = tempfile.mkdtemp(prefix="secret-scan-dir-")
     try:
         # passes[k] maps a relative path to (first line, first column offset) of its piece k.
-        passes = []
-        for parent, dirs, files in os.walk(target):
+        passes, cut = [], set()
+
+        def unreadable(error):
+            fail(f"cannot read {error.filename}: {error.strerror}")
+
+        for parent, dirs, files in os.walk(target, onerror=unreadable):
             dirs[:] = sorted(d for d in dirs if d != ".git" and not os.path.islink(os.path.join(parent, d)))
             for name in sorted(files):
                 path = os.path.join(parent, name)
@@ -108,10 +118,13 @@ def main(argv):
                 if b"\0" in data:
                     continue
                 rel = os.path.relpath(path, target)
+                cut.add(os.path.normpath(os.path.join(target, rel)))
+                line, counted = 1, 0
                 for k, (start, end) in enumerate(pieces(data)):
                     if k == len(passes):
                         passes.append({})
-                    passes[k][rel] = (data.count(b"\n", 0, start) + 1, start - (data.rfind(b"\n", 0, start) + 1))
+                    line, counted = line + data.count(b"\n", counted, start), start
+                    passes[k][rel] = (line, start - (data.rfind(b"\n", 0, start) + 1))
                     copy = os.path.join(work, str(k), rel)
                     os.makedirs(os.path.dirname(copy), exist_ok=True)
                     with open(copy, "wb") as f:
@@ -120,14 +133,18 @@ def main(argv):
         def scan(k):
             cwd = None if k is None else os.path.join(work, str(k))
             report = os.path.join(work, f"report-{k}.json")
-            status = subprocess.run([scanner, "dir", *options, "--report-format", "json", "--report-path", report,
-                                     target if k is None else "."], cwd=cwd, stdout=subprocess.DEVNULL, check=False).returncode
+            # The extra passes' own log is shown only when one fails.
+            run = subprocess.run([scanner, "dir", *options, "--report-format", "json", "--report-path", report,
+                                  target if k is None else "."], cwd=cwd, stdout=subprocess.DEVNULL,
+                                 stderr=None if k is None else subprocess.PIPE, check=False)
+            status = run.returncode
             try:
                 with open(report, encoding="utf-8") as f:
                     found = json.load(f) if status == 1 else []
             except (OSError, ValueError):
                 found = None
             if status not in (0, 1) or not isinstance(found, list):
+                sys.stderr.buffer.write(run.stderr or b"")
                 fail(f"the scanner failed on {'the target' if k is None else f'pass {k}'} (exit {status})")
             return k, found
 
@@ -136,12 +153,17 @@ def main(argv):
             for k, found in pool.map(scan, [None, *range(len(passes))]):
                 for item in found:
                     line, column = item["StartLine"], item.get("StartColumn", 0)
+                    if k is None and os.path.normpath(item["File"]) in cut:
+                        continue
                     if k is not None:
                         rel = os.path.normpath(item["File"])
                         if rel not in passes[k]:
                             fail(f"pass {k} reported a file it was not given")
                         first, offset = passes[k][rel]
-                        line, column = (first + line - 1, column + (offset if line == 1 else 0)) if line else (0, 0)
+                        # gitleaks counts a column from 1 on a read's first line and from 2 on
+                        # the others: the column from 0 in the original line, for de-duplication.
+                        column = column - 1 + offset if line == 1 else column - 2
+                        line = first + line - 1 if line else 0
                         item = {**item, "File": os.path.normpath(os.path.join(target, rel)), "StartLine": line}
                     # Overlapping pieces report a secret twice: one finding per file, rule, line
                     # and column.
@@ -155,7 +177,8 @@ def main(argv):
 
 
 if __name__ == "__main__":
+    signal.signal(signal.SIGTERM, lambda *_: sys.exit(2))  # so the temporary directory is removed
     try:
         sys.exit(main(sys.argv))
-    except (OSError, ValueError, KeyError, TypeError) as error:  # never a status that reads as a finding
+    except Exception as error:  # noqa: BLE001 - never a status that reads as a finding
         fail(f"{type(error).__name__}: {error}")

@@ -198,19 +198,21 @@ if path == "." and os.environ.get("STUB_FIND_UNLESS") and os.environ["STUB_FIND_
 if path == "." and os.environ.get("STUB_SCAN_BASE") == "find" and rec.get("config", "").endswith("/base-config.toml"):
     finding("generic-api-key")
     sys.exit(1)
+# secret-scan-dir.py's extra passes scan "." in a directory of pieces. The key across a read
+# boundary in the dir canary is found, as by gitleaks, only in a piece it reads in one part,
+# at its line in the piece.
+if os.path.basename(os.path.dirname(os.getcwd())).startswith("secret-scan-dir-") and os.path.basename(os.getcwd()).isdigit():
+    if os.path.exists("long.txt") and os.environ.get("STUB_CANARY_LONG") != "miss" and os.environ.get("STUB_CANARY_SKIP") != "aws-access-token":
+        data = open("long.txt", "rb").read()
+        if b"aws = AKIA" in data and len(data) <= 100000:
+            finding("aws-access-token", "long.txt", data[: data.index(b"aws = AKIA")].count(b"\\n") + 1)
+    sys.exit(1 if found else 0)
 if path != "." and os.environ.get("STUB_NO_CANARY") != "1":
     if os.environ.get("STUB_CANARY_" + mode.upper(), "find") == "miss":
         sys.exit(0)
     for rule in RULES:
         if rule != os.environ.get("STUB_CANARY_SKIP"):
             finding(rule)
-    # The key across a read boundary in the dir canary: like gitleaks, found only in a copy
-    # it reads in one part (a piece), at its line there.
-    long = os.path.join(path, "long.txt")
-    if os.path.exists(long) and os.environ.get("STUB_CANARY_LONG") != "miss" and os.environ.get("STUB_CANARY_SKIP") != "aws-access-token":
-        data = open(long, "rb").read()
-        if b"aws = AKIA" in data and len(data) <= 100000:
-            finding("aws-access-token", "long.txt", data[: data.index(b"aws = AKIA")].count(b"\\n") + 1)
     sys.exit(1)
 if mode == "git" and os.environ.get("STUB_GIT_ERR") == "1":
     sys.stderr.write("6:50PM ERR [git] fatal: bad object\\n")

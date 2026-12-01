@@ -41,9 +41,9 @@ for kind in ("one line", "short lines", "mixed"):
         # Every run of OVERLAP bytes: a piece holds it whole.
         for start in range(0, len(data) - sd.OVERLAP + 1, 997):
             assert any(s <= start and start + sd.OVERLAP <= e for s, e in parts), (kind, size, start)
-        # A piece of a file with lines ends at a line end when one falls in its second half.
+        # A piece of a file with short lines starts at a line start and ends at a line end.
         if kind == "short lines":
-            assert all(data[e - 1:e] == b"\\n" for s, e in parts), (kind, size)
+            assert all(data[e - 1:e] == b"\\n" and (s == 0 or data[s - 1:s] == b"\\n") for s, e in parts), (kind, size)
 print("ok")
 `;
   const r = spawnSync("python3", ["-I", "-c", program, join(root, SCAN_DIR)], { encoding: "utf8" });
@@ -107,16 +107,27 @@ test("secret-scan-dir.py reports each finding once at its line in the original, 
       assert.equal(r.status, 2, `${label}: ${r.stderr}`);
       assert.equal(r.stdout, "", label);
     }
-    // Every run finds "y" at line 2, column 1 of big.txt and a rule on the path (line 0): the
-    // target run at line 2, each piece at its own line 2. Each is printed once.
-    const r = run("open(out, 'w').write(json.dumps([{'RuleID': 'r', 'File': os.path.join(root, 'big.txt'), 'StartLine': 2, 'StartColumn': 1}, {'RuleID': 'p', 'File': os.path.join(root, 'big.txt'), 'StartLine': 0}])); sys.exit(1)");
+    // Every run finds "y" at line 2 of big.txt and a rule on the path (line 0): the target run
+    // at line 2 with a column of its own (gitleaks counts one from its cut), each piece at its
+    // own line 2. A file that is cut is reported from its pieces, each finding once.
+    const r = run("open(out, 'w').write(json.dumps([{'RuleID': 'r', 'File': os.path.join(root, 'big.txt'), 'StartLine': 2, 'StartColumn': 99 if target else 1}, {'RuleID': 'p', 'File': os.path.join(root, 'big.txt'), 'StartLine': 0}])); sys.exit(1)");
     assert.equal(r.status, 1, r.stderr);
     const lines = [...r.stdout.matchAll(/^finding rule=r file=(.*) line=(\d+) commit=$/gm)].map(m => [m[1], Number(m[2])]);
     assert.ok(lines.every(([file]) => file === join(dir, "in", "big.txt")), r.stdout);
     const numbers = lines.map(([, n]) => n);
     assert.equal(numbers.length, new Set(numbers).size, "each line once");
-    assert.ok(numbers.includes(2) && numbers.length >= 2 && numbers.every(n => n >= 2 && n <= 60_000), `the target line 2 and a line in each later piece: ${numbers}`);
+    // 60,000 lines of 2 bytes: the first piece ends at byte 98,304, the second starts at byte
+    // 65,536, on line 32,769, so its line 2 is line 32,770.
+    assert.deepEqual(numbers.sort((x, y) => x - y), [2, 32_770], "line 2 of each piece, in the original");
     assert.equal([...r.stdout.matchAll(/^finding rule=p file=\S+\/big\.txt line=0 commit=$/gm)].length, 1, "a rule on the path once, at line 0");
+    if (process.getuid?.() !== 0) {
+      mkdirSync(join(dir, "in", "locked"));
+      chmodSync(join(dir, "in", "locked"), 0);
+      const locked = run("open(out, 'w').write('[]'); sys.exit(0)");
+      chmodSync(join(dir, "in", "locked"), 0o700);
+      assert.equal(locked.status, 2, locked.stderr);
+      assert.match(locked.stderr, /cannot read \S+locked/);
+    }
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
