@@ -119,8 +119,9 @@ def same(a, b):
 
 def compare(label, actual, expected):
     """`expected`: dotted paths into `actual` and the value each must have;
-    "$absent" means the key is not there, "$present" that it is, and
-    {"$not": value} any value but that one."""
+    "$absent" means the key is not there, "$present" that it is,
+    {"$not": value} any value but that one, and {"$prefix": text} a string
+    that starts with that text."""
     for dotted, want in (expected or {}).items():
         got = at(actual, dotted)
         missing = got is MISSING
@@ -130,6 +131,8 @@ def compare(label, actual, expected):
             ok = not missing
         elif isinstance(want, dict) and list(want) == ["$not"]:
             ok = not missing and not same(got, want["$not"])
+        elif isinstance(want, dict) and list(want) == ["$prefix"]:
+            ok = isinstance(got, str) and got.startswith(want["$prefix"])
         else:
             ok = not missing and same(got, want)
         if not ok:
@@ -170,11 +173,19 @@ def substitute(value):
     return bound.get(value, value) if isinstance(value, str) else value
 
 
+# What the fixtures send the upstream (creating a video, for one) is counted
+# apart from the cases.
+def fixture_count():
+    return received()["count"]
+
+
+before_fixtures = fixture_count()
 for fixture in inventory.get("fixtures", []):
     made = method_of(fixture["call"])(**substitute(fixture["args"]))
     bound[fixture["bind"]] = getattr(made, fixture["take"])
     assert bound[fixture["bind"]], f"fixture {fixture['bind']}: no {fixture['take']}"
 
+fixture_requests = fixture_count() - before_fixtures
 method = method_of(surface["call"])
 parameters = set(inspect.signature(method).parameters)
 reads = inventory["endpoints"][0].startswith("GET ")
@@ -213,7 +224,10 @@ def result(value, streamed):
         return {"data": [as_json(item) for item in value.data], "has_more": getattr(value, "has_more", None)}
     if kind == "content":
         return {"text": value.text}
-    return as_json(value)
+    if kind == "bytes":
+        return {"length": len(value.content), "content_type": value.response.headers.get("content-type")}
+    # A plain-text answer (a transcription as `text`) is {text}.
+    return {"text": value} if isinstance(value, str) else as_json(value)
 
 
 for row in inventory["rows"]:
@@ -241,14 +255,18 @@ for row in inventory["rows"]:
                 "type": getattr(error, "type", None),
                 "code": getattr(error, "code", None),
                 "param": getattr(error, "param", None),
-                "message": str(error)[:200],
+                # The API body's own message, not the SDK's rendering of it.
+                "message": error.body.get("message") if isinstance(error.body, dict) else None,
             }
             if case["expect"] != "refused":
                 failures.append({**where, "problem": "refused; the inventory says accepted", "observed": observed})
                 continue
             refused += 1
             want = case["error"]
-            if any(observed[k] != want[k] for k in ("status", "type", "code", "param")):
+            # A refusal's `message` is compared only where the inventory states one.
+            if any(observed[k] != want[k] for k in ("status", "type", "code", "param")) or (
+                "message" in want and observed["message"] != want["message"]
+            ):
                 failures.append({**where, "problem": "refused with another error", "expected": want, "observed": observed})
             continue
         if case["expect"] != "accepted":
@@ -262,6 +280,13 @@ for row in inventory["rows"]:
             failures.append({**where, "problem": problem})
 
 json.dump(
-    {"sdk": SDK, "accepted": accepted, "refused": refused, "dispatched": dispatched, "failures": failures},
+    {
+        "sdk": SDK,
+        "accepted": accepted,
+        "refused": refused,
+        "dispatched": dispatched,
+        "fixtures": fixture_requests,
+        "failures": failures,
+    },
     sys.stdout,
 )

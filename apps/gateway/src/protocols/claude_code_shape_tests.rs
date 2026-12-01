@@ -6,7 +6,11 @@
 //! `CLAUDE_CODE_DISABLE_EXPERIMENTAL_BETAS=1`, each streamed as recorded and
 //! not, and checks what the upstream received.
 use super::*;
-use axum::http::HeaderMap;
+use axum::{
+    body::Bytes,
+    http::{HeaderMap, Method, Uri},
+    response::IntoResponse,
+};
 
 #[path = "mid_conversation_http_tests.rs"]
 mod mid_conversation;
@@ -78,12 +82,8 @@ async fn claude_code_request_shapes_reach_a_native_route_as_sent(pool: sqlx::PgP
                     .map(|v| v.to_str().unwrap().to_owned())
                     .unwrap_or_default();
                 capture.lock().unwrap().push((beta, request.clone()));
-                let (stream, body) = echo(uri.path(), &request).expect("a Messages path");
-                let media = if stream {
-                    "text/event-stream"
-                } else {
-                    "application/json"
-                };
+                let (media, body) = upstream::answer(&Method::POST, uri.path(), &request, 0)
+                    .expect("a Messages path");
                 ([("content-type", media)], body).into_response()
             }
         },

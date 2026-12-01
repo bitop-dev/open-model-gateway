@@ -72,12 +72,8 @@ async fn upstream(seen: &Seen) -> Server {
                     .lock()
                     .unwrap()
                     .push((uri.path().to_owned(), beta, request.clone()));
-                let (stream, body) = echo(uri.path(), &request).expect("a known path");
-                let media = if stream {
-                    "text/event-stream"
-                } else {
-                    "application/json"
-                };
+                let (media, body) =
+                    upstream::answer(&Method::POST, uri.path(), &request, 0).expect("a known path");
                 ([("content-type", media)], body).into_response()
             }
         },

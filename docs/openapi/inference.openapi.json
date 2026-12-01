@@ -6784,6 +6784,22 @@
       "post_v1_images_editsJsonRequest": {
         "additionalProperties": false,
         "properties": {
+          "background": {
+            "$comment": "Taken only as its omission (#562): null means the same as leaving it out, is never forwarded, and any other value is refused (400 invalid_request_error, the option named as the message).",
+            "type": "null"
+          },
+          "complexity": {
+            "$comment": "Taken only as its omission (#562): null means the same as leaving it out, is never forwarded, and any other value is refused (400 invalid_request_error, the option named as the message).",
+            "type": "null"
+          },
+          "frame_count": {
+            "$comment": "Taken only as its omission (#562): null means the same as leaving it out, is never forwarded, and any other value is refused (400 invalid_request_error, the option named as the message).",
+            "type": "null"
+          },
+          "frame_duration_ms": {
+            "$comment": "Taken only as its omission (#562): null means the same as leaving it out, is never forwarded, and any other value is refused (400 invalid_request_error, the option named as the message).",
+            "type": "null"
+          },
           "images": {
             "items": {
               "description": "Exactly one of image_url (an inline image) or file_id (a stored image).",
@@ -6823,6 +6839,14 @@
             "maxItems": 16,
             "minItems": 1,
             "type": "array"
+          },
+          "input_fidelity": {
+            "$comment": "Taken only as its omission (#562): null means the same as leaving it out, is never forwarded, and any other value is refused (400 invalid_request_error, the option named as the message).",
+            "type": "null"
+          },
+          "markup": {
+            "$comment": "Taken only as its omission (#562): null means the same as leaving it out, is never forwarded, and any other value is refused (400 invalid_request_error, the option named as the message).",
+            "type": "null"
           },
           "mask": {
             "anyOf": [
@@ -6873,6 +6897,10 @@
             "type": "string",
             "x-omg-max-bytes": 200
           },
+          "moderation": {
+            "$comment": "Taken only as its omission (#562): null means the same as leaving it out, is never forwarded, and any other value is refused (400 invalid_request_error, the option named as the message).",
+            "type": "null"
+          },
           "n": {
             "description": "Images to generate, 1 to 4 (default 1); exactly this many are returned.",
             "maximum": 4,
@@ -6880,6 +6908,27 @@
             "type": [
               "integer",
               "null"
+            ]
+          },
+          "output_compression": {
+            "$comment": "Taken only as its omission (#562): null means the same as leaving it out, is never forwarded, and any other value is refused (400 invalid_request_error, the option named as the message).",
+            "type": "null"
+          },
+          "output_format": {
+            "$comment": "Taken only as its omission (#562): null means the same as leaving it out, is never forwarded, and any other value is refused (400 invalid_request_error, the option named as the message).",
+            "type": "null"
+          },
+          "partial_images": {
+            "$comment": "Taken only as its omission (#562): null or the documented default means the same as leaving it out, is never forwarded, and any other value is refused (400 invalid_request_error, the option named as the message). Nothing streams, so no partial image is ever sent.",
+            "oneOf": [
+              {
+                "maximum": 0,
+                "minimum": 0,
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
             ]
           },
           "prompt": {
@@ -6913,6 +6962,10 @@
               "null"
             ]
           },
+          "safety_identifier": {
+            "$comment": "Taken only as its omission (#562): null means the same as leaving it out, is never forwarded, and any other value is refused (400 invalid_request_error, the option named as the message).",
+            "type": "null"
+          },
           "size": {
             "description": "auto, a tier (512, 768, 1K, 1.5K, 2K, 4K; K case-insensitive) or WxH with each side 1 to 16384 and no leading zero (inference/images.rs ImageSize::parse). Whether a deployment serves it is decided per deployment.",
             "pattern": "^(auto|512|768|1[kK]|1\\.5[kK]|2[kK]|4[kK]|([1-9][0-9]{0,3}|1[0-5][0-9]{3}|16[0-2][0-9]{2}|163[0-7][0-9]|1638[0-4])x([1-9][0-9]{0,3}|1[0-5][0-9]{3}|16[0-2][0-9]{2}|163[0-7][0-9]|1638[0-4]))$",
@@ -6926,6 +6979,17 @@
             "enum": [
               false,
               null
+            ]
+          },
+          "svg": {
+            "$comment": "Taken only as its omission (#562): null means the same as leaving it out, is never forwarded, and any other value is refused (400 invalid_request_error, the option named as the message).",
+            "type": "null"
+          },
+          "user": {
+            "description": "A client label only: a Logs session id when no X-Session-Id header was sent (as on Chat Completions); never forwarded upstream.",
+            "type": [
+              "string",
+              "null"
             ]
           }
         },
@@ -6980,6 +7044,10 @@
             "pattern": "^[1-4]$",
             "type": "string"
           },
+          "partial_images": {
+            "$comment": "Only 0 (#562): nothing streams, so no partial image is ever sent; any other value is refused naming the option. Not forwarded.",
+            "const": "0"
+          },
           "prompt": {
             "description": "Non-blank, at most 32000 Unicode scalar values. Never logged.",
             "maxLength": 32000,
@@ -7009,6 +7077,10 @@
           },
           "stream": {
             "const": "false"
+          },
+          "user": {
+            "description": "A client label only: a Logs session id when no X-Session-Id header was sent (as on Chat Completions); never forwarded upstream. At most 512 UTF-8 bytes (128 characters of four bytes, the longest label kept), else refused naming the field.",
+            "type": "string"
           }
         },
         "required": [
@@ -7021,17 +7093,37 @@
         "$ref": "#/components/schemas/post_v1_images_generationsResponse"
       },
       "post_v1_images_generationsRequest": {
-        "description": "Closed object {model, prompt, n?, size?, quality?, response_format?, seed?} (protocols/images.rs Request). Serde also accepts the positional struct array of the same fields (every field, null for an omitted optional one), which this schema lists as the second arm; official SDKs send the object. Unknown fields are refused with 400 invalid_request_error.",
+        "description": "Closed object {model, prompt, n?, size?, quality?, response_format?, seed?, user?} and the OpenAI options outside the subset, taken only as their omission (protocols/images.rs Request). Serde also accepts the positional struct array of the same fields in that order: the first seven always (null for an omitted optional one), the label and the options after them optional, which this schema lists as the second arm; official SDKs send the object. Unknown fields are refused with 400 invalid_request_error.",
         "oneOf": [
           {
             "additionalProperties": false,
             "properties": {
+              "background": {
+                "$comment": "Taken only as its omission (#562): null means the same as leaving it out, is never forwarded, and any other value is refused (400 invalid_request_error, the option named as the message).",
+                "type": "null"
+              },
+              "complexity": {
+                "$comment": "Taken only as its omission (#562): null means the same as leaving it out, is never forwarded, and any other value is refused (400 invalid_request_error, the option named as the message).",
+                "type": "null"
+              },
+              "frame_count": {
+                "$comment": "Taken only as its omission (#562): null means the same as leaving it out, is never forwarded, and any other value is refused (400 invalid_request_error, the option named as the message).",
+                "type": "null"
+              },
+              "frame_duration_ms": {
+                "$comment": "Taken only as its omission (#562): null means the same as leaving it out, is never forwarded, and any other value is refused (400 invalid_request_error, the option named as the message).",
+                "type": "null"
+              },
               "model": {
                 "description": "Public model name: at most 200 UTF-8 BYTES and not blank (providers/embeddings.rs validate, inference/workload_types.rs valid_model, inference/images.rs validate). Any other name, including one with control characters, is simply not a model: 404 model_not_found (inference/types.rs model_name_is_queryable).",
                 "maxLength": 200,
                 "pattern": "[^\\u0009-\\u000D\\u0020\\u0085\\u00A0\\u1680\\u2000-\\u200A\\u2028\\u2029\\u202F\\u205F\\u3000]",
                 "type": "string",
                 "x-omg-max-bytes": 200
+              },
+              "moderation": {
+                "$comment": "Taken only as its omission (#562): null means the same as leaving it out, is never forwarded, and any other value is refused (400 invalid_request_error, the option named as the message).",
+                "type": "null"
               },
               "n": {
                 "description": "Images to generate, 1 to 4 (default 1); exactly this many are returned.",
@@ -7040,6 +7132,27 @@
                 "type": [
                   "integer",
                   "null"
+                ]
+              },
+              "output_compression": {
+                "$comment": "Taken only as its omission (#562): null means the same as leaving it out, is never forwarded, and any other value is refused (400 invalid_request_error, the option named as the message).",
+                "type": "null"
+              },
+              "output_format": {
+                "$comment": "Taken only as its omission (#562): null means the same as leaving it out, is never forwarded, and any other value is refused (400 invalid_request_error, the option named as the message).",
+                "type": "null"
+              },
+              "partial_images": {
+                "$comment": "Taken only as its omission (#562): null or the documented default means the same as leaving it out, is never forwarded, and any other value is refused (400 invalid_request_error, the option named as the message). Nothing streams, so no partial image is ever sent.",
+                "oneOf": [
+                  {
+                    "maximum": 0,
+                    "minimum": 0,
+                    "type": "number"
+                  },
+                  {
+                    "type": "null"
+                  }
                 ]
               },
               "prompt": {
@@ -7073,6 +7186,10 @@
                   "null"
                 ]
               },
+              "safety_identifier": {
+                "$comment": "Taken only as its omission (#562): null means the same as leaving it out, is never forwarded, and any other value is refused (400 invalid_request_error, the option named as the message).",
+                "type": "null"
+              },
               "seed": {
                 "description": "Largest JSON-safe integer is the maximum (IMAGE_MAX_SEED). A deployment that cannot honor a seed is refused with 400 unsupported_capability.",
                 "maximum": 9007199254740991,
@@ -7089,6 +7206,32 @@
                   "string",
                   "null"
                 ]
+              },
+              "stream": {
+                "$comment": "Taken only as its omission (#562): null or the documented default means the same as leaving it out, is never forwarded, and any other value is refused (400 invalid_request_error, the option named as the message).",
+                "oneOf": [
+                  {
+                    "const": false
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "style": {
+                "$comment": "Taken only as its omission (#562): null means the same as leaving it out, is never forwarded, and any other value is refused (400 invalid_request_error, the option named as the message).",
+                "type": "null"
+              },
+              "svg": {
+                "$comment": "Taken only as its omission (#562): null means the same as leaving it out, is never forwarded, and any other value is refused (400 invalid_request_error, the option named as the message).",
+                "type": "null"
+              },
+              "user": {
+                "description": "A client label only: a Logs session id when no X-Session-Id header was sent (as on Chat Completions); never forwarded upstream.",
+                "type": [
+                  "string",
+                  "null"
+                ]
               }
             },
             "required": [
@@ -7099,7 +7242,7 @@
           },
           {
             "items": false,
-            "maxItems": 7,
+            "maxItems": 20,
             "minItems": 7,
             "prefixItems": [
               {
@@ -7165,6 +7308,77 @@
                   "integer",
                   "null"
                 ]
+              },
+              {
+                "description": "A client label only: a Logs session id when no X-Session-Id header was sent (as on Chat Completions); never forwarded upstream.",
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              {
+                "$comment": "Taken only as its omission (#562): null means the same as leaving it out, is never forwarded, and any other value is refused (400 invalid_request_error, the option named as the message).",
+                "type": "null"
+              },
+              {
+                "$comment": "Taken only as its omission (#562): null means the same as leaving it out, is never forwarded, and any other value is refused (400 invalid_request_error, the option named as the message).",
+                "type": "null"
+              },
+              {
+                "$comment": "Taken only as its omission (#562): null means the same as leaving it out, is never forwarded, and any other value is refused (400 invalid_request_error, the option named as the message).",
+                "type": "null"
+              },
+              {
+                "$comment": "Taken only as its omission (#562): null means the same as leaving it out, is never forwarded, and any other value is refused (400 invalid_request_error, the option named as the message).",
+                "type": "null"
+              },
+              {
+                "$comment": "Taken only as its omission (#562): null means the same as leaving it out, is never forwarded, and any other value is refused (400 invalid_request_error, the option named as the message).",
+                "type": "null"
+              },
+              {
+                "$comment": "Taken only as its omission (#562): null means the same as leaving it out, is never forwarded, and any other value is refused (400 invalid_request_error, the option named as the message).",
+                "type": "null"
+              },
+              {
+                "$comment": "Taken only as its omission (#562): null means the same as leaving it out, is never forwarded, and any other value is refused (400 invalid_request_error, the option named as the message).",
+                "type": "null"
+              },
+              {
+                "$comment": "Taken only as its omission (#562): null or the documented default means the same as leaving it out, is never forwarded, and any other value is refused (400 invalid_request_error, the option named as the message). Nothing streams, so no partial image is ever sent.",
+                "oneOf": [
+                  {
+                    "maximum": 0,
+                    "minimum": 0,
+                    "type": "number"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              {
+                "$comment": "Taken only as its omission (#562): null means the same as leaving it out, is never forwarded, and any other value is refused (400 invalid_request_error, the option named as the message).",
+                "type": "null"
+              },
+              {
+                "$comment": "Taken only as its omission (#562): null or the documented default means the same as leaving it out, is never forwarded, and any other value is refused (400 invalid_request_error, the option named as the message).",
+                "oneOf": [
+                  {
+                    "const": false
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              {
+                "$comment": "Taken only as its omission (#562): null means the same as leaving it out, is never forwarded, and any other value is refused (400 invalid_request_error, the option named as the message).",
+                "type": "null"
+              },
+              {
+                "$comment": "Taken only as its omission (#562): null means the same as leaving it out, is never forwarded, and any other value is refused (400 invalid_request_error, the option named as the message).",
+                "type": "null"
               }
             ],
             "type": "array"

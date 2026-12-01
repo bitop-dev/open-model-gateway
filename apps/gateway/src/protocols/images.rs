@@ -3,9 +3,13 @@
 //! `{created, data:[{b64_json, revised_prompt?}], usage?}`.
 //!
 //! Only base64 responses exist: `response_format:"url"` is an explicit
-//! `unsupported_capability` because the gateway never hosts files. Unknown
-//! fields (`output_format`, `background`, `style`, `user`, ...) are rejected.
-//! Prompts and images are never logged.
+//! `unsupported_capability` because the gateway never hosts files. `user` is
+//! a client label (a Logs session id), never forwarded. The OpenAI options
+//! outside the subset (`background`, `output_format`, `style`, ...) are taken
+//! only as their own omission (`omitted`: null; `partial_images` also 0 and
+//! `stream` also `false`, since nothing streams), and any other value is
+//! refused naming the option; an undocumented field is invalid. Prompts and
+//! images are never logged.
 use crate::http::json_body::JsonBodyRejection;
 use crate::{
     auth::Principal,
@@ -34,9 +38,59 @@ pub struct Request {
     quality: Option<String>,
     response_format: Option<String>,
     seed: Option<u64>,
+    /// A client label only (a Logs session id when no `X-Session-Id` header
+    /// was sent, as on Chat Completions); never forwarded upstream.
+    #[serde(default)]
+    user: Option<String>,
+    // OpenAI options outside the subset, kept as sent so that a value other
+    // than their omission is refused naming the option (`check_options`).
+    #[serde(default)]
+    background: Option<Value>,
+    #[serde(default)]
+    complexity: Option<Value>,
+    #[serde(default)]
+    frame_count: Option<Value>,
+    #[serde(default)]
+    frame_duration_ms: Option<Value>,
+    #[serde(default)]
+    moderation: Option<Value>,
+    #[serde(default)]
+    output_compression: Option<Value>,
+    #[serde(default)]
+    output_format: Option<Value>,
+    #[serde(default)]
+    partial_images: Option<Value>,
+    #[serde(default)]
+    safety_identifier: Option<Value>,
+    #[serde(default)]
+    stream: Option<Value>,
+    #[serde(default)]
+    style: Option<Value>,
+    #[serde(default)]
+    svg: Option<Value>,
 }
 impl Request {
+    fn check_options(&self) -> Result<(), InferenceError> {
+        use super::omitted::{Null, NullOrFalse, NullOrZero, named};
+        for (field, sent) in [
+            ("background", &self.background),
+            ("complexity", &self.complexity),
+            ("frame_count", &self.frame_count),
+            ("frame_duration_ms", &self.frame_duration_ms),
+            ("moderation", &self.moderation),
+            ("output_compression", &self.output_compression),
+            ("output_format", &self.output_format),
+            ("safety_identifier", &self.safety_identifier),
+            ("style", &self.style),
+            ("svg", &self.svg),
+        ] {
+            named::<Null>(field, sent.as_ref())?;
+        }
+        named::<NullOrZero>("partial_images", self.partial_images.as_ref())?;
+        named::<NullOrFalse>("stream", self.stream.as_ref())
+    }
     fn normalize(self, max_response_bytes: usize) -> Result<ImageRequest, InferenceError> {
+        self.check_options()?;
         match self.response_format.as_deref() {
             None | Some("b64_json") => {}
             Some("url") => return Err(InferenceError::Unsupported),
@@ -77,16 +131,20 @@ pub async fn handle(
     input: Result<crate::http::json_body::JsonBody<Request>, JsonBodyRejection>,
 ) -> Response {
     let cap = engine.limits().workloads.images_response_bytes;
-    let request = match input {
-        Ok(crate::http::json_body::JsonBody(wire)) => match wire.normalize(cap) {
-            Ok(request) => request,
-            Err(e) => return error(e),
-        },
+    let wire = match input {
+        Ok(crate::http::json_body::JsonBody(wire)) => wire,
         Err(e) if e.status() == StatusCode::PAYLOAD_TOO_LARGE => return super::payload_too_large(),
         Err(_) => return error(InferenceError::InvalidRequest),
     };
-    match engine
-        .execute_workload(principal, request, request_id.0)
+    let labels = crate::inference::client::current().with_body_session(
+        crate::inference::client::openai_session(None, wire.user.as_deref()),
+    );
+    let request = match wire.normalize(cap) {
+        Ok(request) => request,
+        Err(e) => return error(e),
+    };
+    match labels
+        .scope(engine.execute_workload(principal, request, request_id.0))
         .await
     {
         Ok(response) => Json(render(response)).into_response(),
@@ -162,8 +220,6 @@ mod tests {
             json!({"model":"m","prompt":"p","quality":"ultra"}),
             json!({"model":"m","prompt":"p","response_format":"png"}),
             json!({"model":"m","prompt":"p","seed":-1}),
-            json!({"model":"m","prompt":"p","output_format":"jpeg"}),
-            json!({"model":"m","prompt":"p","user":"u"}),
             json!({"model":"m","prompt":"p","provider":{"only":["x"]}}),
             json!({"prompt":"p"}),
         ] {
@@ -171,6 +227,54 @@ mod tests {
                 parse(bad.clone()).err(),
                 Some(InferenceError::InvalidRequest),
                 "{bad}"
+            );
+        }
+    }
+    #[test]
+    fn options_outside_the_subset_are_taken_as_omission_or_refused_by_name() {
+        let base = || json!({"model":"m","prompt":"p"});
+        let with = |field: &str, value: Value| {
+            let mut v = base();
+            v[field] = value;
+            parse(v)
+        };
+        // `user` is a label, never part of the request.
+        assert!(with("user", json!("u1")).is_ok());
+        for (field, omission, refused) in [
+            ("background", json!(null), json!("auto")),
+            ("complexity", json!(null), json!("low")),
+            ("frame_count", json!(null), json!(1)),
+            ("frame_duration_ms", json!(null), json!(100)),
+            ("moderation", json!(null), json!("auto")),
+            ("output_compression", json!(null), json!(100)),
+            // An adapter may answer JPEG or WebP: `png` is not the
+            // gateway's on every route, so only null is its omission.
+            ("output_format", json!(null), json!("png")),
+            ("partial_images", json!(0), json!(1)),
+            ("partial_images", json!(null), json!(2)),
+            ("safety_identifier", json!(null), json!("u1")),
+            ("stream", json!(false), json!(true)),
+            ("stream", json!(null), json!(true)),
+            ("style", json!(null), json!("vivid")),
+            ("svg", json!(null), json!({})),
+        ] {
+            let omitted = with(field, omission.clone()).unwrap();
+            assert_eq!(
+                (omitted.n, omitted.size, omitted.quality, omitted.seed),
+                (1, None, None, None),
+                "{field}: {omission}"
+            );
+            assert_eq!(
+                with(field, refused.clone()).err(),
+                Some(InferenceError::InvalidField(field)),
+                "{field}: {refused}"
+            );
+        }
+        // Undocumented fields stay invalid, null or not.
+        for v in [json!(null), json!("x")] {
+            assert_eq!(
+                with("provider", v).err(),
+                Some(InferenceError::InvalidRequest)
             );
         }
     }

@@ -1,0 +1,14 @@
+{
+ "endpoints": [
+  "GET /v1/realtime"
+ ],
+ "kind": "none",
+ "route": "A WebSocket session; not run through an SDK runner here.",
+ "rows": [
+  {
+   "field": "(session)",
+   "test": "apps/gateway/src/protocols/realtime/tests/contract.rs::responses_settle_individually_and_the_session_sums_them",
+   "proof": "A session over the real WebSocket route, in the OpenAI Realtime (GA) event shapes the SDKs' realtime clients send and read, settles each response; the client events, limits and refusals are in the same contract tests and docs/realtime.md. The SDKs' own realtime WebSocket clients are not driven here."
+  }
+ ]
+}

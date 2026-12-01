@@ -100,16 +100,25 @@ fn refusals_name_their_field() {
 }
 
 #[test]
-fn a_null_option_outside_the_subset_is_still_refused_by_name() {
+fn a_null_option_outside_the_subset_is_its_omission() {
+    // Null (and `partial_images: 0`, `stream: false`: nothing streams) asks
+    // for nothing the request would not do without it.
+    let mut v = base();
     for field in UNSUPPORTED {
-        let mut v = base();
         v[field] = Value::Null;
-        assert_eq!(
-            parse_value(v).err(),
-            Some(InferenceError::InvalidField(field)),
-            "{field}"
-        );
     }
+    v["partial_images"] = json!(0);
+    v["stream"] = json!(false);
+    v["user"] = json!("u1");
+    let form = parse_value(v).unwrap();
+    assert_eq!(form.user.as_deref(), Some("u1"));
+    assert_eq!((form.request.n, form.request.size), (1, None));
+    let mut v = base();
+    v["partial_images"] = json!(1);
+    assert_eq!(
+        parse_value(v).err(),
+        Some(InferenceError::InvalidField("partial_images"))
+    );
 }
 
 #[test]

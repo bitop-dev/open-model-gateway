@@ -445,6 +445,48 @@ async fn an_edit_is_sent_settled_and_leaves_no_trace_of_its_content(pool: PgPool
 }
 
 #[dbtest::test]
+async fn user_is_a_label_and_the_omissions_are_never_forwarded(pool: PgPool) {
+    let w = default_world(pool).await;
+    let label = format!("label{}", Uuid::new_v4().simple());
+    let image = png(4096, "u");
+    let body = form(
+        &[
+            ("model", "company/smart"),
+            ("prompt", "p"),
+            ("user", &label),
+            ("partial_images", "0"),
+            ("stream", "false"),
+        ],
+        &[&image],
+        "a.png",
+    );
+    let (status, _, value, _) = send(&w, body).await;
+    assert_eq!(status, StatusCode::OK, "{value}");
+    // The provider gets the gateway's own form: no label, no omitted option.
+    let (path, upstream) = w.upstream.requests.lock().unwrap().last().unwrap().clone();
+    assert!(
+        !path.contains(&label),
+        "the label reached the provider's path"
+    );
+    let text = String::from_utf8_lossy(&upstream);
+    for absent in [
+        label.as_str(),
+        "name=\"user\"",
+        "partial_images",
+        "name=\"stream\"",
+    ] {
+        assert!(!text.contains(absent), "{absent} reached the provider");
+    }
+    // The label is the request's Logs session.
+    let session: Option<String> =
+        sqlx::query_scalar("SELECT client_session_id FROM inference_executions")
+            .fetch_one(&w.f.store.pool)
+            .await
+            .unwrap();
+    assert_eq!(session.as_deref(), Some(label.as_str()));
+}
+
+#[dbtest::test]
 async fn every_refusal_answers_before_admission_and_sends_nothing(pool: PgPool) {
     let w = default_world(pool).await;
     let image = png(4096, "r");
@@ -455,7 +497,7 @@ async fn every_refusal_answers_before_admission_and_sends_nothing(pool: PgPool) 
         ("input_fidelity", "high"),
         ("output_format", "webp"),
         ("stream", "true"),
-        ("user", "u"),
+        ("partial_images", "1"),
     ] {
         let body = form(
             &[("model", "company/smart"), ("prompt", "p"), (field, value)],
