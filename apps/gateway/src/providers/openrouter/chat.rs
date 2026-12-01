@@ -54,7 +54,7 @@ pub(super) fn messages_controls(body: &mut Value, request: &ChatRequest) {
     let config = options.output_config.as_ref();
     let mut reasoning = serde_json::Map::new();
     if let Some(thinking) = &options.thinking
-        && super::super::messages::thinking_off(thinking)
+        && crate::inference::types::thinking_off(thinking)
     {
         reasoning.insert("enabled".into(), json!(false));
     } else {

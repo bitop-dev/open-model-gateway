@@ -195,6 +195,14 @@ pub struct MessagesOptions {
     /// route given that beta takes it (`providers::messages::validate`).
     pub mid_conversation: Vec<(&'static str, &'static str)>,
 }
+/// Whether a Messages `thinking` control turns thinking off: `disabled`, or
+/// `between_tools` (#562), which translated routes treat as `disabled`.
+pub fn thinking_off(thinking: &serde_json::Value) -> bool {
+    matches!(
+        thinking["type"].as_str(),
+        Some("disabled" | "between_tools")
+    )
+}
 impl ChatRequest {
     /// Whether a Messages client is shown translated reasoning: only when it
     /// asked for thinking (`enabled` or `adaptive`) without
@@ -203,9 +211,7 @@ impl ChatRequest {
         self.messages_options
             .as_ref()
             .and_then(|o| o.thinking.as_ref())
-            .is_some_and(|t| {
-                !crate::providers::messages::thinking_off(t) && t["display"] != "omitted"
-            })
+            .is_some_and(|t| !thinking_off(t) && t["display"] != "omitted")
     }
     /// Whether any message carries an image part.
     pub fn has_images(&self) -> bool {
