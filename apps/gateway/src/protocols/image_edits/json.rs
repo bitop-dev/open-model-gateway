@@ -12,7 +12,8 @@
 //! options outside the subset are refused by name, as in the multipart form.
 use axum::body::Bytes;
 use base64::Engine as _;
-use serde::{Deserialize, de::IgnoredAny};
+use serde::Deserialize;
+use serde_json::Value;
 
 use super::{UNSUPPORTED, count as count_field};
 use crate::inference::{
@@ -36,38 +37,35 @@ pub(crate) struct Wire {
     quality: Option<String>,
     response_format: Option<String>,
     stream: Option<bool>,
-    // OpenAI options outside the subset: read only to be refused by name,
-    // `null` included (the key alone is refused).
-    #[serde(default, deserialize_with = "present")]
-    background: bool,
-    #[serde(default, deserialize_with = "present")]
-    input_fidelity: bool,
-    #[serde(default, deserialize_with = "present")]
-    output_format: bool,
-    #[serde(default, deserialize_with = "present")]
-    output_compression: bool,
-    #[serde(default, deserialize_with = "present")]
-    partial_images: bool,
-    #[serde(default, deserialize_with = "present")]
-    moderation: bool,
-    #[serde(default, deserialize_with = "present")]
-    user: bool,
-    #[serde(default, deserialize_with = "present")]
-    safety_identifier: bool,
-    #[serde(default, deserialize_with = "present")]
-    markup: bool,
-    #[serde(default, deserialize_with = "present")]
-    complexity: bool,
-    #[serde(default, deserialize_with = "present")]
-    frame_count: bool,
-    #[serde(default, deserialize_with = "present")]
-    frame_duration_ms: bool,
-}
-
-/// The key was present, whatever its value (`null` included).
-fn present<'de, D: serde::Deserializer<'de>>(d: D) -> std::result::Result<bool, D::Error> {
-    IgnoredAny::deserialize(d)?;
-    Ok(true)
+    /// A client label only (a Logs session id), never forwarded.
+    #[serde(default)]
+    user: Option<String>,
+    // OpenAI options outside the subset, kept as sent: null is their
+    // omission (`partial_images` also 0), any other value is refused by name.
+    #[serde(default)]
+    background: Option<Value>,
+    #[serde(default)]
+    input_fidelity: Option<Value>,
+    #[serde(default)]
+    output_format: Option<Value>,
+    #[serde(default)]
+    output_compression: Option<Value>,
+    #[serde(default)]
+    moderation: Option<Value>,
+    #[serde(default)]
+    safety_identifier: Option<Value>,
+    #[serde(default)]
+    markup: Option<Value>,
+    #[serde(default)]
+    complexity: Option<Value>,
+    #[serde(default)]
+    frame_count: Option<Value>,
+    #[serde(default)]
+    frame_duration_ms: Option<Value>,
+    #[serde(default)]
+    svg: Option<Value>,
+    #[serde(default)]
+    partial_images: Option<Value>,
 }
 
 #[derive(Deserialize)]
@@ -88,6 +86,8 @@ pub(crate) struct Form {
     pub(crate) request: ImageEditRequest,
     pub(crate) images: Vec<Source>,
     pub(crate) mask: Option<Source>,
+    /// The `user` label.
+    pub(crate) user: Option<String>,
 }
 
 /// An inline image's data URL: a PNG, JPEG or WebP prefix, then strict
@@ -128,23 +128,25 @@ fn source(image: WireImage, field: &'static str) -> Result<Source> {
 /// Strictly check a JSON edit body, deserialized by the shared JSON body
 /// extractor (`http::json_body`).
 pub(crate) fn parse(wire: Wire, max_response_bytes: usize) -> Result<Form> {
-    let named = [
-        wire.background,
-        wire.input_fidelity,
-        wire.output_format,
-        wire.output_compression,
-        wire.partial_images,
-        wire.moderation,
-        wire.user,
-        wire.safety_identifier,
-        wire.markup,
-        wire.complexity,
-        wire.frame_count,
-        wire.frame_duration_ms,
+    use crate::protocols::omitted::{Null, NullOrZero, named};
+    // One value per name in `UNSUPPORTED`, in its order.
+    let sent: [&Option<Value>; UNSUPPORTED.len()] = [
+        &wire.background,
+        &wire.input_fidelity,
+        &wire.output_format,
+        &wire.output_compression,
+        &wire.moderation,
+        &wire.safety_identifier,
+        &wire.markup,
+        &wire.complexity,
+        &wire.frame_count,
+        &wire.frame_duration_ms,
+        &wire.svg,
     ];
-    if let Some((field, _)) = UNSUPPORTED.into_iter().zip(named).find(|(_, set)| *set) {
-        return Err(InferenceError::InvalidField(field));
+    for (field, value) in UNSUPPORTED.into_iter().zip(sent) {
+        named::<Null>(field, value.as_ref())?;
     }
+    named::<NullOrZero>("partial_images", wire.partial_images.as_ref())?;
     if wire.stream == Some(true) {
         return Err(InferenceError::InvalidField("stream"));
     }
@@ -204,6 +206,7 @@ pub(crate) fn parse(wire: Wire, max_response_bytes: usize) -> Result<Form> {
         request,
         images,
         mask,
+        user: wire.user,
     })
 }
 

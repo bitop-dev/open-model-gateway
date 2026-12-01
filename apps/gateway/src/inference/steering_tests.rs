@@ -864,7 +864,7 @@ enum Labels {
     OpenAi,
     /// Anthropic `metadata.user_id` only.
     Anthropic,
-    /// OpenAI `user` only (embeddings): a client label, never forwarded;
+    /// OpenAI `user` only (embeddings, images): a client label, never forwarded;
     /// `metadata` is an unknown field.
     User,
 }
@@ -989,14 +989,14 @@ fn targets() -> Vec<Target> {
             "/v1/images/generations",
             "t/oa-images",
             |m| json!({"model":m,"prompt":"cat","n":1,"size":"1024x1024"}),
-            Labels::No,
+            Labels::User,
         ),
         t(
             "images/openrouter",
             "/v1/images/generations",
             "t/or-images",
             |m| json!({"model":m,"prompt":"cat","n":1,"size":"1K"}),
-            Labels::No,
+            Labels::User,
         ),
         t(
             "speech/openai",

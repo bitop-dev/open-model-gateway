@@ -611,8 +611,8 @@ test("the OpenAI and Anthropic Python SDKs are installed by hash, binary wheels 
     ".sdk-python/bin/python -m pip install --require-hashes --only-binary :all: --no-deps -r tests/requirements-openai-python.txt",
     ".sdk-python/bin/python -m pip install --require-hashes --only-binary :all: --no-deps -r tests/requirements-anthropic-python.txt",
     `set -euo pipefail
-cargo test -p open-model-gateway --lib --all-features -- --exact protocols::sdk_inventory_tests::openai_sdks_chat_completions protocols::sdk_inventory_tests::openai_sdks_responses protocols::sdk_inventory_tests::openai_sdks_embeddings protocols::sdk_inventory_tests::openai_sdks_models protocols::sdk_inventory_tests::openai_sdks_files protocols::sdk_inventory_tests::openai_sdks_batches protocols::sdk_inventory_tests::anthropic_sdks_messages protocols::sdk_inventory_tests::anthropic_sdks_count_tokens | tee "\${RUNNER_TEMP}/sdk-inventory.log"
-grep -q '^test result: ok. 8 passed' "\${RUNNER_TEMP}/sdk-inventory.log"
+cargo test -p open-model-gateway --lib --all-features -- --exact protocols::sdk_inventory_tests::openai_sdks_chat_completions protocols::sdk_inventory_tests::openai_sdks_responses protocols::sdk_inventory_tests::openai_sdks_embeddings protocols::sdk_inventory_tests::openai_sdks_models protocols::sdk_inventory_tests::openai_sdks_files protocols::sdk_inventory_tests::openai_sdks_batches protocols::sdk_inventory_tests::openai_sdks_images protocols::sdk_inventory_tests::openai_sdks_audio protocols::sdk_inventory_tests::openai_sdks_videos protocols::sdk_inventory_tests::openai_sdks_realtime protocols::sdk_inventory_tests::anthropic_sdks_messages protocols::sdk_inventory_tests::anthropic_sdks_count_tokens | tee "\${RUNNER_TEMP}/sdk-inventory.log"
+grep -q '^test result: ok. 12 passed' "\${RUNNER_TEMP}/sdk-inventory.log"
 `,
   ]);
   // The PyPI download happens nowhere else in the workflows.
