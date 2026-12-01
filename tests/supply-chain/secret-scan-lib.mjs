@@ -4,6 +4,7 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "../process.mjs";
 import { chmodSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { randomInt } from "node:crypto";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { loadWorkflow, root, stepsOf } from "./lib.mjs";
@@ -13,6 +14,7 @@ export { gitEnv } from "../git.mjs";
 export const CONFIG_FILE = ".gitleaks.toml";
 export const HOOK = "scripts/secret-scan.py";
 export const EXTRAS = ".github/scripts/secret-scan-extras.py";
+export const SCAN_DIR = ".github/scripts/secret-scan-dir.py";
 export const HISTORY_WORKFLOW = "secret-scan-history";
 export const ZEROS = "0".repeat(40);
 export const SCAN_STEP = "Scan the commits and the tree for secrets";
@@ -56,35 +58,44 @@ export function git(dir, ...args) {
 export const commitAll = (dir, message) => { git(dir, "add", "-A"); git(dir, "commit", "-q", "-m", message); return git(dir, "rev-parse", "HEAD"); };
 
 // Random made-up credentials, generated per call.
-const pick = (alphabet, n) => Array.from({ length: n }, () => alphabet[Math.floor(Math.random() * alphabet.length)]).join("");
+// Drawn with the platform's cryptographic generator: these are made up, but secret-shaped.
+const pick = (alphabet, n) => Array.from({ length: n }, () => alphabet[randomInt(alphabet.length)]).join("");
 const HEX = "0123456789abcdef";
 const B64 = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789";
-// Shannon entropy in bits per character, as gitleaks computes it.
+// Shannon entropy in bits per character, as gitleaks computes it (for ASCII text).
 export const entropy = text => [...new Set(text)].reduce((h, c) => {
   const p = text.split(c).length - 1;
   return h - (p / text.length) * Math.log2(p / text.length);
 }, 0);
+// The pinned gitleaks' default global allowlist regex, which applies to every rule's secret:
+// by operator precedence it skips one that starts with "true", contains "false" or ends in
+// "null", in any case.
+const GLOBAL_ALLOWED = /^true|false|null$/i;
 // Whether the pinned gitleaks reports this AWS key ID. Its aws-access-token rule skips a
-// key whose entropy is 3.0 or less (about 1 random key in 6,000) and one ending in EXAMPLE;
-// its global allowlist regex `(?i)^true|false|null$` skips one containing FALSE or ending
-// in NULL. The margin over 3.0 keeps JavaScript and Go arithmetic from disagreeing.
-export const awsReported = key => entropy(key) >= 3.25 && !/FALSE|NULL$|EXAMPLE$/.test(key);
+// key whose entropy is 3.0 or less (about 1 random key in 6,000) and one ending in EXAMPLE,
+// and the global allowlist one containing FALSE or ending in NULL. The margin over 3.0
+// keeps JavaScript and Go arithmetic from disagreeing.
+export const awsReported = key => entropy(key) >= 3.25 && !GLOBAL_ALLOWED.test(key) && !/EXAMPLE$/.test(key);
 // AWS-shaped keys the pinned gitleaks does not report, built so that no key-shaped literal
 // sits in the tree: entropy 2.928213 and one ending in NULL (both skipped among 300,000
 // made-up keys), one containing FALSE, and AWS's documentation example.
 export const SKIPPED_AWS = ["AKIA" + "2BE2KSA3AKGAEESS", "AKIA" + "AGZKGBS65KLPNULL", `AKIA${"ZQ7X".repeat(2)}FALSE${"M2K"}`, "AKIA" + "IOSFODNN7EXAMPLE"];
+// Draws until the pinned scanner would report the value (each check is on the rule's secret).
+const drawn = (make, reported) => {
+  for (;;) {
+    const value = make();
+    if (reported(value)) return value;
+  }
+};
+const unlisted = secret => !GLOBAL_ALLOWED.test(secret);
 export const fakes = {
-  aws: () => {
-    for (;;) {
-      const key = `AKIA${pick("ABCDEFGHIJKLMNOPQRSTUVWXYZ234567", 16)}`;
-      if (awsReported(key)) return key;
-    }
-  },
+  aws: () => drawn(() => `AKIA${pick("ABCDEFGHIJKLMNOPQRSTUVWXYZ234567", 16)}`, awsReported),
   gateway: () => `omg_${pick(HEX, 32)}.${pick(HEX, 64)}`,
   session: () => `omg_session=${pick(HEX, 64)}`,
-  fileKey: () => `GATEWAY_FILE_KEYS=k${pick("0123456789", 4)}:${pick(B64, 43)}=`,
-  url: () => `postgres://svc:${pick(B64, 20)}@db.internal:5432/app`,
-  pem: () => ["-----BEGIN", " PRIVATE KEY-----\n", Array.from({ length: 3 }, () => pick(B64, 64)).join("\n"), "\n-----END", " PRIVATE KEY-----\n"].join(""),
+  fileKey: () => `GATEWAY_FILE_KEYS=${drawn(() => `k${pick("0123456789", 4)}:${pick(B64, 43)}=`, unlisted)}`,
+  // omg-url-credentials also skips a password of entropy 3.0 or less.
+  url: () => `postgres://svc:${drawn(() => pick(B64, 20), p => unlisted(p) && entropy(p) >= 3.25)}@db.internal:5432/app`,
+  pem: () => drawn(() => ["-----BEGIN", " PRIVATE KEY-----\n", Array.from({ length: 3 }, () => pick(B64, 64)).join("\n"), "\n-----END", " PRIVATE KEY-----\n"].join(""), unlisted),
 };
 
 // A repository with a config and three commits, a bin directory with a gitleaks on PATH
@@ -100,6 +111,7 @@ export function makeRepo({ real } = {}) {
   // The step runs the extras script from the checkout, as in CI.
   mkdirSync(join(dir, ".github/scripts"), { recursive: true });
   copyFileSync(join(root, EXTRAS), join(dir, EXTRAS));
+  copyFileSync(join(root, SCAN_DIR), join(dir, SCAN_DIR));
   const c1 = commitAll(dir, "config");
   writeFileSync(join(dir, "a.txt"), "one\n");
   const c2 = commitAll(dir, "one");
@@ -115,7 +127,7 @@ export function makeRepo({ real } = {}) {
 // given, and behaves as the environment says (STUB_*): canary scans (a path other than ".")
 // find every rule or none; the real scans find one rule or nothing.
 const STUB = `#!/usr/bin/env python3
-import json, os, sys
+import atexit, json, os, sys
 a = sys.argv[1:]
 rec = {"argv": a, "cwd": os.getcwd()}
 if "--report-template" in a:
@@ -138,14 +150,42 @@ if a == ["version"]:
     sys.exit(0)
 mode, path = a[0], a[-1]
 RULES = ${JSON.stringify(RULES_IN_CANARY)}
-def finding(rule):
-    print("finding rule=%s file=x.txt line=1 commit=" % rule)
+# Findings are printed with the report template, or written as the JSON report that
+# secret-scan-dir.py asks for (a file relative to the scanned directory, as gitleaks names it).
+found = []
+def files_under(top, prefix=""):
+    """Files of the scanned directory, as gitleaks names them (relative to it)."""
+    out = []
+    for folder, _, names in os.walk(top):
+        for name in names:
+            rel = os.path.relpath(os.path.join(folder, name), top)
+            if rel.startswith(prefix) or os.path.basename(os.path.dirname(rel)).startswith(prefix):
+                out.append(rel)
+    return sorted(out)
+def finding(rule, file=None, line=1):
+    # Without a file named: the first file of the scanned directory, as secret-scan-dir.py
+    # accepts only files it wrote; with the template, any name.
+    if file is None:
+        some = files_under(path if path != "." else ".")
+        file = some[0] if some and "--report-format" in a and a[a.index("--report-format") + 1] == "json" else "x.txt"
+    found.append((rule, file, line))
+def report():
+    if "--report-format" in a and a[a.index("--report-format") + 1] == "json":
+        rows = [{"RuleID": r, "File": f if os.path.isabs(f) or path == "." else os.path.join(path, f), "StartLine": n, "Commit": ""} for r, f, n in found]
+        open(a[a.index("--report-path") + 1], "w").write(json.dumps(rows))
+    else:
+        for r, f, n in found:
+            print("finding rule=%s file=%s line=%d commit=" % (r, f, n))
+atexit.register(report)
 if path.endswith("/extras-canary"):
     if os.environ.get("STUB_CANARY_EXTRAS") == "miss":
         sys.exit(0)
-    for source in ["messages.txt", "tags.txt", "names.txt", "utf16/0-x.txt", "archives/0-x.zip!c.txt"]:
-        if not source.startswith(os.environ.get("STUB_EXTRAS_SKIP", "-")):
-            print("finding rule=aws-access-token file=%s/%s line=1 commit=" % (path, source))
+    # One finding in each source the canary planted: utf16/ holds the decoded file, and
+    # archives/ the archive (gitleaks names its member archive!member).
+    for source, prefix in [("messages.txt", "messages.txt"), ("tags.txt", "tags.txt"), ("names.txt", "names.txt"), ("utf16/", "utf16/"), ("archives/", "archives/")]:
+        some = files_under(path, prefix)
+        if some and not source.startswith(os.environ.get("STUB_EXTRAS_SKIP", "-")):
+            finding("aws-access-token", os.path.join(path, some[0]))
     sys.exit(1)
 if path.endswith("/extras"):
     if os.environ.get("STUB_SCAN_EXTRAS") == "find":
@@ -158,6 +198,15 @@ if path == "." and os.environ.get("STUB_FIND_UNLESS") and os.environ["STUB_FIND_
 if path == "." and os.environ.get("STUB_SCAN_BASE") == "find" and rec.get("config", "").endswith("/base-config.toml"):
     finding("generic-api-key")
     sys.exit(1)
+# secret-scan-dir.py's extra passes scan "." in a directory of pieces. The key across a read
+# boundary in the dir canary is found, as by gitleaks, only in a piece it reads in one part,
+# at its line in the piece.
+if os.path.basename(os.path.dirname(os.getcwd())).startswith("secret-scan-dir-") and os.path.basename(os.getcwd()).isdigit():
+    if os.path.exists("long.txt") and os.environ.get("STUB_CANARY_LONG") != "miss" and os.environ.get("STUB_CANARY_SKIP") != "aws-access-token":
+        data = open("long.txt", "rb").read()
+        if b"aws = AKIA" in data and len(data) <= 100000:
+            finding("aws-access-token", "long.txt", data[: data.index(b"aws = AKIA")].count(b"\\n") + 1)
+    sys.exit(1 if found else 0)
 if path != "." and os.environ.get("STUB_NO_CANARY") != "1":
     if os.environ.get("STUB_CANARY_" + mode.upper(), "find") == "miss":
         sys.exit(0)

@@ -13,7 +13,9 @@ REV... are `git log` revision arguments (a range `base..head`, one commit, or
   that `gitleaks dir --max-archive-depth` opens it (`.tgz`, which gitleaks does
   not recognise, is written as `.tar.gz`);
 - utf16/: every UTF-16 text blob they add (a byte order mark, or a NUL in every
-  other byte of its start), decoded to UTF-8, since gitleaks reads bytes as UTF-8.
+  other byte of its start), decoded to UTF-8, since gitleaks reads bytes as UTF-8,
+  under its name with every `.` made `_` (a directory scan reads nothing of a file
+  whose name contains an archive extension, such as `wide.zip.txt`).
 
 It only reads git objects and writes files: nothing from the repository is run.
 It fails (exit 2) on a git error and (exit 3) when a blob or the total would
@@ -230,7 +232,7 @@ def main(argv):
                 f.write(data)
             archives += 1
         else:
-            with open(os.path.join(out, "utf16", f"{index:06d}-{base}.txt"), "w", encoding="utf-8", errors="replace") as f:
+            with open(os.path.join(out, "utf16", f"{index:06d}-{base.replace('.', '_')}.txt"), "w", encoding="utf-8", errors="replace") as f:
                 f.write(decode16(data))
             texts += 1
     feeder.join()

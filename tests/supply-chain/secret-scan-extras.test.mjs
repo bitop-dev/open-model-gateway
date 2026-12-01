@@ -93,7 +93,7 @@ test("UTF-16 blobs, with or without a byte order mark, are decoded; ASCII and bi
   const head = commitAll(r.dir, "wide");
   assert.equal(run(r, [`${r.start}..${head}`]).status, 0);
   const files = list(r, "utf16");
-  assert.deepEqual(files.map(n => n.replace(/^\d+-/, "")), ["be-bom.txt.txt", "be.txt.txt", "le-bom.txt.txt", "le.txt.txt"]);
+  assert.deepEqual(files.map(n => n.replace(/^\d+-/, "")), ["be-bom_txt.txt", "be_txt.txt", "le-bom_txt.txt", "le_txt.txt"]);
   for (const f of files) assert.equal(read(r, `utf16/${f}`), text);
 }));
 
@@ -108,7 +108,7 @@ test("paths with a tab, a newline or non-ASCII characters keep their names and e
   assert.equal(done.status, 0, done.stderr);
   assert.equal(read(r, "names.txt"), [...names, "wide\tone.txt"].sort().map(n => `${n}\n`).join(""));
   assert.deepEqual(list(r, "archives").map(n => n.replace(/^\d+-/, "")).sort(), ["new\nline.tar.gz", "tab\tname.zip"]);
-  assert.deepEqual(list(r, "utf16").map(n => n.replace(/^\d+-/, "")), ["wide\tone.txt.txt"]);
+  assert.deepEqual(list(r, "utf16").map(n => n.replace(/^\d+-/, "")), ["wide\tone_txt.txt"]);
 }));
 
 test("the same bytes under an archive name and a text name are still opened as an archive", () => withRepo(r => {
