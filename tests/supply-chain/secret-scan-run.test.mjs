@@ -7,6 +7,7 @@ import assert from "node:assert/strict";
 import { spawnSync } from "../process.mjs";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
+import { brotliCompressSync } from "node:zlib";
 import { dirname, join } from "node:path";
 import { test } from "node:test";
 import { bashPath, runBash } from "../bash-preflight.mjs";
@@ -592,16 +593,98 @@ open(f"{dir}/app.zip", "ab").write(("\\naws = " + tail + "\\n").encode())
     writeFileSync(join(repo.dir, "header.dat"), Buffer.concat([Buffer.from("HEADER v1\n"), Buffer.from(`aws = ${put("header.dat", k())}\n`, "utf16le")]));
     const wide32 = `﻿aws = ${put("wide32.txt", k())}\n`;
     writeFileSync(join(repo.dir, "wide32.txt"), Buffer.from([...wide32].flatMap(ch => [ch.codePointAt(0) & 0xff, (ch.codePointAt(0) >> 8) & 0xff, 0, 0])));
+    // Members named like files the scanner's path allowlist skips, and one with a long name:
+    // in an archive, nothing excused them before, and nothing does now.
+    pyWrite(repo.dir, `
+import sys, zipfile
+dir, lock, mod, long = sys.argv[1:5]
+with zipfile.ZipFile(f"{dir}/vendored.zip", "w") as z:
+    z.writestr("package-lock.json", "aws = " + lock + "\\n")
+    z.writestr("node_modules/x/a.js", "aws = " + mod + "\\n")
+    z.writestr("d/" + "n" * 300 + ".txt", "aws = " + long + "\\n")
+`, put("vendored.zip!package-lock.json", k()), put("vendored.zip!node_modules/x/a.js", k()), put(`vendored.zip!d/${"n".repeat(300)}.txt`, k()));
+    // A base64 run after "=", with the key encoded past byte 98,304.
+    writeFileSync(join(repo.dir, "assign.env"), `DATA=${Buffer.from(`${filler}aws = ${put("assign.env", k())} ${filler.slice(0, 40_000)}`).toString("base64")}\n`);
     // An ignore file aimed at a copy's line: it must not silence the original.
     writeFileSync(join(repo.dir, "ignored.txt"), `aws = ${put("ignored.txt", k())}\n`);
     writeFileSync(join(repo.dir, ".gitleaksignore"), "ignored.txt:aws-access-token:1\nignored.txt:aws-access-token:2\n");
     const head = commitAll(repo.dir, "formats");
     const r = runStep(repo, treeOnly(repo, head));
     failsWith(r, "aws-access-token");
-    const reported = new Set([...r.stdout.matchAll(/^finding rule=aws-access-token file=(.*) line=\d+ commit=$/gm)].map(m => m[1]));
+    const lines = [...r.stdout.matchAll(/^finding rule=aws-access-token file=(.*) line=\d+ commit=$/gm)].map(m => m[1]);
+    const reported = new Set(lines);
     assert.deepEqual(Object.keys(keys).filter(name => !reported.has(name)), [], "files whose key was not reported");
+    assert.equal(lines.filter(name => name === "header.dat").length, 1, "a key read in two copies of one file is printed once");
     assert.match(r.stdout, /^finding rule=nuget-config-password file=nuget\.zip!cfg\/nuget\.config line=1 commit=$/m, "a rule on a name inside an archive");
     noLeak(r, ...Object.values(keys), password);
+  }));
+
+  test("real: allowlist-shaped names in archives, encoded runs in any context, concatenated archives and text before a zip are found by the tree scan (#944)", real(repo => {
+    const keys = {};
+    const put = (name, key) => { keys[name] = key; return key; };
+    const k = () => fakes.aws();
+    // Names a path allowlist would skip once copied (a folder named like a binary, a name
+    // left after the compression suffix), and archives the reader stops early in.
+    writeFileSync(join(repo.base, "texts.json"), JSON.stringify({ env: `aws = ${put("r.zip!a.bin/.env", k())}\n`, pdf: `aws = ${put("dump.pdf.gz!dump.pdf", k())}\n`,
+      second: `aws = ${put("two.tar.gz!two.tar", k())}\n` }));
+    pyWrite(repo.dir, `
+import gzip, io, json, sys, tarfile, zipfile
+dir, texts = sys.argv[1], json.load(open(sys.argv[2]))
+with zipfile.ZipFile(f"{dir}/r.zip", "w", zipfile.ZIP_DEFLATED) as z:
+    z.writestr("a.bin/.env", texts["env"])
+open(f"{dir}/dump.pdf.gz", "wb").write(gzip.compress(texts["pdf"].encode()))
+def tgz(name, text):
+    raw = io.BytesIO()
+    with tarfile.open(fileobj=raw, mode="w") as t:
+        info = tarfile.TarInfo(name); info.size = len(text); t.addfile(info, io.BytesIO(text))
+    return gzip.compress(raw.getvalue())
+open(f"{dir}/two.tar.gz", "wb").write(tgz("a.txt", b"nothing\\n") + tgz("b.txt", texts["second"].encode()))
+`, join(repo.base, "texts.json"));
+    // Encoded runs whose context offsets them (a two-letter JSON key, a backtick, hex after a
+    // quote), each long enough to be cut into pieces.
+    const filler = "lorem ipsum ".repeat(6700);
+    const b64 = key => Buffer.from(`${"z".repeat(300)}\naws = ${key}\n${filler.slice(0, 75_000)}`).toString("base64");
+    writeFileSync(join(repo.dir, "kk.json"), `{"kk":"${b64(put("kk.json", k()))}"}\n`);
+    writeFileSync(join(repo.dir, "tick.go"), `v := \`${b64(put("tick.go", k()))}\`\n`);
+    const hex = key => Buffer.from(`${"z".repeat(301)}\naws = ${key}\n${filler.slice(0, 50_000)}`).toString("hex");
+    writeFileSync(join(repo.dir, "quoted.hex"), `"${hex(put("quoted.hex", k()))}"\n`);
+    // UTF-16 text with a zip after it.
+    pyWrite(repo.dir, `
+import io, sys, zipfile
+dir, key = sys.argv[1], sys.argv[2]
+inner = io.BytesIO()
+with zipfile.ZipFile(inner, "w") as z: z.writestr("x.txt", "nothing\\n")
+open(f"{dir}/wide-then-zip.dat", "wb").write(("\\ufeffaws = " + key + "\\n").encode("utf-16-le") + inner.getvalue())
+`, put("wide-then-zip.dat", k()));
+    const head = commitAll(repo.dir, "contexts");
+    const r = runStep(repo, treeOnly(repo, head));
+    failsWith(r, "aws-access-token");
+    const reported = new Set([...r.stdout.matchAll(/^finding rule=aws-access-token file=(.*) line=\d+ commit=$/gm)].map(m => m[1]));
+    assert.deepEqual(Object.keys(keys).filter(name => !reported.has(name)), [], "files whose key was not reported");
+    noLeak(r, ...Object.values(keys));
+  }));
+
+  test("real: compressed data with text after it fails the scan, naming it (#944)", real(repo => {
+    // gzip stops at the end of its members; what follows is neither compressed nor read as
+    // text by the scanner, so the scan stops rather than skip it.
+    pyWrite(repo.dir, `
+import gzip, sys
+open(f"{sys.argv[1]}/after.gz", "wb").write(gzip.compress(b"nothing\\n") + b"\\n" + sys.argv[2].encode())
+`, `aws = ${fakes.aws()}\n`);
+    const head = commitAll(repo.dir, "after");
+    const r = runStep(repo, treeOnly(repo, head));
+    assert.notEqual(r.status, 0);
+    assert.match(r.stderr, /after\.gz: an archive that cannot be opened/);
+  }));
+
+  test("real: compressed data named with a format nothing here reads fails the scan, naming it (#944)", real(repo => {
+    // gitleaks decodes brotli named so (also inside a name); this script cannot, so the scan
+    // stops rather than read it as bytes.
+    writeFileSync(join(repo.dir, "notes.br.txt"), brotliCompressSync(Buffer.from(`aws = ${fakes.aws()}\n`.repeat(40))));
+    const head = commitAll(repo.dir, "brotli");
+    const r = runStep(repo, treeOnly(repo, head));
+    assert.notEqual(r.status, 0);
+    assert.match(r.stderr, /notes\.br\.txt: a file named like a compressed format this script cannot open/);
   }));
 
   test("real: every key of a UTF-16 file named like an archive, and of a long path list, is found in the extras (#944)", real(repo => {

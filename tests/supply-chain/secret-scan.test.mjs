@@ -35,13 +35,29 @@ for kind in ("one line", "short lines", "mixed"):
     for size in (1, sd.PIECE, sd.PIECE + 1, 125_000, 400_000, 1_000_003):
         data = text(kind, size)
         parts = sd.pieces(data)
-        assert parts[0][0] == 0 and parts[-1][1] == len(data), (kind, size)
-        assert all(e - s <= sd.PIECE for s, e in parts), (kind, size)
-        assert all(b[0] >= a[0] + 8 * 1024 and b[0] <= a[1] - sd.OVERLAP for a, b in zip(parts, parts[1:])), (kind, size)
+        assert min(s for s, e in parts) == 0 and max(e for s, e in parts) == len(data), (kind, size)
+        assert all(0 <= e - s <= sd.PIECE for s, e in parts), (kind, size)
+        # Each piece moves on by at least 8 KiB (a hex piece may be added beside one).
+        assert len(parts) <= 2 * (len(data) // (8 * 1024) + 1), (kind, size, len(parts))
         # Every run of OVERLAP bytes: a piece holds it whole.
         for start in range(0, max(1, len(data) - sd.OVERLAP + 1), 997):
             end = min(len(data), start + sd.OVERLAP)
             assert any(s <= start and end <= e for s, e in parts), (kind, size, start)
+# A cut inside a base64 or hex run (a start, or an end mid-line) is a multiple of 4 bytes
+# from the run's start, whatever separates the run (= included).
+for sep in (b";", b"=", b": ", b" ", b"\\"", b","):
+    for shift in range(4):
+        data = b"k" * shift + sep + bytes(random.choice(b"ABCDEFghij0123+/") for _ in range(300_000)) + sep + b"tail"
+        parts = sd.pieces(data)
+        def run_start(at, table):
+            return max(i for i in range(at, -1, -1) if i == 0 or not table[data[i - 1]]) if at else 0
+        def aligned(at):
+            # For base64 (4 from its run's start), or a second cut for hex (2 from its run's).
+            return (at - run_start(at, sd.RUN)) % 4 == 0 or (at - run_start(at, sd.HEX)) % 2 == 0
+        for s, e in parts:
+            assert aligned(s), (sep, shift, s)
+            if e != len(data) and data[e - 1:e] != b"\\n":
+                assert aligned(e), (sep, shift, e)
 # A piece's first line is the original line it starts on.
 data = b"".join(b"line %d\\n" % i for i in range(1, 40_001))
 copies = sd.Copies("/nonexistent", "x", 0, set())
@@ -82,7 +98,9 @@ assert all(not sd.hidden_by_name(os.path.basename(p)) for p in names), names
 # without its NULs and as its bytes; generated copies keep the input's own name.
 shown = [v[0] for v in c.passes[0].values()]
 assert set(shown) == {"notes.gz.txt", "pack.zip", "pack.zip!deep.zip.txt", "pack.zip!wide.txt", "data.zz", "data.zz!data", f"{c.generated_dir}-x/1"}, shown
-assert shown.count("pack.zip!wide.txt") == 3, shown
+# Three copies of the UTF-16 member, each also under a bare number.
+assert shown.count("pack.zip!wide.txt") == 6, shown
+assert sum(p.endswith("-bare") for p in names) == sum(not p.endswith("-bare") and p.startswith(c.generated_dir + "/") for p in names), "a bare copy beside every generated one"
 assert any(p.endswith("/notes_gz.txt") for p in names) and any(p.endswith("/pack_zip/deep_zip.txt") for p in names), names
 texts = {open(os.path.join(c.root(0), p), "rb").read() for p in names}
 assert all(t.startswith(sd.PREFIX) for t in texts)
@@ -96,7 +114,8 @@ try:
 except sd.Unsafe:
     pass
 d = sd.Copies(work, "v", 2, set())
-d.add("logo.brand.png", "logo.brand.png", bytes(range(256)) * 4)
+# A PNG whose name contains ".br": a known type, read as it is, not taken for brotli.
+d.add("logo.brand.png", "logo.brand.png", b"\\x89PNG\\r\\n\\x1a\\n" + bytes(range(256)) * 4)
 d.add("formula.txt", "formula.txt", b"x^2 + 1\\n")  # a zlib header, but text
 d.add("mixed.txt", "mixed.txt", "\\ufeffwide\\n".encode("utf-16-le") + b"narrow\\n")
 d.add("e.lz", "e.lz", b"lzip-named text\\n")
@@ -116,16 +135,16 @@ for name, data in (("trail.zz", zlib.compress(b"z\\n") + b"more"), ("huge.txt", 
         pass
 # A format this script does not read, or a file named as an archive that does not open:
 # refused. Only a signature, without the name (text after "PK"), is read as it is.
-for name, data in (("f", b"7z\\xbc\\xaf\\x27\\x1c rest"), ("f.zip", b"PK\\x03\\x04 not a zip"), ("g.tar", b"not a tar")):
+for name, data in (("f", b"7z\\xbc\\xaf\\x27\\x1c rest"), ("f.zip", b"PK\\x03\\x04 not a zip"), ("f", b"PK\\x03\\x04 not a zip"),
+                   ("g.tar", b"not a tar"), ("h.dat", __import__("gzip").compress(b"x") + b"junk"), ("o.dat", zlib.compress(b"aws\\n") + b"\\n")):
     try:
         sd.Copies(work, "y", 2, set()).add(name, name, data)
     except sd.Unsafe:
         continue
     raise AssertionError(name)
 plain = sd.Copies(work, "t", 2, set())
-plain.add("f", "f", b"PK\\x03\\x04 not a zip")
 plain.add("u.txt", "u.txt", b"x" * 257 + b"ustar text\\n")
-assert {v[0] for v in plain.passes[0].values()} == {"f", "u.txt"}
+assert {v[0] for v in plain.passes[0].values()} == {"u.txt"}
 # Three levels of archives with --max-archive-depth 2 is refused, not skipped.
 level = b"z\\n"
 for name in ("a.txt", "b.zip", "c.zip"):
