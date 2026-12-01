@@ -1122,6 +1122,21 @@ The +3.7 MiB after is the body buffered and refused. **Within the budget** a req
 
 **The worst case per request in flight** is a Messages request with a dense tool schema on a translated route: about 37 MiB beside its body, a little over twice the budget (the parsed request, the translated body the adapter builds, and its bytes). Size memory for that times the requests a replica runs at once (`GATEWAY_MAX_CONCURRENT_REQUESTS`), though real requests stay far below it (2 MiB of real history estimates at 3.5 to 4.9 MiB). The bound and its proof cover the parse (into the route's request type, or for a batch line into a tree and then its request); what the request path builds afterwards is the copies above.
 
+## Refusals answered before the body is read
+
+A refusal decided before a request's body is read leaves the client still sending. Examples are a wrong or revoked key, an unknown path, a wrong method, `image_input_busy`, an unsupported route, or an upload refused before or during its file. If the gateway answered and closed the connection at once, an HTTP client streaming its body could see a connection error instead of the status. The official Node SDK streams every multipart upload this way: `files.create`, `images.edit`, `audio.transcriptions.create`, `videos.create`, `realtime.calls.create`.
+
+So before answering any error status (4xx or 5xx) on a request whose body nobody read to its end, the gateway reads and drops what is left (`http/refused_body.rs`):
+- **Bounds:** until 64 KiB are read, counting each empty chunk as one byte, and at most one second per refused request. The chunk that crosses 64 KiB is read whole, as hyper already buffered it. A larger or slower body is answered with the rest unread, so a client still sending it may see the connection closed instead of the error.
+- **When it holds the connection:** the read happens after the answer is decided and holds nothing else (no permit, lock, database connection or buffer beyond the chunk in hand). Unauthenticated callers get the same bounds, so a refused request holds its connection for at most one second longer, and the body limits and deadlines that apply to the route still apply.
+- **What happens to the bytes:** they are never kept, parsed, logged or counted as request content. The read happens outside the request's span and metrics, so its time is in no latency histogram.
+- **Not read:**
+  - a `413` or `408`, which the gateway decided because the body is too large or too slow;
+  - a request with `Expect: 100-continue` whose body nobody polled: its client waits for the answer before it sends (once the body is polled, the client was told to send, and it is read like any other);
+  - an HTTP/2 request: an unread stream ends with a stream reset the client reads as such;
+  - a body that ended or failed, or that a task still holds;
+  - a success.
+
 ## Image input memory
 
 Chat Completions, Responses, Messages and Messages token count requests with [inline images](protocol-matrix.md#image-input), and [image edits](protocol-matrix.md#image-edits), may send bodies above the shared 2 MiB limit. Those large bodies, and only those, are bounded per replica by `GATEWAY_IMAGE_INPUT_BUFFER_BYTES` (`inference::image_buffer`), one buffer and one share per key for all of these routes:

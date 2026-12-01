@@ -319,9 +319,6 @@ async fn accepts(files: &FileStorage, purpose: Purpose) -> Result<(), UploadErro
     }
 }
 
-/// How long a refused upload's remaining body is read before the answer.
-const DISCARD_TIME: std::time::Duration = std::time::Duration::from_secs(1);
-
 /// The fields before the file, and the file part's header. A purpose before
 /// the file decides how the file is checked and staged; the expiry is read
 /// with whatever follows the file, so its two fields may sit on either side.
@@ -391,16 +388,10 @@ where
         .ok_or(invalid("Expected a multipart/form-data body", None))?;
     let mut form = FormReader::new(body, &boundary, max_bytes.saturating_add(FORM_OVERHEAD));
     let mut fields = Fields::default();
-    let (header, known) = match head(files, &mut form, &mut fields).await {
-        Ok(head) => head,
-        Err(e) => {
-            // Refused before the file was read: read (and drop) a little of
-            // what the client is still sending, so a small form gets this
-            // answer rather than a connection reset mid-upload.
-            form.discard(FORM_OVERHEAD, DISCARD_TIME).await;
-            return Err(e);
-        }
-    };
+    // A refusal here leaves the file unread; the HTTP layer reads (and
+    // drops) a bounded amount of what the client is still sending before the
+    // answer (`http::refused_body`).
+    let (header, known) = head(files, &mut form, &mut fields).await?;
     let filename = header
         .filename
         .as_deref()

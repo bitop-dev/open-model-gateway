@@ -262,6 +262,12 @@ fn edit(prompt: &str, images: &[&[u8]]) -> Vec<u8> {
     )
 }
 
+/// What a refusal decided before the body is read may still pull: the
+/// HTTP layer reads and drops up to its bound before answering
+/// (`http::refused_body`), here the bound and the 64 KiB chunk that
+/// crosses it. Nothing of it is parsed, buffered or admitted.
+const DROPPED: usize = crate::http::refused_body::READ_BYTES + 64 * 1024;
+
 /// A body stream that counts the bytes the server pulls from it.
 fn counted(bytes: Vec<u8>, pulled: Arc<AtomicUsize>) -> Body {
     let chunks: Vec<Bytes> = bytes
@@ -534,18 +540,22 @@ async fn every_refusal_answers_before_admission_and_sends_nothing(pool: PgPool) 
         assert_eq!(status, StatusCode::BAD_REQUEST, "{value}");
         assert_eq!(named(&value).as_deref(), Some("image"));
     }
-    // Neither multipart nor JSON: refused before a byte is read.
+    // Neither multipart nor JSON: refused before a byte is read, then at
+    // most the layer's bound read and dropped.
     let (status, _, _, pulled) =
         send_as(&w, Some(&w.token), "text/plain", vec![b'{'; 3 * MIB]).await;
-    assert_eq!((status, pulled), (StatusCode::BAD_REQUEST, 0));
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert!(pulled <= DROPPED, "{pulled}");
     // A large JSON body that is not image data is refused by the pre-parse
     // bound (413), before any parser runs.
     let (status, _, _, _) =
         send_as(&w, Some(&w.token), "application/json", vec![b'{'; 3 * MIB]).await;
     assert_eq!(status, StatusCode::PAYLOAD_TOO_LARGE);
-    // No key, or a management token: refused before a byte is read.
+    // No key, or a management token: refused before a byte is read, then
+    // at most the layer's bound read and dropped.
     let (status, _, _, pulled) = send_as(&w, None, &multipart(), edit("p", &[&image])).await;
-    assert_eq!((status, pulled), (StatusCode::UNAUTHORIZED, 0));
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    assert!(pulled <= DROPPED, "{pulled}");
     let (status, _, _, pulled) = send_as(
         &w,
         Some("omg_admin_notakey"),
@@ -553,7 +563,8 @@ async fn every_refusal_answers_before_admission_and_sends_nothing(pool: PgPool) 
         edit("p", &[&image]),
     )
     .await;
-    assert_eq!((status, pulled), (StatusCode::UNAUTHORIZED, 0));
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    assert!(pulled <= DROPPED, "{pulled}");
     assert_eq!(executions(&w).await, 0, "nothing was admitted");
     assert_eq!(sent(&w), 0, "nothing was sent");
     assert_eq!(in_use(), 0);
@@ -680,13 +691,15 @@ async fn the_cap_and_the_buffer_refuse_from_headers_and_give_the_share_back(pool
     );
     tokio::time::sleep(std::time::Duration::from_millis(300)).await;
     assert_eq!(in_use(), 3 * MIB as i64);
-    // The same key, another large body: its share is spent, 503, unread.
+    // The same key, another large body: its share is spent, 503, nothing
+    // buffered (at most the layer's bound read and dropped).
     let key_share = count("key_share");
     let (status, retry, _, pulled) = send(&w, body.clone()).await;
     assert_eq!(
-        (status, retry.as_deref(), pulled),
-        (StatusCode::SERVICE_UNAVAILABLE, Some("1"), 0)
+        (status, retry.as_deref()),
+        (StatusCode::SERVICE_UNAVAILABLE, Some("1"))
     );
+    assert!(pulled <= DROPPED, "{pulled}");
     assert_eq!(count("key_share"), key_share + 1);
     // The stalled body reaches its idle bound: 408, share back.
     let response = tokio::time::timeout(std::time::Duration::from_secs(8), held)
