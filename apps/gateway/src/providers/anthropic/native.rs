@@ -35,6 +35,9 @@ pub(super) fn set_native_overrides(value: &mut Value, request: &ChatRequest) {
         if let Some(thinking) = &options.thinking {
             value["thinking"] = thinking.clone();
         }
+        if let Some(cache) = &options.cache_control {
+            value["cache_control"] = cache.clone();
+        }
         if let Some(output) = &options.output_config {
             value["output_config"] = output.clone();
         }
