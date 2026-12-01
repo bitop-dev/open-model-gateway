@@ -5,7 +5,7 @@
 // contains no string that a scanner (or GitHub's own scanning) would take for a credential.
 import assert from "node:assert/strict";
 import { spawnSync } from "../process.mjs";
-import { existsSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
@@ -21,7 +21,8 @@ test("secret-scan-dir.py cuts every file into pieces gitleaks reads whole, and e
   const program = `
 import importlib.util, random, sys
 spec = importlib.util.spec_from_file_location("sd", sys.argv[1]); sd = importlib.util.module_from_spec(spec); spec.loader.exec_module(sd)
-assert sd.PIECE + 1024 < 100_000 and 4 * 1024 <= sd.OVERLAP <= sd.PIECE // 4, (sd.PIECE, sd.OVERLAP)
+# A piece and its GIF line are read in one part; a piece moves on by at least 8 KiB.
+assert sd.PIECE + len(sd.PREFIX) < 100_000 and 16 * 1024 <= sd.OVERLAP <= sd.PIECE // 2 - 8 * 1024, (sd.PIECE, sd.OVERLAP)
 random.seed(944)
 def text(kind, size):
     if kind == "one line": return b"x" * size
@@ -36,18 +37,20 @@ for kind in ("one line", "short lines", "mixed"):
         parts = sd.pieces(data)
         assert parts[0][0] == 0 and parts[-1][1] == len(data), (kind, size)
         assert all(e - s <= sd.PIECE for s, e in parts), (kind, size)
-        assert all(b[0] > a[0] and b[0] <= a[1] - sd.OVERLAP for a, b in zip(parts, parts[1:])), (kind, size)
+        assert all(b[0] >= a[0] + 8 * 1024 and b[0] <= a[1] - sd.OVERLAP for a, b in zip(parts, parts[1:])), (kind, size)
         # Every run of OVERLAP bytes: a piece holds it whole.
         for start in range(0, max(1, len(data) - sd.OVERLAP + 1), 997):
             end = min(len(data), start + sd.OVERLAP)
             assert any(s <= start and end <= e for s, e in parts), (kind, size, start)
 # A piece's first line is the original line it starts on.
 data = b"".join(b"line %d\\n" % i for i in range(1, 40_001))
-copies = sd.Copies("/nonexistent", "x", 0)
-copies.root = lambda k: __import__("tempfile").mkdtemp()
+copies = sd.Copies("/nonexistent", "x", 0, set())
+scratch = __import__("tempfile").mkdtemp()
+copies.root = lambda k: f"{scratch}/{k}"
 copies.add("f.txt", "f.txt", data)
+__import__("shutil").rmtree(scratch)
 for k, files in enumerate(copies.passes):
-    shown, first = files["f.txt"]
+    shown, first, offset = files["f.txt"]
     start = sd.pieces(data)[k][0]
     assert first == data.count(b"\\n", 0, start) + 1
 print("ok", len(copies.passes))
@@ -61,18 +64,33 @@ test("secret-scan-dir.py never names a copy like an archive, and refuses what it
   const program = `
 import importlib.util, io, os, sys, tempfile, zipfile
 spec = importlib.util.spec_from_file_location("sd", sys.argv[1]); sd = importlib.util.module_from_spec(spec); spec.loader.exec_module(sd)
+import zlib
 work = tempfile.mkdtemp()
-c = sd.Copies(work, "x", 2)
+c = sd.Copies(work, "x", 2, {"notes.gz.txt", "pack.zip", "data.zz"})
 c.add("notes.gz.txt", "notes.gz.txt", b"a\\n")
 inner = io.BytesIO()
-with zipfile.ZipFile(inner, "w") as z: z.writestr("deep.zip.txt", "b\\n")
+with zipfile.ZipFile(inner, "w") as z:
+    z.writestr("deep.zip.txt", "b\\n")
+    z.writestr("wide.txt", "\\ufeffc\\n".encode("utf-16-le"))
 c.add("pack.zip", "pack.zip", inner.getvalue())
+c.add("data.zz", "data.zz", zlib.compress(b"d\\n"))
+# A real file at a generated name is a different copy from the member it would collide with.
+c.add(f"{c.generated_dir}-x/1", f"{c.generated_dir}-x/1", b"e\\n")
 names = [p for p in c.passes[0]]
 assert all(not any(h in os.path.basename(p).lower() for h in sd.HIDING) for p in names), names
-assert sorted(v[0] for v in c.passes[0].values()) == ["notes.gz.txt", "pack.zip!deep.zip.txt"], c.passes
+assert sorted(v[0] for v in c.passes[0].values()) == sorted(["notes.gz.txt", "pack.zip!deep.zip.txt", "pack.zip!wide.txt", "data.zz!data", f"{c.generated_dir}-x/1"]), c.passes
+for p in names:
+    copy = open(os.path.join(c.root(0), p), "rb").read()
+    assert copy.startswith(sd.PREFIX) and copy[len(sd.PREFIX):] in (b"a\\n", b"b\\n", b"c\\n", b"d\\n", b"e\\n"), copy
+# A file named like an archive that is neither one nor text: refused (brotli has no signature).
+try:
+    sd.Copies(work, "w", 2, set()).add("a.br", "a.br", bytes(range(256)) * 4)
+    raise AssertionError("a.br")
+except sd.Unsafe:
+    pass
 for data in (b"7z\\xbc\\xaf\\x27\\x1c rest", b"PK\\x03\\x04 not a zip"):
     try:
-        sd.Copies(work, "y", 2).add("f", "f", data)
+        sd.Copies(work, "y", 2, set()).add("f", "f", data)
     except sd.Unsafe:
         continue
     raise AssertionError(data[:4])
@@ -83,14 +101,69 @@ for name in ("a.txt", "b.zip", "c.zip"):
     with zipfile.ZipFile(out, "w") as z: z.writestr(name, level)
     level = out.getvalue()
 try:
-    sd.Copies(work, "z", 2).add("d.zip", "d.zip", level)
+    sd.Copies(work, "z", 2, set()).add("d.zip", "d.zip", level)
     raise AssertionError("three levels")
 except sd.Unsafe:
     pass
+__import__("shutil").rmtree(work)
 print("ok")
 `;
   const r = spawnSync("python3", ["-I", "-c", program, join(root, SCAN_DIR)], { encoding: "utf8" });
   assert.equal(r.status, 0, r.stderr);
+});
+
+test("secret-scan-dir.py refuses option forms it does not read, keeps the passes of a '..' target apart, and fails on an unreadable directory", () => {
+  const dir = mkdtempSync(join(tmpdir(), "secret-scan-dir-args-"));
+  try {
+    mkdirSync(join(dir, "in", "sub"), { recursive: true });
+    writeFileSync(join(dir, "in", "a.txt"), "y\n".repeat(60_000)); // two pieces, two passes
+    writeFileSync(join(dir, "report.tmpl"), "{{ range . }}finding rule={{ .RuleID }} file={{ .File }} line={{ .StartLine }} commit={{ .Commit }}\n{{ end }}\n");
+    const stub = join(dir, "stub");
+    writeFileSync(stub, `#!/usr/bin/env python3\nimport sys\nopen(sys.argv[sys.argv.index("--report-path") + 1], "w").write("[]")\nopen(${JSON.stringify(join(dir, "targets"))}, "a").write(sys.argv[-1] + "\\n")\n`);
+    chmodSync(stub, 0o700);
+    const run = (target, ...extra) => spawnSync("python3", ["-I", join(root, SCAN_DIR), stub, ...extra, "--report-format", "template", "--report-template", join(dir, "report.tmpl"), "--report-path", "-", target], { cwd: join(dir, "in", "sub"), encoding: "utf8" });
+    for (const extra of [["--max-archive-depth=2"], ["--config=x.toml"], ["-c", "x.toml"]]) assert.equal(run("..", ...extra).status, 2, extra.join(" "));
+    assert.equal(run("..").status, 0);
+    const targets = readFileSync(join(dir, "targets"), "utf8").trim().split("\n");
+    assert.equal(new Set(targets).size, 2, "one directory per pass");
+    if (process.getuid?.() !== 0) {
+      mkdirSync(join(dir, "in", "locked"));
+      chmodSync(join(dir, "in", "locked"), 0);
+      const r = run("..");
+      chmodSync(join(dir, "in", "locked"), 0o700);
+      assert.equal(r.status, 3, r.stderr);
+      assert.match(r.stderr, /locked: cannot be read/);
+    }
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("secret-scan-dir.py fails when a pass's scanner exits wrongly or writes no valid report", () => {
+  const dir = mkdtempSync(join(tmpdir(), "secret-scan-dir-report-"));
+  try {
+    mkdirSync(join(dir, "in"));
+    writeFileSync(join(dir, "in", "a.txt"), "x\n");
+    writeFileSync(join(dir, "report.tmpl"), "{{ range . }}finding rule={{ .RuleID }} file={{ .File }} line={{ .StartLine }} commit={{ .Commit }}\n{{ end }}\n");
+    const outcomes = {
+      "no report": "sys.exit(0)",
+      "invalid JSON": "open(out, 'w').write('{'); sys.exit(0)",
+      "an object, not a list": "open(out, 'w').write('{}'); sys.exit(0)",
+      "a finding without its fields": "open(out, 'w').write('[{\"RuleID\": \"r\"}]'); sys.exit(1)",
+      "exit 1 and no finding": "open(out, 'w').write('[]'); sys.exit(1)",
+      "exit 0 and a finding": "open(out, 'w').write('[{\"RuleID\": \"r\", \"File\": \"a.txt\", \"StartLine\": 2}]'); sys.exit(0)",
+      "another exit status": "open(out, 'w').write('[]'); sys.exit(2)",
+    };
+    for (const [label, body] of Object.entries(outcomes)) {
+      const stub = join(dir, "stub");
+      writeFileSync(stub, `#!/usr/bin/env python3\nimport sys\nout = sys.argv[sys.argv.index("--report-path") + 1]\n${body}\n`);
+      chmodSync(stub, 0o700);
+      const r = spawnSync("python3", ["-I", join(root, SCAN_DIR), stub, "--report-format", "template", "--report-template", join(dir, "report.tmpl"), "--report-path", "-", join(dir, "in")], { encoding: "utf8" });
+      assert.equal(r.status, 2, `${label}: ${r.stderr}`);
+    }
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
 });
 
 // ---- the CI job ----

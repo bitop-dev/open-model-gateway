@@ -4,6 +4,7 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "../process.mjs";
 import { chmodSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { randomInt } from "node:crypto";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { loadWorkflow, root, stepsOf } from "./lib.mjs";
@@ -57,7 +58,8 @@ export function git(dir, ...args) {
 export const commitAll = (dir, message) => { git(dir, "add", "-A"); git(dir, "commit", "-q", "-m", message); return git(dir, "rev-parse", "HEAD"); };
 
 // Random made-up credentials, generated per call.
-const pick = (alphabet, n) => Array.from({ length: n }, () => alphabet[Math.floor(Math.random() * alphabet.length)]).join("");
+// Drawn with the platform's cryptographic generator: these are made up, but secret-shaped.
+const pick = (alphabet, n) => Array.from({ length: n }, () => alphabet[randomInt(alphabet.length)]).join("");
 const HEX = "0123456789abcdef";
 const B64 = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789";
 // Shannon entropy in bits per character, as gitleaks computes it (for ASCII text).
@@ -151,7 +153,21 @@ RULES = ${JSON.stringify(RULES_IN_CANARY)}
 # Findings are printed with the report template, or written as the JSON report that
 # secret-scan-dir.py asks for (a file relative to the scanned directory, as gitleaks names it).
 found = []
-def finding(rule, file="x.txt", line=1):
+def files_under(top, prefix=""):
+    """Files of the scanned directory, as gitleaks names them (relative to it)."""
+    out = []
+    for folder, _, names in os.walk(top):
+        for name in names:
+            rel = os.path.relpath(os.path.join(folder, name), top)
+            if rel.startswith(prefix) or os.path.basename(os.path.dirname(rel)).startswith(prefix):
+                out.append(rel)
+    return sorted(out)
+def finding(rule, file=None, line=1):
+    # Without a file named: the first file of the scanned directory, as secret-scan-dir.py
+    # accepts only files it wrote; with the template, any name.
+    if file is None:
+        some = files_under(path if path != "." else ".")
+        file = some[0] if some and "--report-format" in a and a[a.index("--report-format") + 1] == "json" else "x.txt"
     found.append((rule, file, line))
 def report():
     if "--report-format" in a and a[a.index("--report-format") + 1] == "json":
@@ -164,9 +180,12 @@ atexit.register(report)
 if path.endswith("/extras-canary"):
     if os.environ.get("STUB_CANARY_EXTRAS") == "miss":
         sys.exit(0)
-    for source in ["messages.txt", "tags.txt", "names.txt", "utf16/0-x.txt", "archives/0-x.zip!c.txt"]:
-        if not source.startswith(os.environ.get("STUB_EXTRAS_SKIP", "-")):
-            finding("aws-access-token", "%s/%s" % (path, source))
+    # One finding in each source the canary planted: utf16/ holds the decoded file, and the
+    # archive's member is a copy under secret-scan-dir.py's generated directory.
+    for source, prefix in [("messages.txt", "messages.txt"), ("tags.txt", "tags.txt"), ("names.txt", "names.txt"), ("utf16/", "utf16/"), ("archives/", ".secret-scan-copies-")]:
+        some = files_under(path, prefix)
+        if some and not source.startswith(os.environ.get("STUB_EXTRAS_SKIP", "-")):
+            finding("aws-access-token", os.path.join(path, some[0]))
     sys.exit(1)
 if path.endswith("/extras"):
     if os.environ.get("STUB_SCAN_EXTRAS") == "find":

@@ -430,8 +430,9 @@ jobs:
       # and UTF-16 blobs) is written as plain files by secret-scan-extras.py and scanned in
       # directory mode; archives are opened two levels deep. Every directory scan (the extras,
       # the tree and their canaries) goes through secret-scan-dir.py, which hands gitleaks
-      # copies cut into pieces it reads whole: gitleaks 8.30.1 cuts a long file without blank
-      # lines mid-line and misses a secret across the cut (#944, upstream gitleaks #2324). Every scan runs with this
+      # copies cut into pieces it reads whole and as text: gitleaks 8.30.1 cuts a long file
+      # without blank lines mid-line, and skips files that start with a binary signature or
+      # are named like archives (#944; upstream fix for the cut: gitleaks #2324). Every scan runs with this
       # checkout's config and, when there is a base commit, also with the base's own
       # .gitleaks.toml read from its git objects (nothing from the change runs), so a change
       # cannot widen the allowlist and pass. Findings print as rule, file, line and commit

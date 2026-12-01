@@ -38,6 +38,8 @@ const treeScan = calls => calls.filter(c => c.argv[0] === "dir" && c.argv.at(-1)
 const extrasScan = calls => calls.filter(c => c.argv[0] === "dir" && c.argv.at(-1).endsWith("/extras"));
 const canaryScans = calls => calls.filter(c => c.argv.at(-1) !== "." && !c.argv.at(-1).endsWith("/extras"));
 const BASE_CONFIG = /\/base-config\.toml$/;
+// What the stand-in saw of a file: secret-scan-dir.py's copy, which starts with a GIF line.
+const content = copy => copy?.replace(/^GIF89a\n/, "");
 const logOpts = call => call.argv.find(a => a.startsWith("--log-opts="));
 
 // ---- ranges ----
@@ -183,7 +185,7 @@ test("the extras of a pull request hold the messages and paths of its commits on
   assert.match(extras["messages.txt"], /\none\n/);
   assert.match(extras["messages.txt"], /\ntwo\n/);
   assert.doesNotMatch(extras["messages.txt"], /\nconfig\n/);
-  assert.equal(extras["names.txt"], "a.txt\nb.txt\n");
+  assert.equal(content(extras["names.txt"]), "a.txt\nb.txt\n");
   assert.equal(extras["tags.txt"], undefined, "tag messages are the scheduled scan's");
 }));
 
@@ -451,17 +453,45 @@ if (REAL) {
     noLeak(r, key);
   }));
 
-  test("real: a key across a read boundary inside one very long line is found, on that line (#944)", real(repo => {
-    const key = fakes.aws();
-    // One line of 200 KB: words, the key at bytes 124,990-125,009, more words, no newline.
+  test("real: keys across read boundaries inside one very long line are found, on that line (#944)", real(repo => {
+    const [key, cut] = [fakes.aws(), fakes.aws()];
+    // One line of 200 KB, no newline: one key across byte 125,000 (gitleaks' own cut) and one
+    // across byte 98,304 (where secret-scan-dir.py cuts the line into its first piece).
     const words = n => "word ".repeat(n / 5);
-    writeFileSync(join(repo.dir, "minified.txt"), `${words(124_985)}aws ${key} ${words(75_000)}`);
+    writeFileSync(join(repo.dir, "minified.txt"), `${words(98_290)}aws ${cut} ${words(26_670)}aws ${key} ${words(75_000)}`);
+    const text = readFileSync(join(repo.dir, "minified.txt"), "utf8");
+    assert.ok(text.indexOf(cut) < 98_304 && text.indexOf(cut) + 20 > 98_304 && text.indexOf(key) < 125_000 && text.indexOf(key) + 20 > 125_000);
     const head = commitAll(repo.dir, "minified");
     const r = runStep(repo, treeOnly(repo, head));
     failsWith(r, "aws-access-token");
-    assert.match(r.stdout, /^finding rule=aws-access-token file=minified\.txt line=1 commit=$/m);
-    noLeak(r, key);
+    assert.equal([...r.stdout.matchAll(/^finding rule=aws-access-token file=minified\.txt line=1 commit=$/gm)].length, 2, "both keys, on line 1");
+    noLeak(r, key, cut);
   }));
+
+  test("real: every file-name part that hides a plain file from gitleaks dir is renamed by secret-scan-dir.py (#944)", () => {
+    // gitleaks dir reads nothing of a plain file whose name contains an archive extension.
+    // Every part of one to three letters or digits is tried on the pinned scanner; the ones
+    // that hide a file must all be in the script's HIDING list.
+    const dir = mkdtempSync(join(tmpdir(), "secret-scan-names-"));
+    try {
+      const key = fakes.aws();
+      const chars = "abcdefghijklmnopqrstuvwxyz0123456789";
+      const parts = [...chars];
+      for (const a of chars) for (const b of chars) { parts.push(a + b); for (const c of chars) parts.push(a + b + c); }
+      mkdirSync(join(dir, "in"));
+      for (const part of parts) writeFileSync(join(dir, "in", `n.${part}.txt`), `aws = ${key}\n`);
+      const report = join(dir, "report.json");
+      spawnSync(REAL, ["dir", join(dir, "in"), "--config", join(root, CONFIG_FILE), "--no-banner", "--log-level", "error", "--report-format", "json", "--report-path", report], { encoding: "utf8" });
+      const read = new Set(JSON.parse(readFileSync(report, "utf8")).map(f => f.File.replace(/^.*\/n\.(.*)\.txt$/, "$1")));
+      const hiding = [...readFileSync(join(root, SCAN_DIR), "utf8").match(/^HIDING = \(([^)]*)\)/m)[1].matchAll(/"\.([^"]+)"/g)].map(m => m[1]);
+      const unread = parts.filter(p => !read.has(p));
+      assert.ok(unread.length > 0, "the control: some parts hide a file");
+      const covered = p => hiding.some(h => `.${p}.txt`.includes(`.${h}`));
+      assert.deepEqual(unread.filter(p => !covered(p)), [], "parts that hide a file and that HIDING misses");
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
 
   test("real: every key of an archive member, and a plain file named like an archive, are found by the tree scan (#944)", real(repo => {
     const lines = 5000;
@@ -484,9 +514,35 @@ with tarfile.open(f"{dir}/bundle.tar.gz", "w:gz") as t:
     noLeak(r, key);
   }));
 
+  test("real: a file that starts with a signature, UTF-16 in a zip, a zlib stream and a long key block are found by the tree scan (#944)", real(repo => {
+    // gitleaks dir reads nothing of a file whose first bytes look like a PDF or a zip (so
+    // nothing of a piece that happens to start so), no UTF-16 inside an archive, and splits
+    // a key block wider than a piece's overlap.
+    const keys = Array.from({ length: 3 }, () => fakes.aws());
+    writeFileSync(join(repo.dir, "signed.txt"), `%PDF-1.7\naws = ${keys[0]}\n`);
+    pyWrite(repo.dir, `
+import sys, zipfile, zlib
+dir, key, other = sys.argv[1], sys.argv[2], sys.argv[3]
+with zipfile.ZipFile(f"{dir}/wide.zip", "w", zipfile.ZIP_DEFLATED) as z:
+    z.writestr("wide.txt", ("\\ufeffaws = " + key + "\\n").encode("utf-16-le"))
+open(f"{dir}/data.zz", "wb").write(zlib.compress(("aws = " + other + "\\n").encode()))
+`, keys[1], keys[2]);
+    // A made-up PEM block of about 18 KiB, across the end of the first piece.
+    const body = Array.from({ length: 290 }, (_, i) => `${"QUJD".repeat(15)}${String(i).padStart(4, "0")}`).join("\n");
+    writeFileSync(join(repo.dir, "key.txt"), `${"z".repeat(90_000)}\n-----BEGIN ${"PRIVATE"} KEY-----\n${body}\n-----END ${"PRIVATE"} KEY-----\n`);
+    const head = commitAll(repo.dir, "signatures");
+    const r = runStep(repo, treeOnly(repo, head));
+    failsWith(r, "aws-access-token");
+    for (const [label, line] of [["signed.txt", 2], ["wide.zip!wide.txt", 1], ["data.zz!data", 1]]) {
+      assert.ok(linesOf(r.stdout, new RegExp(`^${label.replaceAll(".", "\\.")}$`)).has(line), label);
+    }
+    assert.match(r.stdout, /^finding rule=private-key file=key\.txt line=2 commit=$/m, "the key block across a piece's end");
+    noLeak(r, ...keys);
+  }));
+
   test("real: every key of a UTF-16 file named like an archive, and of a long path list, is found in the extras (#944)", real(repo => {
-    // Neither is read by the history scan (it does not decode UTF-16 or read file names), so
-    // before #944 the UTF-16 keys were in no scan at all.
+    // Neither is read by the history scan (it does not decode UTF-16 or read file names): the
+    // extras are the only scan of these keys.
     const lines = 5000;
     writeFileSync(join(repo.dir, "wide.zip.txt"), Buffer.from(keyLines(lines), "utf16le"));
     mkdirSync(join(repo.dir, "named"));
@@ -742,7 +798,7 @@ test("staged mode scans the staged blobs themselves, in a temporary directory th
   assert.equal(scan.argv[scan.argv.indexOf("--config") + 1], join(repo.dir, CONFIG_FILE));
   for (const flag of ["--redact", "--no-banner", "--ignore-gitleaks-allow"]) assert.ok(scan.argv.includes(flag), flag);
   assert.deepEqual(Object.keys(scan.tree).sort(), [".gitattributes", "hidden.dat"], "only the staged files, from the index");
-  assert.equal(scan.tree["hidden.dat"], "staged content\n", "the staged version, not the working copy");
+  assert.equal(content(scan.tree["hidden.dat"]), "staged content\n", "the staged version, not the working copy");
   assert.notEqual(scan.cwd, repo.dir);
   assert.match(scan.cwd, /\/secret-scan-dir-[^/]+\/0000\/tree$/, "through secret-scan-dir.py");
   assert.ok(!existsSync(scan.cwd), "the exported files are removed");
