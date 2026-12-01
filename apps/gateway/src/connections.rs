@@ -126,6 +126,14 @@ impl Bounds {
 }
 
 impl Bounds {
+    /// The bounds from the environment, checked against the per-replica
+    /// inference concurrency limit ([`Bounds::fits`]).
+    pub fn checked(max_concurrent_requests: usize) -> anyhow::Result<Self> {
+        let bounds = Self::from_env()?;
+        bounds.fits(max_concurrent_requests)?;
+        Ok(bounds)
+    }
+
     /// Fails unless the connection cap is above the per-replica inference
     /// concurrency limit: the cap counts idle connections as well as requests
     /// in flight, so at or below that limit new connections would be refused

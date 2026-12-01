@@ -454,8 +454,6 @@ impl Config {
         // and variable name, never value. Trace errors themselves stay generic.
         let traces = TraceConfig::from_env(environment)?;
         let inference_limits = inference_limits_from_env()?;
-        let connections = crate::connections::Bounds::from_env()?;
-        connections.fits(inference_limits.max_concurrent)?;
         let metrics_listen = crate::metrics::listen_from(
             std::env::var("GATEWAY_METRICS_ADDR").ok().as_deref(),
             listen,
@@ -477,6 +475,7 @@ impl Config {
             secret_env_allowlist,
             smtp_env_allowlist,
             alert_webhooks,
+            connections: crate::connections::Bounds::checked(inference_limits.max_concurrent)?,
             inference_limits,
             metrics_listen,
             metrics_export,
@@ -485,7 +484,6 @@ impl Config {
             reporting_database_url,
             reporting_max_lag,
             shutdown_drain: crate::drain::window_from_env()?,
-            connections,
             listen_database_url,
             config_cache,
             traces,
