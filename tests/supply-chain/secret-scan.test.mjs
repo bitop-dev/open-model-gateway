@@ -21,8 +21,9 @@ test("secret-scan-dir.py cuts every file into pieces gitleaks reads whole, and e
   const program = `
 import importlib.util, random, sys
 spec = importlib.util.spec_from_file_location("sd", sys.argv[1]); sd = importlib.util.module_from_spec(spec); spec.loader.exec_module(sd)
-# A piece and its GIF line are read in one part; a piece moves on by at least 8 KiB.
-assert sd.PIECE + len(sd.PREFIX) < 100_000 and 16 * 1024 <= sd.OVERLAP <= sd.PIECE // 2 - 8 * 1024, (sd.PIECE, sd.OVERLAP)
+# A piece and its GIF line are read in one part (gitleaks reads its first 100,000 bytes
+# whole); a piece moves on by at least 8 KiB.
+assert sd.PIECE + len(sd.PREFIX) < 100_000 and sd.WHOLE + len(sd.PREFIX) == 100_000 and 16 * 1024 <= sd.OVERLAP <= sd.PIECE // 2 - 8 * 1024, (sd.PIECE, sd.OVERLAP)
 random.seed(944)
 def text(kind, size):
     if kind == "one line": return b"x" * size
@@ -32,11 +33,13 @@ def text(kind, size):
         out += b"y" * random.choice((3, 80, 900, 20_000, 70_000)) + b"\\n"
     return bytes(out[:size])
 for kind in ("one line", "short lines", "mixed"):
-    for size in (1, sd.PIECE, sd.PIECE + 1, 125_000, 400_000, 1_000_003):
+    for size in (1, sd.PIECE, sd.WHOLE, sd.WHOLE + 1, 125_000, 400_000, 1_000_003):
         data = text(kind, size)
         parts = sd.pieces(data)
         assert min(s for s, e in parts) == 0 and max(e for s, e in parts) == len(data), (kind, size)
-        assert all(0 <= e - s <= sd.PIECE for s, e in parts), (kind, size)
+        # A file that fits in the scanner's first read is one piece, read whole.
+        assert (parts == [(0, len(data))]) == (len(data) <= sd.WHOLE), (kind, size)
+        assert all(0 <= e - s <= sd.PIECE for s, e in parts) or len(data) <= sd.WHOLE, (kind, size)
         # Each piece moves on by at least 8 KiB (a hex piece may be added beside one).
         assert len(parts) <= 2 * (len(data) // (8 * 1024) + 1), (kind, size, len(parts))
         # Every run of OVERLAP bytes: a piece holds it whole.
@@ -58,6 +61,18 @@ for sep in (b";", b"=", b": ", b" ", b"\\"", b","):
             assert aligned(s), (sep, shift, s)
             if e != len(data) and data[e - 1:e] != b"\\n":
                 assert aligned(e), (sep, shift, e)
+# A hex run, also one that starts inside a base64 run (\`k<hex>\`): every run of OVERLAP
+# bytes of it lies in a piece that starts and ends an even number of bytes from its start,
+# so the scanner decodes it there.
+for shift in range(4):
+    for prefix in (b"k" * shift, b"k" * shift + b";", b"'" + b"k" * shift):
+        hs = len(prefix)
+        data = prefix + bytes(random.choice(b"0123456789abcdef") for _ in range(300_000)) + b"\\n"
+        parts = sd.pieces(data)
+        for start in range(hs, len(data) - sd.OVERLAP, 997):
+            end = start + sd.OVERLAP
+            assert any(s <= start and end <= e and (s <= hs or (s - hs) % 2 == 0) and (e == len(data) or (e - hs) % 2 == 0)
+                       for s, e in parts), (prefix, start)
 # A piece's first line is the original line it starts on.
 data = b"".join(b"line %d\\n" % i for i in range(1, 40_001))
 copies = sd.Copies("/nonexistent", "x", 0, set())
@@ -106,37 +121,46 @@ texts = {open(os.path.join(c.root(0), p), "rb").read() for p in names}
 assert all(t.startswith(sd.PREFIX) for t in texts)
 for text in (b"a\\n", b"b\\n", b"c\\n", b"d\\n", b"e\\n"):
     assert sd.PREFIX + text in texts, text
-# A file named with a compressed format this script does not read, and not text: refused
-# (brotli has no signature). Binary that only contains such a part in its name is read raw.
-try:
-    sd.Copies(work, "w", 2, set()).add("a.br", "a.br", bytes(range(256)) * 4)
-    raise AssertionError("a.br")
-except sd.Unsafe:
-    pass
+# A file named with a compressed format this script does not read is refused whatever its
+# content (brotli has no signature; a stream can look like text or an image).
+for name, data in (("a.br", bytes(range(256)) * 4), ("notes.br.txt", b"text\\n"), ("logo.brand.png", b"\\x89PNG\\r\\n\\x1a\\n" + bytes(256)),
+                   ("x.zst", b"P*M\\x18" + b"text\\n"), ("e.lz", b"lzip-named text\\n"), ("a.lzma", b"text\\n"), ("m.mz", b"text\\n")):
+    try:
+        sd.Copies(work, "w", 2, set()).add(name, name, data)
+        raise AssertionError(name)
+    except sd.Unsafe as error:
+        assert "named like a compressed format" in str(error), (name, error)
 d = sd.Copies(work, "v", 2, set())
-# A PNG whose name contains ".br": a known type, read as it is, not taken for brotli.
-d.add("logo.brand.png", "logo.brand.png", b"\\x89PNG\\r\\n\\x1a\\n" + bytes(range(256)) * 4)
-d.add("formula.txt", "formula.txt", b"x^2 + 1\\n")  # a zlib header, but text
+d.add("formula.txt", "formula.txt", b"x^2\\n")  # a zlib header, but text
 d.add("mixed.txt", "mixed.txt", "\\ufeffwide\\n".encode("utf-16-le") + b"narrow\\n")
-d.add("e.lz", "e.lz", b"lzip-named text\\n")
 d.add("n.z\\u0130p.txt", "n.z\\u0130p.txt", b"dotted capital\\n")
 shown = {v[0] for v in d.passes[0].values()}
-assert shown == {"logo.brand.png", "formula.txt", "mixed.txt", "e.lz", "n.z\\u0130p.txt"}, shown
-assert [p for p, v in d.passes[0].items() if v[0] == "formula.txt"] == ["formula.txt"], "text is not taken for zlib"
-assert all(p.startswith(d.generated_dir) and not sd.hidden_by_name(os.path.basename(p)) for p, v in d.passes[0].items() if v[0] in ("logo.brand.png", "e.lz", "n.z\\u0130p.txt"))
+assert {"formula.txt", "mixed.txt", "n.z\\u0130p.txt"} <= shown and all(v in ("formula.txt", "mixed.txt", "n.z\\u0130p.txt") or v.startswith("formula.txt!") for v in shown), shown
+assert "formula.txt" in d.passes[0], "text with a zlib header is read as the file it is, at its own path"
+assert all(p.startswith(d.generated_dir) and not sd.hidden_by_name(os.path.basename(p)) for p, v in d.passes[0].items() if v[0] == "n.z\\u0130p.txt")
 copies = [open(os.path.join(d.root(0), p), "rb").read() for p, v in d.passes[0].items() if v[0] == "mixed.txt"]
 assert any(b"wide" in c and b"narrow" not in c for c in copies), "UTF-16 decoded"
 assert any(b"wide\\nnarrow" in c.replace(b"\\xef\\xbb\\xbf", b"").replace(b"\\xff\\xfe", b"") for c in copies), "without its NULs, the ASCII after it"
-for name, data in (("trail.zz", zlib.compress(b"z\\n") + b"more"), ("huge.txt", b"y" * (sd.MAX_PIECES + 1) * sd.PIECE)):
+for name, data in (("huge.txt", b"y" * (sd.MAX_PIECES + 1) * sd.PIECE),):
     try:
         sd.Copies(work, "u", 2, set()).add(name, name, data)
         raise AssertionError(name)
     except sd.Unsafe:
         pass
+# A zip found only by its directory at the end: once it opens, a member that cannot be
+# read is refused.
+member = io.BytesIO()
+with zipfile.ZipFile(member, "w", zipfile.ZIP_DEFLATED) as z:
+    z.writestr("good.txt", "fine\\n" * 50)
+    z.writestr("bad.txt", "broken\\n" * 50)
+raw = bytearray(member.getvalue())
+at = raw.index(b"bad.txt") + len(b"bad.txt") + 5
+raw[at] ^= 0xFF
+broken_pyz = b"#!/usr/bin/env python3\\n" + bytes(raw)
 # A format this script does not read, or a file named as an archive that does not open:
 # refused. Only a signature, without the name (text after "PK"), is read as it is.
 for name, data in (("f", b"7z\\xbc\\xaf\\x27\\x1c rest"), ("f.zip", b"PK\\x03\\x04 not a zip"), ("f", b"PK\\x03\\x04 not a zip"),
-                   ("g.tar", b"not a tar"), ("h.dat", __import__("gzip").compress(b"x") + b"junk"), ("o.dat", zlib.compress(b"aws\\n") + b"\\n")):
+                   ("g.tar", b"not a tar"), ("h.dat", __import__("gzip").compress(b"x") + b"junk"), ("t.pyz", broken_pyz)):
     try:
         sd.Copies(work, "y", 2, set()).add(name, name, data)
     except sd.Unsafe:
@@ -145,6 +169,29 @@ for name, data in (("f", b"7z\\xbc\\xaf\\x27\\x1c rest"), ("f.zip", b"PK\\x03\\x
 plain = sd.Copies(work, "t", 2, set())
 plain.add("u.txt", "u.txt", b"x" * 257 + b"ustar text\\n")
 assert {v[0] for v in plain.passes[0].values()} == {"u.txt"}
+# zlib data is read as far as it inflates, whatever follows (gitleaks reads no more), and
+# as its own bytes; a tar member of a type Python does not know is read too.
+z = sd.Copies(work, "s", 2, set())
+z.add("trail.zz", "trail.zz", zlib.compress(b"inflated\\n") + b"more")
+z.add("o.dat", "o.dat", zlib.compress(b"also inflated\\n") + b"\\n")
+z.add("cut.dat", "cut.dat", zlib.compress(b"cut short " * 1000)[:200])
+tar = io.BytesIO()
+with __import__("tarfile").open(fileobj=tar, mode="w") as t:
+    info = __import__("tarfile").TarInfo("odd.txt"); info.type = b"Z"; info.size = 12
+    t.addfile(info, io.BytesIO(b"typed oddly\\n"))
+z.add("odd.tar", "odd.tar", tar.getvalue())
+texts = {v[0]: open(os.path.join(z.root(0), p), "rb").read()[len(sd.PREFIX):] for p, v in z.passes[0].items()}
+assert texts["trail.zz!trail"] == b"inflated\\n" and texts["o.dat!o.dat"] == b"also inflated\\n", texts.keys()
+assert texts["cut.dat!cut.dat"].startswith(b"cut short cut short"), "a truncated stream, as far as it goes"
+assert texts["odd.tar!odd.txt"] == b"typed oddly\\n"
+# More copies than MAX_COPIES: refused.
+sd.MAX_COPIES, many = 5, sd.Copies(work, "r", 2, set())
+try:
+    for i in range(6):
+        many.add(f"{i}.txt", f"{i}.txt", b"x\\n")
+    raise AssertionError("copies")
+except sd.Unsafe:
+    pass
 # Three levels of archives with --max-archive-depth 2 is refused, not skipped.
 level = b"z\\n"
 for name in ("a.txt", "b.zip", "c.zip"):

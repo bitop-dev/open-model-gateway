@@ -7,6 +7,7 @@ import assert from "node:assert/strict";
 import { spawnSync } from "../process.mjs";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
+import { randomBytes } from "node:crypto";
 import { brotliCompressSync } from "node:zlib";
 import { dirname, join } from "node:path";
 import { test } from "node:test";
@@ -661,6 +662,41 @@ open(f"{dir}/wide-then-zip.dat", "wb").write(("\\ufeffaws = " + key + "\\n").enc
     failsWith(r, "aws-access-token");
     const reported = new Set([...r.stdout.matchAll(/^finding rule=aws-access-token file=(.*) line=\d+ commit=$/gm)].map(m => m[1]));
     assert.deepEqual(Object.keys(keys).filter(name => !reported.has(name)), [], "files whose key was not reported");
+    noLeak(r, ...Object.values(keys));
+  }));
+
+  test("real: hex after a run character, a tar member of a type Python does not know, and a long key in a file read whole are found by the tree scan (#944)", real(repo => {
+    const keys = {};
+    const put = (name, key) => { keys[name] = key; return key; };
+    // Hex one byte into a base64 run, the key past the first piece: only a piece cut an even
+    // number of bytes from the hex run's start decodes it.
+    const filler = "lorem ipsum ".repeat(9000);
+    const hex = key => Buffer.from(`${filler.slice(0, 60_000)}\naws = ${key}\n${filler.slice(0, 40_000)}`).toString("hex");
+    for (const prefix of ["k", "kkk"]) writeFileSync(join(repo.dir, `${prefix}.hex`), `${prefix}${hex(put(`${prefix}.hex`, fakes.aws()))}\n`);
+    // A tar member of type Z (Go reads it as a file) holding a gzip.
+    pyWrite(repo.dir, `
+import gzip, io, sys, tarfile
+inner = gzip.compress(sys.argv[2].encode())
+info = tarfile.TarInfo("a.gz"); info.size = len(inner); info.type = b"Z"
+out = io.BytesIO()
+with tarfile.open(fileobj=out, mode="w") as t: t.addfile(info, io.BytesIO(inner))
+open(f"{sys.argv[1]}/typed.tar", "wb").write(out.getvalue())
+`, `aws = ${put("typed.tar!a.gz!a", fakes.aws())}\n`);
+    // A private key of about 35 KB, longer than the overlap, in a file of 99,900 bytes,
+    // which gitleaks reads whole.
+    const line = "x = abcdefghijklmnopqrstuv\n";
+    const body = Array.from({ length: 540 }, () => randomBytes(48).toString("base64")).join("\n");
+    const pem = ["-----BEGIN", " PRIVATE KEY-----\n", body, "\n-----END", " PRIVATE KEY-----\n"].join("");
+    const before = line.repeat(Math.floor(64_000 / line.length));
+    const file = before + pem + line.repeat(Math.floor((99_900 - before.length - pem.length) / line.length));
+    assert.ok(file.length <= 99_993 && file.length > 98_304, file.length);
+    writeFileSync(join(repo.dir, "long-key.txt"), file);
+    const head = commitAll(repo.dir, "contexts");
+    const r = runStep(repo, treeOnly(repo, head));
+    failsWith(r, "aws-access-token");
+    const reported = new Set([...r.stdout.matchAll(/^finding rule=aws-access-token file=(.*) line=\d+ commit=$/gm)].map(m => m[1]));
+    assert.deepEqual(Object.keys(keys).filter(name => !reported.has(name)), [], "files whose key was not reported");
+    assert.match(r.stdout, /^finding rule=private-key file=long-key\.txt line=\d+ commit=$/m);
     noLeak(r, ...Object.values(keys));
   }));
 

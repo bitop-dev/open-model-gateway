@@ -16,35 +16,39 @@ The pinned gitleaks 8.30.1 misses a secret in a directory scan in three ways (me
 
 So this script copies every file under TARGET and has gitleaks scan the copies:
 
-- each file is cut into pieces of at most PIECE bytes: a piece ends at a line end when one
-  falls in its second half, else after PIECE bytes (a long line, such as minified JSON or
-  base64, is cut mid-line); each starts at least OVERLAP bytes before the end of the one
-  before, so every run of up to OVERLAP bytes (a key on one line, a PEM block over
-  several) lies whole in at least one piece; a cut inside a base64 run falls a multiple
-  of 4 bytes from the run's start, so the scanner can still decode it on both sides, and
-  where that splits a hex run at an odd byte a second piece is cut one byte off for it;
+- a file of at most WHOLE bytes is one piece, read whole as the scanner would read it;
+  a larger one is cut into pieces of at most PIECE bytes: a piece ends at a line end when
+  one falls in its second half, else after PIECE bytes (a long line, such as minified
+  JSON or base64, is cut mid-line); each starts at least OVERLAP bytes before the end of
+  the one before, so every run of up to OVERLAP bytes (a key on one line, a PEM block
+  over several) lies whole in at least one piece; a cut inside a base64 run falls a
+  multiple of 4 bytes from the run's start, so the scanner can still decode it on both
+  sides, and where that splits a hex run at an odd byte a second piece is cut one byte
+  off for it;
 - each piece starts with the line `GIF89a`, an image signature: gitleaks then reads the
   piece whatever follows (its type check skips application types only). Line numbers are
   counted without it; a rule on the path alone reports line 0;
 - piece k of every file is scanned in pass k under the file's own relative path, so the
   config's and the scanner's path allowlists still apply;
 - archives (zip and jar, also behind other bytes, tar, gzip, bzip2, xz and zlib, also
-  compressed tar) are opened here, to the depth --max-archive-depth gives, their members
-  cut the same way and shown as `archive!member`, as gitleaks names them, and each archive
-  and each decompressed stream is also read as its own bytes (data its reader does not
-  consume: text before or after a zip, a second tar in one gzip);
+  compressed tar) are opened here, to the depth --max-archive-depth gives, every member
+  with data (of any tar type) cut the same way and shown as `archive!member`, as
+  gitleaks names them; each file is also read as its own bytes, and each decompressed
+  stream too (data a reader does not consume: text before or after a zip, after a bzip2
+  or xz stream, a second tar in one gzip);
+- data with a zlib header is also read as what it inflates to, up to the end of the
+  stream or the byte where it breaks; another sign without the name (a zip directory at
+  the end, `ustar` in text) counts only if the archive opens;
 - UTF-16 text (a byte order mark, or a NUL in most odd or even bytes), also an archive's
-  own bytes, is read as UTF-8 as
-  well as raw, as the extras step does for blobs, and anything with NULs is also read
-  without them (ASCII in UTF-16 or UTF-32 of any shape);
-- a zlib header counts only in a file named `.zz` or a whole stream, and another
-  signature without the name (`ustar` in text) only if it opens;
-- an archive named or signed so that does not open (also gzip or zlib data with bytes
-  after its end), a format this script does not read (a 7z, rar,
-  zstd, lz4, lzip, snappy or s2 signature, or a file named with an UNREAD part, such as
-  brotli, which has no signature, whose data is neither text nor a KNOWN_TYPES file), nesting deeper than the depth, a
-  file needing more than MAX_PIECES pieces, or an input it cannot read fails the scan
-  rather than leave content unread;
+  own bytes, is read as UTF-8 as well as raw, as the extras step does for blobs, and
+  anything with NULs is also read without them (ASCII in UTF-16 or UTF-32 of any shape);
+- a file named with an UNREAD part or ending in UNREAD_FINAL (brotli, zstd, lz4, 7z, rar
+  and others gitleaks may decode and this script does not) fails the scan whatever its
+  content; so do an archive named or signed so that does not open (also gzip data with
+  bytes after its end), a member of an opened archive that cannot be read, a 7z, rar,
+  zstd, lz4, lzip, snappy or s2 signature, nesting deeper than the depth, a file needing
+  more than MAX_PIECES pieces, input needing more than MAX_COPIES copies, and an input
+  it cannot read, rather than leave content unread;
 - archive members, decoded or NUL-stripped copies, files named like archives, names that
   are not ASCII and `.gitleaksignore` (which the scanner would obey) are copied in a
   directory no input path uses, under the input's own name and folders with archive
@@ -60,8 +64,8 @@ FTL: a file it could not read), or writes no valid report for what it found.
 Findings are printed with the --report-template given (only rule, file, line and commit
 are allowed in it), with the file's path and line in the original, each once (two
 secrets on one line are two findings; another copy of the same input adds nothing on a
-line already reported); control
-characters and bytes that are not UTF-8 in a path are printed escaped. The scanner's JSON
+line already reported); control characters and bytes that are not UTF-8 in a path are
+printed escaped. The scanner's JSON
 report, with the secret redacted, stays in a temporary directory that is removed. Exit
 status: 0 nothing found, 1 a finding, 2 a usage or scanner error, 3 an input that cannot
 be scanned safely.
@@ -88,6 +92,9 @@ import zlib
 PIECE = 96 * 1024
 OVERLAP = 32 * 1024
 PREFIX = b"GIF89a\n"
+# gitleaks reads its first 100,000 bytes in one fragment: a file that fits there with the
+# GIF line is one piece, so a run of any length in it is read whole, as the scanner would.
+WHOLE = 100_000 - len(PREFIX)
 MAX_MEMBER = 64 * 1024 * 1024
 MAX_TOTAL = 1024 * 1024 * 1024
 UTF16_SNIFF = 512
@@ -97,15 +104,15 @@ HIDING = (".7z", ".br", ".bz2", ".gz", ".lz4", ".rar", ".s2", ".sz", ".tar", ".x
 # Final extensions that hide a plain file too (read as lzip or minlz).
 FINAL = (".lz", ".mz")
 # Name parts (anywhere in the name, as gitleaks matches them) and final extensions of
-# compressed formats gitleaks may decode and this script does not: a file named so whose
-# data is neither text nor a known file type fails the scan.
+# compressed formats gitleaks may decode and this script does not: a file named so fails
+# the scan whatever its content. Its content cannot tell: brotli has no signature, a valid
+# stream can look like text, and zstd or lz4 data can start with a skippable frame.
 UNREAD = (".br", ".s2", ".sz", ".lz4", ".zst", ".7z", ".rar", ".lzma")
 UNREAD_FINAL = (".lz", ".mz")
-# Signatures of file types that are not compressed streams (an image named `logo.brand.png`).
-KNOWN_TYPES = (b"\x89PNG", b"\xff\xd8\xff", b"GIF8", b"%PDF", b"\x7fELF", b"MZ", b"RIFF", b"\x00\x00\x01\x00",
-               b"OggS", b"ID3", b"fLaC", b"\x00asm", b"SQLite format 3", b"BM", b"II*\x00", b"MM\x00*", b"wOFF", b"wOF2")
-# A file needing more pieces fails the scan, naming it, well inside the job's time limit.
+# A file needing more pieces, or input needing more copies, fails the scan, naming it,
+# well inside the job's time limit.
 MAX_PIECES = 400
+MAX_COPIES = 50_000
 # Signatures of formats gitleaks may open and this script does not; such a file fails the scan.
 UNOPENABLE = ((b"7z\xbc\xaf\x27\x1c", "7z"), (b"Rar!\x1a\x07", "rar"), (b"\x28\xb5\x2f\xfd", "zstd"),
               (b"\x04\x22\x4d\x18", "lz4"), (b"LZIP", "lzip"), (b"\xff\x06\x00\x00sNaPpY", "snappy"),
@@ -142,6 +149,8 @@ def pieces(data):
         cursor[1] = at
         return cursor[0]
 
+    if len(data) <= WHOLE:
+        return [(0, len(data))]
     out, extra, start = [], [], 0
     cursors = {name: [0, 0] for name in ("end", "end hex", "start", "start hex")}
     while len(data) - start > PIECE:
@@ -156,7 +165,7 @@ def pieces(data):
         out.append((start, end))
         at = end - OVERLAP
         start = at - (at - run_start(runs, cursors["start"], at)) % 4
-        if (start - run_start(hexes, cursors["start hex"], at)) % 2:
+        if (start - run_start(hexes, cursors["start hex"], start)) % 2:
             # A piece for the hex run, from one byte earlier; its end falls an even number of
             # bytes from that run's start (no separator in it: the piece's own start).
             hex_end = min(len(data), start - 1 + PIECE)
@@ -173,18 +182,6 @@ def shown_text(path):
     so a name cannot print a line of its own."""
     text = path.encode("utf-8", "surrogateescape").decode("utf-8", "backslashreplace")
     return re.sub(r"[\x00-\x1f\x7f]", lambda m: f"\\x{ord(m.group()):02x}", text)
-
-
-def is_text(data):
-    head = data[:8192]
-    if b"\0" in head:
-        return False
-    try:
-        head.decode("utf-8")
-    except UnicodeDecodeError as error:
-        # Only a character cut where the sample ends is allowed.
-        return len(data) > len(head) and error.start >= len(head) - 3
-    return True
 
 
 def hidden_by_name(name):
@@ -232,21 +229,24 @@ def zlib_header(data):
     return len(data) > 2 and data[0] & 0x0F == 8 and data[0] >> 4 <= 7 and (data[0] * 256 + data[1]) % 31 == 0
 
 
-def zlib_state(data):
-    """"whole" for one zlib stream and nothing after it, "none" when no output comes of it
-    (text such as `x^2`); one with output and more after it, or too large, fails the scan."""
-    try:
-        inflate = zlib.decompressobj()
-        out = inflate.decompress(data, MAX_MEMBER + 1)
-    except zlib.error:
-        return "none"
-    if len(out) > MAX_MEMBER:
-        raise Unsafe(f"a zlib stream expands past {MAX_MEMBER} bytes")
-    if inflate.eof and not inflate.unused_data:
-        return "whole"
-    if out:
-        raise Unsafe("a zlib stream that is truncated or followed by more data")
-    return "none"
+def inflate_prefix(data):
+    """What `data` inflates to as zlib, up to the end of the stream or the byte where it
+    breaks: a reader passes on that much before it fails. Empty when nothing comes of it
+    (text such as `x^2`). More than MAX_MEMBER bytes fails the scan."""
+    inflate, out, at, step = zlib.decompressobj(), bytearray(), 0, 1 << 16
+    while at < len(data) and not inflate.eof:
+        saved = inflate.copy()
+        try:
+            out += inflate.decompress(data[at:at + step], MAX_MEMBER + 1 - len(out))
+        except zlib.error:
+            if step == 1:
+                break
+            inflate, step = saved, max(1, step // 16)  # again from the same byte, in smaller steps
+            continue
+        if len(out) > MAX_MEMBER:
+            raise Unsafe(f"a zlib stream expands past {MAX_MEMBER} bytes")
+        at += step
+    return bytes(out)
 
 
 def archive_kind(name, data):
@@ -265,16 +265,24 @@ def archive_kind(name, data):
         return "xz", True
     if lower.endswith(".tar"):
         return "tar", True
-    if lower.endswith(".zz") or (zlib_header(data) and zlib_state(data) == "whole"):
+    if lower.endswith(".zz"):
         return "zlib", True
     for magic, kind in UNOPENABLE:
         if data.startswith(magic):
             raise Unsafe(f"a {kind} archive")
+    if zlib_header(data) and inflate_prefix(data):
+        return "zlib", False
     if data[257:262] == b"ustar":
         return "tar", False
     if b"PK\x05\x06" in data[-65_557:] and zipfile.is_zipfile(io.BytesIO(data)):
         return "zip", False  # a zip behind other bytes, such as a shebang (.pyz)
     return None, False
+
+
+# What reading an archive can raise: before it opens, a weak sign is read as a plain file;
+# after it opens, a member that cannot be read fails the scan.
+MEMBER_ERRORS = (zipfile.BadZipFile, tarfile.TarError, OSError, EOFError, lzma.LZMAError, zlib.error, ValueError,
+                 NotImplementedError, RuntimeError)
 
 
 def bounded(read, what):
@@ -295,15 +303,17 @@ def members(kind, name, data):
                     continue
                 if info.file_size > MAX_MEMBER:
                     raise Unsafe("a zip member is too large")
-                with archive.open(info) as member:
-                    yield info.filename, bounded(member.read, "a zip member"), False
+                try:
+                    with archive.open(info) as member:
+                        content = bounded(member.read, "a zip member")
+                except MEMBER_ERRORS as error:
+                    # The archive opened, so a member it cannot read is content left unread.
+                    raise Unsafe(f"a zip member that cannot be read ({type(error).__name__})") from None
+                yield info.filename, content, False
         return
     if kind in ("gzip", "bzip2", "xz", "zlib"):
         if kind == "zlib":
-            inflate = zlib.decompressobj()
-            data = inflate.decompress(data, MAX_MEMBER + 1)
-            if len(data) > MAX_MEMBER or not inflate.eof or inflate.unused_data:
-                raise Unsafe("a zlib stream that is too large, truncated or followed by more data")
+            data = inflate_prefix(data)
         else:
             opener = {"gzip": lambda f: gzip.GzipFile(fileobj=f), "bzip2": bz2.BZ2File, "xz": lzma.LZMAFile}[kind]
             with opener(io.BytesIO(data)) as stream:
@@ -314,11 +324,21 @@ def members(kind, name, data):
             return
         yield stripped, data, True
     with tarfile.open(fileobj=io.BytesIO(data)) as archive:
-        for info in archive:
-            if info.isfile():
+        try:
+            for info in archive:
+                # Every member with data, whatever its type: Go's reader gives a member of a
+                # type Python does not know (`D`, `Z`) as a file.
+                if info.size <= 0 or info.isdir() or info.issym() or info.islnk():
+                    continue
                 if info.size > MAX_MEMBER:
                     raise Unsafe("a tar member is too large")
-                yield info.name, archive.extractfile(info).read(), False
+                if info.isreg():
+                    content = archive.extractfile(info).read()
+                else:
+                    content = data[info.offset_data:info.offset_data + info.size]
+                yield info.name, content, False
+        except MEMBER_ERRORS as error:
+            raise Unsafe(f"a tar member that cannot be read ({type(error).__name__})") from None
 
 
 class Copies:
@@ -354,6 +374,9 @@ class Copies:
     def copy(self, copy_path, shown, data, level, generated):
         if not data:
             return
+        name = os.path.basename(shown.rsplit("!", 1)[-1]).lower()
+        if any(part in name for part in UNREAD) or name.endswith(UNREAD_FINAL):
+            raise Unsafe("a file named like a compressed format this script cannot open")
         kind, sure = archive_kind(shown, data) if self.depth > 0 else (None, False)
         if kind:
             if level >= self.depth:
@@ -365,7 +388,7 @@ class Copies:
                     if self.total + size > MAX_TOTAL:
                         raise Unsafe(f"the copies pass {MAX_TOTAL} bytes")
                     content.append((member, member_data, as_bytes))
-            except (zipfile.BadZipFile, tarfile.TarError, OSError, EOFError, lzma.LZMAError, zlib.error, ValueError, NotImplementedError, RuntimeError) as error:
+            except MEMBER_ERRORS as error:
                 if sure:
                     raise Unsafe(f"an archive that cannot be opened ({type(error).__name__})") from None
                 content = None  # only a weak sign (`ustar` in text): read it as the file it is
@@ -376,14 +399,8 @@ class Copies:
                         self.as_bytes(self.generated_path(inner), inner, member_data)
                     else:
                         self.add(self.generated_path(inner), inner, member_data, level + 1, True)
-                # The archive's own bytes too: data its reader does not consume (text after
-                # a zip, UTF-16 before one) is read there.
-                self.as_bytes(self.generated_path(shown), shown, data)
-                return
-        name = os.path.basename(shown.rsplit("!", 1)[-1]).lower()
-        if (any(part in name for part in UNREAD) or name.endswith(UNREAD_FINAL)) and not data.startswith(KNOWN_TYPES) \
-                and not is_text(decode16(data) if utf16(data) else data):
-            raise Unsafe("a file named like a compressed format this script cannot open")
+        # The file's own bytes too, as a plain file (an archive's: data its reader does not
+        # consume, such as text after a zip or UTF-16 before one).
         if not generated and (hidden_by_name(os.path.basename(copy_path)) or shown_text(copy_path) != copy_path
                               or os.path.basename(copy_path).lower() == ".gitleaksignore"):
             copy_path = self.generated_path(shown)
@@ -414,6 +431,8 @@ class Copies:
         if len(parts) > MAX_PIECES:
             raise Unsafe(f"needs more than {MAX_PIECES} pieces")
         self.files += 1
+        if self.files > MAX_COPIES:
+            raise Unsafe(f"the input needs more than {MAX_COPIES} copies")
         self.total += len(data)
         if self.total > MAX_TOTAL:
             raise Unsafe(f"the copies pass {MAX_TOTAL} bytes")
@@ -568,8 +587,6 @@ def main(argv):
                 column = item.get("StartColumn", 1) + (offset if item["StartLine"] <= 2 else 0)
                 finding = {"RuleID": item["RuleID"], "File": shown_text(shown if tree else os.path.join(target, shown)),
                            "StartLine": line, "Commit": item.get("Commit", "")}
-                # One finding per input, rule, line and column: overlapping pieces report a
-                # secret twice, two secrets on one line are two findings.
                 # One finding per input, rule, line and column within one copy: overlapping pieces
                 # report a secret twice, two secrets on one line are two findings. Another copy
                 # of the same input (raw, decoded, bare) adds nothing on a line already reported.
@@ -578,7 +595,7 @@ def main(argv):
                     found.setdefault((rel, item["RuleID"], line, column, finding["Commit"]), finding)
         sys.stdout.write("".join(re.sub(r"\{\{ \.(\w+) \}\}", lambda m, f=f: str(f[m.group(1)]), body) for f in found.values()) + tail)
         sys.stdout.flush()
-        sys.stderr.write(f"secret-scan-dir: {copies.files} files in {max(1, len(copies.passes))} passes of pieces of at most {PIECE} bytes\n")
+        sys.stderr.write(f"secret-scan-dir: {copies.files} files in {max(1, len(copies.passes))} passes (a file of up to {WHOLE} bytes whole, a larger one in pieces of at most {PIECE})\n")
         if errors:
             fail(2, f"the scan is not complete: {errors[0]}")
         return 1 if found else 0
