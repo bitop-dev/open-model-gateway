@@ -10,7 +10,7 @@ import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { test } from "node:test";
 import { bashPath, runBash } from "../bash-preflight.mjs";
-import { CONFIG_FILE, EXTRAS, HOOK, RULES_IN_CANARY, SKIPPED_AWS, ZEROS, commitAll, copy, fakes, gitEnv, git, makeRepo, pinOf, readCalls, scanStep } from "./secret-scan-lib.mjs";
+import { CONFIG_FILE, EXTRAS, HOOK, RULES_IN_CANARY, SCAN_DIR, SKIPPED_AWS, ZEROS, commitAll, copy, entropy, fakes, gitEnv, git, makeRepo, pinOf, readCalls, scanStep } from "./secret-scan-lib.mjs";
 import { root } from "./lib.mjs";
 
 bashPath();
@@ -34,7 +34,10 @@ const prEnv = (repo, over = {}) => ({ EVENT_NAME: "pull_request", BASE_SHA: repo
 const pushEnv = (repo, over = {}) => ({ EVENT_NAME: "push", BASE_SHA: "", HEAD_SHA: "", BEFORE_SHA: repo.c1, AFTER_SHA: repo.c3, ...over });
 // The range scan (git) and the tree scan (dir ".") are the calls on "."; the others are canaries.
 const rangeScan = calls => calls.filter(c => c.argv[0] === "git" && c.argv.at(-1) === ".");
-const treeScan = calls => calls.filter(c => c.argv[0] === "dir" && c.argv.at(-1) === ".");
+// secret-scan-dir.py's extra passes over pieces of long text files scan "." in its own
+// temporary directory.
+const passScan = c => c.argv.at(-1) === "." && /\/secret-scan-dir-[^/]+\/\d+$/.test(c.cwd);
+const treeScan = calls => calls.filter(c => c.argv[0] === "dir" && c.argv.at(-1) === "." && !passScan(c));
 const extrasScan = calls => calls.filter(c => c.argv[0] === "dir" && c.argv.at(-1).endsWith("/extras"));
 const canaryScans = calls => calls.filter(c => c.argv.at(-1) !== "." && !c.argv.at(-1).endsWith("/extras"));
 const BASE_CONFIG = /\/base-config\.toml$/;
@@ -109,7 +112,9 @@ test("a push with a bad after sha fails closed", () => withRepo(repo => {
 
 // ---- the base's config and the scheduled scan (#603) ----
 
-const configsOf = calls => [...new Set([...rangeScan(calls), ...extrasScan(calls), ...treeScan(calls)].map(c => (BASE_CONFIG.test(c.config) ? "base" : c.config)))];
+// secret-scan-dir.py hands the scanner the config as an absolute path.
+const configOf = c => (BASE_CONFIG.test(c.config) ? "base" : c.config.endsWith(`/${CONFIG_FILE}`) ? CONFIG_FILE : c.config);
+const configsOf = calls => [...new Set([...rangeScan(calls), ...extrasScan(calls), ...treeScan(calls)].map(configOf))];
 
 test("a pull request is also scanned with the base's own config, read from its git objects", () => withRepo(repo => {
   // The head widens its config; the base's text is what the second pass reads.
@@ -229,19 +234,25 @@ const options = call => {
   return rest.map((a, i) => (rest[i - 1] === "--report-template" ? "<template>" : a));
 };
 
+const REPORT = ["--report-format", "--report-template", "--report-path"];
+
 test("the canaries use the same invocation form and options as the real scans", () => withRepo(repo => {
   const r = runStep(repo, prEnv(repo));
   const canaries = canaryScans(r.calls);
-  assert.deepEqual(canaries.map(c => c.argv[0]), ["dir", "git", "dir"]);
-  assert.equal(logOpts(canaries[1]), "--log-opts=-m --text HEAD");
-  assert.ok(canaries[2].argv.at(-1).endsWith("/extras-canary"));
-  const withoutConfig = call => options(call).filter((a, i, all) => a !== "--config" && all[i - 1] !== "--config");
-  const expected = withoutConfig(rangeScan(r.calls)[0]);
-  for (const call of [...canaries, ...rangeScan(r.calls), ...extrasScan(r.calls), ...treeScan(r.calls)]) {
-    assert.deepEqual(withoutConfig(call), expected);
+  assert.deepEqual(canaries.map(c => `${c.argv[0]} ${c.argv.at(-1).replace(/^.*\//, "")}`), ["dir dir-canary", "git git-canary", "dir extras-canary"]);
+  // The dir canary's long file is also read in pieces, one call per piece.
+  assert.ok(r.calls.filter(passScan).length > 1, "the canary's long file is read in pieces");
+  assert.equal(logOpts(canaries.find(c => c.argv[0] === "git")), "--log-opts=-m --text HEAD");
+  // The same options everywhere, but the report: directory scans write the JSON report that
+  // secret-scan-dir.py reads, git scans print with the template.
+  const scanOptions = call => options(call).filter((a, i, all) => a !== "--config" && all[i - 1] !== "--config" && !REPORT.includes(a) && !REPORT.includes(all[i - 1]));
+  const expected = scanOptions(rangeScan(r.calls)[0]);
+  for (const call of [...canaries, ...r.calls.filter(passScan), ...rangeScan(r.calls), ...extrasScan(r.calls), ...treeScan(r.calls)]) {
+    assert.deepEqual(scanOptions(call), expected);
     assert.equal(options(call).filter(a => a === "--config").length, 1);
+    assert.equal(call.argv[call.argv.indexOf("--report-format") + 1], call.argv[0] === "dir" ? "json" : "template");
   }
-  for (const call of canaries) assert.equal(call.config, ".gitleaks.toml");
+  for (const call of canaries) assert.equal(configOf(call), CONFIG_FILE);
 }));
 
 test("the canary data is planted in a temporary directory and not left behind", () => withRepo(repo => {
@@ -252,11 +263,13 @@ test("the canary data is planted in a temporary directory and not left behind", 
 
 // ---- scans ----
 
-test("the tree is scanned last, from the repository root", () => withRepo(repo => {
-  const r = runStep(repo, prEnv(repo));
+test("the tree is scanned last, at the repository root", () => withRepo(repo => {
+  const r = runStep(repo, prEnv(repo), { stub: { STUB_TREE: "1" } });
   assert.equal(r.status, 0, r.stderr);
   const last = r.calls.at(-1);
-  assert.deepEqual([last.argv[0], last.argv.at(-1), last.cwd.endsWith("/repo")], ["dir", ".", true]);
+  assert.deepEqual([last.argv[0], last.argv.at(-1)], ["dir", "."]);
+  assert.equal(last.cwd, repo.dir);
+  assert.deepEqual(Object.keys(last.tree).filter(f => !f.startsWith(".")).sort(), ["a.txt", "b.txt"], "the repository's files, at their own paths");
   assert.equal(treeScan(r.calls).length, 2);
 }));
 
@@ -299,6 +312,7 @@ function behaviourViolations(script) {
     const ok = runStep(repo, prEnv(repo), { script });
     if (ok.status !== 0) out.push(`the clean case fails: ${ok.stderr.slice(0, 200)}`);
     must("a dir canary that is not detected", prEnv(repo), { STUB_CANARY_DIR: "miss" });
+    must("a dir canary that misses the key across a read boundary", prEnv(repo), { STUB_CANARY_LONG: "miss" });
     must("a git canary that is not detected", prEnv(repo), { STUB_CANARY_GIT: "miss" });
     for (const rule of RULES_IN_CANARY) must(`a canary that misses ${rule}`, prEnv(repo), { STUB_CANARY_SKIP: rule });
     must("a finding in the history", prEnv(repo), { STUB_SCAN_GIT: "find" });
@@ -329,8 +343,9 @@ function behaviourViolations(script) {
 
 const stepText = () => SCRIPT;
 const BEHAVIOUR_MUTATIONS = [
-  // Two guards each: a canary that finds nothing both exits and leaves expect_rules nothing to read.
-  ["the dir canary's exit and rule check removed", t => t.replace(/(canary \(dir\): nothing was detected[^\n]*\n)\s*exit 1/, "$1").replace("expect_rules dir", "true dir")],
+  // Two guards each (three for the dir canary, whose read-boundary check also fails): a canary
+  // that finds nothing both exits and leaves the checks nothing to read.
+  ["the dir canary's exit and checks removed", t => t.replace(/(canary \(dir\): nothing was detected[^\n]*\n)\s*exit 1/, "$1").replace("expect_rules dir", "true dir").replace('grep -q "finding rule=aws-access-token file=${work}/dir-canary/long.txt line=4630 " <<<"${report}" ||', "true ||")],
   ["the git canary's exit and rule check removed", t => t.replace(/(canary \(git\): nothing was detected[^\n]*\n)\s*exit 1/, "$1").replace("expect_rules git", "true git")],
   ["only the dir canary's exit removed (the rule check still fails the job)", t => t.replace(/(canary \(dir\): nothing was detected[^\n]*\n)\s*exit 1/, "$1"), true],
   ["the canary rule check made a no-op", t => t.replace('grep -q "finding rule=${rule} " <<<"$2" ||', "true ||")],
@@ -340,11 +355,12 @@ const BEHAVIOUR_MUTATIONS = [
   ["the scanner error check removed", t => t.replace(/\n\s*if grep -Eq '\(\^\| \)\(ERR\|FTL\) '[^\n]*/, "")],
   ["the commit count check removed", t => t.replace(/grep -Eq '\[0-9\]\+ commits scanned'[^\n]*\n/, "")],
   ["sha validation made a no-op", t => t.replace('[[ "$1" =~ ^[0-9a-f]{40}$ ]] && git cat-file -e "$1^{commit}" 2>/dev/null', "true")],
-  ["the tree scan removed", t => t.replace(/\n\s*gitleaks dir "\$\{common\[@\]\}" --config "\$\{config\}" \.\n/, "\n")],
+  ["the tree scan removed", t => t.replace(/\n\s*python3 -I "\$\{scandir\}" gitleaks "\$\{common\[@\]\}" --config "\$\{config\}" \.\n/, "\n")],
   ["the base config never added", t => t.replace(/\n\s*configs\+=\("\$\{work\}\/base-config\.toml"\)/, "")],
   ["the base config taken from the head", t => t.replace('git cat-file blob "${base}:.gitleaks.toml"', 'git cat-file blob "HEAD:.gitleaks.toml"')],
   ["the push base not used", t => t.replace('range="${BEFORE_SHA}..${AFTER_SHA}"; base="${BEFORE_SHA}";', 'range="${BEFORE_SHA}..${AFTER_SHA}";')],
-  ["the extras scan removed", t => t.replace(/\n\s*gitleaks dir "\$\{common\[@\]\}" --config "\$\{config\}" "\$\{work\}\/extras"/, "")],
+  ["the extras scan removed", t => t.replace(/\n\s*python3 -I "\$\{scandir\}" gitleaks "\$\{common\[@\]\}" --config "\$\{config\}" "\$\{work\}\/extras"/, "")],
+  ["the read-boundary canary check removed", t => t.replace('grep -q "finding rule=aws-access-token file=${work}/dir-canary/long.txt line=4630 " <<<"${report}" ||', "true ||")],
   ["the extras canary's exit removed", t => t.replace(/(canary \(extras\): nothing was detected[^\n]*\n)\s*exit 1/, "$1").replace('grep -q "finding rule=aws-access-token file=${work}/extras-canary/${source}" <<<"${report}" ||', "true ||")],
   ["the extras canary's source check removed", t => t.replace('grep -q "finding rule=aws-access-token file=${work}/extras-canary/${source}" <<<"${report}" ||', "true ||")],
   ["the scheduled range check removed", t => t.replace("'refs/remotes/origin/main^{commit}'", "'HEAD^{commit}'")],
@@ -383,26 +399,92 @@ if (REAL) {
   test("real: every made-up AWS key is reported, and the skipped shapes the generator avoids are not", () => {
     const dir = mkdtempSync(join(tmpdir(), "secret-scan-aws-"));
     try {
-      // Small files, ten keys each: the made-up keys themselves are under test, not the
-      // scanner's handling of large files.
-      const keys = Array.from({ length: 1000 }, () => fakes.aws());
+      // 20,000 keys (a 1-in-6,000 skip shows in nearly every run), twenty to a small file:
+      // the made-up keys are under test, not the scanner's handling of large files.
+      const keys = Array.from({ length: 20_000 }, () => fakes.aws());
       mkdirSync(join(dir, "made"));
-      for (let i = 0; i < keys.length; i += 10) writeFileSync(join(dir, "made", `k${i}.txt`), keys.slice(i, i + 10).map(k => `aws = ${k}\n`).join(""));
+      for (let i = 0; i < keys.length; i += 20) writeFileSync(join(dir, "made", `k${i}.txt`), keys.slice(i, i + 20).map(k => `aws = ${k}\n`).join(""));
+      // A fresh key beside the skipped shapes: the scan of that directory found it, so the
+      // shapes' absence is the rule's doing, not an empty scan.
+      const control = fakes.aws();
       mkdirSync(join(dir, "skipped"));
-      writeFileSync(join(dir, "skipped", "k.txt"), SKIPPED_AWS.map(k => `aws = ${k}\n`).join(""));
+      writeFileSync(join(dir, "skipped", "k.txt"), [...SKIPPED_AWS, control].map(k => `aws = ${k}\n`).join(""));
       const reported = sub => {
         const report = join(dir, `${sub}.json`);
         spawnSync(REAL, ["dir", join(dir, sub), "--config", join(root, CONFIG_FILE), "--no-banner", "--log-level", "error", "--report-format", "json", "--report-path", report], { encoding: "utf8" });
         return new Set(JSON.parse(readFileSync(report, "utf8")).filter(f => f.RuleID === "aws-access-token").map(f => f.Secret));
       };
       const made = reported("made");
-      assert.equal(keys.filter(k => !made.has(k)).length, 0, "made-up keys the scanner did not report");
+      // Made up, and not reported: they may be named, with what the scanner checks.
+      const missed = keys.filter(k => !made.has(k)).map(k => `${k} (entropy ${entropy(k).toFixed(4)})`);
+      assert.deepEqual(missed, [], "made-up keys the scanner did not report");
       const skipped = reported("skipped");
+      assert.ok(skipped.has(control), "the fresh key beside the skipped shapes was not reported");
       assert.equal(SKIPPED_AWS.filter(k => skipped.has(k)).length, 0, "a skipped shape was reported: the generator's rule is out of date");
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }
   });
+
+  // ---- read boundaries (#944) ----
+  // The pinned gitleaks reads 100,000 bytes, then up to 25,000 more for a blank line, and
+  // cuts mid-line without one: a key across the cut is in neither part. In a plain file the
+  // first cut is at byte 125,000; inside an archive or a decompressed stream it falls where
+  // the decompressor's reads end. So a plain file holds one key across byte 125,000, and the
+  // others hold a made-up key on every line (no blank line), every one of which is reported.
+  const FILLER = "x = abcdefghijklmnopqrstuv\n"; // 27 bytes, like "aws = <20-character key>\n"
+  const acrossTheCut = key => `${FILLER.repeat(4629)}aws = ${key}\n${FILLER.repeat(200)}`; // the key at bytes 124,989-125,008, line 4630
+  const keyLines = n => Array.from({ length: n }, () => `aws = ${fakes.aws()}\n`).join("");
+  // The lines reported for the files whose printed name matches `file`.
+  // Every line a finding is printed at, in order, so a finding printed twice shows.
+  const linesOf = (stdout, file) => [...stdout.matchAll(/^finding rule=aws-access-token file=(.*) line=(\d+) commit=/gm)].filter(m => file.test(m[1])).map(m => Number(m[2]));
+  const allLines = n => Array.from({ length: n }, (_, i) => i + 1);
+  // Only the tree is scanned: the change's commits are the base, so the range is empty.
+  const treeOnly = (repo, head) => prEnv(repo, { BASE_SHA: head, HEAD_SHA: head, AFTER_SHA: head });
+
+  test("real: a key across a read boundary in a tracked file is found by the tree scan, at its line (#944)", real(repo => {
+    const key = fakes.aws();
+    writeFileSync(join(repo.dir, "big.txt"), acrossTheCut(key));
+    const head = commitAll(repo.dir, "big");
+    const r = runStep(repo, treeOnly(repo, head));
+    assert.match(r.stdout, /range .* holds no commits/);
+    failsWith(r, "aws-access-token");
+    assert.match(r.stdout, /^finding rule=aws-access-token file=big\.txt line=4630 commit=$/m);
+    noLeak(r, key);
+  }));
+
+  test("real: keys across read boundaries inside one very long line are found, on that line, once each (#944)", real(repo => {
+    const [key, cut, after] = [fakes.aws(), fakes.aws(), fakes.aws()];
+    // One line of 200 KB, no newline: one key across byte 125,000 (gitleaks' own cut), one
+    // across byte 98,304 (where secret-scan-dir.py cuts the line into its first piece), and one
+    // after gitleaks' cut (which its own read reports with a column counted from the cut).
+    const words = n => "word ".repeat(n / 5);
+    writeFileSync(join(repo.dir, "minified.txt"), `${words(98_290)}aws ${cut} ${words(26_670)}aws ${key} ${words(25_000)}aws ${after} ${words(50_000)}`);
+    const text = readFileSync(join(repo.dir, "minified.txt"), "utf8");
+    assert.ok(text.indexOf(cut) < 98_304 && text.indexOf(cut) + 20 > 98_304 && text.indexOf(key) < 125_000 && text.indexOf(key) + 20 > 125_000);
+    const head = commitAll(repo.dir, "minified");
+    const r = runStep(repo, treeOnly(repo, head));
+    failsWith(r, "aws-access-token");
+    assert.equal([...r.stdout.matchAll(/^finding rule=aws-access-token file=minified\.txt line=1 commit=$/gm)].length, 3, "the three keys, on line 1, once each");
+    noLeak(r, key, cut, after);
+  }));
+
+  test("real: every key of a UTF-16 file named like an archive, and of a long path list, is found in the extras (#944)", real(repo => {
+    // Neither is read by the history scan (it does not decode UTF-16 or read file names): the
+    // extras are the only scan of these keys.
+    const lines = 5000;
+    writeFileSync(join(repo.dir, "wide.zip.txt"), Buffer.from(keyLines(lines), "utf16le"));
+    mkdirSync(join(repo.dir, "named"));
+    for (let i = 0; i < lines; i++) writeFileSync(join(repo.dir, "named", `${fakes.aws()}.txt`), "");
+    const head = commitAll(repo.dir, "extras");
+    assert.ok(git(repo.dir, "ls-files", "named").length > 125_000, "the path list passes the first read boundary");
+    const r = runStep(repo, prEnv(repo, { HEAD_SHA: head, AFTER_SHA: head }));
+    failsWith(r, "aws-access-token");
+    assert.equal(linesOf(r.stdout, /./).length > 0 && [...r.stdout.matchAll(/commit=[0-9a-f]{40}$/gm)].length, 0, "the history scan found nothing");
+    assert.deepEqual(linesOf(r.stdout, /\/extras\/utf16\/\d+-wide_zip_txt\.txt/).sort((x, y) => x - y), allLines(lines), "every line of the decoded UTF-16 file, once");
+    const names = linesOf(r.stdout, /\/extras\/names\.txt$/);
+    assert.ok(names.length === lines && new Set(names).size === lines, "every key-named path, once");
+  }));
 
   test("real: a clean range passes with the canaries", real(repo => {
     const r = runStep(repo, prEnv(repo));
@@ -525,7 +607,7 @@ tar("nested.tar.gz", [("n/inner.zip", inner.getvalue())], "w:gz")
     test(`real: a secret only in ${label} is found, also after it is removed (#603)`, real(repo => {
       const key = fakes.aws();
       plant(repo, key);
-      for (const file of git(repo.dir, "ls-files").split("\n").filter(f => !["a.txt", "b.txt", CONFIG_FILE, EXTRAS].includes(f))) git(repo.dir, "rm", "-q", "--", file);
+      for (const file of git(repo.dir, "ls-files").split("\n").filter(f => !["a.txt", "b.txt", CONFIG_FILE, EXTRAS, SCAN_DIR].includes(f))) git(repo.dir, "rm", "-q", "--", file);
       const head = git(repo.dir, "status", "--porcelain") ? commitAll(repo.dir, "remove") : git(repo.dir, "rev-parse", "HEAD");
       const r = runStep(repo, prEnv(repo, { HEAD_SHA: head, AFTER_SHA: head }));
       failsWith(r, "aws-access-token");
@@ -582,6 +664,12 @@ tar("nested.tar.gz", [("n/inner.zip", inner.getvalue())], "w:gz")
     writeFileSync(join(dir, "audit_export.rs"), `const SERVER_KEY: &str = "${known}";\n`);
     const ok = runStep(repo, prEnv(repo, { BASE_SHA: repo.c3, HEAD_SHA: repo.c3, AFTER_SHA: repo.c3 }));
     assert.equal(ok.status, 0, ok.stdout + ok.stderr);
+    // The same in a file long enough to be read in pieces too: the pieces keep the file's
+    // relative path, so its path allowlist entry excuses them as it excuses the file (#944).
+    const filler = "// filler\n".repeat(20_000);
+    writeFileSync(join(dir, "audit_export.rs"), `${filler}const SERVER_KEY: &str = "${known}";\n${filler}`);
+    const long = runStep(repo, prEnv(repo, { BASE_SHA: repo.c3, HEAD_SHA: repo.c3, AFTER_SHA: repo.c3 }));
+    assert.equal(long.status, 0, long.stdout + long.stderr);
     writeFileSync(join(dir, "audit_export.rs"), `const SERVER_KEY: &str = "${planted}";\n`);
     failsWith(runStep(repo, prEnv(repo, { BASE_SHA: repo.c3, HEAD_SHA: repo.c3, AFTER_SHA: repo.c3 })), "private-key");
   }));
@@ -649,8 +737,8 @@ test("staged mode scans the staged blobs themselves, in a temporary directory th
   assert.equal(scan.tree["hidden.dat"], "staged content\n", "the staged version, not the working copy");
   assert.notEqual(scan.cwd, repo.dir);
   assert.ok(!existsSync(scan.cwd), "the exported files are removed");
-  assert.ok(!existsSync(scan.argv[scan.argv.indexOf("--report-template") + 1]), "the report template is removed");
-  assert.match(scan.template, /RuleID.*File.*StartLine.*Commit/s);
+  assert.equal(scan.argv[scan.argv.indexOf("--report-format") + 1], "json", "through secret-scan-dir.py, which reads a JSON report");
+  assert.ok(!existsSync(scan.argv[scan.argv.indexOf("--report-path") + 1]), "the report is removed");
 }));
 
 test("staged mode with nothing staged scans nothing", () => withRepo(repo => {
@@ -684,6 +772,16 @@ test("the hook refuses an unknown command", () => withRepo(repo => {
 }));
 
 if (REAL) {
+  test("real: the hook finds every key of a staged file without blank lines (#944)", () => withRepo(repo => {
+    const lines = 5000;
+    writeFileSync(join(repo.dir, "staged.txt"), Array.from({ length: lines }, () => `aws = ${fakes.aws()}\n`).join(""));
+    git(repo.dir, "add", "staged.txt");
+    const r = hook(repo, ["staged"]);
+    assert.equal(r.status, 1, r.stderr);
+    const found = [...r.stdout.matchAll(/^finding rule=aws-access-token file=staged\.txt line=(\d+) /gm)].map(m => Number(m[1]));
+    assert.deepEqual(found.sort((a, b) => a - b), Array.from({ length: lines }, (_, i) => i + 1), "every line, once");
+  }, { real: REAL }));
+
   test("real: the hook blocks a staged secret in a -diff file and prints no part of the value", () => withRepo(repo => {
     writeFileSync(join(repo.dir, ".gitattributes"), "*.dat -diff\n");
     const key = fakes.gateway();
