@@ -24,6 +24,22 @@ fn month_start_ago(months: i32) -> String {
     )
 }
 
+/// A yearly calendar on yesterday's date (UTC): its latest period start is
+/// yesterday's midnight, 24 to 48 hours ago, whatever today is.
+async fn yearly_from_yesterday(f: &Fixture, pool: &PgPool, name: &str) -> Value {
+    let (month, day): (i32, i32) = sqlx::query_as(
+        "SELECT extract(month FROM d)::int, extract(day FROM d)::int FROM (SELECT (now() AT TIME ZONE 'UTC')::date - 1 AS d) y",
+    )
+    .fetch_one(pool)
+    .await
+    .unwrap();
+    let mut body = monthly(f, name);
+    body["cadence"] = json!("yearly");
+    body["start_day"] = json!(day);
+    body["start_month"] = json!(month);
+    body
+}
+
 /// A yearly calendar on the 1st of last month (UTC): its latest period start is
 /// last month's 1st on every day of this month, at least 28 days ago and
 /// earlier than this month's 1st, whatever today is.
@@ -385,8 +401,9 @@ async fn pausing_resuming_and_deleting_never_touch_past_campaigns(pool: PgPool) 
     let (status, paused) = call(&f.s, &f.admin, "PATCH", &path, json!({"paused":true})).await;
     assert_eq!(status, StatusCode::OK, "{paused}");
     assert!(paused["paused_at"].is_string() && paused["next_run_at"].is_null());
-    // While paused, a due period does not run.
-    sqlx::query("UPDATE access_review_schedules SET next_run_at=clock_timestamp()-interval '1 minute' WHERE id=$1")
+    // While paused, a due period does not run. The cursor is due and after the
+    // period that ran (halfway from its start to now: the run came after it).
+    sqlx::query(&format!("UPDATE access_review_schedules SET next_run_at={THIS_MONTH}+(clock_timestamp()-{THIS_MONTH})/2 WHERE id=$1"))
         .bind(schedule)
         .execute(&pool)
         .await
@@ -645,9 +662,11 @@ async fn the_database_keeps_one_run_per_period(pool: PgPool) {
         Some("23514")
     );
     // A run for the current cursor when one ran, and one for a future period.
+    // Last month's cursor: the instants after it are already due, so a refusal
+    // below is for the cursor, never for a future period.
     let other = create(&f, monthly(&f, "Guarded other")).await;
-    due_since(&pool, other, 0).await;
-    let insert = |id: Uuid, period: &'static str| {
+    due_since(&pool, other, 1).await;
+    let insert = |id: Uuid, period: String| {
         let pool = pool.clone();
         async move {
             sqlx::query(&format!("INSERT INTO access_review_schedule_runs(id,schedule_id,period_at,outcome,reason) VALUES($1,$2,{period},'skipped','empty')"))
@@ -658,12 +677,13 @@ async fn the_database_keeps_one_run_per_period(pool: PgPool) {
         }
     };
     assert_eq!(
-        refused(insert(other, "now()+interval '1 day'").await).as_deref(),
+        refused(insert(other, "now()+interval '1 day'".into()).await).as_deref(),
         Some("23514")
     );
-    assert_eq!(refused(insert(other, THIS_MONTH).await), None);
+    assert_eq!(refused(insert(other, month_start_ago(1)).await), None);
     assert_eq!(
-        refused(insert(other, "(date_trunc('month',now() AT TIME ZONE 'UTC') + interval '1 hour') AT TIME ZONE 'UTC'").await).as_deref(),
+        refused(insert(other, format!("{} + interval '1 hour'", month_start_ago(1))).await)
+            .as_deref(),
         Some("23514"),
         "one run per cursor position"
     );
@@ -756,9 +776,14 @@ async fn a_passing_condition_is_retried_for_a_day_before_the_run_is_skipped(pool
         "{ran:?}"
     );
     // A period that began over a day ago with the limit still reached is
-    // skipped: last month's 1st, which began over a day ago on every day.
-    let late = create(&f, yearly_from_last_month(&f, &pool, "Busy late").await).await;
-    due_since(&pool, late, 1).await;
+    // skipped: yesterday's midnight, 24 to 48 hours ago on every day (today's
+    // midnight, under a day ago, was deferred above).
+    let late = create(&f, yearly_from_yesterday(&f, &pool, "Busy late").await).await;
+    sqlx::query("UPDATE access_review_schedules SET next_run_at=(date_trunc('day',now() AT TIME ZONE 'UTC') - interval '1 day') AT TIME ZONE 'UTC' WHERE id=$1")
+        .bind(late)
+        .execute(&pool)
+        .await
+        .unwrap();
     let open: i64 = scalar(&pool, "SELECT count(*) FROM access_review_campaigns WHERE closed_at IS NULL AND $1::uuid IS NOT NULL", late).await;
     assert_eq!(open, 20);
     assert_eq!(
