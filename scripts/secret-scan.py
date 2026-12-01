@@ -16,8 +16,8 @@ The scanner is found through $GITLEAKS_BIN (a path, or a name looked up on PATH)
 
 `staged` writes the staged blobs themselves to a temporary directory and scans that, so a
 `.gitattributes` `-diff` or a NUL byte cannot hide a secret from a patch. Like the CI job's
-directory scans, it goes through .github/scripts/secret-scan-dir.py, which hands the scanner
-copies cut into pieces it reads whole (#944). `history` scans
+directory scans, it goes through .github/scripts/secret-scan-dir.py, which also scans long
+text files in overlapping pieces (#944). `history` scans
 what CI scans for a push of the checked-out commit (`-m --text HEAD`); it does not read
 other branches or the private refs other tools keep in the same repository (editors, agents
 and checkpointing tools), which can hold snapshots of untracked files.
@@ -35,8 +35,9 @@ from typing import NoReturn
 # the version of the release URL in ci.yml.
 PINNED_VERSION = "8.30.1"
 
-# Findings print as one line of rule, file, line and commit; same text as ci.yml.
+# Directory scans go through the CI job's helper.
 SCAN_DIR = Path(__file__).resolve().parent.parent / ".github" / "scripts" / "secret-scan-dir.py"
+# Findings print as one line of rule, file, line and commit; same text as ci.yml.
 REPORT_TEMPLATE = "{{ range . }}finding rule={{ .RuleID }} file={{ .File }} line={{ .StartLine }} commit={{ .Commit }}\n{{ end }}\n"
 
 

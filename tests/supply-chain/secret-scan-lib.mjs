@@ -180,9 +180,9 @@ atexit.register(report)
 if path.endswith("/extras-canary"):
     if os.environ.get("STUB_CANARY_EXTRAS") == "miss":
         sys.exit(0)
-    # One finding in each source the canary planted: utf16/ holds the decoded file, and the
-    # archive's member is a copy under secret-scan-dir.py's generated directory.
-    for source, prefix in [("messages.txt", "messages.txt"), ("tags.txt", "tags.txt"), ("names.txt", "names.txt"), ("utf16/", "utf16/"), ("archives/", ".secret-scan-copies-")]:
+    # One finding in each source the canary planted: utf16/ holds the decoded file, and
+    # archives/ the archive (gitleaks names its member archive!member).
+    for source, prefix in [("messages.txt", "messages.txt"), ("tags.txt", "tags.txt"), ("names.txt", "names.txt"), ("utf16/", "utf16/"), ("archives/", "archives/")]:
         some = files_under(path, prefix)
         if some and not source.startswith(os.environ.get("STUB_EXTRAS_SKIP", "-")):
             finding("aws-access-token", os.path.join(path, some[0]))
@@ -204,11 +204,12 @@ if path != "." and os.environ.get("STUB_NO_CANARY") != "1":
     for rule in RULES:
         if rule != os.environ.get("STUB_CANARY_SKIP"):
             finding(rule)
-    # The key across a read boundary in the dir canary: found in whichever piece holds it.
+    # The key across a read boundary in the dir canary: like gitleaks, found only in a copy
+    # it reads in one part (a piece), at its line there.
     long = os.path.join(path, "long.txt")
     if os.path.exists(long) and os.environ.get("STUB_CANARY_LONG") != "miss" and os.environ.get("STUB_CANARY_SKIP") != "aws-access-token":
         data = open(long, "rb").read()
-        if b"aws = AKIA" in data:
+        if b"aws = AKIA" in data and len(data) <= 100000:
             finding("aws-access-token", "long.txt", data[: data.index(b"aws = AKIA")].count(b"\\n") + 1)
     sys.exit(1)
 if mode == "git" and os.environ.get("STUB_GIT_ERR") == "1":

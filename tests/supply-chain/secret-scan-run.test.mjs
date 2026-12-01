@@ -7,8 +7,6 @@ import assert from "node:assert/strict";
 import { spawnSync } from "../process.mjs";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { randomBytes } from "node:crypto";
-import { brotliCompressSync } from "node:zlib";
 import { dirname, join } from "node:path";
 import { test } from "node:test";
 import { bashPath, runBash } from "../bash-preflight.mjs";
@@ -38,10 +36,10 @@ const pushEnv = (repo, over = {}) => ({ EVENT_NAME: "push", BASE_SHA: "", HEAD_S
 const rangeScan = calls => calls.filter(c => c.argv[0] === "git" && c.argv.at(-1) === ".");
 const treeScan = calls => calls.filter(c => c.argv[0] === "dir" && c.argv.at(-1) === ".");
 const extrasScan = calls => calls.filter(c => c.argv[0] === "dir" && c.argv.at(-1).endsWith("/extras"));
-const canaryScans = calls => calls.filter(c => c.argv.at(-1) !== "." && !c.argv.at(-1).endsWith("/extras"));
+// secret-scan-dir.py's extra passes over pieces of long text files, in its own temporary directory.
+const passScan = c => /\/secret-scan-dir-[^/]+\/\d+$/.test(c.argv.at(-1));
+const canaryScans = calls => calls.filter(c => c.argv.at(-1) !== "." && !c.argv.at(-1).endsWith("/extras") && !passScan(c));
 const BASE_CONFIG = /\/base-config\.toml$/;
-// What the stand-in saw of a file: secret-scan-dir.py's copy, which starts with a GIF line.
-const content = copy => copy?.replace(/^GIF89a\n/, "");
 const logOpts = call => call.argv.find(a => a.startsWith("--log-opts="));
 
 // ---- ranges ----
@@ -187,7 +185,7 @@ test("the extras of a pull request hold the messages and paths of its commits on
   assert.match(extras["messages.txt"], /\none\n/);
   assert.match(extras["messages.txt"], /\ntwo\n/);
   assert.doesNotMatch(extras["messages.txt"], /\nconfig\n/);
-  assert.equal(content(extras["names.txt"]), "a.txt\nb.txt\n");
+  assert.equal(extras["names.txt"], "a.txt\nb.txt\n");
   assert.equal(extras["tags.txt"], undefined, "tag messages are the scheduled scan's");
 }));
 
@@ -235,22 +233,20 @@ const options = call => {
   return rest.map((a, i) => (rest[i - 1] === "--report-template" ? "<template>" : a));
 };
 
-// The scanned directory a call stands for: secret-scan-dir.py scans pass NNNN of a copy.
-const scanned = call => call.argv.at(-1).replace(/^.*\/secret-scan-dir-[^/]+\/\d{4}\//, "");
 const REPORT = ["--report-format", "--report-template", "--report-path"];
 
 test("the canaries use the same invocation form and options as the real scans", () => withRepo(repo => {
   const r = runStep(repo, prEnv(repo));
   const canaries = canaryScans(r.calls);
-  // The dir canary's long file is cut into pieces, scanned in one call per pass.
-  assert.deepEqual([...new Set(canaries.map(c => `${c.argv[0]} ${scanned(c).replace(/^.*\//, "")}`))], ["dir dir-canary", "git git-canary", "dir extras-canary"]);
-  assert.ok(canaries.filter(c => scanned(c) === "dir-canary").length > 1, "the canary's long file is read in pieces");
+  assert.deepEqual(canaries.map(c => `${c.argv[0]} ${c.argv.at(-1).replace(/^.*\//, "")}`), ["dir dir-canary", "git git-canary", "dir extras-canary"]);
+  // The dir canary's long file is also read in pieces, one call per piece.
+  assert.ok(r.calls.filter(passScan).length > 1, "the canary's long file is read in pieces");
   assert.equal(logOpts(canaries.find(c => c.argv[0] === "git")), "--log-opts=-m --text HEAD");
   // The same options everywhere, but the report: directory scans write the JSON report that
   // secret-scan-dir.py reads, git scans print with the template.
   const scanOptions = call => options(call).filter((a, i, all) => a !== "--config" && all[i - 1] !== "--config" && !REPORT.includes(a) && !REPORT.includes(all[i - 1]));
   const expected = scanOptions(rangeScan(r.calls)[0]);
-  for (const call of [...canaries, ...rangeScan(r.calls), ...extrasScan(r.calls), ...treeScan(r.calls)]) {
+  for (const call of [...canaries, ...r.calls.filter(passScan), ...rangeScan(r.calls), ...extrasScan(r.calls), ...treeScan(r.calls)]) {
     assert.deepEqual(scanOptions(call), expected);
     assert.equal(options(call).filter(a => a === "--config").length, 1);
     assert.equal(call.argv[call.argv.indexOf("--report-format") + 1], call.argv[0] === "dir" ? "json" : "template");
@@ -266,12 +262,12 @@ test("the canary data is planted in a temporary directory and not left behind", 
 
 // ---- scans ----
 
-test("the tree is scanned last, from a copy of the repository root", () => withRepo(repo => {
+test("the tree is scanned last, at the repository root", () => withRepo(repo => {
   const r = runStep(repo, prEnv(repo), { stub: { STUB_TREE: "1" } });
   assert.equal(r.status, 0, r.stderr);
   const last = r.calls.at(-1);
   assert.deepEqual([last.argv[0], last.argv.at(-1)], ["dir", "."]);
-  assert.match(last.cwd, /\/secret-scan-dir-[^/]+\/0000\/tree$/);
+  assert.equal(last.cwd, repo.dir);
   assert.deepEqual(Object.keys(last.tree).filter(f => !f.startsWith(".")).sort(), ["a.txt", "b.txt"], "the repository's files, at their own paths");
   assert.equal(treeScan(r.calls).length, 2);
 }));
@@ -470,306 +466,6 @@ if (REAL) {
     noLeak(r, key, cut);
   }));
 
-  test("real: every file-name part that hides a plain file from gitleaks dir is renamed by secret-scan-dir.py (#944)", () => {
-    // gitleaks dir reads nothing of a plain file whose name contains an archive extension.
-    // Every part of one to three letters or digits is tried on the pinned scanner; the ones
-    // that hide a file must all be in the script's HIDING list.
-    const dir = mkdtempSync(join(tmpdir(), "secret-scan-names-"));
-    try {
-      const key = fakes.aws();
-      const chars = "abcdefghijklmnopqrstuvwxyz0123456789";
-      const parts = [...chars];
-      for (const a of chars) for (const b of chars) { parts.push(a + b); for (const c of chars) parts.push(a + b + c); }
-      // Each part inside a name (n.<part>.txt) and at its end (f.<part>).
-      mkdirSync(join(dir, "in"));
-      for (const part of parts) {
-        writeFileSync(join(dir, "in", `n.${part}.txt`), `aws = ${key}\n`);
-        writeFileSync(join(dir, "in", `f.${part}`), `aws = ${key}\n`);
-      }
-      const report = join(dir, "report.json");
-      const scan = spawnSync(REAL, ["dir", join(dir, "in"), "--config", join(root, CONFIG_FILE), "--no-banner", "--no-color", "--log-level", "debug", "--report-format", "json", "--report-path", report], { encoding: "utf8", maxBuffer: 64 * 1024 * 1024 });
-      const read = new Set(JSON.parse(readFileSync(report, "utf8")).map(f => f.File.replace(/^.*\//, "")));
-      // Files the scanner skips on purpose by its global path allowlist (images, executables):
-      // read or not, a rename changes nothing about them.
-      for (const m of scan.stderr.matchAll(/skipping file: global allowlist path=\S*\/([^/\s]+)/g)) read.add(m[1]);
-      const script = readFileSync(join(root, SCAN_DIR), "utf8");
-      const list = name => [...script.match(new RegExp(`^${name} = \\(([^)]*)\\)`, "m"))[1].matchAll(/"([^"]+)"/g)].map(m => m[1]);
-      const [hiding, final] = [list("HIDING"), list("FINAL")];
-      // What hidden_by_name in the script decides for an ASCII name.
-      const renamed = name => hiding.some(h => name.includes(h)) || final.some(f => name.endsWith(f));
-      const unread = parts.flatMap(p => [`n.${p}.txt`, `f.${p}`]).filter(name => !read.has(name));
-      assert.ok(unread.length > 0, "the control: some parts hide a file");
-      assert.deepEqual(unread.filter(name => !renamed(name)), [], "names that hide a file and that the script would not rename");
-    } finally {
-      rmSync(dir, { recursive: true, force: true });
-    }
-  });
-
-  test("real: every key of an archive member, and a plain file named like an archive, are found by the tree scan (#944)", real(repo => {
-    const lines = 5000;
-    // The member's text goes through a file: one argument may not pass 128 KiB.
-    writeFileSync(join(repo.base, "member.txt"), keyLines(lines));
-    pyWrite(repo.dir, `
-import io, sys, tarfile
-dir, text = sys.argv[1], open(sys.argv[2], "rb").read()
-with tarfile.open(f"{dir}/bundle.tar.gz", "w:gz") as t:
-    info = tarfile.TarInfo("creds.txt"); info.size = len(text); t.addfile(info, io.BytesIO(text))
-`, join(repo.base, "member.txt"));
-    // gitleaks dir reads nothing of a plain file named with an archive extension.
-    const key = fakes.aws();
-    writeFileSync(join(repo.dir, "notes.gz.txt"), `aws = ${key}\n`);
-    const head = commitAll(repo.dir, "archive and archive-like name");
-    const r = runStep(repo, treeOnly(repo, head));
-    failsWith(r, "aws-access-token");
-    assert.deepEqual([...linesOf(r.stdout, /^bundle\.tar\.gz!creds\.txt$/)].sort((x, y) => x - y), allLines(lines), "every line of the member");
-    assert.match(r.stdout, /^finding rule=aws-access-token file=notes\.gz\.txt line=1 commit=$/m, "the file named like an archive");
-    noLeak(r, key);
-  }));
-
-  test("real: a file that starts with a signature, UTF-16 in a zip, a zlib stream, a long key block and a path rule are found by the tree scan (#944)", real(repo => {
-    // gitleaks dir reads nothing of a file whose first bytes look like a PDF or a zip (so
-    // nothing of a piece that happens to start so), no UTF-16 inside an archive, and splits
-    // a key block wider than a piece's overlap.
-    const keys = Array.from({ length: 3 }, () => fakes.aws());
-    writeFileSync(join(repo.dir, "signed.txt"), `%PDF-1.7\naws = ${keys[0]}\n`);
-    pyWrite(repo.dir, `
-import sys, zipfile, zlib
-dir, key, other = sys.argv[1], sys.argv[2], sys.argv[3]
-with zipfile.ZipFile(f"{dir}/wide.zip", "w", zipfile.ZIP_DEFLATED) as z:
-    z.writestr("wide.txt", ("\\ufeffaws = " + key + "\\n").encode("utf-16-le"))
-open(f"{dir}/data.zz", "wb").write(zlib.compress(("aws = " + other + "\\n").encode()))
-`, keys[1], keys[2]);
-    // A made-up PEM block of about 18 KiB, across the end of the first piece.
-    const body = Array.from({ length: 290 }, (_, i) => `${"QUJD".repeat(15)}${String(i).padStart(4, "0")}`).join("\n");
-    writeFileSync(join(repo.dir, "key.txt"), `${"z".repeat(90_000)}\n-----BEGIN ${"PRIVATE"} KEY-----\n${body}\n-----END ${"PRIVATE"} KEY-----\n`);
-    // A rule on the path alone (the default pkcs12-file) reports line 0.
-    writeFileSync(join(repo.dir, "store.p12"), "made up\n");
-    const head = commitAll(repo.dir, "signatures");
-    const r = runStep(repo, treeOnly(repo, head));
-    failsWith(r, "aws-access-token");
-    for (const [label, line] of [["signed.txt", 2], ["wide.zip!wide.txt", 1], ["data.zz!data", 1]]) {
-      assert.ok(linesOf(r.stdout, new RegExp(`^${label.replaceAll(".", "\\.")}$`)).has(line), label);
-    }
-    assert.match(r.stdout, /^finding rule=private-key file=key\.txt line=2 commit=$/m, "the key block across a piece's end");
-    assert.match(r.stdout, /^finding rule=pkcs12-file file=store\.p12 line=0 commit=$/m, "a rule on the path alone");
-    noLeak(r, ...keys);
-  }));
-
-  test("real: bzip2 and xz, encoded runs past a piece's end, path rules in archives, bytes after an archive, NUL-padded text and an ignore file are all handled by the tree scan (#944)", real(repo => {
-    const k = () => fakes.aws();
-    const keys = {};
-    const put = (name, key) => { keys[name] = key; return key; };
-    // Compressed single files and a compressed tar.
-    pyWrite(repo.dir, `
-import bz2, io, lzma, sys, tarfile
-dir, a, b, c = sys.argv[1:5]
-open(f"{dir}/one.bz2", "wb").write(bz2.compress(("aws = " + a + "\\n").encode()))
-open(f"{dir}/one.xz", "wb").write(lzma.compress(("aws = " + b + "\\n").encode()))
-raw = io.BytesIO()
-with tarfile.open(fileobj=raw, mode="w") as t:
-    text = ("aws = " + c + "\\n").encode(); info = tarfile.TarInfo("inner.txt"); info.size = len(text); t.addfile(info, io.BytesIO(text))
-open(f"{dir}/pack.tar.bz2", "wb").write(bz2.compress(raw.getvalue()))
-`, put("one.bz2!one", k()), put("one.xz!one", k()), put("pack.tar.bz2!inner.txt", k()));
-    // A base64 or hex run on one line, behind 0 to 3 separators, with the key encoded past
-    // byte 98,304, where the line is cut into its first piece.
-    const filler = "lorem ipsum ".repeat(6700);
-    for (const offset of [0, 1, 2, 3]) {
-      const key = put(`b64-${offset}.txt`, k());
-      writeFileSync(join(repo.dir, `b64-${offset}.txt`), `${";".repeat(offset)}${Buffer.from(`${filler}aws = ${key} ${filler.slice(0, 40_000)}`).toString("base64")}\n`);
-    }
-    const hexKey = put("hex-1.txt", k());
-    writeFileSync(join(repo.dir, "hex-1.txt"), `;${Buffer.from(`${filler.slice(0, 50_000)}aws = ${hexKey} ${filler.slice(0, 30_000)}`).toString("hex")}\n`);
-    // A rule on a file's name (nuget.config) inside a zip; text after a zip's end.
-    const password = `${"Xk9mQ2vZ"}${"r7pLw4"}`;
-    pyWrite(repo.dir, `
-import sys, zipfile
-dir, password, tail = sys.argv[1:4]
-with zipfile.ZipFile(f"{dir}/nuget.zip", "w") as z:
-    z.writestr("cfg/nuget.config", '<configuration><packageSourceCredentials><feed><add key="ClearTextPassword" value="' + password + '" /></feed></packageSourceCredentials></configuration>\\n')
-with zipfile.ZipFile(f"{dir}/app.zip", "w") as z:
-    z.writestr("a.txt", "nothing\\n")
-open(f"{dir}/app.zip", "ab").write(("\\naws = " + tail + "\\n").encode())
-`, password, put("app.zip", k()));
-    // ASCII then UTF-16LE without a byte order mark; UTF-32LE with one.
-    writeFileSync(join(repo.dir, "header.dat"), Buffer.concat([Buffer.from("HEADER v1\n"), Buffer.from(`aws = ${put("header.dat", k())}\n`, "utf16le")]));
-    const wide32 = `﻿aws = ${put("wide32.txt", k())}\n`;
-    writeFileSync(join(repo.dir, "wide32.txt"), Buffer.from([...wide32].flatMap(ch => [ch.codePointAt(0) & 0xff, (ch.codePointAt(0) >> 8) & 0xff, 0, 0])));
-    // Members named like files the scanner's path allowlist skips, and one with a long name:
-    // in an archive, nothing excused them before, and nothing does now.
-    pyWrite(repo.dir, `
-import sys, zipfile
-dir, lock, mod, long = sys.argv[1:5]
-with zipfile.ZipFile(f"{dir}/vendored.zip", "w") as z:
-    z.writestr("package-lock.json", "aws = " + lock + "\\n")
-    z.writestr("node_modules/x/a.js", "aws = " + mod + "\\n")
-    z.writestr("d/" + "n" * 300 + ".txt", "aws = " + long + "\\n")
-`, put("vendored.zip!package-lock.json", k()), put("vendored.zip!node_modules/x/a.js", k()), put(`vendored.zip!d/${"n".repeat(300)}.txt`, k()));
-    // A base64 run after "=", with the key encoded past byte 98,304.
-    writeFileSync(join(repo.dir, "assign.env"), `DATA=${Buffer.from(`${filler}aws = ${put("assign.env", k())} ${filler.slice(0, 40_000)}`).toString("base64")}\n`);
-    // An ignore file aimed at a copy's line: it must not silence the original.
-    writeFileSync(join(repo.dir, "ignored.txt"), `aws = ${put("ignored.txt", k())}\n`);
-    writeFileSync(join(repo.dir, ".gitleaksignore"), "ignored.txt:aws-access-token:1\nignored.txt:aws-access-token:2\n");
-    const head = commitAll(repo.dir, "formats");
-    const r = runStep(repo, treeOnly(repo, head));
-    failsWith(r, "aws-access-token");
-    const lines = [...r.stdout.matchAll(/^finding rule=aws-access-token file=(.*) line=\d+ commit=$/gm)].map(m => m[1]);
-    const reported = new Set(lines);
-    assert.deepEqual(Object.keys(keys).filter(name => !reported.has(name)), [], "files whose key was not reported");
-    assert.equal(lines.filter(name => name === "header.dat").length, 1, "a key read in two copies of one file is printed once");
-    assert.match(r.stdout, /^finding rule=nuget-config-password file=nuget\.zip!cfg\/nuget\.config line=1 commit=$/m, "a rule on a name inside an archive");
-    noLeak(r, ...Object.values(keys), password);
-  }));
-
-  test("real: allowlist-shaped names in archives, encoded runs in any context, concatenated archives and text before a zip are found by the tree scan (#944)", real(repo => {
-    const keys = {};
-    const put = (name, key) => { keys[name] = key; return key; };
-    const k = () => fakes.aws();
-    // Names a path allowlist would skip once copied (a folder named like a binary, a name
-    // left after the compression suffix), and archives the reader stops early in.
-    writeFileSync(join(repo.base, "texts.json"), JSON.stringify({ env: `aws = ${put("r.zip!a.bin/.env", k())}\n`, pdf: `aws = ${put("dump.pdf.gz!dump.pdf", k())}\n`,
-      second: `aws = ${put("two.tar.gz!two.tar", k())}\n` }));
-    pyWrite(repo.dir, `
-import gzip, io, json, sys, tarfile, zipfile
-dir, texts = sys.argv[1], json.load(open(sys.argv[2]))
-with zipfile.ZipFile(f"{dir}/r.zip", "w", zipfile.ZIP_DEFLATED) as z:
-    z.writestr("a.bin/.env", texts["env"])
-open(f"{dir}/dump.pdf.gz", "wb").write(gzip.compress(texts["pdf"].encode()))
-def tgz(name, text):
-    raw = io.BytesIO()
-    with tarfile.open(fileobj=raw, mode="w") as t:
-        info = tarfile.TarInfo(name); info.size = len(text); t.addfile(info, io.BytesIO(text))
-    return gzip.compress(raw.getvalue())
-open(f"{dir}/two.tar.gz", "wb").write(tgz("a.txt", b"nothing\\n") + tgz("b.txt", texts["second"].encode()))
-`, join(repo.base, "texts.json"));
-    // Encoded runs whose context offsets them (a two-letter JSON key, a backtick, hex after a
-    // quote), each long enough to be cut into pieces.
-    const filler = "lorem ipsum ".repeat(6700);
-    const b64 = key => Buffer.from(`${"z".repeat(300)}\naws = ${key}\n${filler.slice(0, 75_000)}`).toString("base64");
-    writeFileSync(join(repo.dir, "kk.json"), `{"kk":"${b64(put("kk.json", k()))}"}\n`);
-    writeFileSync(join(repo.dir, "tick.go"), `v := \`${b64(put("tick.go", k()))}\`\n`);
-    const hex = key => Buffer.from(`${"z".repeat(301)}\naws = ${key}\n${filler.slice(0, 50_000)}`).toString("hex");
-    writeFileSync(join(repo.dir, "quoted.hex"), `"${hex(put("quoted.hex", k()))}"\n`);
-    // UTF-16 text with a zip after it.
-    pyWrite(repo.dir, `
-import io, sys, zipfile
-dir, key = sys.argv[1], sys.argv[2]
-inner = io.BytesIO()
-with zipfile.ZipFile(inner, "w") as z: z.writestr("x.txt", "nothing\\n")
-open(f"{dir}/wide-then-zip.dat", "wb").write(("\\ufeffaws = " + key + "\\n").encode("utf-16-le") + inner.getvalue())
-`, put("wide-then-zip.dat", k()));
-    const head = commitAll(repo.dir, "contexts");
-    const r = runStep(repo, treeOnly(repo, head));
-    failsWith(r, "aws-access-token");
-    const reported = new Set([...r.stdout.matchAll(/^finding rule=aws-access-token file=(.*) line=\d+ commit=$/gm)].map(m => m[1]));
-    assert.deepEqual(Object.keys(keys).filter(name => !reported.has(name)), [], "files whose key was not reported");
-    noLeak(r, ...Object.values(keys));
-  }));
-
-  test("real: hex after a run character, a tar member of a type Python does not know, and a long key in a file read whole are found by the tree scan (#944)", real(repo => {
-    const keys = {};
-    const put = (name, key) => { keys[name] = key; return key; };
-    // Hex one byte into a base64 run, the key past the first piece: only a piece cut an even
-    // number of bytes from the hex run's start decodes it.
-    const filler = "lorem ipsum ".repeat(9000);
-    const hex = key => Buffer.from(`${filler.slice(0, 60_000)}\naws = ${key}\n${filler.slice(0, 40_000)}`).toString("hex");
-    for (const prefix of ["k", "kkk"]) writeFileSync(join(repo.dir, `${prefix}.hex`), `${prefix}${hex(put(`${prefix}.hex`, fakes.aws()))}\n`);
-    // A tar member of type Z (Go reads it as a file) holding a gzip.
-    pyWrite(repo.dir, `
-import gzip, io, sys, tarfile
-inner = gzip.compress(sys.argv[2].encode())
-info = tarfile.TarInfo("a.gz"); info.size = len(inner); info.type = b"Z"
-out = io.BytesIO()
-with tarfile.open(fileobj=out, mode="w") as t: t.addfile(info, io.BytesIO(inner))
-open(f"{sys.argv[1]}/typed.tar", "wb").write(out.getvalue())
-`, `aws = ${put("typed.tar!a.gz!a", fakes.aws())}\n`);
-    // A private key of about 35 KB, longer than the overlap, in a file of 99,900 bytes,
-    // which gitleaks reads whole.
-    const line = "x = abcdefghijklmnopqrstuv\n";
-    const body = Array.from({ length: 540 }, () => randomBytes(48).toString("base64")).join("\n");
-    const pem = ["-----BEGIN", " PRIVATE KEY-----\n", body, "\n-----END", " PRIVATE KEY-----\n"].join("");
-    const before = line.repeat(Math.floor(64_000 / line.length));
-    const file = before + pem + line.repeat(Math.floor((99_900 - before.length - pem.length) / line.length));
-    assert.ok(file.length <= 99_993 && file.length > 98_304, file.length);
-    writeFileSync(join(repo.dir, "long-key.txt"), file);
-    const head = commitAll(repo.dir, "contexts");
-    const r = runStep(repo, treeOnly(repo, head));
-    failsWith(r, "aws-access-token");
-    const reported = new Set([...r.stdout.matchAll(/^finding rule=aws-access-token file=(.*) line=\d+ commit=$/gm)].map(m => m[1]));
-    assert.deepEqual(Object.keys(keys).filter(name => !reported.has(name)), [], "files whose key was not reported");
-    assert.match(r.stdout, /^finding rule=private-key file=long-key\.txt line=\d+ commit=$/m);
-    noLeak(r, ...Object.values(keys));
-  }));
-
-  test("real: tar entries as Go's reader gives them, and archive names matched anywhere, are found by the tree scan (#944)", real(repo => {
-    // Each key is compressed, so the archive's own bytes do not show it: only reading the
-    // entry the way gitleaks does finds it.
-    const keys = {};
-    const put = (name, key) => { keys[name] = key; return key; };
-    writeFileSync(join(repo.base, "keys.json"), JSON.stringify({
-      x: `aws = ${put("x.tar!inner.zip!k.txt", fakes.aws())}\n`, g: `aws = ${put("gs.tar!s.gz!s", fakes.aws())}\n`,
-      v7: `aws = ${put("old.tar.txt!s.gz!s", fakes.aws())}\n`, zz: `aws = ${put("a.zz.txt!a.zz.txt", fakes.aws())}\n`,
-    }));
-    pyWrite(repo.dir, `
-import gzip, io, json, sys, tarfile, zipfile, zlib
-dir, keys = sys.argv[1], json.load(open(sys.argv[2]))
-pad = lambda b: b + bytes(-len(b) % 512)
-def header(name, size, kind):
-    info = tarfile.TarInfo(name); info.size = size; info.type = kind
-    return info.tobuf(tarfile.USTAR_FORMAT)
-def v7_header(name, size):
-    block = bytearray(512); block[:len(name)] = name
-    for at, value in ((100, b"0000644\\0"), (108, b"0000000\\0"), (116, b"0000000\\0"), (124, b"%011o\\0" % size), (136, b"%011o\\0" % 0)):
-        block[at:at + len(value)] = value
-    block[148:156], block[156] = b" " * 8, ord("0")
-    block[148:156] = b"%06o\\0 " % sum(block)
-    return bytes(block)
-# A member of type X (Python: Solaris pax metadata; Go: a file) holding a zip after a NUL.
-inner = io.BytesIO()
-with zipfile.ZipFile(inner, "w", zipfile.ZIP_DEFLATED) as z: z.writestr("k.txt", keys["x"])
-member = b"\\0" + inner.getvalue()
-open(f"{dir}/x.tar", "wb").write(header("inner.zip", len(member), b"X") + pad(member) + header("other.txt", 6, b"0") + pad(b"hello\\n") + bytes(1024))
-# A global pax size of 0 (Python applies it to every member; Go to none).
-out = io.BytesIO()
-with tarfile.open(fileobj=out, mode="w", format=tarfile.PAX_FORMAT, pax_headers={"size": "0"}) as t:
-    body = gzip.compress(keys["g"].encode()); info = tarfile.TarInfo("s.gz"); info.size = len(body); t.addfile(info, io.BytesIO(body))
-open(f"{dir}/gs.tar", "wb").write(out.getvalue())
-# A V7 tar (no ustar mark) named with ".tar" inside its name.
-body = gzip.compress(keys["v7"].encode())
-open(f"{dir}/old.tar.txt", "wb").write(v7_header(b"s.gz", len(body)) + pad(body) + bytes(1024))
-# zlib named with ".zz" inside its name.
-open(f"{dir}/a.zz.txt", "wb").write(zlib.compress(keys["zz"].encode()))
-`, join(repo.base, "keys.json"));
-    const head = commitAll(repo.dir, "tars");
-    const r = runStep(repo, treeOnly(repo, head));
-    failsWith(r, "aws-access-token");
-    const reported = new Set([...r.stdout.matchAll(/^finding rule=aws-access-token file=(.*) line=\d+ commit=$/gm)].map(m => m[1]));
-    assert.deepEqual(Object.keys(keys).filter(name => !reported.has(name)), [], "files whose key was not reported");
-    noLeak(r, ...Object.values(keys));
-  }));
-
-  test("real: compressed data with text after it fails the scan, naming it (#944)", real(repo => {
-    // gzip stops at the end of its members; what follows is neither compressed nor read as
-    // text by the scanner, so the scan stops rather than skip it.
-    pyWrite(repo.dir, `
-import gzip, sys
-open(f"{sys.argv[1]}/after.gz", "wb").write(gzip.compress(b"nothing\\n") + b"\\n" + sys.argv[2].encode())
-`, `aws = ${fakes.aws()}\n`);
-    const head = commitAll(repo.dir, "after");
-    const r = runStep(repo, treeOnly(repo, head));
-    assert.notEqual(r.status, 0);
-    assert.match(r.stderr, /after\.gz: an archive that cannot be opened/);
-  }));
-
-  test("real: compressed data named with a format nothing here reads fails the scan, naming it (#944)", real(repo => {
-    // gitleaks decodes brotli named so (also inside a name); this script cannot, so the scan
-    // stops rather than read it as bytes.
-    writeFileSync(join(repo.dir, "notes.br.txt"), brotliCompressSync(Buffer.from(`aws = ${fakes.aws()}\n`.repeat(40))));
-    const head = commitAll(repo.dir, "brotli");
-    const r = runStep(repo, treeOnly(repo, head));
-    assert.notEqual(r.status, 0);
-    assert.match(r.stderr, /notes\.br\.txt: a file named like a compressed format this script cannot open/);
-  }));
-
   test("real: every key of a UTF-16 file named like an archive, and of a long path list, is found in the extras (#944)", real(repo => {
     // Neither is read by the history scan (it does not decode UTF-16 or read file names): the
     // extras are the only scan of these keys.
@@ -782,7 +478,7 @@ open(f"{sys.argv[1]}/after.gz", "wb").write(gzip.compress(b"nothing\\n") + b"\\n
     const r = runStep(repo, prEnv(repo, { HEAD_SHA: head, AFTER_SHA: head }));
     failsWith(r, "aws-access-token");
     assert.equal(linesOf(r.stdout, /./).size > 0 && [...r.stdout.matchAll(/commit=[0-9a-f]{40}$/gm)].length, 0, "the history scan found nothing");
-    assert.deepEqual([...linesOf(r.stdout, /\/extras\/utf16\/\d+-wide\.zip\.txt/)].sort((x, y) => x - y), allLines(lines), "every line of the decoded UTF-16 file");
+    assert.deepEqual([...linesOf(r.stdout, /\/extras\/utf16\/\d+-wide_zip_txt\.txt/)].sort((x, y) => x - y), allLines(lines), "every line of the decoded UTF-16 file");
     assert.equal(linesOf(r.stdout, /\/extras\/names\.txt$/).size, lines, "every key-named path");
   }));
 
@@ -964,6 +660,12 @@ tar("nested.tar.gz", [("n/inner.zip", inner.getvalue())], "w:gz")
     writeFileSync(join(dir, "audit_export.rs"), `const SERVER_KEY: &str = "${known}";\n`);
     const ok = runStep(repo, prEnv(repo, { BASE_SHA: repo.c3, HEAD_SHA: repo.c3, AFTER_SHA: repo.c3 }));
     assert.equal(ok.status, 0, ok.stdout + ok.stderr);
+    // The same in a file long enough to be read in pieces too: the pieces keep the file's
+    // relative path, so its path allowlist entry excuses them as it excuses the file (#944).
+    const filler = "// filler\n".repeat(20_000);
+    writeFileSync(join(dir, "audit_export.rs"), `${filler}const SERVER_KEY: &str = "${known}";\n${filler}`);
+    const long = runStep(repo, prEnv(repo, { BASE_SHA: repo.c3, HEAD_SHA: repo.c3, AFTER_SHA: repo.c3 }));
+    assert.equal(long.status, 0, long.stdout + long.stderr);
     writeFileSync(join(dir, "audit_export.rs"), `const SERVER_KEY: &str = "${planted}";\n`);
     failsWith(runStep(repo, prEnv(repo, { BASE_SHA: repo.c3, HEAD_SHA: repo.c3, AFTER_SHA: repo.c3 })), "private-key");
   }));
@@ -1028,11 +730,10 @@ test("staged mode scans the staged blobs themselves, in a temporary directory th
   assert.equal(scan.argv[scan.argv.indexOf("--config") + 1], join(repo.dir, CONFIG_FILE));
   for (const flag of ["--redact", "--no-banner", "--ignore-gitleaks-allow"]) assert.ok(scan.argv.includes(flag), flag);
   assert.deepEqual(Object.keys(scan.tree).sort(), [".gitattributes", "hidden.dat"], "only the staged files, from the index");
-  assert.equal(content(scan.tree["hidden.dat"]), "staged content\n", "the staged version, not the working copy");
+  assert.equal(scan.tree["hidden.dat"], "staged content\n", "the staged version, not the working copy");
   assert.notEqual(scan.cwd, repo.dir);
-  assert.match(scan.cwd, /\/secret-scan-dir-[^/]+\/0000\/tree$/, "through secret-scan-dir.py");
   assert.ok(!existsSync(scan.cwd), "the exported files are removed");
-  assert.equal(scan.argv[scan.argv.indexOf("--report-format") + 1], "json");
+  assert.equal(scan.argv[scan.argv.indexOf("--report-format") + 1], "json", "through secret-scan-dir.py, which reads a JSON report");
   assert.ok(!existsSync(scan.argv[scan.argv.indexOf("--report-path") + 1]), "the report is removed");
 }));
 

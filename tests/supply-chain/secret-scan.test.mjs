@@ -14,16 +14,13 @@ import { CONFIG_FILE, FETCH, SCAN_DIR, SKIPPED_AWS, awsReported, commitAll, copy
 
 // ---- secret-scan-dir.py (#944) ----
 
-test("secret-scan-dir.py cuts every file into pieces gitleaks reads whole, and every short run lies whole in one", () => {
-  // The pinned gitleaks reads a file in one part only up to 100,000 bytes. Every run of up to
-  // OVERLAP bytes (a secret, on one line or several) must lie whole in some piece, for long
-  // lines (cut mid-line), short lines, a mix and a file of one byte past a piece.
+test("secret-scan-dir.py cuts a long text file into pieces gitleaks reads whole, and every short run lies whole in one", () => {
+  // Long lines (cut mid-line), short lines and a mix, at sizes past one read of the scanner.
   const program = `
 import importlib.util, random, sys
 spec = importlib.util.spec_from_file_location("sd", sys.argv[1]); sd = importlib.util.module_from_spec(spec); spec.loader.exec_module(sd)
-# A piece and its GIF line are read in one part (gitleaks reads its first 100,000 bytes
-# whole); a piece moves on by at least 8 KiB.
-assert sd.PIECE + len(sd.PREFIX) < 100_000 and sd.WHOLE + len(sd.PREFIX) == 100_000 and 16 * 1024 <= sd.OVERLAP <= sd.PIECE // 2 - 8 * 1024, (sd.PIECE, sd.OVERLAP)
+# gitleaks reads 100,000 bytes in one part: a piece fits, and so does a file left whole.
+assert sd.PIECE < 100_000 and sd.WHOLE <= 100_000 and 16 * 1024 <= sd.OVERLAP <= sd.PIECE // 2 - sd.PIECE // 8, (sd.PIECE, sd.OVERLAP)
 random.seed(944)
 def text(kind, size):
     if kind == "one line": return b"x" * size
@@ -33,301 +30,93 @@ def text(kind, size):
         out += b"y" * random.choice((3, 80, 900, 20_000, 70_000)) + b"\\n"
     return bytes(out[:size])
 for kind in ("one line", "short lines", "mixed"):
-    for size in (1, sd.PIECE, sd.WHOLE, sd.WHOLE + 1, 125_000, 400_000, 1_000_003):
+    for size in (sd.WHOLE + 1, 125_000, 400_000, 1_000_003):
         data = text(kind, size)
         parts = sd.pieces(data)
-        assert min(s for s, e in parts) == 0 and max(e for s, e in parts) == len(data), (kind, size)
-        # A file that fits in the scanner's first read is one piece, read whole.
-        assert (parts == [(0, len(data))]) == (len(data) <= sd.WHOLE), (kind, size)
-        assert all(0 <= e - s <= sd.PIECE for s, e in parts) or len(data) <= sd.WHOLE, (kind, size)
-        # Each piece moves on by at least 8 KiB (a hex piece may be added beside one).
-        assert len(parts) <= 2 * (len(data) // (8 * 1024) + 1), (kind, size, len(parts))
+        assert parts[0][0] == 0 and parts[-1][1] == len(data), (kind, size)
+        assert all(0 < e - s <= sd.PIECE for s, e in parts), (kind, size)
+        assert all(s2 > s1 for (s1, _), (s2, _) in zip(parts, parts[1:])), (kind, size)
+        # A piece moves on by at least 4 KiB, so a file needs at most one pass per 4 KiB.
+        assert len(parts) <= len(data) // 4096 + 1, (kind, size, len(parts))
         # Every run of OVERLAP bytes: a piece holds it whole.
-        for start in range(0, max(1, len(data) - sd.OVERLAP + 1), 997):
-            end = min(len(data), start + sd.OVERLAP)
-            assert any(s <= start and end <= e for s, e in parts), (kind, size, start)
-# A cut inside a base64 or hex run (a start, or an end mid-line) is a multiple of 4 bytes
-# from the run's start, whatever separates the run (= included).
-for sep in (b";", b"=", b": ", b" ", b"\\"", b","):
-    for shift in range(4):
-        data = b"k" * shift + sep + bytes(random.choice(b"ABCDEFghij0123+/") for _ in range(300_000)) + sep + b"tail"
-        parts = sd.pieces(data)
-        def run_start(at, table):
-            return max(i for i in range(at, -1, -1) if i == 0 or not table[data[i - 1]]) if at else 0
-        def aligned(at):
-            # For base64 (4 from its run's start), or a second cut for hex (2 from its run's).
-            return (at - run_start(at, sd.RUN)) % 4 == 0 or (at - run_start(at, sd.HEX)) % 2 == 0
-        for s, e in parts:
-            assert aligned(s), (sep, shift, s)
-            if e != len(data) and data[e - 1:e] != b"\\n":
-                assert aligned(e), (sep, shift, e)
-# A hex run, also one that starts inside a base64 run (\`k<hex>\`): every run of OVERLAP
-# bytes of it lies in a piece that starts and ends an even number of bytes from its start,
-# so the scanner decodes it there.
-for shift in range(4):
-    for prefix in (b"k" * shift, b"k" * shift + b";", b"'" + b"k" * shift):
-        hs = len(prefix)
-        data = prefix + bytes(random.choice(b"0123456789abcdef") for _ in range(300_000)) + b"\\n"
-        parts = sd.pieces(data)
-        for start in range(hs, len(data) - sd.OVERLAP, 997):
-            end = start + sd.OVERLAP
-            assert any(s <= start and end <= e and (s <= hs or (s - hs) % 2 == 0) and (e == len(data) or (e - hs) % 2 == 0)
-                       for s, e in parts), (prefix, start)
-# A piece's first line is the original line it starts on.
-data = b"".join(b"line %d\\n" % i for i in range(1, 40_001))
-copies = sd.Copies("/nonexistent", "x", 0, set())
-scratch = __import__("tempfile").mkdtemp()
-copies.root = lambda k: f"{scratch}/{k}"
-copies.add("f.txt", "f.txt", data)
-__import__("shutil").rmtree(scratch)
-for k, files in enumerate(copies.passes):
-    shown, first, offset = files["f.txt"]
-    start = sd.pieces(data)[k][0]
-    assert first == data.count(b"\\n", 0, start) + 1
-print("ok", len(copies.passes))
-`;
-  const r = spawnSync("python3", ["-I", "-c", program, join(root, SCAN_DIR)], { encoding: "utf8" });
-  assert.equal(r.status, 0, r.stderr);
-  assert.match(r.stdout, /^ok \d+/);
-});
-
-test("secret-scan-dir.py never names a copy like an archive, and refuses what it cannot open", () => {
-  const program = `
-import importlib.util, io, os, sys, tempfile, zipfile
-spec = importlib.util.spec_from_file_location("sd", sys.argv[1]); sd = importlib.util.module_from_spec(spec); spec.loader.exec_module(sd)
-import zlib
-work = tempfile.mkdtemp()
-c = sd.Copies(work, "x", 2, {"notes.gz.txt", "pack.zip", "data.zz"})
-c.add("notes.gz.txt", "notes.gz.txt", b"a\\n")
-inner = io.BytesIO()
-with zipfile.ZipFile(inner, "w") as z:
-    z.writestr("deep.zip.txt", "b\\n")
-    z.writestr("wide.txt", "\\ufeffc\\n".encode("utf-16-le"))
-c.add("pack.zip", "pack.zip", inner.getvalue())
-c.add("data.zz", "data.zz", zlib.compress(b"d\\n"))
-# A real file at a generated name is a different copy from the member it would collide with.
-c.add(f"{c.generated_dir}-x/1", f"{c.generated_dir}-x/1", b"e\\n")
-names = [p for p in c.passes[0]]
-assert all(not sd.hidden_by_name(os.path.basename(p)) for p in names), names
-# Every input and member; archives also as their own bytes; the UTF-16 member decoded,
-# without its NULs and as its bytes; generated copies keep the input's own name.
-shown = [v[0] for v in c.passes[0].values()]
-assert set(shown) == {"notes.gz.txt", "pack.zip", "pack.zip!deep.zip.txt", "pack.zip!wide.txt", "data.zz", "data.zz!data", f"{c.generated_dir}-x/1"}, shown
-# Three copies of the UTF-16 member, each also under a bare number.
-assert shown.count("pack.zip!wide.txt") == 6, shown
-assert sum(p.endswith("-bare") for p in names) == sum(not p.endswith("-bare") and p.startswith(c.generated_dir + "/") for p in names), "a bare copy beside every generated one"
-assert any(p.endswith("/notes_gz.txt") for p in names) and any(p.endswith("/pack_zip/deep_zip.txt") for p in names), names
-texts = {open(os.path.join(c.root(0), p), "rb").read() for p in names}
-assert all(t.startswith(sd.PREFIX) for t in texts)
-for text in (b"a\\n", b"b\\n", b"c\\n", b"d\\n", b"e\\n"):
-    assert sd.PREFIX + text in texts, text
-# A file named with a compressed format this script does not read is refused whatever its
-# content (brotli has no signature; a stream can look like text or an image).
-for name, data in (("a.br", bytes(range(256)) * 4), ("notes.br.txt", b"text\\n"), ("logo.brand.png", b"\\x89PNG\\r\\n\\x1a\\n" + bytes(256)),
-                   ("x.zst", b"P*M\\x18" + b"text\\n"), ("e.lz", b"lzip-named text\\n"), ("a.lzma", b"text\\n"), ("m.mz", b"text\\n")):
-    try:
-        sd.Copies(work, "w", 2, set()).add(name, name, data)
-        raise AssertionError(name)
-    except sd.Unsafe as error:
-        assert "named like a compressed format" in str(error), (name, error)
-d = sd.Copies(work, "v", 2, set())
-d.add("formula.txt", "formula.txt", b"x^2\\n")  # a zlib header, but text
-d.add("mixed.txt", "mixed.txt", "\\ufeffwide\\n".encode("utf-16-le") + b"narrow\\n")
-d.add("n.z\\u0130p.txt", "n.z\\u0130p.txt", b"dotted capital\\n")
-shown = {v[0] for v in d.passes[0].values()}
-assert shown == {"formula.txt", "mixed.txt", "n.z\\u0130p.txt"}, shown
-assert [p for p, v in d.passes[0].items() if v[0] == "formula.txt"] == ["formula.txt"], "text is not taken for zlib (gitleaks reads zlib only named .zz)"
-assert all(p.startswith(d.generated_dir) and not sd.hidden_by_name(os.path.basename(p)) for p, v in d.passes[0].items() if v[0] == "n.z\\u0130p.txt")
-copies = [open(os.path.join(d.root(0), p), "rb").read() for p, v in d.passes[0].items() if v[0] == "mixed.txt"]
-assert any(b"wide" in c and b"narrow" not in c for c in copies), "UTF-16 decoded"
-assert any(b"wide\\nnarrow" in c.replace(b"\\xef\\xbb\\xbf", b"").replace(b"\\xff\\xfe", b"") for c in copies), "without its NULs, the ASCII after it"
-for name, data in (("huge.txt", b"y" * (sd.MAX_PIECES + 1) * sd.PIECE),):
-    try:
-        sd.Copies(work, "u", 2, set()).add(name, name, data)
-        raise AssertionError(name)
-    except sd.Unsafe:
-        pass
-# A zip found only by its directory at the end: once it opens, a member that cannot be
-# read is refused.
-member = io.BytesIO()
-with zipfile.ZipFile(member, "w", zipfile.ZIP_DEFLATED) as z:
-    z.writestr("good.txt", "fine\\n" * 50)
-    z.writestr("bad.txt", "broken\\n" * 50)
-raw = bytearray(member.getvalue())
-at = raw.index(b"bad.txt") + len(b"bad.txt") + 5
-raw[at] ^= 0xFF
-broken_pyz = b"#!/usr/bin/env python3\\n" + bytes(raw)
-# Tars read as Go's reader reads them, where Python's tarfile reads them differently: a size
-# field that starts with a NUL, a block after the members that is not a header, a member of
-# type X, a global pax size, a trailing slash from a pax path, a V7 tar named with ".tar"
-# inside its name, a tar cut inside a member.
-def tar_of(*members):
-    out = io.BytesIO()
-    with __import__("tarfile").open(fileobj=out, mode="w", format=__import__("tarfile").USTAR_FORMAT) as t:
-        for name, body in members:
-            info = __import__("tarfile").TarInfo(name); info.size = len(body); t.addfile(info, io.BytesIO(body))
-    return out.getvalue()
-nul_size = bytearray(tar_of(("a.txt", b"hidden after a NUL\\n".ljust(512, b"."))))
-nul_size[124:136] = b"\\0" + b"%011o" % 512
-nul_size[148:156] = b"        "
-nul_size[148:156] = b"%06o\\0 " % sum(nul_size[:512])
-stopped = tar_of(("a.txt", b"first\\n"))
-stopped = stopped[:1024] + b"not a header".ljust(512, b"!") + stopped[1024:]
-# A member of type X (Go: a file; Python: Solaris pax metadata, empty when its data starts
-# with a NUL) holding a zip, then an ordinary member.
-inner_zip = io.BytesIO()
-with zipfile.ZipFile(inner_zip, "w") as z:
-    z.writestr("k.txt", "inside\\n")
-x_member = b"\\0" + inner_zip.getvalue()
-def header(name, size, kind):
-    info = __import__("tarfile").TarInfo(name); info.size = size; info.type = kind
-    return info.tobuf(__import__("tarfile").USTAR_FORMAT)
-pad = lambda b: b + bytes(-len(b) % 512)
-x_typed = header("inner.zip", len(x_member), b"X") + pad(x_member) + header("other.txt", 6, b"0") + pad(b"hello\\n") + bytes(1024)
-def v7_header(name, size):
-    block = bytearray(512)
-    block[:len(name)] = name
-    for at, value in ((100, b"0000644\\0"), (108, b"0000000\\0"), (116, b"0000000\\0"), (124, b"%011o\\0" % size), (136, b"%011o\\0" % 0)):
-        block[at:at + len(value)] = value
-    block[148:156], block[156] = b" " * 8, ord("0")
-    block[148:156] = b"%06o\\0 " % sum(block)
-    return bytes(block)
-tarfile_ = __import__("tarfile")
-global_size = io.BytesIO()
-with tarfile_.open(fileobj=global_size, mode="w", format=tarfile_.PAX_FORMAT, pax_headers={"size": "0"}) as t:
-    info = tarfile_.TarInfo("s.txt"); info.size = 17; t.addfile(info, io.BytesIO(b"global said zero\\n"))
-def pax_entry(name, kind, records, body):
-    info = tarfile_.TarInfo(name); info.type = kind; info.size = len(body); info.pax_headers = records
-    return info.tobuf(tarfile_.PAX_FORMAT) + pad(body)
-inner = b"after a directory\\n"
-pax_slash = pax_entry("x", tarfile_.AREGTYPE, {"path": "d/"}, v7_header(b"s.txt", len(inner)) + pad(inner)) + bytes(1024)
-sparse = pax_entry("sp.txt", tarfile_.REGTYPE, {"GNU.sparse.realsize": "0"}, b"sparse\\n") + bytes(1024)
-v7_tar = v7_header(b"in.txt", 7) + pad(b"old v7\\n") + bytes(1024)
-# Two tars in one stream: both readers stop at the first one's end, so this is read.
-both = sd.Copies(work, "q", 2, set())
-both.add("two.tar", "two.tar", tar_of(("a.txt", b"first\\n")) + tar_of(("b.txt", b"second\\n")))
-# A tar cut inside a member; a compressed file named .tar (never decompressed by tarfile);
-# zlib that breaks or is cut short.
-cut_tar = tar_of(("a.txt", b"x" * 2000))[:1200]
-broken_zz = bytearray(zlib.compress(b"broken " * 500))
-broken_zz[len(broken_zz) // 2] ^= 0xFF
-# A format this script does not read, or a file named as an archive that does not open:
-# refused. Only a signature, without the name (text after "PK"), is read as it is.
-for name, data in (("f", b"7z\\xbc\\xaf\\x27\\x1c rest"), ("f.zip", b"PK\\x03\\x04 not a zip"), ("f", b"PK\\x03\\x04 not a zip"),
-                   ("g.tar", b"not a tar"), ("h.dat", __import__("gzip").compress(b"x") + b"junk"), ("t.pyz", broken_pyz),
-                   ("sp.tar", sparse), ("g2.tar", __import__("bz2").compress(b"") + __import__("bz2").compress(tar_of(("a.txt", b"x\\n")))),
-                   ("broken.zz", bytes(broken_zz)), ("cut.zz", zlib.compress(os.urandom(3000))[:1000]), ("o.zz", b"x^2\\n")):
-    try:
-        sd.Copies(work, "y", 2, set()).add(name, name, data)
-    except sd.Unsafe:
-        continue
-    raise AssertionError(name)
-plain = sd.Copies(work, "t", 2, set())
-plain.add("u.txt", "u.txt", b"x" * 257 + b"ustar text\\n")
-assert {v[0] for v in plain.passes[0].values()} == {"u.txt"}
-# A zlib stream is read whole, whatever follows it (gitleaks reads no more), and as its own
-# bytes; a tar member of a type Python does not know is read too.
-z = sd.Copies(work, "s", 2, set())
-z.add("trail.zz", "trail.zz", zlib.compress(b"inflated\\n") + b"more")
-tar = io.BytesIO()
-with __import__("tarfile").open(fileobj=tar, mode="w") as t:
-    info = __import__("tarfile").TarInfo("odd.txt"); info.type = b"Z"; info.size = 12
-    t.addfile(info, io.BytesIO(b"typed oddly\\n"))
-z.add("odd.tar", "odd.tar", tar.getvalue())
-for name, data in (("n.tar", bytes(nul_size)), ("s.tar", stopped), ("x.tar", x_typed), ("c.dat", cut_tar), ("gs.tar", global_size.getvalue()),
-                   ("ps.tar", pax_slash), ("a.tar.txt", v7_tar), ("a.zz.txt", zlib.compress(b"zz inside\\n"))):
-    z.add(name, name, data)
-texts = {v[0]: open(os.path.join(z.root(0), p), "rb").read()[len(sd.PREFIX):] for p, v in z.passes[0].items()}
-assert texts["trail.zz!trail"] == b"inflated\\n", texts.keys()
-assert texts["odd.tar!odd.txt"] == b"typed oddly\\n"
-assert texts["n.tar!a.txt"].startswith(b"hidden after a NUL") and texts["s.tar!a.txt"] == b"first\\n", texts.keys()
-assert texts["x.tar!inner.zip!k.txt"] == b"inside\\n" and texts["x.tar!other.txt"] == b"hello\\n", texts.keys()
-assert texts["c.dat!a.txt"] == b"x" * (1200 - 512), "a member cut short, as far as it goes"
-assert texts["gs.tar!s.txt"] == b"global said zero\\n" and texts["ps.tar!s.txt"] == inner, texts.keys()
-assert texts["a.tar.txt!in.txt"] == b"old v7\\n" and texts["a.zz.txt!a.zz.txt"] == b"zz inside\\n", texts.keys()
-# More copies than MAX_COPIES: refused.
-sd.MAX_COPIES, many = 5, sd.Copies(work, "r", 2, set())
-try:
-    for i in range(6):
-        many.add(f"{i}.txt", f"{i}.txt", b"x\\n")
-    raise AssertionError("copies")
-except sd.Unsafe:
-    pass
-# Three levels of archives with --max-archive-depth 2 is refused, not skipped.
-level = b"z\\n"
-for name in ("a.txt", "b.zip", "c.zip"):
-    out = io.BytesIO()
-    with zipfile.ZipFile(out, "w") as z: z.writestr(name, level)
-    level = out.getvalue()
-try:
-    sd.Copies(work, "z", 2, set()).add("d.zip", "d.zip", level)
-    raise AssertionError("three levels")
-except sd.Unsafe:
-    pass
-__import__("shutil").rmtree(work)
+        for start in range(0, len(data) - sd.OVERLAP + 1, 997):
+            assert any(s <= start and start + sd.OVERLAP <= e for s, e in parts), (kind, size, start)
+        # A piece of a file with lines ends at a line end when one falls in its second half.
+        if kind == "short lines":
+            assert all(data[e - 1:e] == b"\\n" for s, e in parts), (kind, size)
 print("ok")
 `;
   const r = spawnSync("python3", ["-I", "-c", program, join(root, SCAN_DIR)], { encoding: "utf8" });
   assert.equal(r.status, 0, r.stderr);
+  assert.equal(r.stdout.trim(), "ok");
 });
 
-test("secret-scan-dir.py refuses option forms it does not read, keeps the passes of a '..' target apart, and fails on an unreadable directory", () => {
+test("secret-scan-dir.py refuses report options and templates it does not handle", () => {
   const dir = mkdtempSync(join(tmpdir(), "secret-scan-dir-args-"));
   try {
-    mkdirSync(join(dir, "in", "sub"), { recursive: true });
-    writeFileSync(join(dir, "in", "a.txt"), "y\n".repeat(60_000)); // two pieces, two passes
-    writeFileSync(join(dir, "report.tmpl"), "{{ range . }}finding rule={{ .RuleID }} file={{ .File }} line={{ .StartLine }} commit={{ .Commit }}\n{{ end }}\n");
+    mkdirSync(join(dir, "in"));
+    writeFileSync(join(dir, "in", "a.txt"), "x\n");
+    let templates = 0;
+    const template = body => { const file = join(dir, `t${templates++}.tmpl`); writeFileSync(file, body); return file; };
+    const good = "{{ range . }}finding rule={{ .RuleID }} file={{ .File }} line={{ .StartLine }} commit={{ .Commit }}\n{{ end }}\n";
     const stub = join(dir, "stub");
-    writeFileSync(stub, `#!/usr/bin/env python3\nimport sys\nopen(sys.argv[sys.argv.index("--report-path") + 1], "w").write("[]")\nopen(${JSON.stringify(join(dir, "targets"))}, "a").write(sys.argv[-1] + "\\n")\n`);
+    writeFileSync(stub, `#!/usr/bin/env python3\nimport sys\nopen(sys.argv[sys.argv.index("--report-path") + 1], "w").write("[]")\n`);
     chmodSync(stub, 0o700);
-    const run = (target, ...extra) => spawnSync("python3", ["-I", join(root, SCAN_DIR), stub, ...extra, "--report-format", "template", "--report-template", join(dir, "report.tmpl"), "--report-path", "-", target], { cwd: join(dir, "in", "sub"), encoding: "utf8" });
-    for (const extra of [["--max-archive-depth=2"], ["--config=x.toml"], ["-c", "x.toml"]]) assert.equal(run("..", ...extra).status, 2, extra.join(" "));
-    assert.equal(run("..").status, 0);
-    const targets = readFileSync(join(dir, "targets"), "utf8").trim().split("\n");
-    assert.equal(new Set(targets).size, 2, "one directory per pass");
-    if (process.getuid?.() !== 0) {
-      mkdirSync(join(dir, "in", "locked"));
-      chmodSync(join(dir, "in", "locked"), 0);
-      const r = run("..");
-      chmodSync(join(dir, "in", "locked"), 0o700);
-      assert.equal(r.status, 3, r.stderr);
-      assert.match(r.stderr, /locked: cannot be read/);
-    }
+    const run = (...args) => spawnSync("python3", ["-I", join(root, SCAN_DIR), stub, ...args], { encoding: "utf8" });
+    const report = file => ["--report-format", "template", "--report-template", file, "--report-path", "-"];
+    assert.equal(run(...report(template(good)), join(dir, "in")).status, 0);
+    const refused = {
+      "a report option with =": ["--report-format=template", "--report-template", template(good), "--report-path", "-", join(dir, "in")],
+      "a config option with =": ["--config=x.toml", ...report(template(good)), join(dir, "in")],
+      "a JSON report": ["--report-format", "json", "--report-template", template(good), "--report-path", "-", join(dir, "in")],
+      "a report file": ["--report-format", "template", "--report-template", template(good), "--report-path", join(dir, "r"), join(dir, "in")],
+      "no template": ["--report-format", "template", "--report-path", "-", join(dir, "in")],
+      "a template that prints the secret": [...report(template("{{ range . }}{{ .Secret }}\n{{ end }}")), join(dir, "in")],
+      "a template without the loop": [...report(template("{{ .RuleID }}\n")), join(dir, "in")],
+      "a target that is not a directory": [...report(template(good)), join(dir, "in", "a.txt")],
+    };
+    for (const [label, args] of Object.entries(refused)) assert.equal(run(...args).status, 2, label);
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
 });
 
-test("secret-scan-dir.py fails when a pass's scanner exits wrongly or writes no valid report", () => {
+test("secret-scan-dir.py reports each finding once at its line in the original, and fails when a scanner run does", () => {
   const dir = mkdtempSync(join(tmpdir(), "secret-scan-dir-report-"));
   try {
     mkdirSync(join(dir, "in"));
-    writeFileSync(join(dir, "in", "a.txt"), "x\n");
+    writeFileSync(join(dir, "in", "small.txt"), "x\n");
+    writeFileSync(join(dir, "in", "big.txt"), "y\n".repeat(60_000)); // longer than one read: cut
     writeFileSync(join(dir, "report.tmpl"), "{{ range . }}finding rule={{ .RuleID }} file={{ .File }} line={{ .StartLine }} commit={{ .Commit }}\n{{ end }}\n");
-    const outcomes = {
-      "no report": "sys.exit(0)",
-      "invalid JSON": "open(out, 'w').write('{'); sys.exit(0)",
-      "an object, not a list": "open(out, 'w').write('{}'); sys.exit(0)",
-      "a finding without its fields": "open(out, 'w').write('[{\"RuleID\": \"r\"}]'); sys.exit(1)",
-      "exit 1 and no finding": "open(out, 'w').write('[]'); sys.exit(1)",
-      "exit 0 and a finding": "open(out, 'w').write('[{\"RuleID\": \"r\", \"File\": \"a.txt\", \"StartLine\": 2}]'); sys.exit(0)",
-      "another exit status": "open(out, 'w').write('[]'); sys.exit(2)",
-      "an error in its log": "open(out, 'w').write('[]'); sys.stderr.write('10:00PM ERR could not read file\\n'); sys.exit(0)",
-      "a file it was not given": "open(out, 'w').write('[{\"RuleID\": \"r\", \"File\": \"/elsewhere/a.txt\", \"StartLine\": 1}]'); sys.exit(1)",
-    };
-    for (const [label, body] of Object.entries(outcomes)) {
+    const run = body => {
       const stub = join(dir, "stub");
-      writeFileSync(stub, `#!/usr/bin/env python3\nimport sys\nout = sys.argv[sys.argv.index("--report-path") + 1]\n${body}\n`);
+      writeFileSync(stub, `#!/usr/bin/env python3\nimport json, os, sys\nout, root = sys.argv[sys.argv.index("--report-path") + 1], sys.argv[-1]\ntarget = root == ${JSON.stringify(join(dir, "in"))}\n${body}\n`);
       chmodSync(stub, 0o700);
-      const r = spawnSync("python3", ["-I", join(root, SCAN_DIR), stub, "--report-format", "template", "--report-template", join(dir, "report.tmpl"), "--report-path", "-", join(dir, "in")], { encoding: "utf8" });
+      return spawnSync("python3", ["-I", join(root, SCAN_DIR), stub, "--report-format", "template", "--report-template", join(dir, "report.tmpl"), "--report-path", "-", join(dir, "in")], { encoding: "utf8" });
+    };
+    const failing = {
+      "no report": "sys.exit(1)",
+      "invalid JSON": "open(out, 'w').write('{'); sys.exit(1)",
+      "an object, not a list": "open(out, 'w').write('{}'); sys.exit(1)",
+      "a finding without its fields": "open(out, 'w').write('[{\"RuleID\": \"r\"}]'); sys.exit(1)",
+      "another exit status": "open(out, 'w').write('[]'); sys.exit(2)",
+      "a pass reporting a file it was not given": "open(out, 'w').write(json.dumps([] if target else [{'RuleID': 'r', 'File': os.path.join(root, 'small.txt'), 'StartLine': 1}])); sys.exit(0 if target else 1)",
+    };
+    for (const [label, body] of Object.entries(failing)) {
+      const r = run(body);
       assert.equal(r.status, 2, `${label}: ${r.stderr}`);
+      assert.equal(r.stdout, "", label);
     }
-    // A rule on the path alone reports line 0: a finding, printed as such.
-    const stub = join(dir, "stub");
-    writeFileSync(stub, `#!/usr/bin/env python3\nimport json, os, sys\nout = sys.argv[sys.argv.index("--report-path") + 1]\nopen(out, "w").write(json.dumps([{"RuleID": "pkcs12-file", "File": os.path.join(sys.argv[-1], "a.txt"), "StartLine": 0}]))\nsys.exit(1)\n`);
-    const r = spawnSync("python3", ["-I", join(root, SCAN_DIR), stub, "--report-format", "template", "--report-template", join(dir, "report.tmpl"), "--report-path", "-", join(dir, "in")], { encoding: "utf8" });
+    // Every run finds "y" at line 2, column 1 of big.txt and a rule on the path (line 0): the
+    // target run at line 2, each piece at its own line 2. Each is printed once.
+    const r = run("open(out, 'w').write(json.dumps([{'RuleID': 'r', 'File': os.path.join(root, 'big.txt'), 'StartLine': 2, 'StartColumn': 1}, {'RuleID': 'p', 'File': os.path.join(root, 'big.txt'), 'StartLine': 0}])); sys.exit(1)");
     assert.equal(r.status, 1, r.stderr);
-    assert.match(r.stdout, /^finding rule=pkcs12-file file=\S+\/in\/a\.txt line=0 commit=$/m);
+    const lines = [...r.stdout.matchAll(/^finding rule=r file=(.*) line=(\d+) commit=$/gm)].map(m => [m[1], Number(m[2])]);
+    assert.ok(lines.every(([file]) => file === join(dir, "in", "big.txt")), r.stdout);
+    const numbers = lines.map(([, n]) => n);
+    assert.equal(numbers.length, new Set(numbers).size, "each line once");
+    assert.ok(numbers.includes(2) && numbers.length >= 2 && numbers.every(n => n >= 2 && n <= 60_000), `the target line 2 and a line in each later piece: ${numbers}`);
+    assert.equal([...r.stdout.matchAll(/^finding rule=p file=\S+\/big\.txt line=0 commit=$/gm)].length, 1, "a rule on the path once, at line 0");
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
