@@ -15,7 +15,9 @@ The scanner is found through $GITLEAKS_BIN (a path, or a name looked up on PATH)
 `gitleaks` on PATH.
 
 `staged` writes the staged blobs themselves to a temporary directory and scans that, so a
-`.gitattributes` `-diff` or a NUL byte cannot hide a secret from a patch. `history` scans
+`.gitattributes` `-diff` or a NUL byte cannot hide a secret from a patch. Like the CI job's
+directory scans, it goes through .github/scripts/secret-scan-dir.py, which hands the scanner
+copies cut into pieces it reads whole (#944). `history` scans
 what CI scans for a push of the checked-out commit (`-m --text HEAD`); it does not read
 other branches or the private refs other tools keep in the same repository (editors, agents
 and checkpointing tools), which can hold snapshots of untracked files.
@@ -34,6 +36,7 @@ from typing import NoReturn
 PINNED_VERSION = "8.30.1"
 
 # Findings print as one line of rule, file, line and commit; same text as ci.yml.
+SCAN_DIR = Path(__file__).resolve().parent.parent / ".github" / "scripts" / "secret-scan-dir.py"
 REPORT_TEMPLATE = "{{ range . }}finding rule={{ .RuleID }} file={{ .File }} line={{ .StartLine }} commit={{ .Commit }}\n{{ end }}\n"
 
 
@@ -86,7 +89,10 @@ def scan(scanner: str, mode: list[str], root: Path, work: Path, cwd: Path) -> in
         "--config", str(root / ".gitleaks.toml"), "--redact", "--no-banner", "--no-color", "--ignore-gitleaks-allow",
         "--max-archive-depth", "2", "--log-level", "info", "--report-format", "template", "--report-template", str(template), "--report-path", "-",
     ]
-    command = [scanner, mode[0], *common, *mode[1:]]
+    if mode[0] == "dir":
+        command = [sys.executable, "-I", str(SCAN_DIR), scanner, *common, *mode[1:]]
+    else:
+        command = [scanner, mode[0], *common, *mode[1:]]
     return subprocess.run(command, cwd=cwd, check=False).returncode
 
 

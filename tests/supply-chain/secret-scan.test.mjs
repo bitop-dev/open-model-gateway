@@ -10,7 +10,88 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 import { readLocalFromRepo, root, stepsOf } from "./lib.mjs";
-import { CONFIG_FILE, FETCH, SKIPPED_AWS, awsReported, commitAll, copy, copyHistory, entropy, fakes, git, gitEnv, installStep, jobOf, pinOf, readConfig, scanStep } from "./secret-scan-lib.mjs";
+import { CONFIG_FILE, FETCH, SCAN_DIR, SKIPPED_AWS, awsReported, commitAll, copy, copyHistory, entropy, fakes, git, gitEnv, installStep, jobOf, pinOf, readConfig, scanStep } from "./secret-scan-lib.mjs";
+
+// ---- secret-scan-dir.py (#944) ----
+
+test("secret-scan-dir.py cuts every file into pieces gitleaks reads whole, and every short run lies whole in one", () => {
+  // The pinned gitleaks reads a file in one part only up to 100,000 bytes. Every run of up to
+  // OVERLAP bytes (a secret, on one line or several) must lie whole in some piece, for long
+  // lines (cut mid-line), short lines, a mix and a file of one byte past a piece.
+  const program = `
+import importlib.util, random, sys
+spec = importlib.util.spec_from_file_location("sd", sys.argv[1]); sd = importlib.util.module_from_spec(spec); spec.loader.exec_module(sd)
+assert sd.PIECE + 1024 < 100_000 and 4 * 1024 <= sd.OVERLAP <= sd.PIECE // 4, (sd.PIECE, sd.OVERLAP)
+random.seed(944)
+def text(kind, size):
+    if kind == "one line": return b"x" * size
+    if kind == "short lines": return b"".join(b"%07d\\n" % i for i in range(size // 8))
+    out = bytearray()
+    while len(out) < size:
+        out += b"y" * random.choice((3, 80, 900, 20_000, 70_000)) + b"\\n"
+    return bytes(out[:size])
+for kind in ("one line", "short lines", "mixed"):
+    for size in (1, sd.PIECE, sd.PIECE + 1, 125_000, 400_000, 1_000_003):
+        data = text(kind, size)
+        parts = sd.pieces(data)
+        assert parts[0][0] == 0 and parts[-1][1] == len(data), (kind, size)
+        assert all(e - s <= sd.PIECE for s, e in parts), (kind, size)
+        assert all(b[0] > a[0] and b[0] <= a[1] - sd.OVERLAP for a, b in zip(parts, parts[1:])), (kind, size)
+        # Every run of OVERLAP bytes: a piece holds it whole.
+        for start in range(0, max(1, len(data) - sd.OVERLAP + 1), 997):
+            end = min(len(data), start + sd.OVERLAP)
+            assert any(s <= start and end <= e for s, e in parts), (kind, size, start)
+# A piece's first line is the original line it starts on.
+data = b"".join(b"line %d\\n" % i for i in range(1, 40_001))
+copies = sd.Copies("/nonexistent", "x", 0)
+copies.root = lambda k: __import__("tempfile").mkdtemp()
+copies.add("f.txt", "f.txt", data)
+for k, files in enumerate(copies.passes):
+    shown, first = files["f.txt"]
+    start = sd.pieces(data)[k][0]
+    assert first == data.count(b"\\n", 0, start) + 1
+print("ok", len(copies.passes))
+`;
+  const r = spawnSync("python3", ["-I", "-c", program, join(root, SCAN_DIR)], { encoding: "utf8" });
+  assert.equal(r.status, 0, r.stderr);
+  assert.match(r.stdout, /^ok \d+/);
+});
+
+test("secret-scan-dir.py never names a copy like an archive, and refuses what it cannot open", () => {
+  const program = `
+import importlib.util, io, os, sys, tempfile, zipfile
+spec = importlib.util.spec_from_file_location("sd", sys.argv[1]); sd = importlib.util.module_from_spec(spec); spec.loader.exec_module(sd)
+work = tempfile.mkdtemp()
+c = sd.Copies(work, "x", 2)
+c.add("notes.gz.txt", "notes.gz.txt", b"a\\n")
+inner = io.BytesIO()
+with zipfile.ZipFile(inner, "w") as z: z.writestr("deep.zip.txt", "b\\n")
+c.add("pack.zip", "pack.zip", inner.getvalue())
+names = [p for p in c.passes[0]]
+assert all(not any(h in os.path.basename(p).lower() for h in sd.HIDING) for p in names), names
+assert sorted(v[0] for v in c.passes[0].values()) == ["notes.gz.txt", "pack.zip!deep.zip.txt"], c.passes
+for data in (b"7z\\xbc\\xaf\\x27\\x1c rest", b"PK\\x03\\x04 not a zip"):
+    try:
+        sd.Copies(work, "y", 2).add("f", "f", data)
+    except sd.Unsafe:
+        continue
+    raise AssertionError(data[:4])
+# Three levels of archives with --max-archive-depth 2 is refused, not skipped.
+level = b"z\\n"
+for name in ("a.txt", "b.zip", "c.zip"):
+    out = io.BytesIO()
+    with zipfile.ZipFile(out, "w") as z: z.writestr(name, level)
+    level = out.getvalue()
+try:
+    sd.Copies(work, "z", 2).add("d.zip", "d.zip", level)
+    raise AssertionError("three levels")
+except sd.Unsafe:
+    pass
+print("ok")
+`;
+  const r = spawnSync("python3", ["-I", "-c", program, join(root, SCAN_DIR)], { encoding: "utf8" });
+  assert.equal(r.status, 0, r.stderr);
+});
 
 // ---- the CI job ----
 
@@ -25,13 +106,15 @@ const COMMON = 'common=(--redact --no-banner --no-color --ignore-gitleaks-allow 
 // Every line that runs gitleaks on a repository or a directory, exactly. The first three are
 // the canaries, with this checkout's config; the last three run once per config (this
 // checkout's and the base's), and the last of them is the scan of the checked-out tree.
+// Directory scans go through secret-scan-dir.py, which hands gitleaks copies cut into
+// pieces it reads whole (#944); gitleaks dir is never run on a directory directly.
 const CALLS = [
-  'if report="$(gitleaks dir "${common[@]}" --config .gitleaks.toml "${work}/dir-canary" 2>/dev/null)"; then',
+  'if report="$(python3 -I "${scandir}" gitleaks "${common[@]}" --config .gitleaks.toml "${work}/dir-canary" 2>/dev/null)"; then',
   'if report="$(gitleaks git "${common[@]}" --config .gitleaks.toml --log-opts="-m --text HEAD" "${work}/git-canary" 2>/dev/null)"; then',
-  'if report="$(gitleaks dir "${common[@]}" --config .gitleaks.toml "${work}/extras-canary" 2>/dev/null)"; then',
+  'if report="$(python3 -I "${scandir}" gitleaks "${common[@]}" --config .gitleaks.toml "${work}/extras-canary" 2>/dev/null)"; then',
   'gitleaks git "${common[@]}" --config "${config}" --log-opts="-m --text ${range}" . 2>"${work}/gitleaks.log" || status=$?',
-  'gitleaks dir "${common[@]}" --config "${config}" "${work}/extras"',
-  'gitleaks dir "${common[@]}" --config "${config}" .',
+  'python3 -I "${scandir}" gitleaks "${common[@]}" --config "${config}" "${work}/extras"',
+  'python3 -I "${scandir}" gitleaks "${common[@]}" --config "${config}" .',
 ];
 // The lines that decide the configs and the scheduled range, exactly: the base's own config is
 // read from its git objects (nothing from the change runs), and every real scan loops over them.
@@ -49,6 +132,8 @@ const CONFIG_LINES = [
   'read -r -a revs <<<"${range}"',
   'tags=(--tag-messages)',
   'extras="${PWD}/.github/scripts/secret-scan-extras.py"',
+  'scandir="${PWD}/.github/scripts/secret-scan-dir.py"',
+  'grep -q "finding rule=aws-access-token file=${work}/dir-canary/long.txt line=4630 " <<<"${report}" || { echo "canary (dir): the key across a read boundary was not found at its line, so the directory scan is not cut safely" >&2; exit 1; }',
   'python3 -I "${extras}" "${work}/extras" "${tags[@]}" "${revs[@]}"',
   'if grep -Eq \'(^| )(ERR|FTL) \' "${work}/gitleaks.log"; then echo "gitleaks reported an error reading the history" >&2; exit 1; fi',
 ];
@@ -63,7 +148,8 @@ function scriptViolations(run) {
   bad(/set \+[eo]|set \+o errexit|\|\|\s*(true|:)(\s|$)|;\s*true(\s|$)|\btrap\b.*\bERR\b/.test(run), "nothing may switch off errexit or swallow a failure");
   bad(JSON.stringify(lines.filter(l => l.startsWith("common="))) !== JSON.stringify([COMMON]), "common must be exactly the reviewed option list");
   bad((run.match(/--config/g) ?? []).length !== CALLS.length, "--config appears only in the reviewed gitleaks calls");
-  const calls = lines.filter(l => /(^|[\s(])gitleaks (git|dir)\b/.test(l));
+  const calls = lines.filter(l => /(^|[\s(])(gitleaks (git|dir)\b|python3 -I "\$\{scandir\}")/.test(l));
+  bad(lines.some(l => /(^|[\s(])gitleaks dir\b/.test(l)), "a directory is scanned only through secret-scan-dir.py, never by gitleaks dir directly");
   bad(JSON.stringify(calls) !== JSON.stringify(CALLS), `every gitleaks call must be exactly one of the reviewed forms, got ${JSON.stringify(calls)}`);
   bad(lines.some(l => /(^|[\s(])gitleaks\s+(?!git |dir )[a-z]/.test(l) && !/echo "/.test(l)), "no other gitleaks command");
   bad(JSON.stringify(lines.slice(-2)) !== JSON.stringify([CALLS[5], "done"]), "the last command must be the scan of the whole checked-out tree, the end of the config loop");
@@ -170,12 +256,17 @@ const MUTATIONS = [
   ["a third config", d => set(d, t => t.replace('configs+=("${work}/base-config.toml")', 'configs+=("${work}/base-config.toml")\n            configs+=(/dev/null)')), /extended once/],
   ["the base of a push not used", d => set(d, t => t.replace('range="${BEFORE_SHA}..${AFTER_SHA}"; base="${BEFORE_SHA}";', 'range="${BEFORE_SHA}..${AFTER_SHA}";')), /must keep/],
   ["archives not opened", d => set(d, t => t.replace("--max-archive-depth 2 ", "--max-archive-depth 0 ")), /common must be exactly|narrows/],
-  ["the extras scan dropped", d => set(d, t => t.replace(/\n\s*gitleaks dir "\$\{common\[@\]\}" --config "\$\{config\}" "\$\{work\}\/extras"/, "")), /reviewed forms/],
+  ["the extras scan dropped", d => set(d, t => t.replace(/\n\s*python3 -I "\$\{scandir\}" gitleaks "\$\{common\[@\]\}" --config "\$\{config\}" "\$\{work\}\/extras"/, "")), /reviewed forms/],
+  ["the extras scanned by gitleaks dir directly", d => set(d, t => t.replace('python3 -I "${scandir}" gitleaks "${common[@]}" --config "${config}" "${work}/extras"', 'gitleaks dir "${common[@]}" --config "${config}" "${work}/extras"')), /never by gitleaks dir directly/],
+  ["the dir canary scanned by gitleaks dir directly", d => set(d, t => t.replace('$(python3 -I "${scandir}" gitleaks "${common[@]}" --config .gitleaks.toml "${work}/dir-canary"', '$(gitleaks dir "${common[@]}" --config .gitleaks.toml "${work}/dir-canary"')), /never by gitleaks dir directly/],
+  ["the read-boundary canary check dropped", d => set(d, t => t.replace(/\n\s*grep -q "finding rule=aws-access-token file=\$\{work\}\/dir-canary\/long\.txt[^\n]*/, "")), /must keep/],
+  ["another directory-scan script", d => set(d, t => t.replace('scandir="${PWD}/.github/scripts/secret-scan-dir.py"', 'scandir="${PWD}/tools/scan.py"')), /must keep/],
   ["the extras never collected", d => set(d, t => t.replace('python3 -I "${extras}" "${work}/extras" "${tags[@]}" "${revs[@]}"', 'mkdir "${work}/extras"')), /must keep/],
   ["no tag messages in the scheduled scan", d => set(d, t => t.replace("tags=(--tag-messages)", "tags=()")), /must keep/],
   ["the scheduled scan of HEAD instead of main", d => set(d, t => t.replace("'refs/remotes/origin/main^{commit}'", "'HEAD^{commit}'")), /must keep/],
   ["the scheduled scan without tags", d => set(d, t => t.replace('range="${main} --tags"', 'range="${main}"')), /must keep/],
-  ["the tree scan dropped", d => set(d, t => t.replace(/\n\s*gitleaks dir "\$\{common\[@\]\}" --config "\$\{config\}" \.\n/, "\n")), /reviewed forms|last command/],
+  ["the tree scan dropped", d => set(d, t => t.replace(/\n\s*python3 -I "\$\{scandir\}" gitleaks "\$\{common\[@\]\}" --config "\$\{config\}" \.\n/, "\n")), /reviewed forms|last command/],
+  ["the tree scanned by gitleaks dir directly", d => set(d, t => t.replace('python3 -I "${scandir}" gitleaks "${common[@]}" --config "${config}" .', 'gitleaks dir "${common[@]}" --config "${config}" .')), /never by gitleaks dir directly/],
   ["the tree scan of a subdirectory", d => set(d, t => t.replace('--config "${config}" .\n', '--config "${config}" apps\n')), /reviewed forms|last command/],
   ["the tree scan before something else", d => set(d, t => `${t.trimEnd()}\n          echo done\n`), /last command/],
   ["--first-parent on the range", d => set(d, t => t.replace("-m --text ${range}", "--first-parent -m --text ${range}")), /reviewed forms|narrows/],
@@ -426,7 +517,7 @@ test("a rule-level allowlist and the legacy table are checked too", () => {
 const rule = id => config().rules.find(r => r.id === id);
 const jsRegExp = r => new RegExp(r.regex.replace(/^\(\?i\)/, ""), r.regex.startsWith("(?i)") ? "i" : "");
 
-test("a made-up AWS key ID is always one the pinned scanner reports", () => {
+test("the AWS key generator draws only keys outside the pinned scanner's skip rules", () => {
   assert.equal(entropy(SKIPPED_AWS[0]).toFixed(6), "2.928213", "the entropy gitleaks reported for it");
   for (const key of SKIPPED_AWS) {
     assert.match(key, /^AKIA[A-Z2-7]{16}$/);
