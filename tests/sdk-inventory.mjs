@@ -66,15 +66,29 @@ function find(name) {
       if (at < 0) continue search;
       text = block(text, at)[1];
     }
-    const at = text.search(new RegExp(`(export )?interface ${inner}( extends [^{]+)? \\{`));
+    const at = text.search(new RegExp(`(export )?interface ${inner}(<[^{]*>)?( extends [^{]+)? \\{`));
     if (at >= 0) return block(text, at);
   }
   throw new Error(`${name} is in none of ${surface.declarations}`);
 }
+// The interfaces a declaration `extends`, by name: its own type parameters
+// and each parent's type arguments are skipped by depth, so `A<B, C>, D` is
+// two parents, `A` and `D`.
+function parents(head) {
+  let depth = 0;
+  let kept = "";
+  for (const c of head.replace(/^\s*(export )?(declare )?interface [A-Za-z0-9_]+/, "")) {
+    if (c === "<") depth++;
+    else if (c === ">") depth--;
+    else if (depth === 0) kept += c === "," ? "\n" : c;
+  }
+  kept = kept.trim();
+  if (!kept.startsWith("extends ")) return [];
+  return kept.slice("extends ".length).split("\n").map((p) => p.trim()).filter(Boolean);
+}
 function members(name) {
   const [head, body] = find(name);
-  const parents = head.match(/ extends ([^{]+)/)?.[1].split(",").map((p) => p.trim().replace(/<.*$/, "")) ?? [];
-  const fields = parents.flatMap(members);
+  const fields = parents(head).flatMap(members);
   let depth = 0;
   for (const line of body.split("\n")) {
     const member = depth === 1 && line.match(/^\s*([a-z0-9_]+)\??:\s*(.*)$/);
@@ -125,15 +139,18 @@ function at(value, path) {
 const canonical = (v) => JSON.stringify(v, (_, x) => x && typeof x === "object" && !Array.isArray(x)
   ? Object.fromEntries(Object.entries(x).sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0))) : x);
 // `expected`: dotted paths into `actual` and the value each must have;
-// "$absent" means the key is not there, "$present" that it is, and
-// `{"$not": value}` any value but that one.
+// "$absent" means the key is not there, "$present" that it is,
+// `{"$not": value}` any value but that one, and `{"$prefix": text}` a string
+// that starts with that text.
 function compare(label, actual, expected) {
   for (const [path, want] of Object.entries(expected ?? {})) {
     const got = at(actual, path);
-    const negated = want && typeof want === "object" && !Array.isArray(want) && Object.keys(want).length === 1 && "$not" in want;
+    const only = (k) => want && typeof want === "object" && !Array.isArray(want) && Object.keys(want).length === 1 && k in want;
     const ok = want === "$absent" ? got === undefined
       : want === "$present" ? got !== undefined
-        : negated ? got !== undefined && canonical(got) !== canonical(want.$not) : canonical(got) === canonical(want);
+        : only("$not") ? got !== undefined && canonical(got) !== canonical(want.$not)
+          : only("$prefix") ? typeof got === "string" && got.startsWith(want.$prefix)
+            : canonical(got) === canonical(want);
     if (!ok) return `${label} ${path}: expected ${JSON.stringify(want)}, got ${JSON.stringify(got)}`;
   }
   return null;
@@ -161,11 +178,16 @@ async function upload(value) {
   }
   return Object.fromEntries(await Promise.all(Object.entries(value).map(async ([k, v]) => [k, await upload(v)])));
 }
+// What the fixtures send the upstream (creating a video, for one) is counted
+// apart from the cases.
+const beforeFixtures = (await received()).count;
 for (const fixture of inventory.fixtures ?? []) {
   const made = await owner(fixture.call)[fixture.call.split(".").at(-1)](await upload(fixture.args));
   bound[fixture.bind] = made[fixture.take];
   assert.ok(bound[fixture.bind], `fixture ${fixture.bind}: no ${fixture.take}`);
 }
+
+const fixtureRequests = (await received()).count - beforeFixtures;
 
 // One call of the endpoint's SDK method: path parameters (`path`, in order)
 // first, then the body or query, as the SDK takes them.
@@ -176,9 +198,10 @@ async function call(body) {
     delete body[name];
     return value;
   });
-  // A call with path parameters takes no body or query here: anything left
-  // would reach the SDK as request options, which it drops.
-  if (args.length > 0) assert.deepEqual(Object.keys(body), [], `${surface.call}: fields besides its path`);
+  // A call with path parameters takes no body or query unless the surface
+  // says so (`rest`): anything left would reach the SDK as request options,
+  // which it drops.
+  if (args.length > 0 && !surface.rest) assert.deepEqual(Object.keys(body), [], `${surface.call}: fields besides its path`);
   const rest = Object.keys(body).length > 0 ? [body] : [];
   return owner(surface.call)[method](...args, ...rest);
 }
@@ -209,8 +232,11 @@ async function result(value, streamed) {
       return { data: JSON.parse(JSON.stringify(value.data)), has_more: value.has_more ?? null };
     case "content":
       return { text: await value.text() };
+    case "bytes":
+      return { length: (await value.arrayBuffer()).byteLength, content_type: value.headers.get("content-type") };
     default:
-      return JSON.parse(JSON.stringify(value));
+      // A plain-text answer (a transcription as `text`) is `{text}`.
+      return typeof value === "string" ? { text: value } : JSON.parse(JSON.stringify(value));
   }
 }
 const substitute = (value) => JSON.parse(JSON.stringify(value), (_, v) => (typeof v === "string" && Object.hasOwn(bound, v) ? bound[v] : v));
@@ -234,19 +260,25 @@ for (const row of inventory.rows) {
     dispatched += reached;
     if (outcome.error) {
       const { error } = outcome;
-      if (!(error instanceof OpenAI.APIError)) {
-        failures.push({ ...where, problem: `not an API error: ${error?.message ?? error}` });
+      // An `APIError` without a status (`APIConnectionError`) got no HTTP
+      // answer: the connection failed, which is not a refusal.
+      if (!(error instanceof OpenAI.APIError) || error.status === undefined) {
+        const cause = error?.cause ? `: ${error.cause.code ?? ""} ${error.cause.message ?? error.cause}` : "";
+        failures.push({ ...where, problem: `not an API error: ${error?.constructor?.name ?? typeof error}: ${error?.message ?? error}${cause}` });
         continue;
       }
-      const observed = { status: error.status, type: error.type ?? null, code: error.code ?? null, param: error.param ?? null, message: error.message };
+      // `message` is the API body's own, not the SDK's rendering of it.
+      const observed = { status: error.status, type: error.type ?? null, code: error.code ?? null, param: error.param ?? null, message: error.error?.message ?? null };
       if (c.expect !== "refused") {
         failures.push({ ...where, problem: "refused; the inventory says accepted", observed });
         continue;
       }
       refused++;
       const want = c.error;
+      // A refusal's `message` is compared only where the inventory states one.
       if (observed.status !== want.status || observed.type !== want.type
-          || observed.code !== want.code || observed.param !== want.param) {
+          || observed.code !== want.code || observed.param !== want.param
+          || ("message" in want && observed.message !== want.message)) {
         failures.push({ ...where, problem: "refused with another error", expected: want, observed });
       }
       continue;
@@ -261,4 +293,4 @@ for (const row of inventory.rows) {
     if (problem) failures.push({ ...where, problem });
   }
 }
-process.stdout.write(JSON.stringify({ sdk: SDK, accepted, refused, dispatched, failures }));
+process.stdout.write(JSON.stringify({ sdk: SDK, accepted, refused, dispatched, fixtures: fixtureRequests, failures }));

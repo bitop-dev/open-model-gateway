@@ -3,9 +3,11 @@ use super::super::responses::{message, name, string, validate};
 use super::*;
 use serde::Deserialize;
 
+mod controls;
 mod native;
 mod omitted;
 mod system;
+use controls::{automatic_cache, thinking};
 use native::native_messages;
 use omitted::{check_omitted, null_only};
 use system::{check_placement, system_message};
@@ -35,9 +37,10 @@ pub struct Request {
     thinking: Option<Value>,
     output_config: Option<Value>,
     context_management: Option<Value>,
-    // `Omitted`: options outside the grammar, taken only as their omission.
+    /// The top-level cache hint (`controls::automatic_cache`).
     #[serde(default)]
     cache_control: Option<Value>,
+    // `Omitted`: options outside the grammar, taken only as their omission.
     #[serde(default)]
     container: Option<Value>,
     #[serde(default)]
@@ -175,24 +178,6 @@ fn push_image(content: &mut Option<Content>, image: ImageInput) {
     };
     parts.push(Part::Image(image));
     *content = Some(Content::Parts(parts));
-}
-fn thinking(value: &Value, maximum: u32) -> Result<()> {
-    object(value, &["type", "budget_tokens", "display"], "thinking")?;
-    match value["type"].as_str() {
-        Some("adaptive" | "disabled") if value.get("budget_tokens").is_none() => {}
-        Some("enabled")
-            if value["budget_tokens"]
-                .as_u64()
-                .is_some_and(|n| n >= 1024 && n < maximum as u64) => {}
-        _ => return Err(invalid("thinking")),
-    }
-    if value
-        .get("display")
-        .is_some_and(|v| !v.is_null() && !matches!(v.as_str(), Some("summarized" | "omitted")))
-    {
-        return Err(invalid("thinking.display"));
-    }
-    Ok(())
 }
 fn output(value: &Value) -> Result<()> {
     object(value, &["effort", "format", "task_budget"], "output_config")?;
@@ -689,6 +674,7 @@ impl Request {
             ..Default::default()
         };
         check_placement(&self.messages)?;
+        automatic_cache(self.cache_control, &mut options)?;
         let mut messages = vec![];
         system_messages(self.system.as_ref(), &mut options, &mut messages)?;
         // Kept as the native envelope: moved, not copied (#872).
@@ -753,10 +739,10 @@ pub struct CountRequest {
     tool_choice: Option<Value>,
     thinking: Option<Value>,
     output_config: Option<Value>,
-    /// A count's documented options outside the grammar (`check_omitted`):
-    /// `cache_control` and `speed`.
+    /// The top-level cache hint (`controls::automatic_cache`).
     #[serde(default)]
     cache_control: Option<Value>,
+    /// A count's documented option outside the grammar (`check_omitted`).
     #[serde(default)]
     speed: Option<Value>,
 }

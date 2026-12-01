@@ -1,0 +1,31 @@
+{
+ "endpoints": ["GET /v1/videos/{id}"],
+ "kind": "object",
+ "test": "apps/gateway/src/protocols/sdk_inventory_tests.rs::openai_sdks_videos",
+ "route": "An `openai_compatible` connection to a mock server of the OpenAI video contract (`clip-1`, 4 or 8 seconds at 1280x720, priced per second); nothing polls, so a video stays `queued`.",
+ "surfaces": {
+  "openai-node": {
+   "package": "openai@7.63.0",
+   "call": "videos.retrieve",
+   "path": [
+    "video_id"
+   ],
+   "declarations": [
+    "node_modules/openai/resources/videos.d.ts",
+    "node_modules/openai/core/pagination.d.ts"
+   ]
+  },
+  "openai-python": {
+   "package": "openai==3.51.0",
+   "call": "videos.retrieve"
+  }
+ },
+ "base": {"video_id": "$video"},
+ "fixtures": [{"bind": "$video", "call": "videos.create", "args": {"model": "company/video", "prompt": "a wave"}, "take": "id"}],
+ "rows": [
+  {"field": "video_id", "cases": [
+   {"expect": "accepted", "set": {}, "response": {"id": "$video", "object": "video"}, "upstream": {"$bytes": 0, "$method": "GET", "$path": {"$prefix": "/v1/videos/vid_"}}},
+   {"expect": "refused", "set": {"video_id": "video_00000000000000000000000000"}, "error": {"status": 404, "type": "invalid_request_error", "code": "not_found", "param": null}}
+  ]}
+ ]
+}

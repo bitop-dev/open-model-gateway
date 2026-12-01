@@ -16,14 +16,14 @@ use crate::{
     http,
     inference::{Engine, EngineLimits, error::InferenceError},
     providers::{
-        ProviderAdapter, ProviderRegistry,
+        ProviderRegistry,
         anthropic::AnthropicAdapter,
         openai::OpenAiAdapter,
         secrets::{Secret, SecretResolver},
     },
     store::Store,
 };
-use axum::{Router, body::Bytes, http::Uri, response::IntoResponse};
+use axum::Router;
 use serde_json::{Value, json};
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -187,9 +187,11 @@ fn every_inventory_row_is_proven_or_not_applicable() {
                                 "{file}: `{field}`: a refused case states status, type and message"
                             );
                         }
-                        // The OpenAI error shape the SDK raises, whole.
+                        // The OpenAI error shape the SDK raises, whole, and
+                        // optionally its exact message.
                         Some("refused") => {
                             let error = &case["error"];
+                            let message = error.get("message");
                             assert!(
                                 case.get("upstream").is_none()
                                     && case.get("response").is_none()
@@ -197,8 +199,12 @@ fn every_inventory_row_is_proven_or_not_applicable() {
                                     && error["type"].is_string()
                                     && error["code"].is_string()
                                     && (error["param"].is_null() || error["param"].is_string())
-                                    && error.as_object().is_some_and(|e| e.len() == 4),
-                                "{file}: `{field}`: a refused case states status, type, code and param"
+                                    && message
+                                        .is_none_or(|m| m.as_str().is_some_and(|m| !m.is_empty()))
+                                    && error.as_object().is_some_and(
+                                        |e| e.len() == 4 + usize::from(message.is_some())
+                                    ),
+                                "{file}: `{field}`: a refused case states status, type, code and param (and may state message)"
                             );
                         }
                         other => panic!("{file}: `{field}`: expect {other:?}"),
@@ -219,6 +225,9 @@ fn every_inventory_row_is_proven_or_not_applicable() {
 fn anthropic_kind(doc: &Value) -> bool {
     matches!(doc["kind"].as_str(), Some("messages" | "count_tokens"))
 }
+
+mod upstream_tests;
+use upstream_tests as upstream;
 
 struct Resolver;
 impl SecretResolver for Resolver {
@@ -242,83 +251,6 @@ impl Server {
         let task = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
         Self { base, task }
     }
-}
-
-/// The OpenAI upstream's answer (a reply whose text is the request it
-/// received), or `None` for a path no OpenAI route is.
-fn echo(path: &str, request: &Value) -> Option<(bool, String)> {
-    let text = request.to_string();
-    let stream = request["stream"] == true;
-    let body = match (path, stream) {
-        ("/v1/chat/completions", false) => json!({
-            "id":"upstream","object":"chat.completion","created":0,"model":"private",
-            "choices":[{"index":0,"message":{"role":"assistant","content":text},"finish_reason":"stop"}],
-            "usage":{"prompt_tokens":3,"completion_tokens":2,"total_tokens":5}})
-        .to_string(),
-        ("/v1/chat/completions", true) => [
-            json!({"id":"upstream","object":"chat.completion.chunk","created":0,"model":"private","choices":[{"index":0,"delta":{"role":"assistant","content":text},"finish_reason":null}]}),
-            json!({"id":"upstream","object":"chat.completion.chunk","created":0,"model":"private","choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}),
-            json!({"id":"upstream","object":"chat.completion.chunk","created":0,"model":"private","choices":[],"usage":{"prompt_tokens":3,"completion_tokens":2,"total_tokens":5}}),
-        ]
-        .iter()
-        .map(|c| format!("data: {c}\n\n"))
-        .chain(["data: [DONE]\n\n".to_owned()])
-        .collect(),
-        ("/v1/responses", stream) => {
-            let message = json!({"id":"m","type":"message","role":"assistant","status":"completed","content":[{"type":"output_text","text":text,"annotations":[]}]});
-            let response = json!({"id":"upstream","object":"response","created_at":0,"model":"private","status":"completed","output":[message],"usage":{"input_tokens":3,"output_tokens":2,"total_tokens":5}});
-            if !stream {
-                response.to_string()
-            } else {
-                [
-                    json!({"type":"response.created","response":{"id":"upstream","object":"response","created_at":0,"model":"private","status":"in_progress","output":[]}}),
-                    json!({"type":"response.output_item.added","output_index":0,"item":{"id":"m","type":"message","role":"assistant","status":"in_progress","content":[]}}),
-                    json!({"type":"response.content_part.added","output_index":0,"item_id":"m","content_index":0,"part":{"type":"output_text","text":"","annotations":[]}}),
-                    json!({"type":"response.output_text.delta","output_index":0,"item_id":"m","content_index":0,"delta":text}),
-                    json!({"type":"response.output_text.done","output_index":0,"item_id":"m","content_index":0,"text":text}),
-                    json!({"type":"response.content_part.done","output_index":0,"item_id":"m","content_index":0,"part":{"type":"output_text","text":text,"annotations":[]}}),
-                    json!({"type":"response.output_item.done","output_index":0,"item":message}),
-                    json!({"type":"response.completed","response":response}),
-                ]
-                .iter()
-                .map(|e| format!("event: {}\ndata: {e}\n\n", e["type"].as_str().unwrap()))
-                .collect()
-            }
-        }
-        ("/v1/messages", false) => json!({
-            "id":"msg_upstream","type":"message","role":"assistant","model":"private",
-            "content":[{"type":"text","text":text}],"stop_reason":"end_turn","stop_sequence":null,
-            "usage":anthropic_usage(2)})
-        .to_string(),
-        ("/v1/messages", true) => [
-            json!({"type":"message_start","message":{"id":"msg_upstream","type":"message","role":"assistant","model":"private","content":[],"stop_reason":null,"stop_sequence":null,"usage":anthropic_usage(0)}}),
-            json!({"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}),
-            json!({"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":text}}),
-            json!({"type":"content_block_stop","index":0}),
-            json!({"type":"message_delta","delta":{"stop_reason":"end_turn","stop_sequence":null},"usage":{"output_tokens":2}}),
-            json!({"type":"message_stop"}),
-        ]
-        .iter()
-        .map(|e| format!("event: {}\ndata: {e}\n\n", e["type"].as_str().unwrap()))
-        .collect(),
-        ("/v1/messages/count_tokens", _) => json!({"input_tokens": 7}).to_string(),
-        ("/v1/embeddings", _) => {
-            let count = request["input"].as_array().map_or(1, Vec::len);
-            json!({"object":"list","model":"private",
-                "data":(0..count).map(|i| json!({"object":"embedding","index":i,"embedding":[0.25,-0.5,1.0]})).collect::<Vec<_>>(),
-                "usage":{"prompt_tokens":3,"total_tokens":3}})
-            .to_string()
-        }
-        _ => return None,
-    };
-    Some((stream, body))
-}
-
-/// Anthropic usage with its cache fields: a route priced with cache rates
-/// settles only on known cache usage (here none).
-fn anthropic_usage(output: u64) -> Value {
-    json!({"input_tokens":3,"output_tokens":output,"cache_creation_input_tokens":0,"cache_read_input_tokens":0,
-        "cache_creation":{"ephemeral_5m_input_tokens":0,"ephemeral_1h_input_tokens":0}})
 }
 
 /// One runner over one inventory file: its JSON report.
@@ -396,14 +328,6 @@ fn runners(anthropic: bool) -> Vec<(&'static str, Vec<String>)> {
     runners
 }
 
-/// What the mock upstream has received: how many requests, and the last
-/// body.
-#[derive(Default)]
-struct Received {
-    count: usize,
-    last: Value,
-}
-
 async fn prove_inventory(pool: sqlx::PgPool, files: &[&str]) {
     let anthropic = anthropic_kind(&read_json(&inventory_dir().join(files[0])));
     assert!(
@@ -412,42 +336,8 @@ async fn prove_inventory(pool: sqlx::PgPool, files: &[&str]) {
             .all(|f| anthropic_kind(&read_json(&inventory_dir().join(f))) == anthropic),
         "a group's files run on one route"
     );
-    let received = Arc::new(Mutex::new(Received::default()));
-    let (recorder, reader) = (received.clone(), received.clone());
-    let upstream = Server::start(
-        Router::new()
-            .route(
-                "/__inventory/received",
-                axum::routing::get(move || {
-                    let r = reader.lock().unwrap();
-                    std::future::ready(axum::Json(json!({"count": r.count, "last": r.last})))
-                }),
-            )
-            .fallback(move |uri: Uri, bytes: Bytes| {
-                let recorder = recorder.clone();
-                async move {
-                    // Counted before anything else: a request of any shape
-                    // to any path reached the provider.
-                    let request: Value = serde_json::from_slice(&bytes)
-                        .unwrap_or_else(|_| json!({"$unparsed": bytes.len()}));
-                    {
-                        let mut r = recorder.lock().unwrap();
-                        r.count += 1;
-                        r.last = request.clone();
-                    }
-                    let Some((stream, body)) = echo(uri.path(), &request) else {
-                        return axum::http::StatusCode::INTERNAL_SERVER_ERROR.into_response();
-                    };
-                    let media = if stream {
-                        "text/event-stream"
-                    } else {
-                        "application/json"
-                    };
-                    ([("content-type", media)], body).into_response()
-                }
-            }),
-    )
-    .await;
+    let received = Arc::new(Mutex::new(upstream::Received::default()));
+    let upstream = Server::start(upstream::router(received.clone())).await;
     let store = Store::new(pool.clone());
     let keys = bootstrap::seed(&store, Environment::Development)
         .await
@@ -468,15 +358,26 @@ async fn prove_inventory(pool: sqlx::PgPool, files: &[&str]) {
          INSERT INTO deployments(id,model_id,provider_connection_id,upstream_model,enabled)
           SELECT gen_random_uuid(),m.id,d.provider_connection_id,'private-embed',true FROM models m
           CROSS JOIN (SELECT provider_connection_id FROM deployments LIMIT 1) d WHERE m.public_name='company/embed';
+         INSERT INTO models(id,public_name,supported_protocols) VALUES
+          (gen_random_uuid(),'company/image',ARRAY['images']),
+          (gen_random_uuid(),'company/voice',ARRAY['audio_speech']),
+          (gen_random_uuid(),'company/whisper',ARRAY['audio_transcriptions']),
+          (gen_random_uuid(),'company/video',ARRAY['videos']);
+         INSERT INTO deployments(id,model_id,provider_connection_id,upstream_model,enabled)
+          SELECT gen_random_uuid(),m.id,d.provider_connection_id,u.upstream,true FROM models m
+          JOIN (VALUES('company/image','gpt-image-1'),('company/voice','tts-1'),('company/whisper','whisper-1')) u(model,upstream) ON u.model=m.public_name
+          CROSS JOIN (SELECT provider_connection_id FROM deployments LIMIT 1) d;
          INSERT INTO workspace_model_grants(workspace_id,model_id,source)
-          SELECT w.id,m.id,'direct' FROM workspaces w CROSS JOIN models m WHERE m.public_name='company/embed';
+          SELECT w.id,m.id,'direct' FROM workspaces w CROSS JOIN models m
+          WHERE m.public_name IN ('company/embed','company/image','company/voice','company/whisper','company/video');
          UPDATE installation_settings SET file_batch_enabled=true,file_user_files_enabled=true;
          UPDATE workspace_type_policies SET concurrent_jobs=100;",
     )
     .execute(&pool)
     .await
     .unwrap();
-    let adapter: Arc<dyn ProviderAdapter> = if anthropic {
+    let mut registry = ProviderRegistry::default();
+    if anthropic {
         // The same seeded routes as one native Anthropic route, priced with
         // cache rates (`anthropic_price`).
         sqlx::raw_sql(
@@ -487,16 +388,31 @@ async fn prove_inventory(pool: sqlx::PgPool, files: &[&str]) {
         .await
         .unwrap();
         anthropic_price(&pool).await;
-        Arc::new(AnthropicAdapter::for_test(Arc::new(Resolver), endpoint))
+        registry
+            .register(Arc::new(AnthropicAdapter::for_test(
+                Arc::new(Resolver),
+                endpoint.clone(),
+            )))
+            .unwrap();
     } else {
         sqlx::query("INSERT INTO deployment_prices(id,deployment_id,input_microusd_per_million,output_microusd_per_million,input_token_limit,output_token_limit,pricing_version) SELECT gen_random_uuid(),id,1000000,1000000,100000,100,1 FROM deployments")
             .execute(&pool)
             .await
             .unwrap();
-        Arc::new(OpenAiAdapter::for_test(Arc::new(Resolver), endpoint))
-    };
-    let mut registry = ProviderRegistry::default();
-    registry.register(adapter).unwrap();
+        priced_media(&pool, &endpoint).await;
+        registry
+            .register(Arc::new(OpenAiAdapter::for_test(
+                Arc::new(Resolver),
+                endpoint.clone(),
+            )))
+            .unwrap();
+        for adapter in crate::providers::local::adapters(
+            Arc::new(Resolver),
+            crate::providers::local::endpoints::ApprovedEndpoints::for_test(&endpoint),
+        ) {
+            registry.register(adapter).unwrap();
+        }
+    }
     // A count file sends more counts in a minute than a key's default bounds
     // (`inference::count`); the fixture raises only those two bounds.
     let limits = EngineLimits {
@@ -522,17 +438,85 @@ async fn prove_inventory(pool: sqlx::PgPool, files: &[&str]) {
             )
             .await;
             assert_eq!(report["sdk"], sdk);
-            assert!(
-                report["accepted"].as_u64().unwrap() > 0,
-                "{sdk} {file}: nothing accepted"
+            let doc = read_json(&inventory_dir().join(file));
+            let cases = doc["rows"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter_map(|r| r["cases"].as_array())
+                .map(Vec::len)
+                .sum::<usize>() as u64;
+            assert_eq!(
+                report["accepted"].as_u64().unwrap() + report["refused"].as_u64().unwrap(),
+                cases,
+                "{sdk} {file}: every case ran and ended as the inventory says"
             );
             assert_eq!(
                 (received.lock().unwrap().count - before) as u64,
-                report["dispatched"].as_u64().unwrap(),
+                report["dispatched"].as_u64().unwrap() + report["fixtures"].as_u64().unwrap(),
                 "{sdk} {file}: the upstream saw requests the runner did not account for"
             );
         }
     }
+}
+
+/// The v3 prices media needs: `company/image` prices its image input tokens
+/// (an edit is refused without that line), and `company/video`, on an
+/// `openai_compatible` connection to the mock (the video contract), takes 4
+/// or 8 seconds at 1280x720 and prices its seconds. Video outputs are
+/// allowed; nothing polls, so a video stays as the server first reports it.
+async fn priced_media(pool: &sqlx::PgPool, endpoint: &str) {
+    use crate::{
+        billing::v3::Meter,
+        jobs::db_tests::{line, na},
+    };
+    let latest = "INSERT INTO deployment_prices(id,deployment_id,input_token_limit,output_token_limit,pricing_version,price_lines,max_units,created_at)
+        SELECT gen_random_uuid(),d.id,1000,100,3,$2,'{}',clock_timestamp()+interval '1 second'
+        FROM deployments d JOIN models m ON m.id=d.model_id WHERE m.public_name=$1";
+    // `Meter::ALL` holds the meters every price states; the image input
+    // token and video second lines are added beside them.
+    let mut image: Vec<Value> = Meter::ALL
+        .into_iter()
+        .map(|m| match m {
+            Meter::InputTokens | Meter::OutputTokens => line(m, "1000000", 1_000_000),
+            Meter::OutputImages | Meter::Requests => line(m, "0", 1),
+            _ => na(m),
+        })
+        .collect();
+    image.push(line(Meter::InputImageTokens, "1000000", 1_000_000));
+    sqlx::query(latest)
+        .bind("company/image")
+        .bind(json!(image))
+        .execute(pool)
+        .await
+        .unwrap();
+    sqlx::query("INSERT INTO provider_connections(id,name,provider,credential_ref,endpoint,enabled) VALUES(gen_random_uuid(),'Video server','openai_compatible','none',$1,true)")
+        .bind(endpoint)
+        .execute(pool)
+        .await
+        .unwrap();
+    sqlx::query("INSERT INTO deployments(id,model_id,provider_connection_id,upstream_model,enabled,video_seconds,video_sizes) SELECT gen_random_uuid(),m.id,c.id,'clip-1',true,'{4,8}','{1280x720}' FROM models m, provider_connections c WHERE m.public_name='company/video' AND c.provider='openai_compatible'")
+        .execute(pool)
+        .await
+        .unwrap();
+    let mut video: Vec<Value> = Meter::ALL
+        .into_iter()
+        .map(|m| match m {
+            Meter::Requests => line(m, "0", 1),
+            _ => na(m),
+        })
+        .collect();
+    video.push(line(Meter::OutputVideoSecondsMs, "100000", 1000));
+    sqlx::query(latest)
+        .bind("company/video")
+        .bind(json!(video))
+        .execute(pool)
+        .await
+        .unwrap();
+    sqlx::query("UPDATE installation_settings SET file_video_enabled=true WHERE singleton")
+        .execute(pool)
+        .await
+        .unwrap();
 }
 
 /// The executable inventory files, by the test that runs them.
@@ -559,6 +543,28 @@ const GROUPS: &[(&str, &[&str])] = &[
             "batches-retrieve.json",
             "batches-cancel.json",
         ],
+    ),
+    (
+        "openai_sdks_images",
+        &["images-generations.json", "images-edits.json"],
+    ),
+    (
+        "openai_sdks_audio",
+        &["audio-speech.json", "audio-transcriptions.json"],
+    ),
+    (
+        "openai_sdks_videos",
+        &[
+            "videos-create.json",
+            "videos-list.json",
+            "videos-retrieve.json",
+            "videos-content.json",
+            "videos-delete.json",
+        ],
+    ),
+    (
+        "openai_sdks_realtime",
+        &["realtime-client-secrets.json", "realtime-calls.json"],
     ),
     ("anthropic_sdks_messages", &["messages.json"]),
     (
@@ -596,6 +602,7 @@ fn every_executable_inventory_file_is_run() {
                 "responses",
                 "page",
                 "content",
+                "bytes",
                 "object",
                 "messages",
                 "count_tokens",
@@ -694,6 +701,22 @@ async fn openai_sdks_files(pool: sqlx::PgPool) {
 #[dbtest::test]
 async fn openai_sdks_batches(pool: sqlx::PgPool) {
     prove_inventory(pool, group("openai_sdks_batches")).await;
+}
+#[dbtest::test]
+async fn openai_sdks_images(pool: sqlx::PgPool) {
+    prove_inventory(pool, group("openai_sdks_images")).await;
+}
+#[dbtest::test]
+async fn openai_sdks_audio(pool: sqlx::PgPool) {
+    prove_inventory(pool, group("openai_sdks_audio")).await;
+}
+#[dbtest::test]
+async fn openai_sdks_videos(pool: sqlx::PgPool) {
+    prove_inventory(pool, group("openai_sdks_videos")).await;
+}
+#[dbtest::test]
+async fn openai_sdks_realtime(pool: sqlx::PgPool) {
+    prove_inventory(pool, group("openai_sdks_realtime")).await;
 }
 #[dbtest::test]
 async fn anthropic_sdks_messages(pool: sqlx::PgPool) {

@@ -10,6 +10,7 @@
 //! value fails the request's parse like any unsupported field (400): an
 //! option the gateway does not run is refused, never dropped. Nothing here
 //! is kept or forwarded upstream.
+use crate::inference::error::InferenceError;
 use serde::{Deserialize, Deserializer, de::Error};
 use serde_json::Value;
 use std::marker::PhantomData;
@@ -35,6 +36,18 @@ impl<'de, D: Omission> Deserialize<'de> for Omitted<D> {
         }
     }
 }
+/// An option kept as sent (`#[serde(default)] Option<Value>`: absent and
+/// null are both `None`), for a route that refuses any other value naming
+/// the option rather than failing the parse: `Ok` when it is its omission.
+pub(super) fn named<D: Omission>(
+    field: &'static str,
+    sent: Option<&Value>,
+) -> Result<(), InferenceError> {
+    match sent {
+        Some(value) if !D::omits(value) => Err(InferenceError::InvalidField(field)),
+        _ => Ok(()),
+    }
+}
 // Each marker is an empty enum whose `omits` lists the values that mean
 // the option's omission.
 macro_rules! omissions {
@@ -52,6 +65,9 @@ omissions! {
     Null: |v| v.is_null();
     // Null or `false` (`logprobs`, `store`, `background`).
     NullOrFalse: |v| v.is_null() || *v == Value::Bool(false);
+    // Null or zero (images' `partial_images`: nothing streams, so no
+    // partial image is ever sent).
+    NullOrZero: |v| v.is_null() || v.as_f64() == Some(0.0);
     // `true` (Chat's `parallel_tool_calls`, which the SDK does not make
     // nullable).
     True: |v| *v == Value::Bool(true);
@@ -87,6 +103,21 @@ mod tests {
         }
         assert!(takes::<NullOrFalse>(json!(false)) && !takes::<NullOrFalse>(json!(true)));
         assert!(!takes::<NullOrFalse>(json!(0)));
+        for v in [json!(0), json!(0.0), json!(null)] {
+            assert!(takes::<NullOrZero>(v));
+        }
+        for v in [json!(1), json!(0.5), json!("0"), json!(false)] {
+            assert!(!takes::<NullOrZero>(v));
+        }
+        assert_eq!(named::<Null>("style", None), Ok(()));
+        assert_eq!(
+            named::<Null>("style", Some(&json!("vivid"))),
+            Err(InferenceError::InvalidField("style"))
+        );
+        assert_eq!(
+            named::<NullOrZero>("partial_images", Some(&json!(0))),
+            Ok(())
+        );
         assert!(takes::<True>(json!(true)) && !takes::<True>(json!(null)));
         assert!(!takes::<True>(json!(false)));
         assert!(takes::<NullOrTrue>(json!(null)) && !takes::<NullOrTrue>(json!(false)));

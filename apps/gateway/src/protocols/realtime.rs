@@ -152,6 +152,9 @@ fn model_param(uri: &Uri) -> Result<String, &'static str> {
 }
 
 /// `POST /v1/realtime/client_secrets` and `/v1/realtime/calls`: explicit.
+/// The body is not read here; the HTTP layer reads (and drops) a bounded
+/// amount of it before this answer (`http::refused_body`), so a client still
+/// streaming its form reads the refusal.
 pub async fn unsupported_route() -> Response {
     unsupported(
         "Ephemeral client secrets and WebRTC/SIP calls are not supported; connect to GET /v1/realtime over WebSocket with an inference key",

@@ -611,34 +611,80 @@ async fn inference_openapi_completed_area_fixtures(pool: PgPool) {
             (at, json!("0x1")),
         ]
     };
-    fixtures
-        .body_vectors(
-            "POST",
-            "/v1/images/generations",
-            images_valid(),
-            &[],
-            &straddle("/size"),
-            send("/v1/images/generations"),
-        )
-        .await;
-    fixtures
-        .body_vectors(
-            "POST",
-            "/v1/images/generations",
-            json!([
-                "company/smart",
-                "a red dot",
-                2,
-                "1024x1024",
-                "low",
-                "b64_json",
-                7
-            ]),
-            &[],
-            &straddle("/3"),
-            send("/v1/images/generations"),
-        )
-        .await;
+    // The options outside the subset as their omission, each arm once
+    // (null; `partial_images` 0, `stream` false), and `user` as a label.
+    let mut omitted = images_valid();
+    for field in [
+        "background",
+        "complexity",
+        "frame_count",
+        "frame_duration_ms",
+        "moderation",
+        "output_compression",
+        "output_format",
+        "partial_images",
+        "safety_identifier",
+        "stream",
+        "style",
+        "svg",
+    ] {
+        omitted[field] = Value::Null;
+    }
+    omitted["user"] = json!("client-case");
+    let mut defaults = omitted.clone();
+    defaults["partial_images"] = json!(0);
+    defaults["stream"] = json!(false);
+    for valid in [images_valid(), omitted, defaults] {
+        fixtures
+            .body_vectors(
+                "POST",
+                "/v1/images/generations",
+                valid,
+                &[],
+                &straddle("/size"),
+                send("/v1/images/generations"),
+            )
+            .await;
+    }
+    // Every position, the options outside the subset as their omission:
+    // null, and `partial_images` 0 and `stream` false (positions 15, 17).
+    let mut positional = json!([
+        "company/smart",
+        "a red dot",
+        2,
+        "1024x1024",
+        "low",
+        "b64_json",
+        7,
+        "client-case",
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        0,
+        null,
+        false,
+        null,
+        null
+    ]);
+    let mut nulls = positional.clone();
+    nulls[15] = Value::Null;
+    nulls[17] = Value::Null;
+    for valid in [positional.take(), nulls] {
+        fixtures
+            .body_vectors(
+                "POST",
+                "/v1/images/generations",
+                valid,
+                &[],
+                &straddle("/3"),
+                send("/v1/images/generations"),
+            )
+            .await;
+    }
 
     // systemone: a string state and a JSON state, each in both wire forms. A
     // non-blank string has no length bounds to derive, so the fixture supplies
@@ -748,8 +794,13 @@ async fn inference_openapi_completed_area_fixtures(pool: PgPool) {
         "data:image/png;base64,{}",
         crate::inference::images::fixtures::encode_base64(&padded)
     );
+    // The options outside the subset ride along as their omission (null;
+    // `partial_images` 0), and `user` as a client label.
     let body = json!({"model":"company/smart","prompt":"add a hat",
-        "images":[{"image_url":edit_url}],"n":1,"size":"1024x1024","quality":"low","response_format":"b64_json","stream":false});
+        "images":[{"image_url":edit_url}],"n":1,"size":"1024x1024","quality":"low","response_format":"b64_json","stream":false,
+        "user":"client-case","partial_images":0,"background":null,"input_fidelity":null,"output_format":null,
+        "output_compression":null,"moderation":null,"safety_identifier":null,"markup":null,"complexity":null,
+        "frame_count":null,"frame_duration_ms":null,"svg":null});
     let response = app
         .clone()
         .oneshot(
@@ -845,12 +896,17 @@ async fn inference_openapi_completed_area_fixtures(pool: PgPool) {
     owned.extend(candidates("/images/0/image_url", &edit_url));
     let with_mask: Vec<(&str, Value)> =
         owned.iter().map(|(a, v)| (a.as_str(), v.clone())).collect();
-    for (mask, candidates) in [
-        (json!({"image_url": mask_url}), with_mask.as_slice()),
-        (Value::Null, borrowed.as_slice()),
+    for (mask, partial_images, candidates) in [
+        (
+            json!({"image_url": mask_url}),
+            json!(0),
+            with_mask.as_slice(),
+        ),
+        (Value::Null, Value::Null, borrowed.as_slice()),
     ] {
         let mut valid = body.clone();
         valid["mask"] = mask;
+        valid["partial_images"] = partial_images;
         fixtures
             .body_vectors(
                 "POST",
@@ -2215,9 +2271,18 @@ fn generation_full_requests(path: &str, file: &str) -> Vec<Value> {
         // Anthropic's defaults, each its omission (#562).
         automatic["service_tier"] = json!("auto");
         automatic["speed"] = json!("standard");
+        // Automatic prompt caching: a top-level cache hint (#562).
+        automatic["cache_control"] = json!({"type":"ephemeral","ttl":"1h"});
     }
     cases.push(automatic.clone());
     cases.push(generation_positional(path, &automatic));
+    if path == "/v1/messages" {
+        // Thinking turned off the `between_tools` way (#562).
+        let mut off = automatic.clone();
+        off["thinking"] = json!({"type":"between_tools"});
+        cases.push(generation_positional(path, &off));
+        cases.push(off);
+    }
     for variant in variants {
         cases.push(variant.clone());
         cases.push(generation_positional(path, &variant));

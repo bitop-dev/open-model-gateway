@@ -9,7 +9,6 @@ use super::*;
 /// is forwarded; any other value is refused by name, never dropped.
 pub(super) fn check_omitted(request: &Request) -> Result<()> {
     for (field, value, default) in [
-        ("cache_control", &request.cache_control, None),
         ("container", &request.container, None),
         ("diagnostics", &request.diagnostics, None),
         ("inference_geo", &request.inference_geo, None),

@@ -1,0 +1,41 @@
+{
+ "endpoints": ["GET /v1/videos/{id}/content"],
+ "kind": "content",
+ "test": "apps/gateway/src/protocols/sdk_inventory_tests.rs::openai_sdks_videos",
+ "route": "An `openai_compatible` connection to a mock server of the OpenAI video contract (`clip-1`, 4 or 8 seconds at 1280x720, priced per second); nothing polls, so a video stays `queued`.",
+ "surfaces": {
+  "openai-node": {
+   "package": "openai@7.63.0",
+   "call": "videos.downloadContent",
+   "path": [
+    "video_id"
+   ],
+   "rest": true,
+   "declarations": [
+    "node_modules/openai/resources/videos.d.ts",
+    "node_modules/openai/core/pagination.d.ts"
+   ],
+   "interfaces": {
+    "": "VideoDownloadContentParams"
+   }
+  },
+  "openai-python": {
+   "package": "openai==3.51.0",
+   "call": "videos.download_content",
+   "typeddicts": {
+    "": "openai.types.video_download_content_params:VideoDownloadContentParams"
+   }
+  }
+ },
+ "base": {"video_id": "$video"},
+ "fixtures": [{"bind": "$video", "call": "videos.create", "args": {"model": "company/video", "prompt": "a wave"}, "take": "id"}],
+ "rows": [
+  {"field": "video_id", "cases": [
+   {"expect": "refused", "set": {}, "error": {"status": 400, "type": "invalid_request_error", "code": "video_not_ready", "param": null, "message": "Video content is available once the video is completed"}},
+   {"expect": "refused", "set": {"video_id": "video_00000000000000000000000000"}, "error": {"status": 404, "type": "invalid_request_error", "code": "not_found", "param": null}}
+  ]},
+  {"field": "variant", "cases": [
+   {"expect": "refused", "set": {"variant": "thumbnail"}, "error": {"status": 400, "type": "invalid_request_error", "code": "video_not_ready", "param": null}}
+  ]}
+ ]
+}

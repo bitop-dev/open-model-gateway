@@ -758,16 +758,15 @@ async fn upload_pipeline_limits_and_interruptions(pool: PgPool) {
             .await
             .unwrap();
     assert_eq!(live, 0);
-    // Refused before its file is read, an upload still reads what is left
-    // of the body, up to FORM_OVERHEAD, so a client still sending gets the
-    // answer: a small form to its end, a large one only that far.
-    for (size, whole) in [(10 * 1024, true), (200 * 1024, false)] {
+    // Refused before its file is read, an upload reads no further than the
+    // fields before the file: what is left is the HTTP layer's to read
+    // (`http::refused_body`), within its bounds, before the answer.
+    {
         use std::sync::atomic::{AtomicUsize, Ordering};
         let body = form(
             &[("purpose", "fine-tune")],
-            Some(("a.jsonl", &vec![b'x'; size])),
+            Some(("a.jsonl", &vec![b'x'; 200 * 1024])),
         );
-        let total = body.len().div_ceil(1024);
         let pulled = Arc::new(AtomicUsize::new(0));
         let counter = pulled.clone();
         let chunks: Vec<_> = body
@@ -783,15 +782,11 @@ async fn upload_pipeline_limits_and_interruptions(pool: PgPool) {
                 .unwrap_err(),
             UploadError::UnsupportedPurpose
         );
-        let pulled = pulled.load(Ordering::SeqCst);
-        let limit = usize::try_from(super::upload::FORM_OVERHEAD / 1024).unwrap();
-        if whole {
-            assert_eq!(pulled, total);
-        } else {
-            // The chunk holding the head, then the limit and the chunk that
-            // crosses it.
-            assert_eq!(pulled, 1 + limit + 1, "{total}");
-        }
+        assert_eq!(
+            pulled.load(Ordering::SeqCst),
+            1,
+            "the chunk holding the head"
+        );
     }
     let ok = form(&[("purpose", "evals")], Some(("e.jsonl", b"{}")));
     let stored = receive(&files, who, Some(&ct), stream(ok), 1 << 20)
