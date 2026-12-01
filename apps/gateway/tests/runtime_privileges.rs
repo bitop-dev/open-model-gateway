@@ -512,6 +512,16 @@ async fn scheduled_reports_run_as_runtime(pool: &PgPool) {
     open_model_gateway::scheduled_reports::tick(&store, &fence)
         .await
         .unwrap();
+    // In a week's first minute the latest complete week is delivered at 00:01,
+    // so nothing is due yet: the scheduler runs on the database clock here, so
+    // the test waits that minute out.
+    let wait: f64 = sqlx::query_scalar("SELECT GREATEST(0,extract(epoch FROM date_trunc('week',clock_timestamp(),'UTC')+interval '1 minute'-clock_timestamp()))::float8")
+        .fetch_one(pool)
+        .await
+        .unwrap();
+    if wait > 0.0 {
+        tokio::time::sleep(std::time::Duration::from_secs_f64(wait + 0.1)).await;
+    }
     sqlx::query("UPDATE report_schedules SET next_period_end=date_trunc('week',clock_timestamp(),'UTC')-interval '7 days',next_run_at=clock_timestamp()-interval '1 day' WHERE id=$1").bind(id).execute(pool).await.unwrap();
     open_model_gateway::scheduled_reports::tick(&store, &fence)
         .await

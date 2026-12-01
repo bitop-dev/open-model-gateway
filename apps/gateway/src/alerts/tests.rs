@@ -2884,6 +2884,14 @@ async fn requests_refused_by_a_failing_detector_count_in_the_error_rate(pool: Pg
     }
     // Not refused (another rule decided), or outside the window.
     for (refused, minutes) in [(false, 1), (true, 30)] {
+        // In a month's first half hour the back-dated row is in last month,
+        // which a new database has no partition of: create it the way the
+        // gateway creates month partitions.
+        sqlx::query("SELECT count(*) FROM omg_ensure_partitions(0,now()-make_interval(mins=>$1))")
+            .bind(minutes)
+            .fetch_one(&s.pool)
+            .await
+            .unwrap();
         event(s.team, s.key, "input", "detector_failed", refused, minutes)
             .execute(&s.pool)
             .await
