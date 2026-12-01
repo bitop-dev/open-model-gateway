@@ -247,8 +247,53 @@ async fn empty_chunks_count_and_an_ended_body_is_not_polled() {
     let request = axum::http::Request::post("/read-all")
         .body(Body::from_stream(ended))
         .unwrap();
+    let response = app.clone().oneshot(request).await.unwrap();
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+
+    // A body that failed is not polled again either (this one panics if
+    // it is).
+    let mut polls = 0;
+    let failed = futures_util::stream::poll_fn(move |_| {
+        polls += 1;
+        assert!(polls <= 1, "polled after it failed");
+        Poll::Ready(Some(Err::<Bytes, _>(std::io::Error::other("reset"))))
+    });
+    let request = axum::http::Request::post("/read-all")
+        .body(Body::from_stream(failed))
+        .unwrap();
     let response = app.oneshot(request).await.unwrap();
     assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+}
+
+/// An HTTP/2 request is answered at once: hyper ends an unread stream with
+/// a stream reset, never by closing the connection. (The gateway serves
+/// HTTP/1 today; the rule holds if HTTP/2 is turned on.)
+#[tokio::test]
+async fn an_http2_request_is_answered_at_once() {
+    use tower::ServiceExt;
+    let app = Router::new()
+        .route("/refuse", post(|| async { StatusCode::UNAUTHORIZED }))
+        .layer(middleware::from_fn(read_refused_body));
+    for (version, waits) in [
+        (axum::http::Version::HTTP_2, false),
+        (axum::http::Version::HTTP_11, true),
+    ] {
+        // A body that never arrives: a read would wait out `READ_TIME`.
+        let request = axum::http::Request::post("/refuse")
+            .version(version)
+            .body(Body::from_stream(futures_util::stream::pending::<
+                Result<Bytes, std::io::Error>,
+            >()))
+            .unwrap();
+        let started = std::time::Instant::now();
+        let response = app.clone().oneshot(request).await.unwrap();
+        assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+        assert_eq!(
+            started.elapsed() >= READ_TIME - Duration::from_millis(100),
+            waits,
+            "{version:?}"
+        );
+    }
 }
 
 /// What the layer leaves alone is answered at once, body unread: a
@@ -277,6 +322,11 @@ async fn what_it_leaves_alone_is_answered_at_once() {
             answered_within(&mut client, Duration::from_millis(500)).await,
             "{path}: no answer while the body is unread"
         );
+        // The final answer, not an interim `100 Continue` that would start
+        // the upload.
+        let mut first = [0u8; 12];
+        client.peek(&mut first).await.unwrap();
+        assert_ne!(&first, b"HTTP/1.1 100", "{path}: told the client to send");
         let text = response(&mut client).await;
         assert!(
             text.starts_with(&format!("HTTP/1.1 {status}")),
