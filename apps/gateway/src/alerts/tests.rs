@@ -913,6 +913,46 @@ async fn seed(pool: PgPool) -> Seed {
     }
 }
 
+/// One System One guardrail decision, `minutes_ago` before now. In a month's
+/// first minutes that instant is in last month, which a new database has no
+/// `guardrail_events` partition of (the table has no legacy partition): it is
+/// created the way the gateway creates month partitions, for the instant the
+/// row is written at.
+async fn guardrail_event(
+    pool: &PgPool,
+    workspace: Uuid,
+    key: Uuid,
+    stage: &str,
+    failure: &str,
+    refused: bool,
+    minutes_ago: i32,
+) {
+    let at: UtcInstant = sqlx::query_scalar("SELECT now()-make_interval(mins=>$1)")
+        .bind(minutes_ago)
+        .fetch_one(pool)
+        .await
+        .unwrap();
+    sqlx::query("SELECT count(*) FROM omg_ensure_partitions(0,$1)")
+        .bind(at)
+        .fetch_one(pool)
+        .await
+        .unwrap();
+    sqlx::query("INSERT INTO guardrail_events(id,root_request_id,workspace_id,api_key_id,rule_set_id,rule_id,revision,layer,stage,operation,model,streamed,detector_kind,category,action,count,refused,refuses,failure,created_at) VALUES($1,$2,$3,$4,$5,$6,1,'type_default',$7,'chat_completions','m',false,'systemone','moderation','detector_failed',1,$9,true,$8,$10)")
+        .bind(Uuid::now_v7())
+        .bind(Uuid::now_v7())
+        .bind(workspace)
+        .bind(key)
+        .bind(Uuid::now_v7())
+        .bind(Uuid::now_v7())
+        .bind(stage)
+        .bind(failure)
+        .bind(refused)
+        .bind(at)
+        .execute(pool)
+        .await
+        .unwrap();
+}
+
 /// One attempt with its reservation, `minutes_ago` before now.
 #[allow(clippy::too_many_arguments)]
 async fn attempt(
@@ -2849,25 +2889,6 @@ async fn requests_refused_by_a_failing_detector_count_in_the_error_rate(pool: Pg
         &format!("'workspace','{}','error_rate',15,50,4", s.team),
     )
     .await;
-    let event = |workspace: Uuid,
-                 key: Uuid,
-                 stage: &'static str,
-                 failure: &'static str,
-                 refused: bool,
-                 minutes: i32| {
-        sqlx::query("INSERT INTO guardrail_events(id,root_request_id,workspace_id,api_key_id,rule_set_id,rule_id,revision,layer,stage,operation,model,streamed,detector_kind,category,action,count,refused,refuses,failure,created_at) VALUES($1,$2,$3,$4,$5,$6,1,'type_default',$7,'chat_completions','m',false,'systemone','moderation','detector_failed',1,$9,true,$8,now()-make_interval(mins=>$10))")
-            .bind(Uuid::now_v7())
-            .bind(Uuid::now_v7())
-            .bind(workspace)
-            .bind(key)
-            .bind(Uuid::now_v7())
-            .bind(Uuid::now_v7())
-            .bind(stage)
-            .bind(failure)
-            .bind(refused)
-            .bind(minutes)
-    };
-    let refused = |workspace, key, stage, failure| event(workspace, key, stage, failure, true, 1);
     // None of these is the team's broken detector.
     for (workspace, key, stage, failure) in [
         (s.team, s.key, "input", "input_too_large"),
@@ -2877,17 +2898,20 @@ async fn requests_refused_by_a_failing_detector_count_in_the_error_rate(pool: Pg
         (s.personal, s.personal_key, "input", "detector_failed"),
         (s.personal, s.personal_key, "input", "detector_failed"),
     ] {
-        refused(workspace, key, stage, failure)
-            .execute(&s.pool)
-            .await
-            .unwrap();
+        guardrail_event(&s.pool, workspace, key, stage, failure, true, 1).await;
     }
     // Not refused (another rule decided), or outside the window.
     for (refused, minutes) in [(false, 1), (true, 30)] {
-        event(s.team, s.key, "input", "detector_failed", refused, minutes)
-            .execute(&s.pool)
-            .await
-            .unwrap();
+        guardrail_event(
+            &s.pool,
+            s.team,
+            s.key,
+            "input",
+            "detector_failed",
+            refused,
+            minutes,
+        )
+        .await;
     }
     attempt(&s, s.team, s.key, "succeeded", None, "settled", Some(0), 1).await;
     assert_eq!(
@@ -2896,10 +2920,7 @@ async fn requests_refused_by_a_failing_detector_count_in_the_error_rate(pool: Pg
         "one finished request of the team's: under the minimum"
     );
     for failure in ["unavailable", "detector_failed", "detector_failed"] {
-        refused(s.team, s.key, "input", failure)
-            .execute(&s.pool)
-            .await
-            .unwrap();
+        guardrail_event(&s.pool, s.team, s.key, "input", failure, true, 1).await;
     }
     // Three refused of four finished: over 50%.
     assert_eq!(evaluate(&s).await.fired, 1);
