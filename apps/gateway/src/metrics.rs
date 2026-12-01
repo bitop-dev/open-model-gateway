@@ -398,6 +398,9 @@ pub(crate) fn observe_admission(result: &Result<(), InferenceError>) {
 /// The metrics-only router: `GET /metrics`; everything else is 404 (no SPA).
 pub fn router(store: Store) -> Router {
     Router::new()
+        // Liveness on the operations listener: answerable while the public
+        // listener is at its connection cap (`crate::connections`).
+        .route("/health/live", get(crate::http::live))
         .route(
             "/metrics",
             get(move || {
@@ -883,7 +886,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn metrics_router_serves_only_metrics() {
+    async fn metrics_router_serves_only_metrics_and_liveness() {
         let pool = sqlx::postgres::PgPoolOptions::new()
             .acquire_timeout(Duration::from_millis(200))
             .connect_lazy("postgres://unused:unused@127.0.0.1:1/unused")
@@ -912,6 +915,20 @@ mod tests {
         let text = String::from_utf8(body.to_vec()).unwrap();
         assert!(text.contains("gateway_db_pool_max_connections"));
         assert!(text.ends_with("# EOF\n"));
+        // Liveness, answered without the database (this pool reaches none).
+        let response = app
+            .clone()
+            .oneshot(
+                axum::http::Request::builder()
+                    .uri("/health/live")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = to_bytes(response.into_body(), 64).await.unwrap();
+        assert_eq!(&body[..], br#"{"status":"ok"}"#);
         for path in [
             "/",
             "/health/ready",

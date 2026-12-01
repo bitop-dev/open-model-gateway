@@ -739,7 +739,7 @@ Not covered end to end: Bedrock (its SigV4 SDK transport has no loopback test co
 - Tests: `connections/tests.rs` (`a_head_is_bounded_from_the_accept`, `idle_is_bounded_between_requests_and_a_later_head_from_its_first_byte`, `a_peer_that_reads_nothing_is_closed_at_the_write_stall`, `an_http2_connection_is_closed`, `past_the_cap_a_connection_is_refused_and_counted`, `long_requests_and_upgrades_are_not_cut`, `settings_have_safe_defaults_and_refuse_bad_values`); `tests/serve_connection_bounds.rs` against the real `serve` binary.
 - Residual:
   - A client can still hold up to the cap with connections that each send a little within every bound: a head byte within the head bound, a read within the write stall. A key holder can do the same by trickling a request body on a route whose body has no deadline of its own.
-  - At the cap, the replica answers everyone `503`, its own health probes included, until connections close or time out. A client that keeps the cap full makes the chart's HTTP liveness probe fail, and the pod restarts in a loop. A `tcpSocket` liveness probe avoids that ([operations](operations.md#connection-bounds)); the chart still ships the HTTP probe.
+  - At the cap, the public listener answers every new connection `503`, readiness probes included, until connections close or time out, so a full replica leaves rotation. Liveness is answered on the metrics listener (the chart asks it there), whose own cap only something that can reach that internal port could fill. Without a metrics listener, liveness on the public port fails at the cap and the replica is restarted.
   - Volumetric denial of service stays out of scope (above): it is the proxy's and the platform's job.
 - Follow-up: none.
 

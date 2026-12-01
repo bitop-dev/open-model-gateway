@@ -22,10 +22,17 @@ const CAP: usize = 3;
 /// Slack for a timer that fires on time, on a loaded machine.
 const SLACK: Duration = Duration::from_millis(1500);
 
+/// A loopback address with a port free at the time of asking.
+fn free_port() -> String {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.local_addr().unwrap().to_string()
+}
+
 struct Serve {
     _child: Child,
     lines: mpsc::UnboundedReceiver<String>,
     address: String,
+    metrics: String,
 }
 
 impl Serve {
@@ -48,6 +55,9 @@ impl Serve {
             )
             .env("GATEWAY_IDLE_TIMEOUT_SECONDS", IDLE.as_secs().to_string())
             .env("GATEWAY_MAX_CONNECTIONS", CAP.to_string())
+            // A port of its own: `serve` refuses the same port as
+            // GATEWAY_LISTEN, which `0` would be.
+            .env("GATEWAY_METRICS_ADDR", free_port())
             .stdout(Stdio::null())
             .stderr(Stdio::piped())
             .kill_on_drop(true)
@@ -66,14 +76,17 @@ impl Serve {
             _child: child,
             lines,
             address: String::new(),
+            metrics: String::new(),
         };
-        let listening = serve.line("gateway listening").await;
-        serve.address = listening
-            .split('"')
-            .skip_while(|word| *word != "address")
-            .nth(2)
-            .unwrap_or_else(|| panic!("no address in {listening}"))
-            .to_owned();
+        let address = |line: &str| {
+            line.split('"')
+                .skip_while(|word| *word != "address")
+                .nth(2)
+                .unwrap_or_else(|| panic!("no address in {line}"))
+                .to_owned()
+        };
+        serve.address = address(&serve.line("gateway listening").await);
+        serve.metrics = address(&serve.line("metrics listening").await);
         serve
     }
 
@@ -220,4 +233,22 @@ async fn past_the_cap_a_connection_is_refused_and_the_others_are_served(pool: Pg
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
     assert_eq!(fresh.as_deref(), Some("http/1.1 200 ok"));
+}
+
+/// At the public listener's cap, liveness is still answered on the metrics
+/// listener (where the chart asks it), while the public listener answers
+/// `503`: a full pod leaves rotation by readiness and is not restarted.
+#[sqlx::test(migrations = "./enterprise_migrations")]
+async fn at_the_cap_liveness_is_still_answered_on_the_metrics_listener(pool: PgPool) {
+    let serve = Serve::start(&pool).await;
+    let mut held = Vec::new();
+    for _ in 0..CAP {
+        let mut stream = serve.connect().await;
+        assert_eq!(live(&mut stream).await, "http/1.1 200 ok");
+        held.push(stream);
+    }
+    let mut public = serve.connect().await;
+    assert_eq!(live(&mut public).await, "http/1.1 503 service unavailable");
+    let mut operations = TcpStream::connect(&serve.metrics).await.unwrap();
+    assert_eq!(live(&mut operations).await, "http/1.1 200 ok");
 }

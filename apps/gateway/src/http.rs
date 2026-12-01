@@ -91,39 +91,36 @@ fn build_router(
 
     let ready_web = web.clone();
     let (root, uploads) = dashboard_routes(identity);
-    root.route(
-        "/health/live",
-        get(|| async { Json(json!({"status": "ok"})) }),
-    )
-    .route(
-        "/health/ready",
-        get(move |State(store): State<Store>| readiness(store, ready_web.clone())),
-    )
-    .merge(inference)
-    // Public installation logo (no session; same-origin for the sign-in page).
-    .merge(crate::management::public_router())
-    // WebSocket upgrade: authenticates itself (Bearer header or the key
-    // subprotocol) before admission; no request body.
-    .route("/v1/realtime", get(realtime::handle))
-    .fallback(move |request: Request| {
-        let web = web.clone();
-        async move {
-            match web {
-                Some(web) => web.serve(request).await,
-                None => not_found(),
+    root.route("/health/live", get(live))
+        .route(
+            "/health/ready",
+            get(move |State(store): State<Store>| readiness(store, ready_web.clone())),
+        )
+        .merge(inference)
+        // Public installation logo (no session; same-origin for the sign-in page).
+        .merge(crate::management::public_router())
+        // WebSocket upgrade: authenticates itself (Bearer header or the key
+        // subprotocol) before admission; no request body.
+        .route("/v1/realtime", get(realtime::handle))
+        .fallback(move |request: Request| {
+            let web = web.clone();
+            async move {
+                match web {
+                    Some(web) => web.serve(request).await,
+                    None => not_found(),
+                }
             }
-        }
-    })
-    .layer(RequestBodyLimitLayer::new(2 * 1024 * 1024))
-    .merge(image_input)
-    .merge(image_edits)
-    .merge(workloads)
-    .merge(jobs)
-    .merge(uploads)
-    .layer(Extension(engine))
-    .layer(middleware::from_fn(request_context))
-    .layer(middleware::from_fn(refused_body::read_refused_body))
-    .with_state(store)
+        })
+        .layer(RequestBodyLimitLayer::new(2 * 1024 * 1024))
+        .merge(image_input)
+        .merge(image_edits)
+        .merge(workloads)
+        .merge(jobs)
+        .merge(uploads)
+        .layer(Extension(engine))
+        .layer(middleware::from_fn(request_context))
+        .layer(middleware::from_fn(refused_body::read_refused_body))
+        .with_state(store)
 }
 
 /// The generation endpoints under the shared 2 MiB body limit, behind the
@@ -727,6 +724,15 @@ async fn readiness(store: Store, web: Option<WebAssets>) -> Response {
         StatusCode::SERVICE_UNAVAILABLE
     };
     (status, Json(body)).into_response()
+}
+
+/// `GET /health/live`: the process answers. No database or other check, so
+/// it fails only when the process can no longer serve at all. Also served on
+/// the metrics listener, whose own small cap the public traffic never fills
+/// (`crate::connections`), so liveness stays answerable while the public
+/// listener is at its cap.
+pub async fn live() -> Json<serde_json::Value> {
+    Json(json!({"status": "ok"}))
 }
 
 pub(crate) fn not_found() -> Response {
