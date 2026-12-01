@@ -23,6 +23,7 @@ mod json_structure;
 pub(crate) use json_structure::inner_refusal;
 pub use json_structure::{BodyWeight, TextBytes};
 mod read_deadline;
+pub(crate) mod refused_body;
 
 use crate::{
     auth::Principal,
@@ -121,6 +122,7 @@ fn build_router(
     .merge(uploads)
     .layer(Extension(engine))
     .layer(middleware::from_fn(request_context))
+    .layer(middleware::from_fn(refused_body::read_refused_body))
     .with_state(store)
 }
 

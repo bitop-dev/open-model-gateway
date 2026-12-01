@@ -234,6 +234,14 @@ pub(super) async fn allow_images(w: &World, allowed: bool) {
         .unwrap();
 }
 
+/// What a refusal decided before the body is read may still pull: the
+/// HTTP layer reads and drops up to its bound before answering
+/// (`http::refused_body`), here the bound and the 64 KiB chunk that
+/// crosses it. The bodies these tests refuse are far larger, so a refusal
+/// whose decision read the body would pull more. Nothing of it is parsed,
+/// buffered or admitted.
+pub(super) const DROPPED: usize = crate::http::refused_body::READ_BYTES + 64 * 1024;
+
 /// A body stream that counts the bytes the server pulls from it.
 fn counted(bytes: Vec<u8>, pulled: Arc<AtomicUsize>) -> Body {
     let chunks: Vec<Bytes> = bytes
@@ -354,7 +362,10 @@ async fn authentication_and_the_budget_run_before_any_body_byte_is_read(pool: Pg
         let (status, _, _, pulled) =
             send(&w, "/v1/chat/completions", token, three_mib.clone(), true).await;
         assert_eq!(status, StatusCode::UNAUTHORIZED);
-        assert_eq!(pulled, 0, "nothing read before authentication");
+        assert!(
+            pulled <= DROPPED,
+            "nothing read before authentication: {pulled}"
+        );
     }
     // Over the route cap, or over the whole budget: refused outright.
     let nine_mib = vec![b' '; 9 * MIB];
@@ -462,7 +473,7 @@ async fn a_large_body_keeps_its_share_until_its_streamed_response_ends(pool: PgP
     assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{value}");
     assert_eq!(retry.as_deref(), Some("1"));
     assert_eq!(value["error"]["code"], "image_input_busy");
-    assert_eq!(pulled, 0, "nothing read");
+    assert!(pulled <= DROPPED, "nothing buffered: {pulled}");
     // A text request is not affected.
     let text = json!({"model":"company/smart","max_tokens":16,"messages":[{"role":"user","content":"hi"}]});
     let (status, _, _, _) = send(
@@ -824,7 +835,7 @@ async fn structure_past_the_text_limit_is_refused_before_any_parse(pool: PgPool)
         .await
         .unwrap();
     assert_eq!(response.status(), StatusCode::BAD_REQUEST);
-    assert_eq!(pulled.load(Ordering::SeqCst), 0);
+    assert!(pulled.load(Ordering::SeqCst) <= DROPPED);
     drop(response);
     assert_eq!(in_use(), 0, "the share is back after the 400");
     // A body that fails mid-read (the client went away): 400, share back.
@@ -925,9 +936,10 @@ async fn every_large_body_refusal_is_counted_by_reason(pool: PgPool) {
     )
     .await;
     assert_eq!(
-        (status, retry.as_deref(), pulled),
-        (StatusCode::SERVICE_UNAVAILABLE, Some("1"), 0)
+        (status, retry.as_deref()),
+        (StatusCode::SERVICE_UNAVAILABLE, Some("1"))
     );
+    assert!(pulled <= DROPPED, "{pulled}");
     assert_eq!(count("busy"), busy + 1);
     // timeout: the stalled body reaches its idle bound.
     let response = tokio::time::timeout(std::time::Duration::from_secs(8), held)
