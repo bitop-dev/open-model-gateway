@@ -503,6 +503,17 @@ async fn scheduled_reports_run_as_runtime(pool: &PgPool) {
         .execute(&runtime)
         .await
         .unwrap();
+    // In a week's first minute the latest complete week is delivered at 00:01,
+    // so nothing is due yet, and the scheduler runs on the database clock here:
+    // the test waits out that minute, or the last 30 seconds before it so the
+    // ticks below (a few seconds) cannot reach it. The lease is taken after.
+    let wait: f64 = sqlx::query_scalar("SELECT extract(epoch FROM CASE WHEN n<w+interval '1 minute' THEN w+interval '1 minute'-n WHEN n>=w+interval '7 days'-interval '30 seconds' THEN w+interval '7 days 1 minute'-n ELSE interval '0' END)::float8 FROM (SELECT clock_timestamp() n, date_trunc('week',clock_timestamp(),'UTC') w) t")
+        .fetch_one(pool)
+        .await
+        .unwrap();
+    if wait > 0.0 {
+        tokio::time::sleep(std::time::Duration::from_secs_f64(wait + 0.1)).await;
+    }
     let leases = open_model_gateway::leases::Leases::new();
     leases.renew_once(&runtime).await;
     let fence = leases

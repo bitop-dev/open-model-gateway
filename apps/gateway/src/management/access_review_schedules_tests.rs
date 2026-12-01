@@ -16,6 +16,46 @@ const NEXT_MONTH: &str =
 fn monthly(f: &Fixture, name: &str) -> Value {
     json!({"name":name,"subjects":["workspace_memberships"],"workspace_ids":[f.team],"open_days":7,"cadence":"monthly","start_day":1})
 }
+/// The 1st of the month `months` months before this one, 00:00 UTC, as SQL
+/// (the instant [`due_since`] sets).
+fn month_start_ago(months: i32) -> String {
+    format!(
+        "(date_trunc('month',now() AT TIME ZONE 'UTC') - interval '{months} months') AT TIME ZONE 'UTC'"
+    )
+}
+
+/// A yearly calendar on yesterday's date (UTC): its latest period start is
+/// yesterday's midnight, 24 to 48 hours ago, whatever today is.
+async fn yearly_from_yesterday(f: &Fixture, pool: &PgPool, name: &str) -> Value {
+    let (month, day): (i32, i32) = sqlx::query_as(
+        "SELECT extract(month FROM d)::int, extract(day FROM d)::int FROM (SELECT (now() AT TIME ZONE 'UTC')::date - 1 AS d) y",
+    )
+    .fetch_one(pool)
+    .await
+    .unwrap();
+    let mut body = monthly(f, name);
+    body["cadence"] = json!("yearly");
+    body["start_day"] = json!(day);
+    body["start_month"] = json!(month);
+    body
+}
+
+/// A yearly calendar on the 1st of last month (UTC): its latest period start is
+/// last month's 1st on every day of this month, at least 28 days ago and
+/// earlier than this month's 1st, whatever today is.
+async fn yearly_from_last_month(f: &Fixture, pool: &PgPool, name: &str) -> Value {
+    let month: i32 = sqlx::query_scalar(
+        "SELECT extract(month FROM date_trunc('month',now() AT TIME ZONE 'UTC') - interval '1 month')::int",
+    )
+    .fetch_one(pool)
+    .await
+    .unwrap();
+    let mut body = monthly(f, name);
+    body["cadence"] = json!("yearly");
+    body["start_month"] = json!(month);
+    body
+}
+
 async fn create(f: &Fixture, body: Value) -> Uuid {
     let (status, created) = call(&f.s, &f.admin, "POST", SCHEDULES, body).await;
     assert_eq!(status, StatusCode::OK, "{created}");
@@ -361,8 +401,9 @@ async fn pausing_resuming_and_deleting_never_touch_past_campaigns(pool: PgPool) 
     let (status, paused) = call(&f.s, &f.admin, "PATCH", &path, json!({"paused":true})).await;
     assert_eq!(status, StatusCode::OK, "{paused}");
     assert!(paused["paused_at"].is_string() && paused["next_run_at"].is_null());
-    // While paused, a due period does not run.
-    sqlx::query("UPDATE access_review_schedules SET next_run_at=clock_timestamp()-interval '1 minute' WHERE id=$1")
+    // While paused, a due period does not run. The cursor is due and after the
+    // period that ran (halfway from its start to now: the run came after it).
+    sqlx::query(&format!("UPDATE access_review_schedules SET next_run_at={THIS_MONTH}+(clock_timestamp()-{THIS_MONTH})/2 WHERE id=$1"))
         .bind(schedule)
         .execute(&pool)
         .await
@@ -621,9 +662,11 @@ async fn the_database_keeps_one_run_per_period(pool: PgPool) {
         Some("23514")
     );
     // A run for the current cursor when one ran, and one for a future period.
+    // Last month's cursor: the instants after it are already due, so a refusal
+    // below is for the cursor, never for a future period.
     let other = create(&f, monthly(&f, "Guarded other")).await;
-    due_since(&pool, other, 0).await;
-    let insert = |id: Uuid, period: &'static str| {
+    due_since(&pool, other, 1).await;
+    let insert = |id: Uuid, period: String| {
         let pool = pool.clone();
         async move {
             sqlx::query(&format!("INSERT INTO access_review_schedule_runs(id,schedule_id,period_at,outcome,reason) VALUES($1,$2,{period},'skipped','empty')"))
@@ -634,12 +677,13 @@ async fn the_database_keeps_one_run_per_period(pool: PgPool) {
         }
     };
     assert_eq!(
-        refused(insert(other, "now()+interval '1 day'").await).as_deref(),
+        refused(insert(other, "now()+interval '1 day'".into()).await).as_deref(),
         Some("23514")
     );
-    assert_eq!(refused(insert(other, THIS_MONTH).await), None);
+    assert_eq!(refused(insert(other, month_start_ago(1)).await), None);
     assert_eq!(
-        refused(insert(other, "(date_trunc('month',now() AT TIME ZONE 'UTC') + interval '1 hour') AT TIME ZONE 'UTC'").await).as_deref(),
+        refused(insert(other, format!("{} + interval '1 hour'", month_start_ago(1))).await)
+            .as_deref(),
         Some("23514"),
         "one run per cursor position"
     );
@@ -731,31 +775,35 @@ async fn a_passing_condition_is_retried_for_a_day_before_the_run_is_skipped(pool
         matches!(ran[..], [(id, Outcome::Started(_))] if id == schedule),
         "{ran:?}"
     );
-    // A period that began over a day ago with the limit still reached is skipped.
-    let late = create(&f, monthly(&f, "Busy late")).await;
-    due_since(&pool, late, 0).await;
+    // A period that began over a day ago with the limit still reached is
+    // skipped: yesterday's midnight, 24 to 48 hours ago on every day (today's
+    // midnight, under a day ago, was deferred above).
+    let late = create(&f, yearly_from_yesterday(&f, &pool, "Busy late").await).await;
+    sqlx::query("UPDATE access_review_schedules SET next_run_at=(date_trunc('day',now() AT TIME ZONE 'UTC') - interval '1 day') AT TIME ZONE 'UTC' WHERE id=$1")
+        .bind(late)
+        .execute(&pool)
+        .await
+        .unwrap();
     let open: i64 = scalar(&pool, "SELECT count(*) FROM access_review_campaigns WHERE closed_at IS NULL AND $1::uuid IS NOT NULL", late).await;
     assert_eq!(open, 20);
-    let started_today: bool =
-        sqlx::query_scalar("SELECT extract(day FROM now() AT TIME ZONE 'UTC') > 1")
-            .fetch_one(&pool)
-            .await
-            .unwrap();
-    if started_today {
-        assert_eq!(
-            run_due_fenced(&f.s, None).await.unwrap(),
-            vec![(late, Outcome::Skipped(Skip::OpenLimit))]
-        );
-    }
+    assert_eq!(
+        run_due_fenced(&f.s, None).await.unwrap(),
+        vec![(late, Outcome::Skipped(Skip::OpenLimit))]
+    );
 }
 
+/// The skipped period is last month's 1st (a yearly calendar on last month)
+/// and the later one this month's 1st (a monthly calendar on the 1st): both
+/// are due on every day of every month, and the second is always later.
 #[dbtest::test]
 async fn a_later_started_run_clears_the_skipped_run_alert(pool: PgPool) {
     let f = fixture(&pool).await;
-    let schedule = create(&f, monthly(&f, "Clears")).await;
-    due_since(&pool, schedule, 1).await;
+    let schedule = create(&f, yearly_from_last_month(&f, &pool, "Clears").await).await;
+    // The previous yearly period's campaign, still open.
+    due_since(&pool, schedule, 13).await;
     sqlx::query(&format!(
-        "SELECT omg_access_review_start_scheduled($1,$2,$3,{THIS_MONTH} - interval '1 month')"
+        "SELECT omg_access_review_start_scheduled($1,$2,$3,{})",
+        month_start_ago(13)
     ))
     .bind(Uuid::now_v7())
     .bind(Uuid::now_v7())
@@ -763,10 +811,19 @@ async fn a_later_started_run_clears_the_skipped_run_alert(pool: PgPool) {
     .execute(&pool)
     .await
     .unwrap();
-    due_since(&pool, schedule, 0).await;
+    due_since(&pool, schedule, 1).await;
     assert_eq!(
         run_due_fenced(&f.s, None).await.unwrap(),
         vec![(schedule, Outcome::Skipped(Skip::PreviousOpen))]
+    );
+    let skipped_last_month: bool = sqlx::query_scalar(&format!("SELECT bool_and(period_at={}) AND count(*)=1 FROM access_review_schedule_runs WHERE schedule_id=$1 AND outcome='skipped'", month_start_ago(1)))
+        .bind(schedule)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert!(
+        skipped_last_month,
+        "the skipped run is for last month's 1st"
     );
     sqlx::query(
         "UPDATE access_review_campaigns SET closed_by=$2,closed_at=now() WHERE schedule_id=$1",
@@ -776,25 +833,33 @@ async fn a_later_started_run_clears_the_skipped_run_alert(pool: PgPool) {
     .execute(&pool)
     .await
     .unwrap();
-    // A new calendar (the 2nd), due for this month's 2nd: a new period.
+    // A new calendar (monthly, the 1st), due for this month's 1st: a later period.
     let (status, _) = call(
         &f.s,
         &f.admin,
         "PATCH",
         &format!("{SCHEDULES}/{schedule}"),
-        json!({"cadence":"monthly","start_day":2}),
+        json!({"cadence":"monthly","start_day":1}),
     )
     .await;
     assert_eq!(status, StatusCode::OK);
-    sqlx::query(&format!(
-        "UPDATE access_review_schedules SET next_run_at={THIS_MONTH} + interval '1 day' WHERE id=$1"
+    due_since(&pool, schedule, 0).await;
+    let ran = run_due_fenced(&f.s, None).await.unwrap();
+    let [(id, Outcome::Started(campaign))] = ran[..] else {
+        panic!("{ran:?}");
+    };
+    assert_eq!(id, schedule);
+    let this_month: bool = sqlx::query_scalar(&format!(
+        "SELECT period_at={THIS_MONTH} FROM access_review_schedule_runs WHERE campaign_id=$1"
     ))
-    .bind(schedule)
-    .execute(&pool)
+    .bind(campaign)
+    .fetch_one(&pool)
     .await
     .unwrap();
-    let ran = run_due_fenced(&f.s, None).await.unwrap();
-    assert!(matches!(ran[..], [(_, Outcome::Started(_))]), "{ran:?}");
+    assert!(
+        this_month,
+        "the started run is for this month's 1st, after the skipped one"
+    );
     let (resolution, transitions): (Option<String>, Vec<String>) = sqlx::query_as("SELECT e.resolution,(SELECT array_agg(d.transition ORDER BY d.created_at) FROM alert_deliveries d WHERE d.event_id=e.id) FROM alert_events e WHERE e.builtin='access_review_skipped'")
         .fetch_one(&pool)
         .await
