@@ -464,6 +464,11 @@ impl Metrics {
             self.bodies.structure_refusals.clone(),
         );
         registry.register(
+            "http_connections_refused",
+            "Connections answered 503 and closed because the listener had GATEWAY_MAX_CONNECTIONS open (the metrics listener: 32), by listener (main, metrics)",
+            self.bodies.connections_refused.clone(),
+        );
+        registry.register(
             "egress_denied",
             "Outbound connections refused by the egress policy, by purpose (provider, oidc, storage, catalog, smtp, audit)",
             self.egress_denied.clone(),

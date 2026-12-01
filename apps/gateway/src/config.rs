@@ -33,6 +33,7 @@ pub struct Config {
     /// replaying WAL further behind than this is skipped for the primary.
     pub reporting_max_lag: Duration,
     pub shutdown_drain: Duration, // GATEWAY_SHUTDOWN_DRAIN_SECONDS (`crate::drain::window_from_env`)
+    pub connections: crate::connections::Bounds, // `crate::connections::Bounds::from_env`
     /// `GATEWAY_LISTEN_DATABASE_URL` (default `DATABASE_URL`): the session
     /// connection that LISTENs for configuration changes (`crate::notify`).
     /// LISTEN needs a session, so behind a transaction-mode PgBouncer point it
@@ -482,6 +483,7 @@ impl Config {
             reporting_database_url,
             reporting_max_lag,
             shutdown_drain: crate::drain::window_from_env()?,
+            connections: crate::connections::Bounds::from_env()?,
             listen_database_url,
             config_cache,
             traces,

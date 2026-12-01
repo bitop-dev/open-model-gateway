@@ -298,14 +298,16 @@ pub struct Metrics {
     reservations_refreshed: Mutex<Option<Instant>>,
 }
 
-/// Request bodies: the image input buffer's gauges and its refusals by
-/// reason, and the JSON bodies refused for their structure by route family.
+/// The HTTP edge: the image input buffer's gauges and its refusals by
+/// reason, the JSON bodies refused for their structure by route family, and
+/// the connections refused at a listener's cap by listener.
 #[derive(Default)]
 struct BodyFamilies {
     in_use: Gauge,
     size: Gauge,
     refusals: Family<L1, Counter>,
     structure_refusals: Family<L1, Counter>,
+    connections_refused: Family<L1, Counter>,
 }
 
 pub static METRICS: LazyLock<Metrics> = LazyLock::new(Metrics::new);

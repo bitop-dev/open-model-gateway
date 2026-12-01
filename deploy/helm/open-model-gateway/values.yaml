@@ -32,6 +32,16 @@ gateway:
     GATEWAY_DATABASE_MAX_CONNECTIONS: "32"
     GATEWAY_MAX_CONCURRENT_REQUESTS: "128"
     GATEWAY_REQUEST_TIMEOUT_SECONDS: "120"
+    # Connection bounds (docs/operations.md "Connection bounds"): a request
+    # head must arrive within 30 s; an idle keep-alive connection closes after
+    # 120 s, which must stay longer than the ingress's own backend idle
+    # timeout (Traefik 90 s), so the ingress closes first; a connection whose
+    # peer reads nothing for 60 s is closed; past 512 open connections a new
+    # one is answered 503 and closed, probes included.
+    GATEWAY_HEADER_READ_TIMEOUT_SECONDS: "30"
+    GATEWAY_IDLE_TIMEOUT_SECONDS: "120"
+    GATEWAY_WRITE_STALL_TIMEOUT_SECONDS: "60"
+    GATEWAY_MAX_CONNECTIONS: "512"
     GATEWAY_ADMISSION_MODE: scoped
     GATEWAY_CONFIG_CACHE: "on"
   # Extra non-secret env vars/entries merged into the ConfigMap (list form,

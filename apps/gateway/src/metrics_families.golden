@@ -40,6 +40,7 @@ gateway_guardrail_output_unrecorded counter reason Traffic
 gateway_guardrail_unscanned counter reason Traffic
 gateway_history_partition_months_ahead gauge table System
 gateway_history_verify_findings gauge - System
+gateway_http_connections_refused counter listener Traffic
 gateway_http_request_duration_seconds histogram method,route Traffic
 gateway_http_requests counter method,route,status Traffic
 gateway_image_input_buffer_bytes gauge - System

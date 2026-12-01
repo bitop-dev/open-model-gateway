@@ -235,6 +235,23 @@ impl Metrics {
             .get()
     }
 
+    /// A connection refused at a listener's cap (`crate::connections`).
+    pub(crate) fn connection_refused(&self, listener: &'static str) {
+        self.bodies
+            .connections_refused
+            .get_or_create(&[("listener", listener.to_owned())])
+            .inc();
+    }
+
+    /// Connections refused so far at one listener's cap (tests).
+    #[cfg(test)]
+    pub(crate) fn connection_refused_count(&self, listener: &str) -> u64 {
+        self.bodies
+            .connections_refused
+            .get_or_create(&[("listener", listener.to_owned())])
+            .get()
+    }
+
     pub(crate) fn egress_denied(&self, purpose: &'static str) {
         self.egress_denied
             .get_or_create(&[("purpose", purpose.to_owned())])
