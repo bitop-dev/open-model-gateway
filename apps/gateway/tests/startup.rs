@@ -502,6 +502,44 @@ fn metrics_otlp_refusals_use_the_real_startup_path_without_disclosure() {
     }
 }
 
+/// The connection cap must be above the inference concurrency limit; startup
+/// names both settings otherwise, before any database access.
+#[test]
+fn a_connection_cap_not_above_the_concurrency_limit_stops_startup() {
+    let f = Fixture::new();
+    let database = ("DATABASE_URL", "postgres://gateway@127.0.0.1:1/gateway");
+    for (cap, concurrency) in [("128", "128"), ("64", "128"), ("100", "200")] {
+        let output = f.run(
+            &["serve"],
+            [
+                database,
+                ("GATEWAY_MAX_CONNECTIONS", cap),
+                ("GATEWAY_MAX_CONCURRENT_REQUESTS", concurrency),
+            ],
+        );
+        assert_eq!(output.status.code(), Some(1));
+        let stderr = text(&output.stderr);
+        assert!(
+            stderr.contains(&format!("GATEWAY_MAX_CONNECTIONS ({cap})"))
+                && stderr.contains(&format!("GATEWAY_MAX_CONCURRENT_REQUESTS ({concurrency})")),
+            "{stderr}"
+        );
+        assert!(!stderr.contains("could not connect"), "{stderr}");
+    }
+    // Above it, configuration passes and startup goes on to the database
+    // (unreachable here).
+    let output = f.run(
+        &["serve"],
+        [
+            database,
+            ("GATEWAY_MAX_CONNECTIONS", "129"),
+            ("GATEWAY_MAX_CONCURRENT_REQUESTS", "128"),
+        ],
+    );
+    assert_ne!(output.status.code(), Some(0));
+    assert!(!text(&output.stderr).contains("must be greater than GATEWAY_MAX_CONCURRENT_REQUESTS"));
+}
+
 #[cfg(unix)]
 #[test]
 fn non_unicode_metrics_settings_fail_real_startup() {

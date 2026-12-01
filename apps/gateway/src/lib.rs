@@ -25,6 +25,7 @@ mod configuration_source_tests;
 mod configuration_surface_tests;
 #[cfg(test)]
 mod configuration_unsafe_tests;
+pub mod connections;
 pub(crate) mod db;
 #[cfg(test)]
 mod dbtest_runtime;

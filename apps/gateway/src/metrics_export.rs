@@ -110,6 +110,7 @@ classes! {
     "gateway_file_store_operations" => (Traffic, Counter, "1", ["backend", "op", "outcome"]),
     "gateway_history_partition_months_ahead" => (System, Gauge, "mo", ["table"]),
     "gateway_history_verify_findings" => (System, Gauge, "1", []),
+    "gateway_http_connections_refused" => (Traffic, Counter, "1", ["listener"]),
     "gateway_http_request_duration_seconds" => (Traffic, Histogram, "s", ["method", "route"]),
     "gateway_http_requests" => (Traffic, Counter, "1", ["method", "route", "status"]),
     "gateway_image_input_buffer_bytes" => (System, Gauge, "By", []),

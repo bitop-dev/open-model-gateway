@@ -275,6 +275,9 @@ def cmd_gateways(stack, args):
         "OMG_LOADTEST_DB_PORT": "5432" if via_direct else "6432",
         "OMG_LOADTEST_POOL": str(args.pool),
         "OMG_LOADTEST_MAX_CONCURRENT": str(args.max_concurrent),
+        # The connection cap must stay above the concurrency limit (startup
+        # refuses otherwise): the default, or twice the limit.
+        "OMG_LOADTEST_MAX_CONNECTIONS": str(max(512, 2 * args.max_concurrent)),
         "OMG_LOADTEST_CONFIG_CACHE": getattr(args, "config_cache", "on"),
     })
     if args.prepared == "off":

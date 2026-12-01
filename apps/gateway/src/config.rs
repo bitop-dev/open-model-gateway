@@ -33,6 +33,7 @@ pub struct Config {
     /// replaying WAL further behind than this is skipped for the primary.
     pub reporting_max_lag: Duration,
     pub shutdown_drain: Duration, // GATEWAY_SHUTDOWN_DRAIN_SECONDS (`crate::drain::window_from_env`)
+    pub connections: crate::connections::Bounds, // `crate::connections::Bounds::from_env`
     /// `GATEWAY_LISTEN_DATABASE_URL` (default `DATABASE_URL`): the session
     /// connection that LISTENs for configuration changes (`crate::notify`).
     /// LISTEN needs a session, so behind a transaction-mode PgBouncer point it
@@ -474,6 +475,7 @@ impl Config {
             secret_env_allowlist,
             smtp_env_allowlist,
             alert_webhooks,
+            connections: crate::connections::Bounds::checked(inference_limits.max_concurrent)?,
             inference_limits,
             metrics_listen,
             metrics_export,

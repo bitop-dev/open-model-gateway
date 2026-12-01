@@ -459,6 +459,32 @@ test("gateway probes are httpGet, never exec (distroless has no shell)", () => {
   assert.doesNotMatch(deployment, /exec:\s*\n\s*command:/);
 });
 
+test("liveness is asked on the metrics listener, readiness on the public port (#947)", () => {
+  // At GATEWAY_MAX_CONNECTIONS the public listener answers 503 to new
+  // connections; liveness asked there would restart a pod that is only
+  // full. The metrics listener has its own cap, which public traffic
+  // never reaches.
+  const rendered = helmTemplate(["-f", join(chart, "ci/external-db-values.yaml")]);
+  const [deployment] = docsOfKind(rendered, "Deployment");
+  const probe = (name) => deployment.slice(deployment.indexOf(`${name}:`)).slice(0, 200);
+  assert.match(probe("livenessProbe"), /path: \/health\/live\s+port: metrics/);
+  assert.match(probe("readinessProbe"), /path: \/health\/ready\s+port: http/);
+  assert.match(deployment, /- name: metrics\s+containerPort: 9464/);
+  const [config] = docsOfKind(rendered, "ConfigMap");
+  assert.match(config, /GATEWAY_METRICS_ADDR: "0\.0\.0\.0:9464"/, "the listener liveness asks is configured");
+  // A metrics listener the kubelet cannot reach on 9464 would fail every
+  // liveness probe: refused at render time, not found by restarts.
+  const base = ["-f", join(chart, "ci/external-db-values.yaml")];
+  for (const address of ["", "127.0.0.1:9464", "0.0.0.0:9100"]) {
+    assertHelmRefuses([...base, "--set-string", `gateway.env.GATEWAY_METRICS_ADDR=${address}`],
+      /GATEWAY_METRICS_ADDR must listen on every address at port 9464/);
+  }
+  // Pointing liveness back at the public port needs no metrics listener.
+  const [publicLiveness] = docsOfKind(helmTemplate([...base, "--set-string", "gateway.env.GATEWAY_METRICS_ADDR=",
+    "--set", "gateway.probes.liveness.httpGet.port=http"]), "Deployment");
+  assert.match(publicLiveness.slice(publicLiveness.indexOf("livenessProbe:")).slice(0, 200), /port: http/);
+});
+
 test("migration Job is absent unless migrations.run=true, and never shares the runtime Secret", () => {
   const withoutMigrate = helmTemplate(["-f", join(chart, "ci/external-db-values.yaml")]);
   assert.equal(docsOfKind(withoutMigrate, "Job").length, 0, "no Job without migrations.run");

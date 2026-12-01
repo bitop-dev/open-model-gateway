@@ -174,6 +174,7 @@ pub(crate) fn populated_registry() -> &'static Metrics {
     m.guardrail_output_unrecorded("busy");
     m.image_input_refused("busy");
     m.json_structure_refused("chat_completions");
+    m.connection_refused("main");
     m.upstream_connection_lost("local");
     m.upstream_connection_opened("local");
     m.audit_export_delivery("delivered");

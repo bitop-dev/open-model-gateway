@@ -435,6 +435,29 @@ rolling restart per check, about 2,300 requests each): before the window existed
 lost one request each, about 1 in 14,000 requests. With the default window, 0 of 64,940 requests
 failed in 28 checks.
 
+## Connection bounds and the ingress in front
+
+The gateway bounds its own connections ([operations](operations.md#connection-bounds), #947):
+- **Request head:** a connection that has not delivered a complete request head within `GATEWAY_HEADER_READ_TIMEOUT_SECONDS` (30 s) is closed.
+- **Idle:** a keep-alive connection idle between requests for `GATEWAY_IDLE_TIMEOUT_SECONDS` (120 s) is closed.
+- **Write stall:** a connection whose peer reads nothing for `GATEWAY_WRITE_STALL_TIMEOUT_SECONDS` (60 s) is closed.
+- **Open connections:** past `GATEWAY_MAX_CONNECTIONS` (512) open connections per pod, a new one is answered `503` and closed.
+- **HTTP/1 only:** a connection that opens with the HTTP/2 preface is closed.
+
+The chart sets the four settings in `gateway.env`. Streams, slow uploads and WebSockets are never cut by these timers. The pod does not depend on an ingress for these bounds: with the Service exposed directly, or with the NetworkPolicy off, a client that trickles its headers is still closed.
+
+**What it still expects of the ingress.**
+- **Keep-alive ordering.** The ingress keeps a pool of idle backend connections and reuses them. Its idle timeout must be **shorter** than the gateway's. Otherwise the gateway may close a pooled connection just as the ingress sends a request on it, and that request is lost. Traefik's default `serversTransport` `idleConnTimeout` is 90 s, below the gateway's 120 s. If you lower `GATEWAY_IDLE_TIMEOUT_SECONDS`, lower the ingress's idle timeout below it first.
+- **Client-side timeouts and volume.** The ingress's own entry-point timeouts (Traefik `respondingTimeouts`) bound slow clients before they reach a pod. It also holds the ingress's own connection limits and rate limits, which are not the gateway's job.
+- **Probes at the cap.** A pod at its connection cap answers new connections on the gateway port `503`. So the chart asks readiness there (`/health/ready` on `http`), and a full pod leaves rotation. It asks liveness on the metrics listener (`/health/live` on `metrics`, port 9464, `GATEWAY_METRICS_ADDR`), which has its own small cap that public traffic never reaches. A full pod therefore keeps passing liveness and is not restarted, and its in-flight requests finish. The chart refuses to render liveness on `metrics` unless `GATEWAY_METRICS_ADDR` listens on every address at port 9464, because any other value would fail every probe and restart every pod. To run without a metrics listener, point `gateway.probes.liveness` back at `port: http`; a full pod is then restarted.
+- **Who can reach the metrics port.** The metrics port has a cap of 32 and no authentication, so whoever can reach it could hold it full and fail liveness on purpose. With the defaults only the kubelet reaches it: the NetworkPolicy admits no pod to 9464, the Ingress routes only `http`, and kubelet probes are not subject to NetworkPolicy. It becomes reachable from other pods in three cases:
+  - you turn the NetworkPolicy off;
+  - your CNI does not enforce NetworkPolicy;
+  - you open `networkPolicy.ingress.metrics`. With empty `fromPodLabels`, that admits every pod in `fromNamespace`, so name your scraper's labels there.
+
+  The boundary is pods in the cluster, not only the public: keep 9464 to scrapers.
+- **Sizing the cap.** Size `GATEWAY_MAX_CONNECTIONS` above what the ingress opens to one pod: its idle pool plus the requests in flight, so that real traffic never reaches the cap. Startup refuses a cap that is not greater than `GATEWAY_MAX_CONCURRENT_REQUESTS`, so raise both together.
+
 ## Scaling
 
 - `replicaCount` (or `hpa.enabled=true` with `hpa.minReplicas`/`maxReplicas`) sets gateway replicas.

@@ -659,6 +659,7 @@ mod demo {
             reporting_database_url: None,
             reporting_max_lag: std::time::Duration::from_secs(30),
             shutdown_drain: std::time::Duration::from_secs(5),
+            connections: open_model_gateway::connections::Bounds::from_lookup(|_| None).unwrap(),
             listen_database_url: None,
             config_cache: true,
             traces: open_model_gateway::config::TraceConfig::from_lookup(

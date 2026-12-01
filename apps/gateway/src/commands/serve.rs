@@ -8,6 +8,7 @@ use anyhow::{Context, Result};
 use open_model_gateway::{
     audit_export::Exporter,
     config::Config,
+    connections::{self, BoundedListener, Bounds},
     drain::{self, Drain, Signals},
     filestore::FileStoreRuntime,
     http,
@@ -78,17 +79,19 @@ pub(crate) async fn serve(
     };
     let draining = Drain::default();
     let served = axum::serve(
-        listener,
-        http::router_with_identity(store, web, engine, identity)
-            .layer(axum::Extension(files))
-            .layer(axum::Extension(config.inference_base_url))
-            // Outermost, so every response is marked while draining.
-            .layer(axum::middleware::from_fn_with_state(
-                draining.clone(),
-                drain::mark,
-            ))
-            // The peer address feeds sign-in abuse controls (#78).
-            .into_make_service_with_connect_info::<std::net::SocketAddr>(),
+        BoundedListener::new(listener, config.connections, "main"),
+        // The peer address feeds sign-in abuse controls (#78): `service`
+        // gives it to handlers as `ConnectInfo<SocketAddr>`.
+        connections::service(
+            http::router_with_identity(store, web, engine, identity)
+                .layer(axum::Extension(files))
+                .layer(axum::Extension(config.inference_base_url))
+                // Outermost, so every response is marked while draining.
+                .layer(axum::middleware::from_fn_with_state(
+                    draining.clone(),
+                    drain::mark,
+                )),
+        ),
     )
     .with_graceful_shutdown(drain::shutdown(signals, draining, config.shutdown_drain))
     .await;
@@ -328,9 +331,18 @@ async fn listen(
         Some(address) => {
             let metrics_listener = tokio::net::TcpListener::bind(address).await?;
             tracing::info!(address = %metrics_listener.local_addr()?, "metrics listening");
-            let app = open_model_gateway::metrics::router(store.clone());
+            let app = connections::service(open_model_gateway::metrics::router(store.clone()));
+            // The public listener's timers; a scraper's few connections.
+            let bounded = BoundedListener::new(
+                metrics_listener,
+                Bounds {
+                    max_connections: connections::METRICS_MAX_CONNECTIONS,
+                    ..config.connections
+                },
+                "metrics",
+            );
             Some(tokio::spawn(async move {
-                if axum::serve(metrics_listener, app).await.is_err() {
+                if axum::serve(bounded, app).await.is_err() {
                     tracing::error!("metrics listener stopped");
                 }
             }))

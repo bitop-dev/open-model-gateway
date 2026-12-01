@@ -725,6 +725,24 @@ Not covered end to end: Bedrock (its SigV4 SDK transport has no loopback test co
 - Residual: request records themselves (model, tokens, cost) are kept until an operator archives their month; there is no automatic deletion of history or audit, by design.
 - Follow-up: none (#31 complete).
 
+### Connections
+
+**NET-1. A peer holds the process's connections.** D · Asset: gateway availability, health checks · Attacker: any client that can reach a pod, unauthenticated.
+- Threat: a client trickles a request head, opens connections and stays silent or idle, or never reads its response. Without bounds, one client could hold connections forever. At the process's file-descriptor limit the gateway accepts nothing more, health checks included (measured before #947: 1,100 half-sent connections against a soft limit of 1024 stopped all service until they closed).
+- Mitigation (#947): `connections.rs` bounds both listeners.
+  - A request head must be complete within `GATEWAY_HEADER_READ_TIMEOUT_SECONDS` (30 s), from the accept or the request's first byte.
+  - A connection idle between requests is closed after `GATEWAY_IDLE_TIMEOUT_SECONDS` (120 s).
+  - A connection whose peer reads nothing for `GATEWAY_WRITE_STALL_TIMEOUT_SECONDS` (60 s) is closed.
+  - HTTP/1 only: a connection that opens with the HTTP/2 preface is closed. Without TLS, HTTP/2 lets a peer stall every stream it opens through flow control.
+  - Past `GATEWAY_MAX_CONNECTIONS` (512; the metrics listener 32), a new connection is answered `503` and closed, never served. Up to 64 at a time get up to a second, in which their request is read and dropped so the client can read the answer. Refusals are counted in `gateway_http_connections_refused_total`.
+  - Neither timer runs while a request is in flight or after a protocol switch.
+- Tests: `connections/tests.rs` (`a_head_is_bounded_from_the_accept`, `idle_is_bounded_between_requests_and_a_later_head_from_its_first_byte`, `a_peer_that_reads_nothing_is_closed_at_the_write_stall`, `an_http2_connection_is_closed`, `past_the_cap_a_connection_is_refused_and_counted`, `long_requests_and_upgrades_are_not_cut`, `settings_have_safe_defaults_and_refuse_bad_values`); `tests/serve_connection_bounds.rs` against the real `serve` binary.
+- Residual:
+  - A client can still hold up to the cap with connections that each send a little within every bound: a head byte within the head bound, a read within the write stall. A key holder can do the same by trickling a request body on a route whose body has no deadline of its own.
+  - At the cap, the public listener answers every new connection `503`, readiness probes included, until connections close or time out, so a full replica leaves rotation. Liveness is answered on the metrics listener (the chart asks it there), whose own cap only something that can reach that internal port could fill. Without a metrics listener, liveness on the public port fails at the cap and the replica is restarted.
+  - Volumetric denial of service stays out of scope (above): it is the proxy's and the platform's job.
+- Follow-up: none.
+
 ## Gaps and follow-ups
 
 | Gap | Threats | Follow-up |
@@ -748,6 +766,7 @@ Not covered end to end: Bedrock (its SigV4 SDK transport has no loopback test co
 | No row-level security; isolation depends on query predicates | TEN-1, OPS-2 | None (#61 dropped) |
 | Native batches and video jobs keep running at the provider after revocation | JOB-1 | None (#61 dropped) |
 | Input ceilings are trusted; provider usage is trusted; no invoice reconciliation | ADM-6 | None (#61 dropped) (roadmap R19) |
+| No request-head or idle timeout and no connection cap: a peer could hold connections until the process ran out of descriptors | NET-1 | Fixed in #947 |
 | Unknown well-formed keys cost a database query each; no per-client rate limit | KEY-2 | None (#61 dropped) (volumetric DoS is out of scope in SECURITY.md) |
 | Realtime browser subprotocol puts the key in a request header | KEY-4, JOB-5 | None (#61 dropped) |
 | Branch images unsigned; no signature check at deploy | SUP-3 | None (#61 dropped) |

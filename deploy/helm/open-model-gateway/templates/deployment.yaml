@@ -1,3 +1,13 @@
+{{- /* Liveness asked on the metrics port needs the metrics listener there,
+on an address the kubelet reaches; otherwise every pod fails liveness and
+restarts in a loop. */}}
+{{- $livePort := toString (dig "httpGet" "port" "" .Values.gateway.probes.liveness) }}
+{{- if eq $livePort "metrics" }}
+{{- $metricsAddr := toString (default "" .Values.gateway.env.GATEWAY_METRICS_ADDR) }}
+{{- if not (regexMatch "^(0\\.0\\.0\\.0|\\[::\\]):9464$" $metricsAddr) }}
+{{- fail (printf "gateway.probes.liveness asks the metrics port, so gateway.env.GATEWAY_METRICS_ADDR must listen on every address at port 9464 (0.0.0.0:9464 or [::]:9464), not %q; or point the liveness probe at port http" $metricsAddr) }}
+{{- end }}
+{{- end }}
 apiVersion: apps/v1
 kind: Deployment
 metadata:
