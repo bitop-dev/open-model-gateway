@@ -3,7 +3,9 @@
 //! engine and PostgreSQL admission: the same native Messages request with a
 //! `cache_control` hint on an Anthropic route (forwards the hint: pinned TTL
 //! write and read prices required, refused before any write otherwise) and on
-//! an OpenAI route (drops it: priced as a plain request). The holds are exact.
+//! an OpenAI route (drops it: priced as a plain request). The holds are exact,
+//! and the same for a hint on a system block and a top-level `cache_control`
+//! (automatic caching, #562): each is a cache hint like every other.
 use super::{tests::db::*, *};
 use crate::{
     inference::{Engine, EngineLimits},
@@ -52,8 +54,13 @@ fn upstream(db: sqlx::PgPool, calls: Calls) -> Router {
             let held: Option<i64> = sqlx::query_scalar("SELECT held_microusd FROM governance_reservations WHERE state='pending' ORDER BY admitted_at DESC LIMIT 1").fetch_one(&db).await.unwrap();
             calls.lock().unwrap().push((uri.path().to_owned(), held));
             if uri.path().ends_with("/messages") {
-                // Anthropic received the hint natively.
-                assert_eq!(body["system"][0]["cache_control"]["ttl"], "1h");
+                // Anthropic received the hint natively, where it was sent.
+                let hint = if body["cache_control"].is_null() {
+                    &body["system"][0]["cache_control"]
+                } else {
+                    &body["cache_control"]
+                };
+                assert_eq!(hint["ttl"], "1h");
                 Json(json!({"id":"upstream","type":"message","role":"assistant","model":"private","content":[{"type":"text","text":"ok"}],"stop_reason":"end_turn","stop_sequence":null,
                     "usage":{"input_tokens":2,"output_tokens":1,"cache_read_input_tokens":0,"cache_creation_input_tokens":4,"cache_creation":{"ephemeral_5m_input_tokens":0,"ephemeral_1h_input_tokens":4}}}))
             } else {
@@ -134,59 +141,71 @@ async fn cache_control_holds_follow_the_route_adapter(pool: sqlx::PgPool) {
     // held µUSD and settlement state, or `None` when refused with
     // `cache_control` before any write.
     let mut observed = Vec::new();
-    for (version, read) in [(1, true), (2, true), (2, false), (3, true), (3, false)] {
-        for (model, deployment) in [("company/claude", claude), ("company/smart", f.deployment)] {
-            let price = publish(&f, deployment, version, read).await;
-            let rows: i64 = sqlx::query_scalar("SELECT count(*) FROM governance_reservations")
-                .fetch_one(&f.store.pool)
-                .await
-                .unwrap();
-            let before = calls.lock().unwrap().len();
-            let response = client
+    for automatic in [false, true] {
+        for (version, read) in [(1, true), (2, true), (2, false), (3, true), (3, false)] {
+            for (model, deployment) in [("company/claude", claude), ("company/smart", f.deployment)]
+            {
+                let price = publish(&f, deployment, version, read).await;
+                let rows: i64 = sqlx::query_scalar("SELECT count(*) FROM governance_reservations")
+                    .fetch_one(&f.store.pool)
+                    .await
+                    .unwrap();
+                let before = calls.lock().unwrap().len();
+                let response = client
                 .post(format!("{base}/v1/messages"))
                 .bearer_auth(&key.token)
                 .header("anthropic-version", "2023-06-01")
                 .header("anthropic-beta", "extended-cache-ttl-2025-04-11")
-                .json(&json!({"model":model,"max_tokens":10,
-                    "system":[{"type":"text","text":"cache me","cache_control":{"type":"ephemeral","ttl":"1h"}}],
-                    "messages":[{"role":"user","content":"hello"}]}))
+                .json(&if automatic {
+                    json!({"model":model,"max_tokens":10,
+                        "cache_control":{"type":"ephemeral","ttl":"1h"},
+                        "system":[{"type":"text","text":"cache me"}],
+                        "messages":[{"role":"user","content":"hello"}]})
+                } else {
+                    json!({"model":model,"max_tokens":10,
+                        "system":[{"type":"text","text":"cache me","cache_control":{"type":"ephemeral","ttl":"1h"}}],
+                        "messages":[{"role":"user","content":"hello"}]})
+                })
                 .send()
                 .await
                 .unwrap();
-            let status = response.status().as_u16();
-            let body: Value = response.json().await.unwrap();
-            let after: i64 = sqlx::query_scalar("SELECT count(*) FROM governance_reservations")
-                .fetch_one(&f.store.pool)
-                .await
-                .unwrap();
-            let calls = calls.lock().unwrap().clone();
-            if status == 400 {
-                assert!(
-                    body["error"]["message"]
-                        .as_str()
-                        .unwrap()
-                        .contains("cache_control"),
-                    "{body}"
-                );
-                assert_eq!(after, rows, "no reservation before the refusal");
-                assert_eq!(calls.len(), before, "no upstream call");
-                observed.push(format!("v{version} read={read} {model}: refused"));
-                continue;
-            }
-            assert_eq!(status, 200, "v{version} read={read} {model}: {body}");
-            assert_eq!(after, rows + 1);
-            assert_eq!(calls.len(), before + 1);
-            let (held, state, pinned): (Option<i64>, String, Uuid) = sqlx::query_as("SELECT held_microusd,state,price_id FROM governance_reservations WHERE deployment_id=$1 ORDER BY admitted_at DESC LIMIT 1")
+                let status = response.status().as_u16();
+                let body: Value = response.json().await.unwrap();
+                let after: i64 = sqlx::query_scalar("SELECT count(*) FROM governance_reservations")
+                    .fetch_one(&f.store.pool)
+                    .await
+                    .unwrap();
+                let calls = calls.lock().unwrap().clone();
+                if status == 400 {
+                    assert!(
+                        body["error"]["message"]
+                            .as_str()
+                            .unwrap()
+                            .contains("cache_control"),
+                        "{body}"
+                    );
+                    assert_eq!(after, rows, "no reservation before the refusal");
+                    assert_eq!(calls.len(), before, "no upstream call");
+                    observed.push(format!(
+                        "{automatic} v{version} read={read} {model}: refused"
+                    ));
+                    continue;
+                }
+                assert_eq!(status, 200, "v{version} read={read} {model}: {body}");
+                assert_eq!(after, rows + 1);
+                assert_eq!(calls.len(), before + 1);
+                let (held, state, pinned): (Option<i64>, String, Uuid) = sqlx::query_as("SELECT held_microusd,state,price_id FROM governance_reservations WHERE deployment_id=$1 ORDER BY admitted_at DESC LIMIT 1")
                 .bind(deployment).fetch_one(&f.store.pool).await.unwrap();
-            assert_eq!(calls[before].1, held, "the upstream ran under that hold");
-            assert_eq!(
-                calls[before].0.ends_with("/messages"),
-                model == "company/claude"
-            );
-            assert_eq!(pinned, price);
-            observed.push(format!(
-                "v{version} read={read} {model}: held {held:?}, {state}"
-            ));
+                assert_eq!(calls[before].1, held, "the upstream ran under that hold");
+                assert_eq!(
+                    calls[before].0.ends_with("/messages"),
+                    model == "company/claude"
+                );
+                assert_eq!(pinned, price);
+                observed.push(format!(
+                    "{automatic} v{version} read={read} {model}: held {held:?}, {state}"
+                ));
+            }
         }
     }
     // Per route and price version, the hold or refusal: the route adapter
@@ -196,19 +215,23 @@ async fn cache_control_holds_follow_the_route_adapter(pool: sqlx::PgPool) {
     // as a plain request; its upstream reports no cache allocation against
     // cache-priced v2/v3 rates, so the usage stays unknown (the hold is
     // retained, never treated as zero).
+    let expected = [
+        "v1 read=true company/claude: refused",
+        "v1 read=true company/smart: held Some(110), settled",
+        "v2 read=true company/claude: held Some(570), settled",
+        "v2 read=true company/smart: held Some(570), unknown",
+        "v2 read=false company/claude: refused",
+        "v2 read=false company/smart: held Some(560), unknown",
+        "v3 read=true company/claude: held Some(570), settled",
+        "v3 read=true company/smart: held Some(570), unknown",
+        "v3 read=false company/claude: refused",
+        "v3 read=false company/smart: held Some(560), unknown",
+    ];
     assert_eq!(
         observed,
-        [
-            "v1 read=true company/claude: refused",
-            "v1 read=true company/smart: held Some(110), settled",
-            "v2 read=true company/claude: held Some(570), settled",
-            "v2 read=true company/smart: held Some(570), unknown",
-            "v2 read=false company/claude: refused",
-            "v2 read=false company/smart: held Some(560), unknown",
-            "v3 read=true company/claude: held Some(570), settled",
-            "v3 read=true company/smart: held Some(570), unknown",
-            "v3 read=false company/claude: refused",
-            "v3 read=false company/smart: held Some(560), unknown",
-        ]
+        [false, true]
+            .iter()
+            .flat_map(|automatic| expected.iter().map(move |e| format!("{automatic} {e}")))
+            .collect::<Vec<_>>()
     );
 }

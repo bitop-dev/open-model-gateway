@@ -19,6 +19,8 @@ What each public `/v1` endpoint does with every request field the official clien
 | `messages.json` | `POST /v1/messages`: Anthropic TypeScript SDK 1.13.0 and Anthropic Python SDK 2.13.0 (the `messages` namespace), and Claude Code 2.1.326's two recorded request shapes. |
 | `messages-count-tokens.json` | `POST /v1/messages/count_tokens`: the same Anthropic SDKs. |
 
+The Anthropic files cover the SDKs' `messages` namespace; of the `beta` namespace's fields, they cover only those Claude Code 2.1.326 sends.
+
 ## The checks
 
 `apps/gateway/src/protocols/sdk_inventory_tests.rs`:

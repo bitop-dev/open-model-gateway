@@ -43,7 +43,8 @@ fn normalize_choices(value: &mut Value) -> Result<Option<String>> {
 
 /// OpenRouter's controls for Messages fields. `reasoning` takes an effort or
 /// a token budget, never both: an explicit effort wins over a thinking budget,
-/// and disabled thinking turns reasoning off whatever the effort. Thinking
+/// and thinking turned off (`disabled` or `between_tools`) turns reasoning
+/// off whatever the effort. Thinking
 /// `display:"omitted"` asks OpenRouter not to return the text. Structured
 /// output sets `require_parameters` (see `require_parameters`).
 pub(super) fn messages_controls(body: &mut Value, request: &ChatRequest) {
@@ -53,7 +54,7 @@ pub(super) fn messages_controls(body: &mut Value, request: &ChatRequest) {
     let config = options.output_config.as_ref();
     let mut reasoning = serde_json::Map::new();
     if let Some(thinking) = &options.thinking
-        && thinking["type"] == "disabled"
+        && crate::inference::types::thinking_off(thinking)
     {
         reasoning.insert("enabled".into(), json!(false));
     } else {

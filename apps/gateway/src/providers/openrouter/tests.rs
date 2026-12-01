@@ -1238,6 +1238,12 @@ async fn messages_reasoning_and_structured_output_use_openrouter_controls() {
             Some(json!({"enabled":false})),
             false,
         ),
+        // `between_tools` turns thinking off as `disabled` does (#562).
+        (
+            json!({"thinking":{"type":"between_tools"},"output_config":{"effort":"low"}}),
+            Some(json!({"enabled":false})),
+            false,
+        ),
         (json!({}), None, false),
         (json!({"output_config":{"format":format}}), None, true),
         (json!({"tools":strict_tool(true)}), None, true),
@@ -1329,6 +1335,7 @@ async fn messages_receive_openrouter_reasoning_text() {
     for thinking in [
         None,
         Some(json!({"type":"disabled"})),
+        Some(json!({"type":"between_tools"})),
         Some(json!({"type":"adaptive","display":"omitted"})),
     ] {
         for stream in [false, true] {
