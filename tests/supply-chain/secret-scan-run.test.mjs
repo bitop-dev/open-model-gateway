@@ -478,16 +478,26 @@ if (REAL) {
       const chars = "abcdefghijklmnopqrstuvwxyz0123456789";
       const parts = [...chars];
       for (const a of chars) for (const b of chars) { parts.push(a + b); for (const c of chars) parts.push(a + b + c); }
+      // Each part inside a name (n.<part>.txt) and at its end (f.<part>).
       mkdirSync(join(dir, "in"));
-      for (const part of parts) writeFileSync(join(dir, "in", `n.${part}.txt`), `aws = ${key}\n`);
+      for (const part of parts) {
+        writeFileSync(join(dir, "in", `n.${part}.txt`), `aws = ${key}\n`);
+        writeFileSync(join(dir, "in", `f.${part}`), `aws = ${key}\n`);
+      }
       const report = join(dir, "report.json");
-      spawnSync(REAL, ["dir", join(dir, "in"), "--config", join(root, CONFIG_FILE), "--no-banner", "--log-level", "error", "--report-format", "json", "--report-path", report], { encoding: "utf8" });
-      const read = new Set(JSON.parse(readFileSync(report, "utf8")).map(f => f.File.replace(/^.*\/n\.(.*)\.txt$/, "$1")));
-      const hiding = [...readFileSync(join(root, SCAN_DIR), "utf8").match(/^HIDING = \(([^)]*)\)/m)[1].matchAll(/"\.([^"]+)"/g)].map(m => m[1]);
-      const unread = parts.filter(p => !read.has(p));
+      const scan = spawnSync(REAL, ["dir", join(dir, "in"), "--config", join(root, CONFIG_FILE), "--no-banner", "--no-color", "--log-level", "debug", "--report-format", "json", "--report-path", report], { encoding: "utf8", maxBuffer: 64 * 1024 * 1024 });
+      const read = new Set(JSON.parse(readFileSync(report, "utf8")).map(f => f.File.replace(/^.*\//, "")));
+      // Files the scanner skips on purpose by its global path allowlist (images, executables):
+      // read or not, a rename changes nothing about them.
+      for (const m of scan.stderr.matchAll(/skipping file: global allowlist path=\S*\/([^/\s]+)/g)) read.add(m[1]);
+      const script = readFileSync(join(root, SCAN_DIR), "utf8");
+      const list = name => [...script.match(new RegExp(`^${name} = \\(([^)]*)\\)`, "m"))[1].matchAll(/"([^"]+)"/g)].map(m => m[1]);
+      const [hiding, final] = [list("HIDING"), list("FINAL")];
+      // What hidden_by_name in the script decides for an ASCII name.
+      const renamed = name => hiding.some(h => name.includes(h)) || final.some(f => name.endsWith(f));
+      const unread = parts.flatMap(p => [`n.${p}.txt`, `f.${p}`]).filter(name => !read.has(name));
       assert.ok(unread.length > 0, "the control: some parts hide a file");
-      const covered = p => hiding.some(h => `.${p}.txt`.includes(`.${h}`));
-      assert.deepEqual(unread.filter(p => !covered(p)), [], "parts that hide a file and that HIDING misses");
+      assert.deepEqual(unread.filter(name => !renamed(name)), [], "names that hide a file and that the script would not rename");
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }
@@ -514,7 +524,7 @@ with tarfile.open(f"{dir}/bundle.tar.gz", "w:gz") as t:
     noLeak(r, key);
   }));
 
-  test("real: a file that starts with a signature, UTF-16 in a zip, a zlib stream and a long key block are found by the tree scan (#944)", real(repo => {
+  test("real: a file that starts with a signature, UTF-16 in a zip, a zlib stream, a long key block and a path rule are found by the tree scan (#944)", real(repo => {
     // gitleaks dir reads nothing of a file whose first bytes look like a PDF or a zip (so
     // nothing of a piece that happens to start so), no UTF-16 inside an archive, and splits
     // a key block wider than a piece's overlap.
@@ -530,6 +540,8 @@ open(f"{dir}/data.zz", "wb").write(zlib.compress(("aws = " + other + "\\n").enco
     // A made-up PEM block of about 18 KiB, across the end of the first piece.
     const body = Array.from({ length: 290 }, (_, i) => `${"QUJD".repeat(15)}${String(i).padStart(4, "0")}`).join("\n");
     writeFileSync(join(repo.dir, "key.txt"), `${"z".repeat(90_000)}\n-----BEGIN ${"PRIVATE"} KEY-----\n${body}\n-----END ${"PRIVATE"} KEY-----\n`);
+    // A rule on the path alone (the default pkcs12-file) reports line 0.
+    writeFileSync(join(repo.dir, "store.p12"), "made up\n");
     const head = commitAll(repo.dir, "signatures");
     const r = runStep(repo, treeOnly(repo, head));
     failsWith(r, "aws-access-token");
@@ -537,7 +549,59 @@ open(f"{dir}/data.zz", "wb").write(zlib.compress(("aws = " + other + "\\n").enco
       assert.ok(linesOf(r.stdout, new RegExp(`^${label.replaceAll(".", "\\.")}$`)).has(line), label);
     }
     assert.match(r.stdout, /^finding rule=private-key file=key\.txt line=2 commit=$/m, "the key block across a piece's end");
+    assert.match(r.stdout, /^finding rule=pkcs12-file file=store\.p12 line=0 commit=$/m, "a rule on the path alone");
     noLeak(r, ...keys);
+  }));
+
+  test("real: bzip2 and xz, encoded runs past a piece's end, path rules in archives, bytes after an archive, NUL-padded text and an ignore file are all handled by the tree scan (#944)", real(repo => {
+    const k = () => fakes.aws();
+    const keys = {};
+    const put = (name, key) => { keys[name] = key; return key; };
+    // Compressed single files and a compressed tar.
+    pyWrite(repo.dir, `
+import bz2, io, lzma, sys, tarfile
+dir, a, b, c = sys.argv[1:5]
+open(f"{dir}/one.bz2", "wb").write(bz2.compress(("aws = " + a + "\\n").encode()))
+open(f"{dir}/one.xz", "wb").write(lzma.compress(("aws = " + b + "\\n").encode()))
+raw = io.BytesIO()
+with tarfile.open(fileobj=raw, mode="w") as t:
+    text = ("aws = " + c + "\\n").encode(); info = tarfile.TarInfo("inner.txt"); info.size = len(text); t.addfile(info, io.BytesIO(text))
+open(f"{dir}/pack.tar.bz2", "wb").write(bz2.compress(raw.getvalue()))
+`, put("one.bz2!one", k()), put("one.xz!one", k()), put("pack.tar.bz2!inner.txt", k()));
+    // A base64 or hex run on one line, behind 0 to 3 separators, with the key encoded past
+    // byte 98,304, where the line is cut into its first piece.
+    const filler = "lorem ipsum ".repeat(6700);
+    for (const offset of [0, 1, 2, 3]) {
+      const key = put(`b64-${offset}.txt`, k());
+      writeFileSync(join(repo.dir, `b64-${offset}.txt`), `${";".repeat(offset)}${Buffer.from(`${filler}aws = ${key} ${filler.slice(0, 40_000)}`).toString("base64")}\n`);
+    }
+    const hexKey = put("hex-1.txt", k());
+    writeFileSync(join(repo.dir, "hex-1.txt"), `;${Buffer.from(`${filler.slice(0, 50_000)}aws = ${hexKey} ${filler.slice(0, 30_000)}`).toString("hex")}\n`);
+    // A rule on a file's name (nuget.config) inside a zip; text after a zip's end.
+    const password = `${"Xk9mQ2vZ"}${"r7pLw4"}`;
+    pyWrite(repo.dir, `
+import sys, zipfile
+dir, password, tail = sys.argv[1:4]
+with zipfile.ZipFile(f"{dir}/nuget.zip", "w") as z:
+    z.writestr("cfg/nuget.config", '<configuration><packageSourceCredentials><feed><add key="ClearTextPassword" value="' + password + '" /></feed></packageSourceCredentials></configuration>\\n')
+with zipfile.ZipFile(f"{dir}/app.zip", "w") as z:
+    z.writestr("a.txt", "nothing\\n")
+open(f"{dir}/app.zip", "ab").write(("\\naws = " + tail + "\\n").encode())
+`, password, put("app.zip", k()));
+    // ASCII then UTF-16LE without a byte order mark; UTF-32LE with one.
+    writeFileSync(join(repo.dir, "header.dat"), Buffer.concat([Buffer.from("HEADER v1\n"), Buffer.from(`aws = ${put("header.dat", k())}\n`, "utf16le")]));
+    const wide32 = `﻿aws = ${put("wide32.txt", k())}\n`;
+    writeFileSync(join(repo.dir, "wide32.txt"), Buffer.from([...wide32].flatMap(ch => [ch.codePointAt(0) & 0xff, (ch.codePointAt(0) >> 8) & 0xff, 0, 0])));
+    // An ignore file aimed at a copy's line: it must not silence the original.
+    writeFileSync(join(repo.dir, "ignored.txt"), `aws = ${put("ignored.txt", k())}\n`);
+    writeFileSync(join(repo.dir, ".gitleaksignore"), "ignored.txt:aws-access-token:1\nignored.txt:aws-access-token:2\n");
+    const head = commitAll(repo.dir, "formats");
+    const r = runStep(repo, treeOnly(repo, head));
+    failsWith(r, "aws-access-token");
+    const reported = new Set([...r.stdout.matchAll(/^finding rule=aws-access-token file=(.*) line=\d+ commit=$/gm)].map(m => m[1]));
+    assert.deepEqual(Object.keys(keys).filter(name => !reported.has(name)), [], "files whose key was not reported");
+    assert.match(r.stdout, /^finding rule=nuget-config-password file=nuget\.zip!cfg\/nuget\.config line=1 commit=$/m, "a rule on a name inside an archive");
+    noLeak(r, ...Object.values(keys), password);
   }));
 
   test("real: every key of a UTF-16 file named like an archive, and of a long path list, is found in the extras (#944)", real(repo => {

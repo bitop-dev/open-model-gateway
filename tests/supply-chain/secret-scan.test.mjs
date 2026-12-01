@@ -77,23 +77,55 @@ c.add("data.zz", "data.zz", zlib.compress(b"d\\n"))
 # A real file at a generated name is a different copy from the member it would collide with.
 c.add(f"{c.generated_dir}-x/1", f"{c.generated_dir}-x/1", b"e\\n")
 names = [p for p in c.passes[0]]
-assert all(not any(h in os.path.basename(p).lower() for h in sd.HIDING) for p in names), names
-assert sorted(v[0] for v in c.passes[0].values()) == sorted(["notes.gz.txt", "pack.zip!deep.zip.txt", "pack.zip!wide.txt", "data.zz!data", f"{c.generated_dir}-x/1"]), c.passes
-for p in names:
-    copy = open(os.path.join(c.root(0), p), "rb").read()
-    assert copy.startswith(sd.PREFIX) and copy[len(sd.PREFIX):] in (b"a\\n", b"b\\n", b"c\\n", b"d\\n", b"e\\n"), copy
-# A file named like an archive that is neither one nor text: refused (brotli has no signature).
+assert all(not sd.hidden_by_name(os.path.basename(p)) for p in names), names
+# Every input and member; archives also as their own bytes; the UTF-16 member decoded,
+# without its NULs and as its bytes; generated copies keep the input's own name.
+shown = [v[0] for v in c.passes[0].values()]
+assert set(shown) == {"notes.gz.txt", "pack.zip", "pack.zip!deep.zip.txt", "pack.zip!wide.txt", "data.zz", "data.zz!data", f"{c.generated_dir}-x/1"}, shown
+assert shown.count("pack.zip!wide.txt") == 3, shown
+assert any(p.endswith("/notes_gz.txt") for p in names) and any(p.endswith("/pack_zip/deep_zip.txt") for p in names), names
+texts = {open(os.path.join(c.root(0), p), "rb").read() for p in names}
+assert all(t.startswith(sd.PREFIX) for t in texts)
+for text in (b"a\\n", b"b\\n", b"c\\n", b"d\\n", b"e\\n"):
+    assert sd.PREFIX + text in texts, text
+# A file named with a compressed format this script does not read, and not text: refused
+# (brotli has no signature). Binary that only contains such a part in its name is read raw.
 try:
     sd.Copies(work, "w", 2, set()).add("a.br", "a.br", bytes(range(256)) * 4)
     raise AssertionError("a.br")
 except sd.Unsafe:
     pass
-for data in (b"7z\\xbc\\xaf\\x27\\x1c rest", b"PK\\x03\\x04 not a zip"):
+d = sd.Copies(work, "v", 2, set())
+d.add("logo.brand.png", "logo.brand.png", bytes(range(256)) * 4)
+d.add("formula.txt", "formula.txt", b"x^2 + 1\\n")  # a zlib header, but text
+d.add("mixed.txt", "mixed.txt", "\\ufeffwide\\n".encode("utf-16-le") + b"narrow\\n")
+d.add("e.lz", "e.lz", b"lzip-named text\\n")
+d.add("n.z\\u0130p.txt", "n.z\\u0130p.txt", b"dotted capital\\n")
+shown = {v[0] for v in d.passes[0].values()}
+assert shown == {"logo.brand.png", "formula.txt", "mixed.txt", "e.lz", "n.z\\u0130p.txt"}, shown
+assert [p for p, v in d.passes[0].items() if v[0] == "formula.txt"] == ["formula.txt"], "text is not taken for zlib"
+assert all(p.startswith(d.generated_dir) and not sd.hidden_by_name(os.path.basename(p)) for p, v in d.passes[0].items() if v[0] in ("logo.brand.png", "e.lz", "n.z\\u0130p.txt"))
+copies = [open(os.path.join(d.root(0), p), "rb").read() for p, v in d.passes[0].items() if v[0] == "mixed.txt"]
+assert any(b"wide" in c and b"narrow" not in c for c in copies), "UTF-16 decoded"
+assert any(b"wide\\nnarrow" in c.replace(b"\\xef\\xbb\\xbf", b"").replace(b"\\xff\\xfe", b"") for c in copies), "without its NULs, the ASCII after it"
+for name, data in (("trail.zz", zlib.compress(b"z\\n") + b"more"), ("huge.txt", b"y" * (sd.MAX_PIECES + 1) * sd.PIECE)):
     try:
-        sd.Copies(work, "y", 2, set()).add("f", "f", data)
+        sd.Copies(work, "u", 2, set()).add(name, name, data)
+        raise AssertionError(name)
+    except sd.Unsafe:
+        pass
+# A format this script does not read, or a file named as an archive that does not open:
+# refused. Only a signature, without the name (text after "PK"), is read as it is.
+for name, data in (("f", b"7z\\xbc\\xaf\\x27\\x1c rest"), ("f.zip", b"PK\\x03\\x04 not a zip"), ("g.tar", b"not a tar")):
+    try:
+        sd.Copies(work, "y", 2, set()).add(name, name, data)
     except sd.Unsafe:
         continue
-    raise AssertionError(data[:4])
+    raise AssertionError(name)
+plain = sd.Copies(work, "t", 2, set())
+plain.add("f", "f", b"PK\\x03\\x04 not a zip")
+plain.add("u.txt", "u.txt", b"x" * 257 + b"ustar text\\n")
+assert {v[0] for v in plain.passes[0].values()} == {"f", "u.txt"}
 # Three levels of archives with --max-archive-depth 2 is refused, not skipped.
 level = b"z\\n"
 for name in ("a.txt", "b.zip", "c.zip"):
@@ -153,6 +185,8 @@ test("secret-scan-dir.py fails when a pass's scanner exits wrongly or writes no 
       "exit 1 and no finding": "open(out, 'w').write('[]'); sys.exit(1)",
       "exit 0 and a finding": "open(out, 'w').write('[{\"RuleID\": \"r\", \"File\": \"a.txt\", \"StartLine\": 2}]'); sys.exit(0)",
       "another exit status": "open(out, 'w').write('[]'); sys.exit(2)",
+      "an error in its log": "open(out, 'w').write('[]'); sys.stderr.write('10:00PM ERR could not read file\\n'); sys.exit(0)",
+      "a file it was not given": "open(out, 'w').write('[{\"RuleID\": \"r\", \"File\": \"/elsewhere/a.txt\", \"StartLine\": 1}]'); sys.exit(1)",
     };
     for (const [label, body] of Object.entries(outcomes)) {
       const stub = join(dir, "stub");
@@ -161,6 +195,12 @@ test("secret-scan-dir.py fails when a pass's scanner exits wrongly or writes no 
       const r = spawnSync("python3", ["-I", join(root, SCAN_DIR), stub, "--report-format", "template", "--report-template", join(dir, "report.tmpl"), "--report-path", "-", join(dir, "in")], { encoding: "utf8" });
       assert.equal(r.status, 2, `${label}: ${r.stderr}`);
     }
+    // A rule on the path alone reports line 0: a finding, printed as such.
+    const stub = join(dir, "stub");
+    writeFileSync(stub, `#!/usr/bin/env python3\nimport json, os, sys\nout = sys.argv[sys.argv.index("--report-path") + 1]\nopen(out, "w").write(json.dumps([{"RuleID": "pkcs12-file", "File": os.path.join(sys.argv[-1], "a.txt"), "StartLine": 0}]))\nsys.exit(1)\n`);
+    const r = spawnSync("python3", ["-I", join(root, SCAN_DIR), stub, "--report-format", "template", "--report-template", join(dir, "report.tmpl"), "--report-path", "-", join(dir, "in")], { encoding: "utf8" });
+    assert.equal(r.status, 1, r.stderr);
+    assert.match(r.stdout, /^finding rule=pkcs12-file file=\S+\/in\/a\.txt line=0 commit=$/m);
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
