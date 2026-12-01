@@ -59,8 +59,27 @@ export const commitAll = (dir, message) => { git(dir, "add", "-A"); git(dir, "co
 const pick = (alphabet, n) => Array.from({ length: n }, () => alphabet[Math.floor(Math.random() * alphabet.length)]).join("");
 const HEX = "0123456789abcdef";
 const B64 = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789";
+// Shannon entropy in bits per character, as gitleaks computes it.
+export const entropy = text => [...new Set(text)].reduce((h, c) => {
+  const p = text.split(c).length - 1;
+  return h - (p / text.length) * Math.log2(p / text.length);
+}, 0);
+// Whether the pinned gitleaks reports this AWS key ID. Its aws-access-token rule skips a
+// key whose entropy is 3.0 or less (about 1 random key in 6,000) and one ending in EXAMPLE;
+// its global allowlist regex `(?i)^true|false|null$` skips one containing FALSE or ending
+// in NULL. The margin over 3.0 keeps JavaScript and Go arithmetic from disagreeing.
+export const awsReported = key => entropy(key) >= 3.25 && !/FALSE|NULL$|EXAMPLE$/.test(key);
+// AWS-shaped keys the pinned gitleaks does not report, built so that no key-shaped literal
+// sits in the tree: entropy 2.928213 and one ending in NULL (both skipped among 300,000
+// made-up keys), one containing FALSE, and AWS's documentation example.
+export const SKIPPED_AWS = ["AKIA" + "2BE2KSA3AKGAEESS", "AKIA" + "AGZKGBS65KLPNULL", `AKIA${"ZQ7X".repeat(2)}FALSE${"M2K"}`, "AKIA" + "IOSFODNN7EXAMPLE"];
 export const fakes = {
-  aws: () => `AKIA${pick("ABCDEFGHIJKLMNOPQRSTUVWXYZ234567", 16)}`,
+  aws: () => {
+    for (;;) {
+      const key = `AKIA${pick("ABCDEFGHIJKLMNOPQRSTUVWXYZ234567", 16)}`;
+      if (awsReported(key)) return key;
+    }
+  },
   gateway: () => `omg_${pick(HEX, 32)}.${pick(HEX, 64)}`,
   session: () => `omg_session=${pick(HEX, 64)}`,
   fileKey: () => `GATEWAY_FILE_KEYS=k${pick("0123456789", 4)}:${pick(B64, 43)}=`,
