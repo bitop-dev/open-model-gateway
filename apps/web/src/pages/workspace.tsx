@@ -3,6 +3,7 @@ import { useQueryClient } from "@tanstack/react-query";
 import { Plus, UserPlus, UsersRound } from "lucide-react";
 import { StatusPill } from "../components/templates/status-pill";
 import { api, wsPath, platformPath, platformWorkspacePath, type Collection, type Session, type Workspace, type Key, type ServiceAccount, type Grant, type Member } from "../lib/api";
+import { applyInvalidation, invalidationForWritePath } from "../lib/query-invalidation";
 import { permissions } from "../lib/permissions";
 import { nameField, parseCheckboxValues, roleField, roleOptions, type Field } from "../lib/forms";
 import { addEach, batchFailureMessage } from "../lib/grants";
@@ -74,7 +75,7 @@ export function AddMemberDialog({ workspace, path, platform, canManageOwners, on
   async function submit() {
     if (!picked || busy) return;
     setBusy(true); setError(undefined);
-    try { await api(path, { method: "POST", body: { user_id: picked.value, role } }); void client.invalidateQueries({ queryKey: ["api"] }); toast.success(`${picked.label} added`); onClose(); }
+    try { await api(path, { method: "POST", body: { user_id: picked.value, role } }); void applyInvalidation(client, invalidationForWritePath(path)); toast.success(`${picked.label} added`); onClose(); }
     catch (caught) { setError(caught); }
     finally { setBusy(false); }
   }

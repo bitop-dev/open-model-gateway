@@ -9,7 +9,8 @@ import { useRef, useState } from "react";
 import { useQueryClient } from "@tanstack/react-query";
 import { BellRing, CheckCheck, History, Plus, Webhook } from "lucide-react";
 import { AlertWebhooks } from "./alert-webhooks";
-import { api, platformPath, type Provider, type Session, type Workspace } from "../lib/api";
+import { api, platformPath, wsPath, type Provider, type Session, type Workspace } from "../lib/api";
+import { invalidateApiPaths } from "../lib/query-invalidation";
 import { utcDay } from "../lib/format";
 import { conditionText, draftOf, emailStatusText, eventsPath, kindHints, kindLabels, kindsFor, layerLabels, layersFor, lockWaitChoices, newDraft, isRequestNotification, notificationsPath, requestNotificationText, recipientsText, resolutionLabels, ruleBody, sourceText, ruleErrors, rulePath, rulesPath, spendPeriodLabels, unknownCostNote, whereText, type AlertEvent, type AlertKind, type AlertRule, type AlertScope, type BudgetLayer, type Notification, type RuleDraft, type RuleList, type SpendPeriod, isReviewNotification, isAlertNotification, reviewNotificationText, reviewStateLabels, reviewStateTone } from "../lib/alerts";
 import { permissions, type DashboardSearch } from "../lib/permissions";
@@ -135,7 +136,7 @@ export function AlertRulePage({ session, scope, workspace, id }: { session: Sess
     setBusy(true); setError(undefined);
     try {
       await api(creating ? rulesPath(scope) : rulePath(scope, id), { method: creating ? "POST" : "PUT", body: ruleBody(form, scope) });
-      await client.invalidateQueries({ queryKey: ["api"] });
+      await invalidateApiPaths(client, [scope.kind === "platform" ? `${platformPath}/alerts` : `${wsPath(scope.ws)}/alerts`, notificationsPath]);
       toast.success(creating ? "Alert rule created" : "Alert rule saved"); leave();
     } catch (caught) { setError(caught); } finally { setBusy(false); }
   }
@@ -218,7 +219,7 @@ export function NotificationsPage({ session }: { session: Session }) {
   const client = useQueryClient(), [busy, setBusy] = useState(false);
   async function markRead(body: { ids: string[] } | { all: true }) {
     setBusy(true);
-    try { await api(`${notificationsPath}/read`, { method: "POST", body }); await client.invalidateQueries({ queryKey: ["api"] }); }
+    try { await api(`${notificationsPath}/read`, { method: "POST", body }); await invalidateApiPaths(client, [notificationsPath]); }
     catch { toast.error("Couldn't mark as read. Try again."); } finally { setBusy(false); }
   }
   // #83: request events open the queue that can decide them, or My requests.

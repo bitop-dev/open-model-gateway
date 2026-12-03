@@ -1,6 +1,8 @@
 import { createContext, Fragment, useContext, useCallback, useEffect, useId, useLayoutEffect, useRef, useState, type ReactNode } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
-import { ApiError, api, type Collection, type OneTimeToken, type Session } from "../lib/api";
+import { ApiError, api, captureApiWrites, type Collection, type OneTimeToken, type Session } from "../lib/api";
+import { applyInvalidation, resolveInvalidation } from "../lib/query-invalidation";
+import { copyGuardedSecret } from "../lib/clipboard";
 import { parseCheckboxValues, validateFields, type Field, type Option, type Values } from "../lib/forms";
 import { Combobox, type ComboboxOption } from "./ui/combobox/combobox";
 import { detailTime } from "../lib/format";
@@ -21,7 +23,7 @@ import { Field as FormField, Form } from "./ui/field/field";
 import { Checkbox, CheckboxGroup } from "./ui/checkbox/checkbox";
 import { RadioGroup } from "./ui/radio-group/radio-group";
 import { Switch } from "./ui/switch/switch";
-import { WithIcon } from "./provider-icon";
+import { WithIcon } from "./icon-layout";
 import { IconSelect } from "./icon-select";
 import { Dialog } from "./ui/dialog/dialog";
 import { Stack, Inline } from "./ui/layout/layout";
@@ -90,7 +92,7 @@ export function CollectionTable<T>({ path, columns, rowKey, label, empty, pageSi
   </div>;
 }
 const statusFacet: Facet = { id: "enabled", label: "Status", type: "toggle", allLabel: "All", options: [{ value: "true", label: "Enabled" }, { value: "false", label: "Disabled" }] };
-export type Action = { title: string; returnFocus?: HTMLElement; /** Resolve a connected fallback after a successful action changes its originating control. */ fallbackFocus?: () => HTMLElement | null; description?: string; submitLabel?: string; fields?: Field[]; danger?: boolean; secretLabel?: string; /** What the one-time secret is called in the dialog ("key", "invite code"; default "token"). */ secretNoun?: string; successNotice?: string; navigates?: boolean; run: (values: Values, signal: AbortSignal) => Promise<unknown>; after?: (result: unknown) => void };
+export type Action = { title: string; returnFocus?: HTMLElement; /** Resolve a connected fallback after a successful action changes its originating control. */ fallbackFocus?: () => HTMLElement | null; description?: string; submitLabel?: string; fields?: Field[]; danger?: boolean; secretLabel?: string; /** What the one-time secret is called in the dialog ("key", "invite code"; default "token"). */ secretNoun?: string; successNotice?: string; navigates?: boolean; /** Explicit API path prefixes to invalidate on success (overrides automatic derivation from mutated API paths). */ invalidate?: readonly string[]; /** Whether to also invalidate `["session"]` on success (overrides automatic derivation). */ invalidateSession?: boolean; run: (values: Values, signal: AbortSignal) => Promise<unknown>; after?: (result: unknown) => void };
 const ActionContext = createContext<(action: Action) => void>(() => { throw new Error("Missing action provider"); });
 export const useAction = () => useContext(ActionContext);
 export function ActionProvider({ children }: { children: ReactNode }) {
@@ -158,12 +160,9 @@ function ActionDialog({ action, onClose }: { action: Action; onClose: (success: 
     setErrors({});
   };
   async function copySecret() {
-    if (retired.current || copyGeneration.current !== displayedGeneration || !token) return;
-    try {
-      await navigator.clipboard.writeText(token);
-      if (copyGeneration.current !== displayedGeneration) return;
-      setCopied(true); setCopyError(false);
-    } catch { if (copyGeneration.current === displayedGeneration) setCopyError(true); }
+    const outcome = await copyGuardedSecret(token, () => !retired.current && copyGeneration.current === displayedGeneration);
+    if (outcome === "copied") { setCopied(true); setCopyError(false); }
+    else if (outcome === "failed") setCopyError(true);
   }
   const discard = () => { retired.current = true; copyGeneration.current++; controller.current?.abort(); setToken(undefined); setValues({}); onClose(!!token); };
   const close = () => { if (busy) return; if (!token && dirty) setDiscarding(true); else discard(); };
@@ -175,9 +174,9 @@ function ActionDialog({ action, onClose }: { action: Action; onClose: (success: 
     const request = new AbortController(); controller.current = request; inFlight.current = true; setBusy(true); setError(undefined);
     try {
       // Deliberately not useMutation: one-time credentials never enter mutation caches.
-      const result = await action.run(Object.fromEntries(Object.entries(values).map(([key, value]) => [key, value.trim()])), request.signal);
+      const { result, paths: writtenPaths } = await captureApiWrites(() => action.run(Object.fromEntries(Object.entries(values).map(([key, value]) => [key, value.trim()])), request.signal));
       if (!mounted.current || request.signal.aborted) return;
-      void client.invalidateQueries({ queryKey: ["api"] }); void client.invalidateQueries({ queryKey: ["session"] });
+      void applyInvalidation(client, resolveInvalidation(writtenPaths, { paths: action.invalidate, session: action.invalidateSession }));
       // A completed write still refreshes its list, but retirement forbids disclosure/after.
       if (retired.current || copyGeneration.current !== generation) return;
       completed.current = true;

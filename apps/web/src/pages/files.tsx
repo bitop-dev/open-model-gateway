@@ -10,7 +10,8 @@
 import { useEffect, useId, useRef, useState } from "react";
 import { FileText, Upload } from "lucide-react";
 import { useQueryClient } from "@tanstack/react-query";
-import { api, type Session, type Workspace } from "../lib/api";
+import { api, platformPath, platformWorkspacePath, wsPath, type Session, type Workspace } from "../lib/api";
+import { invalidateApiPaths } from "../lib/query-invalidation";
 import { fileContentPath, filePath, filePurposes, filesQuery, isFilePurpose, purposeLabel, uploadErrorText, uploadFile, uploadPurposes, type FilePurpose, type FilesResponse, type GatewayFile } from "../lib/files";
 import type { DashboardSearch } from "../lib/permissions";
 import { Alert, Badge, Button, ErrorNotice, Heading, NativeSelect, Stack, useAction, useApi, useInferenceBaseUrl } from "../components/ui";
@@ -97,7 +98,8 @@ function UploadDialog({ workspace, purposes, maxBytes, onClose }: { workspace: W
     try {
       await uploadFile(workspace.id, purpose, file, request.signal);
       if (!mounted.current || request.signal.aborted) return;
-      await client.invalidateQueries({ queryKey: ["api"] });
+      const ws = wsPath(workspace.id);
+      await invalidateApiPaths(client, [`${ws}/files`, `${ws}/policy`, `${platformWorkspacePath(workspace.id)}/policy`, `${ws}/usage`, `${platformPath}/usage`]);
       if (!mounted.current || request.signal.aborted) return;
       toast.success("File uploaded", file.name);
       onClose();

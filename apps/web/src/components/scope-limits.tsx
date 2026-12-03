@@ -24,6 +24,7 @@ import { useId, useState } from "react";
 import { Plus, X } from "lucide-react";
 import { useQueryClient } from "@tanstack/react-query";
 import { api, platformWorkspacePath, type WorkspaceKind } from "../lib/api";
+import { invalidateApiPaths, invalidationForWritePath } from "../lib/query-invalidation";
 import { dollarsToMicroUsd, effectiveBudgetHeadroom, formatMicroUsd, hasBudgetFacts, windowHeadroom, type BudgetHeadroom, type BudgetPeriod, type BudgetWindow, type PolicyResponse } from "../lib/governance";
 import { budgetFor, composeLimits, draftErrors, draftLimits, draftLimitsValid, draftOf, hasErrors, inheritIssuance, issuanceRows, overrideStart, MAX_KEY_ISSUANCES, limitsBody, limitsOf, limitsSaveError, limitsSummary, lockedBudget, mergeErrors, newBudgetKey, nextPeriod, noLimits, periodName, rateRows, rateText, rejectionErrors, resetText, sameDraft, stackPeriods, storageText, type DraftErrors, type InvalidRows, type Limits, type LimitsDraft, type Parent, type RateKey } from "../lib/limits";
 import { StorageBar } from "./templates/storage-bar";
@@ -194,7 +195,7 @@ export function ReplacementLimitsDialog({ workspaceId, name, onClose }: { worksp
   async function save() {
     if (!form || invalid || busy) return;
     setBusy(true); setError(undefined); setRejected(undefined);
-    try { await api(path, { method: "PUT", body: limitsBody(draftLimits(form), true) }); await client.invalidateQueries({ queryKey: ["api"] }); toast.success("Limits saved", name); onClose(); }
+    try { await api(path, { method: "PUT", body: limitsBody(draftLimits(form), true) }); await invalidateApiPaths(client, invalidationForWritePath(path).paths); toast.success("Limits saved", name); onClose(); }
     catch (caught) { const placed = rejectionErrors(caught, form); if (placed) setRejected(placed); else setError(limitsSaveError(caught)); }
     finally { setBusy(false); }
   }
@@ -258,7 +259,7 @@ export function ScopeLimits({ path, mode, writable, kind = "team", scopeLabel, r
       return;
     }
     setBusy(true); setError(undefined); setRejected(undefined);
-    try { await api(path, { method: "PUT", body: limitsBody(draftLimits(form), mode !== "key") }); await client.invalidateQueries({ queryKey: ["api"] }); reset(); toast.success("Limits saved"); }
+    try { await api(path, { method: "PUT", body: limitsBody(draftLimits(form), mode !== "key") }); await invalidateApiPaths(client, invalidationForWritePath(path).paths); reset(); toast.success("Limits saved"); }
     catch (caught) {
       // A named rejection is shown on the field it concerns; anything else as a notice.
       const placed = rejectionErrors(caught, form);

@@ -3,6 +3,8 @@ import { DateControl } from "../date-control";
 import { NavigationGuard } from "../navigation-guard";
 export { NavigationGuard } from "../navigation-guard";
 import { useQueryClient } from "@tanstack/react-query";
+import { captureApiWrites } from "../../lib/api";
+import { applyInvalidation, resolveInvalidation } from "../../lib/query-invalidation";
 import { type Field, type Values, validateFields } from "../../lib/forms";
 import { Button, CheckboxesField, ErrorNotice, FormField, Input, NativeSelect, Textarea, Stack } from "../ui";
 import { Form } from "../ui/field/field";
@@ -28,7 +30,7 @@ export function fieldDisplay(field: Field, value: string | undefined): string {
 export function ReadOnlyFields({ fields, values }: { fields: Field[]; values?: Values }) {
   return <DescriptionList dividers items={fields.filter(f => !f.visibleWhen || f.visibleWhen(values ?? Object.fromEntries(fields.map(x => [x.name, x.value ?? ""])))).map(f => ({ label: f.label, value: fieldDisplay(f, values?.[f.name]) }))} />;
 }
-export function SettingsForm({ fields, writable, onSave, description, allowPristineSubmit = false }: { fields: Field[]; writable: boolean; onSave: (values: Values, signal: AbortSignal) => Promise<unknown>; description?: string; /** Only enable when an absent replacement header can be explicitly created. */ allowPristineSubmit?: boolean }) {
+export function SettingsForm({ fields, writable, onSave, description, allowPristineSubmit = false, invalidate, invalidateSession }: { fields: Field[]; writable: boolean; onSave: (values: Values, signal: AbortSignal) => Promise<unknown>; description?: string; /** Only enable when an absent replacement header can be explicitly created. */ allowPristineSubmit?: boolean; invalidate?: readonly string[]; invalidateSession?: boolean }) {
   const initial = () => Object.fromEntries(fields.map(f => [f.name, f.value ?? (f.type === "checkboxes" ? "[]" : "")]));
   const [values, setValues] = useState<Values>(initial), [saved, setSaved] = useState<Values>(initial), [errors, setErrors] = useState<Record<string, string>>({}), [error, setError] = useState<unknown>(), [busy, setBusy] = useState(false), [notice, setNotice] = useState("");
   const [pristineSubmitted, setPristineSubmitted] = useState(false);
@@ -59,7 +61,7 @@ export function SettingsForm({ fields, writable, onSave, description, allowPrist
     event.preventDefault(); if (!canSubmit || busy) return;
     const validation = validateFields(fields, values); setErrors(validation); if (Object.keys(validation).length) { document.getElementById(`${id}-${Object.keys(validation)[0]}`)?.focus(); return; }
     const request = new AbortController(); controller.current = request; setBusy(true); setError(undefined); setNotice("");
-    try { await onSave(values, request.signal); if (request.signal.aborted) return; setSaved(values); if (creatingOverride) setPristineSubmitted(true); setNotice("Settings saved."); justSaved.current = true; void client.invalidateQueries({ queryKey: ["api"] }); void client.invalidateQueries({ queryKey: ["session"] }); }
+    try { const { paths: writtenPaths } = await captureApiWrites(() => onSave(values, request.signal)); if (request.signal.aborted) return; setSaved(values); if (creatingOverride) setPristineSubmitted(true); setNotice("Settings saved."); justSaved.current = true; void applyInvalidation(client, resolveInvalidation(writtenPaths, { paths: invalidate, session: invalidateSession })); }
     catch (error) { if (!request.signal.aborted) setError(error); } finally { if (!request.signal.aborted) setBusy(false); }
   }
   if (!writable) return <Stack gap={4}>{description && <p>{description}</p>}<ReadOnlyFields fields={fields} values={saved} /></Stack>;

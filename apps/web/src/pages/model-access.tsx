@@ -2,9 +2,11 @@ import { useState } from "react";
 import { Boxes, Library, Plus, Settings2, SlidersHorizontal, UsersRound } from "lucide-react";
 import { useQueryClient } from "@tanstack/react-query";
 import { api, platformPath, platformWorkspacePath, wsPath, type Session, type Workspace, type Catalog, type Model, type Grant, type CatalogAvailability, type WorkspaceKind } from "../lib/api";
+import { invalidateApiPaths, invalidationForWritePath } from "../lib/query-invalidation";
 import { nameField, parseCheckboxValues, type Field } from "../lib/forms";
 import { modelSearchField } from "../lib/model-options";
 import { kindLabels } from "../lib/people";
+import { plural } from "../lib/text";
 import { protocolLabel } from "../lib/model-setup";
 import { Badge, Button, Empty, ErrorNotice, Heading, Panel, Stack, Status, Alert, useAction, useApi, useChoices } from "../components/ui";
 import { Badge as BitopBadge } from "../components/ui/badge/badge";
@@ -46,7 +48,6 @@ export const catalogDefaultsPath = `${platformPath}/catalog-defaults`;
 export const catalogsExplainer = "A catalog is a set of approved models; each workspace type gets its defaults.";
 export const defaultsLine = "Workspaces get the checked catalogs unless they choose their own.";
 const retireNote = "Models added only through them are retired from those workspaces and aren't restored if you check them again.";
-const plural = (n: number, one: string, many = `${one}s`) => `${n} ${n === 1 ? one : many}`;
 
 /** Who gets a catalog: chips for the type defaults that include it, plus workspaces whose own choice includes it. */
 export function WhoGetsIt({ catalog }: { catalog: CatalogSummary }) {
@@ -107,7 +108,7 @@ export function DefaultsMatrix({ session }: { session: Session }) {
     if (busy || !dirty) return;
     setBusy(true); setError(undefined);
     api(catalogDefaultsPath, { method: "PUT", body: current })
-      .then(async () => { await client.invalidateQueries({ queryKey: ["api"] }); reset(); toast.success("Defaults saved"); })
+      .then(async () => { await invalidateApiPaths(client, invalidationForWritePath(catalogDefaultsPath).paths); reset(); toast.success("Defaults saved"); })
       .catch(caught => setError(caught)).finally(() => setBusy(false));
   }
   return <Card title="Defaults" description={defaultsLine} flush>
@@ -172,7 +173,7 @@ function CatalogAudience({ session, catalog }: { session: Session; catalog: Cata
     const d = defaults.data, body = Object.fromEntries(workspaceKinds.map(k => [k, picked.includes(k) ? [...d[k].filter(x => x !== catalog.id), catalog.id] : d[k].filter(x => x !== catalog.id)]));
     setBusy(true); setError(undefined);
     api(catalogDefaultsPath, { method: "PUT", body })
-      .then(async () => { await client.invalidateQueries({ queryKey: ["api"] }); reset(); toast.success("Defaults saved", catalog.name); })
+      .then(async () => { await invalidateApiPaths(client, invalidationForWritePath(catalogDefaultsPath).paths); reset(); toast.success("Defaults saved", catalog.name); })
       .catch(caught => setError(caught)).finally(() => setBusy(false));
   }
   return <Stack gap={6}>
@@ -233,7 +234,7 @@ export function WorkspaceCatalogs({ session, workspaceId, kind = "team", readOnl
     }
     setBusy(true); setError(undefined);
     api(path, { method: "PUT", body: { mode: "replace", catalog_ids: selected } })
-      .then(async () => { await client.invalidateQueries({ queryKey: ["api"] }); reset(); toast.success("Catalogs saved", selected.length ? list(selected) : "No catalogs"); })
+      .then(async () => { await invalidateApiPaths(client, invalidationForWritePath(path).paths); reset(); toast.success("Catalogs saved", selected.length ? list(selected) : "No catalogs"); })
       .catch(caught => setError(caught)).finally(() => setBusy(false));
   }
   return <Card title="Catalogs" description="Members add models from these catalogs.">

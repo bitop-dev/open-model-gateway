@@ -1,10 +1,10 @@
 // @vitest-environment jsdom
 import { renderToStaticMarkup } from "react-dom/server";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, beforeAll, describe, expect, it } from "vitest";
 import { cleanup, render, screen, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { QueryClientProvider } from "@tanstack/react-query";
-import { BrandIcon, LabBadge, LabIcon, ProviderBadge, ProviderIcon, WithIcon, inferLab, inferLabFrom, profileBrands } from "./provider-icon";
+import { BrandIcon, LabBadge, LabIcon, ProviderBadge, ProviderIcon, WithIcon, inferLab, inferLabFrom, loadProviderIconSources, profileBrands } from "./provider-icon";
 import { ActionProvider, Button, useAction } from "./ui";
 import { connectionCreateAction, providerOptions } from "../pages/catalog";
 import { testClient } from "../lib/test-fixtures";
@@ -36,6 +36,8 @@ describe("inferLab", () => {
 });
 
 describe("ProviderIcon", () => {
+  beforeAll(async () => { await loadProviderIconSources(); });
+
   it("covers every connection profile the form offers", () => {
     for (const option of providerOptions) expect(option.value in profileBrands).toBe(true);
   });

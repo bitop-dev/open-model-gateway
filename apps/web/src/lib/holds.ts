@@ -10,6 +10,7 @@ import { ApiError, platformPath, wsPath, type Session, type Workspace } from "./
 import { formatMicroUsd } from "./governance";
 import { canView, inWorkspacePortal, type DashboardSearch } from "./permissions";
 import { attemptRecord } from "./requests";
+import { plural } from "./text";
 
 export type HoldWorkspace = { id: string; name: string; kind: "personal" | "team" | "project" };
 export type HoldRow = {
@@ -33,7 +34,6 @@ const exact = (value: string | null | undefined): value is string => typeof valu
 /** The bare exact amount (for a tile already labelled "at least"), or "No floor known". */
 export const floorAmount = (value: string | null | undefined) => exact(value) ? formatMicroUsd(value) : "No floor known";
 export const floorText = (value: string | null | undefined) => exact(value) ? `At least ${formatMicroUsd(value)}` : "No floor known";
-const plural = (n: number, unit: string) => `${n} ${unit}${n === 1 ? "" : "s"}`;
 /** Whole hours as "1 day 2 hours". */
 export function ageText(hours: number | null | undefined): string {
   if (hours == null || !Number.isSafeInteger(hours) || hours < 0) return "Unknown";

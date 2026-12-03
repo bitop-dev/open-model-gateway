@@ -509,7 +509,8 @@ fn dashboard_routes(identity: Option<IdentityState>) -> (Router<Store>, Router<S
 }
 
 /// Response extension: keep the handler's own `Cache-Control` (public,
-/// non-personal content only, such as the installation logo).
+/// non-personal content only, such as the installation logo or content-hashed
+/// SPA assets).
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct PublicCache;
 
@@ -559,7 +560,7 @@ async fn request_context(mut request: Request, next: Next) -> Response {
             "x-request-id",
             HeaderValue::from_str(&request_id).expect("UUID is a valid header value"),
         );
-        // Everything is uncacheable unless a handler marked it public (the logo).
+        // Everything is uncacheable unless a handler marked it public.
         if response.extensions().get::<PublicCache>().is_none() {
             response
                 .headers_mut()
@@ -733,7 +734,12 @@ async fn readiness(store: Store, web: Option<WebAssets>) -> Response {
     let checks = tokio::time::timeout(Duration::from_secs(2), store.readiness())
         .await
         .unwrap_or_default();
-    let web_ok = web.as_ref().is_none_or(WebAssets::is_intact);
+    let web_ok = match &web {
+        Some(assets) => tokio::time::timeout(Duration::from_secs(2), assets.is_intact())
+            .await
+            .unwrap_or(false),
+        None => true,
+    };
     let ready = checks.database && checks.schema && web_ok;
     let word = |ok: bool| if ok { "ok" } else { "fail" };
     let body = json!({

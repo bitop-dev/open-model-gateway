@@ -10,6 +10,7 @@
 import { useId, useRef, useState, type ReactNode } from "react";
 import { useQueryClient } from "@tanstack/react-query";
 import { api, ApiError, type Session } from "../../lib/api";
+import { invalidateApiPaths } from "../../lib/query-invalidation";
 import { daysError, httpsUrlError, KEY_DAYS, LOGO_MAX_BYTES, LOGO_TYPES, logoFileError, logoPath, nameError, settingsPath, uploadLogo, type GeneralSettings } from "../../lib/settings";
 import { Button, ErrorNotice, FormField, Input, useApi } from "../../components/ui";
 import { Card } from "../../components/ui/card/card";
@@ -44,7 +45,7 @@ export function GeneralSettingsPage({ session }: { session: Session }) {
     setBusy(true); setError(undefined);
     try {
       await api<GeneralSettings>(path, { method: "PUT", body: { display_name: form.display_name.trim(), support_url: form.support_url.trim() || null, logo_url: q.data?.logo_url ?? null, human_key_max_lifetime_days: Number(form.days.trim()) } });
-      await client.invalidateQueries({ queryKey: ["api"] }); void client.invalidateQueries({ queryKey: ["session"] });
+      await invalidateApiPaths(client, [path]); void client.invalidateQueries({ queryKey: ["session"] });
       setEdits(undefined); setSubmitted(false); toast.success("Settings saved");
     } catch (caught) { setError(caught); } finally { setBusy(false); }
   }
@@ -92,7 +93,7 @@ export function LogoRow({ settings }: { settings: GeneralSettings }) {
   const client = useQueryClient(), input = useRef<HTMLInputElement>(null), labelId = useId();
   const [busy, setBusy] = useState<"upload" | "remove">(), [error, setError] = useState<string>();
   const upload = settings.logo_upload, available = upload?.available ?? false, maxBytes = upload?.max_bytes ?? LOGO_MAX_BYTES;
-  const done = async (message: string) => { await client.invalidateQueries({ queryKey: ["api"] }); void client.invalidateQueries({ queryKey: ["session"] }); toast.success(message); };
+  const done = async (message: string) => { await invalidateApiPaths(client, [`${settingsPath}/general`]); void client.invalidateQueries({ queryKey: ["session"] }); toast.success(message); };
   async function choose(file: File | undefined) {
     if (input.current) input.current.value = "";
     if (!file || busy) return;

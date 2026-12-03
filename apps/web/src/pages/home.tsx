@@ -1,58 +1,210 @@
-import { ReportRunPage } from "./scheduled-reports";
-import { LegalHolds } from "./legal-holds";
-import { AdminGuardrails } from "./guardrails";
-import { AuditExportSettingsPage } from "./settings/audit-export";
-import { useEffect, useLayoutEffect, useRef, useState } from "react";
+import { Suspense, lazy, useEffect, useLayoutEffect, useRef, useState, type ComponentType, type ReactNode } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { useLocation, useNavigate } from "@tanstack/react-router";
 import { abortRequests, api, ApiError, API, type AuthConfig, type Session, type Workspace } from "../lib/api";
-import { canView, type DashboardSearch } from "../lib/permissions";
+import { canView, inWorkspacePortal, type DashboardSearch, type Page } from "../lib/permissions";
 import { dashboardHref, parseDashboardLocation } from "../lib/locations";
 import { clearRememberedPortals, landingSearch, resolveDashboardSearch, isAdminPage } from "../lib/navigation";
-import { inWorkspacePortal } from "../lib/permissions";
-import { HomePortal } from "./home-portal";
-import { Requests } from "./requests";
-import { FilesPage } from "./files";
-import { BatchDetailPage } from "./batches";
-import { PlatformRequestDetailPage, RequestDetailPage } from "./request-detail";
-import { LogsPage } from "./logs";
-import { PlatformSessionDetailPage, SessionDetailPage } from "./logs-session";
-import { KeyDetail } from "./key-detail";
-import { WorkspaceModelPage } from "./workspace-model";
-import { KeySafetyPage } from "./key-safety";
-import { AdminTokensPage } from "./admin-tokens";
-import { ModelComparePage } from "./model-compare";
 import { parseCompareIds } from "../lib/model-compare";
-import { ActionProvider, ApiScopeProvider, Button, ErrorNotice, Heading, Panel, Alert, Stack } from "../components/ui";
+import { ActionProvider, ApiScopeProvider, Button, ErrorNotice, Heading, Alert, Stack } from "../components/ui";
 import { DashboardNavigationProvider } from "../components/navigation-link";
+import { ErrorBoundary } from "../components/error-boundary";
 import { DashboardShell } from "../components/layout/shell";
 import { InstallationLogo } from "../components/layout/installation-logo";
 import { AlertDialog } from "../components/ui/dialog/dialog";
 import { CrumbProvider } from "../components/layout/breadcrumbs";
-import { PlatformTeams, PlatformUsers, UserDetail, OidcMappings, CostCenters } from "./hierarchy";
-import { PlatformModelAccess, CatalogDetail } from "./model-access";
-import { Models, Providers, Deployments } from "./catalog";
-import { AddModel } from "./model-setup";
-import { ModelDetail, ProviderDetail, DeploymentDetail } from "./catalog-details";
-import { WorkspaceDetail, WorkspaceSettings } from "./resource-details";
-import { Overview, Profile } from "./overview";
-import { AcceptInvitation, AuditHistory } from "./organization";
-import { Keys, Grants } from "./workspace";
-import { Governance, Costs, PlatformCosts, Routing, Pricing, PlatformPolicies } from "./governance";
-import { PlatformOverview } from "./start";
-import { GeneralSettingsPage } from "./settings/general";
-import { PrivacySettingsPage } from "./settings/privacy";
-import { EmailSettingsPage } from "./settings/email";
-import { SignInSettingsPage } from "./settings/sign-in";
-import { AdminAlertsPage, AlertRulePage, NotificationsPage } from "./alerts";
-import { AccessRequestsPage, PlatformAccessRequestsPage } from "./access-requests";
-import { WorkspaceTemplateDetail, WorkspaceTemplatesPage } from "./workspace-templates";
-import { AccessReviewDetail, AccessReviewInbox, PlatformAccessReviewsPage } from "./access-reviews";
 import s from "./shared.module.css";
 import signIn from "./sign-in.module.css";
 import { Card, CardBody } from "../components/ui/card/card";
 import { LogIn } from "lucide-react";
 import { toast } from "../components/ui/toast/toast";
+
+// React.lazy requires a ComponentType<any> constraint on its type parameter.
+// eslint-disable-next-line @typescript-eslint/no-explicit-any
+function lazyComponent<M extends { [P in K]: ComponentType<any> }, K extends keyof M>(load: () => Promise<M>, name: K) {
+  return lazy(() => load().then(module => ({ default: module[name] })));
+}
+
+// Shared dynamic import loaders so React.lazy and route preloading reuse the same split chunks.
+const loadHomePortal = () => import("./home-portal");
+const loadOverview = () => import("./overview");
+const loadOrganization = () => import("./organization");
+const loadAlerts = () => import("./alerts");
+const loadAccessRequests = () => import("./access-requests");
+const loadAccessReviews = () => import("./access-reviews");
+const loadWorkspace = () => import("./workspace");
+const loadKeyDetail = () => import("./key-detail");
+const loadRequests = () => import("./requests");
+const loadRequestDetail = () => import("./request-detail");
+const loadFiles = () => import("./files");
+const loadBatches = () => import("./batches");
+const loadLogsSession = () => import("./logs-session");
+const loadWorkspaceModel = () => import("./workspace-model");
+const loadModelCompare = () => import("./model-compare");
+const loadResourceDetails = () => import("./resource-details");
+const loadGovernance = () => import("./governance");
+const loadScheduledReports = () => import("./scheduled-reports");
+const loadStart = () => import("./start");
+const loadHierarchy = () => import("./hierarchy");
+const loadModelAccess = () => import("./model-access");
+const loadCatalog = () => import("./catalog");
+const loadModelSetup = () => import("./model-setup");
+const loadCatalogDetails = () => import("./catalog-details");
+const loadGeneralSettings = () => import("./settings/general");
+const loadPrivacySettings = () => import("./settings/privacy");
+const loadEmailSettings = () => import("./settings/email");
+const loadAuditExportSettings = () => import("./settings/audit-export");
+const loadSignInSettings = () => import("./settings/sign-in");
+const loadWorkspaceTemplates = () => import("./workspace-templates");
+const loadLogs = () => import("./logs");
+const loadLegalHolds = () => import("./legal-holds");
+const loadGuardrails = () => import("./guardrails");
+const loadKeySafety = () => import("./key-safety");
+const loadAdminTokens = () => import("./admin-tokens");
+
+const pageLoaders: Partial<Record<Page, () => Promise<unknown>>> = {
+  home: loadHomePortal,
+  overview: loadOverview,
+  profile: loadOverview,
+  "accept-invitation": loadOrganization,
+  invitations: loadOrganization,
+  "platform-audit": loadOrganization,
+  notifications: loadAlerts,
+  "settings-alerts": loadAlerts,
+  "alert-rule-detail": loadAlerts,
+  "workspace-alert-detail": loadAlerts,
+  "access-requests": loadAccessRequests,
+  "platform-access-requests": loadAccessRequests,
+  "access-reviews": loadAccessReviews,
+  "platform-access-reviews": loadAccessReviews,
+  "access-review-detail": loadAccessReviews,
+  keys: loadWorkspace,
+  grants: loadWorkspace,
+  "key-detail": loadKeyDetail,
+  requests: loadRequests,
+  "request-detail": loadRequestDetail,
+  "platform-log-detail": loadRequestDetail,
+  files: loadFiles,
+  "batch-detail": loadBatches,
+  "session-detail": loadLogsSession,
+  "platform-log-session": loadLogsSession,
+  "workspace-model": loadWorkspaceModel,
+  "model-compare": loadModelCompare,
+  "platform-model-compare": loadModelCompare,
+  "workspace-settings": loadResourceDetails,
+  "workspace-detail": loadResourceDetails,
+  governance: loadGovernance,
+  costs: loadGovernance,
+  "platform-costs": loadGovernance,
+  policies: loadGovernance,
+  routing: loadGovernance,
+  pricing: loadGovernance,
+  "platform-report-run": loadScheduledReports,
+  "workspace-report-run": loadScheduledReports,
+  "platform-overview": loadStart,
+  users: loadHierarchy,
+  "user-detail": loadHierarchy,
+  "platform-teams": loadHierarchy,
+  "platform-projects": loadHierarchy,
+  "cost-centers": loadHierarchy,
+  oidc: loadHierarchy,
+  catalogs: loadModelAccess,
+  "catalog-detail": loadModelAccess,
+  models: loadCatalog,
+  providers: loadCatalog,
+  deployments: loadCatalog,
+  "model-new": loadModelSetup,
+  "model-detail": loadCatalogDetails,
+  "provider-detail": loadCatalogDetails,
+  "deployment-detail": loadCatalogDetails,
+  "settings-general": loadGeneralSettings,
+  "settings-privacy": loadPrivacySettings,
+  "settings-email": loadEmailSettings,
+  "settings-audit-export": loadAuditExportSettings,
+  "settings-sign-in": loadSignInSettings,
+  "workspace-templates": loadWorkspaceTemplates,
+  "workspace-template-detail": loadWorkspaceTemplates,
+  "platform-logs": loadLogs,
+  "legal-holds": loadLegalHolds,
+  guardrails: loadGuardrails,
+  "key-safety": loadKeySafety,
+  "admin-tokens": loadAdminTokens,
+};
+
+/** Preloads only the single lazy route chunk for `pathname` (no-op for bare `/` sign-in). */
+export async function preloadDashboardRoute(pathname: string): Promise<void> {
+  if (!pathname || pathname === "/") return;
+  const page = parseDashboardLocation(pathname)?.page;
+  const load = page ? pageLoaders[page] : undefined;
+  if (load) await load();
+}
+
+// Home and user-scoped pages.
+const HomePortal = lazyComponent(loadHomePortal, "HomePortal");
+const Profile = lazyComponent(loadOverview, "Profile");
+const AcceptInvitation = lazyComponent(loadOrganization, "AcceptInvitation");
+const NotificationsPage = lazyComponent(loadAlerts, "NotificationsPage");
+const AccessRequestsPage = lazyComponent(loadAccessRequests, "AccessRequestsPage");
+const AccessReviewInbox = lazyComponent(loadAccessReviews, "AccessReviewInbox");
+const AccessReviewDetail = lazyComponent(loadAccessReviews, "AccessReviewDetail");
+
+// Workspace portal pages.
+const Overview = lazyComponent(loadOverview, "Overview");
+const Keys = lazyComponent(loadWorkspace, "Keys");
+const Grants = lazyComponent(loadWorkspace, "Grants");
+const KeyDetail = lazyComponent(loadKeyDetail, "KeyDetail");
+const Requests = lazyComponent(loadRequests, "Requests");
+const RequestDetailPage = lazyComponent(loadRequestDetail, "RequestDetailPage");
+const FilesPage = lazyComponent(loadFiles, "FilesPage");
+const BatchDetailPage = lazyComponent(loadBatches, "BatchDetailPage");
+const SessionDetailPage = lazyComponent(loadLogsSession, "SessionDetailPage");
+const WorkspaceModelPage = lazyComponent(loadWorkspaceModel, "WorkspaceModelPage");
+const ModelComparePage = lazyComponent(loadModelCompare, "ModelComparePage");
+const WorkspaceSettings = lazyComponent(loadResourceDetails, "WorkspaceSettings");
+const Governance = lazyComponent(loadGovernance, "Governance");
+const Costs = lazyComponent(loadGovernance, "Costs");
+const AlertRulePage = lazyComponent(loadAlerts, "AlertRulePage");
+const ReportRunPage = lazyComponent(loadScheduledReports, "ReportRunPage");
+
+// Admin portal pages.
+const PlatformOverview = lazyComponent(loadStart, "PlatformOverview");
+const PlatformTeams = lazyComponent(loadHierarchy, "PlatformTeams");
+const PlatformUsers = lazyComponent(loadHierarchy, "PlatformUsers");
+const UserDetail = lazyComponent(loadHierarchy, "UserDetail");
+const OidcMappings = lazyComponent(loadHierarchy, "OidcMappings");
+const CostCenters = lazyComponent(loadHierarchy, "CostCenters");
+const WorkspaceDetail = lazyComponent(loadResourceDetails, "WorkspaceDetail");
+const PlatformModelAccess = lazyComponent(loadModelAccess, "PlatformModelAccess");
+const CatalogDetail = lazyComponent(loadModelAccess, "CatalogDetail");
+const Models = lazyComponent(loadCatalog, "Models");
+const Providers = lazyComponent(loadCatalog, "Providers");
+const Deployments = lazyComponent(loadCatalog, "Deployments");
+const AddModel = lazyComponent(loadModelSetup, "AddModel");
+const ModelDetail = lazyComponent(loadCatalogDetails, "ModelDetail");
+const ProviderDetail = lazyComponent(loadCatalogDetails, "ProviderDetail");
+const DeploymentDetail = lazyComponent(loadCatalogDetails, "DeploymentDetail");
+const PlatformPolicies = lazyComponent(loadGovernance, "PlatformPolicies");
+const PlatformCosts = lazyComponent(loadGovernance, "PlatformCosts");
+const Routing = lazyComponent(loadGovernance, "Routing");
+const Pricing = lazyComponent(loadGovernance, "Pricing");
+const GeneralSettingsPage = lazyComponent(loadGeneralSettings, "GeneralSettingsPage");
+const PrivacySettingsPage = lazyComponent(loadPrivacySettings, "PrivacySettingsPage");
+const EmailSettingsPage = lazyComponent(loadEmailSettings, "EmailSettingsPage");
+const AuditExportSettingsPage = lazyComponent(loadAuditExportSettings, "AuditExportSettingsPage");
+const SignInSettingsPage = lazyComponent(loadSignInSettings, "SignInSettingsPage");
+const AdminAlertsPage = lazyComponent(loadAlerts, "AdminAlertsPage");
+const PlatformAccessRequestsPage = lazyComponent(loadAccessRequests, "PlatformAccessRequestsPage");
+const WorkspaceTemplatesPage = lazyComponent(loadWorkspaceTemplates, "WorkspaceTemplatesPage");
+const WorkspaceTemplateDetail = lazyComponent(loadWorkspaceTemplates, "WorkspaceTemplateDetail");
+const PlatformAccessReviewsPage = lazyComponent(loadAccessReviews, "PlatformAccessReviewsPage");
+const LogsPage = lazyComponent(loadLogs, "LogsPage");
+const PlatformRequestDetailPage = lazyComponent(loadRequestDetail, "PlatformRequestDetailPage");
+const PlatformSessionDetailPage = lazyComponent(loadLogsSession, "PlatformSessionDetailPage");
+const AuditHistory = lazyComponent(loadOrganization, "AuditHistory");
+const LegalHolds = lazyComponent(loadLegalHolds, "LegalHolds");
+const AdminGuardrails = lazyComponent(loadGuardrails, "AdminGuardrails");
+const KeySafetyPage = lazyComponent(loadKeySafety, "KeySafetyPage");
+const AdminTokensPage = lazyComponent(loadAdminTokens, "AdminTokensPage");
 /** The sign-in URL: returns to the current dashboard page afterwards (the server validates the path and drops anything unsafe). */
 export function loginHref(location: { pathname: string; search: string } | undefined = typeof window === "undefined" ? undefined : window.location): string {
   if (!location) return "/api/v1/auth/login";
@@ -81,7 +233,8 @@ export function AuthRequired({ error, refresh, denied = false, branding }: { err
   </div></main>;
 }
 function PermissionNotice({ title = "Access not available", description = "You can't open this page here. Try another workspace or reload your access." }: { title?: string; description?: string }) { return <Stack gap={6} className={s.page}><Heading title={title} description={description} /></Stack>; }
-export function DashboardContent({ session, search, workspace, navigate, workspaceUnavailable = false }: { session: Session; search: DashboardSearch; workspace?: Workspace; navigate: (next: DashboardSearch) => void; workspaceUnavailable?: boolean }) {
+function PageFallback() { return <div className={s.page}><p role="status">Loading page…</p></div>; }
+function DashboardView({ session, search, workspace, navigate, workspaceUnavailable = false }: { session: Session; search: DashboardSearch; workspace?: Workspace; navigate: (next: DashboardSearch) => void; workspaceUnavailable?: boolean }): ReactNode {
   const changeTab = (tab: string) => navigate({ ...search, tab: tab === "overview" ? undefined : tab, q: undefined, offset: undefined }), props = { session, id: search.record ?? "", tab: search.tab, onTabChange: changeTab };
   if (!canView(search.page ?? "overview", session, workspace)) return <PermissionNotice />;
   switch (search.page) {
@@ -156,6 +309,10 @@ export function DashboardContent({ session, search, workspace, navigate, workspa
     case "invitations": return <AcceptInvitation email={session.user.email} />;
     default: return <PermissionNotice title="Page not found" />;
   }
+}
+export function DashboardContent(props: { session: Session; search: DashboardSearch; workspace?: Workspace; navigate: (next: DashboardSearch) => void; workspaceUnavailable?: boolean }) {
+  const boundaryKey = `${props.search.page}:${props.workspace?.id ?? ""}:${props.search.record ?? ""}:${props.search.tab ?? ""}:${props.search.run ?? ""}`;
+  return <ErrorBoundary resetKey={boundaryKey}><Suspense fallback={<PageFallback />}><DashboardView {...props} /></Suspense></ErrorBoundary>;
 }
 declare module "@tanstack/history" {
   interface HistoryState { workspaceUnavailable?: boolean }

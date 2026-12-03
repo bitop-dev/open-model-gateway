@@ -2,6 +2,7 @@ import { Fragment, useEffect, useId, useLayoutEffect, useRef, useState, type Rea
 import { useQueryClient } from "@tanstack/react-query";
 import { AudioLines, Binary, BrainCircuit, Clapperboard, Headphones, Image, Layers, ListOrdered, MessageSquareText, Mic } from "lucide-react";
 import { ApiError, api, platformPath, type Catalog, type ModelProtocol, type ModelSetupResult, type Provider, type Session } from "../lib/api";
+import { invalidateApiPaths, invalidationForWritePath } from "../lib/query-invalidation";
 import { validateFields, type Values } from "../lib/forms";
 import { apiNameFrom, chosenConnection, defaultProtocols, initialSetupValues, protocolSupported, selectedIds, setupBody, setupFields, setupIdentityFields, setupSourceFields, workloadDisabledReason, workloadGroups, workloadSupported, type SetupChoices } from "../lib/model-setup";
 import type { Meter, WorkloadKind } from "../lib/governance";
@@ -112,7 +113,7 @@ function AddModelForm({ connection }: { connection?: string }) {
       const result = await api<ModelSetupResult>(`${platformPath}/model-setup`, { method: "POST", body, signal: request.signal });
       if (request.signal.aborted) return;
       completed.current = true;
-      void client.invalidateQueries({ queryKey: ["api"] });
+      void invalidateApiPaths(client, invalidationForWritePath(`${platformPath}/model-setup`).paths);
       toast.success(`${body.model.display_name} added.`);
       nav?.navigate({ page: "model-detail", record: result.model_id });
     } catch (caught) {

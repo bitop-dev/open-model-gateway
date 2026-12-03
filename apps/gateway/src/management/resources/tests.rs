@@ -33,6 +33,16 @@ async fn deployment_metadata_labels_do_not_expose_credential_references(pool: Pg
             };
             assert_eq!(row["model_public_name"], "company/embed");
             assert_eq!(row["provider_name"], "Datacenter inference");
+            assert_eq!(row["provider"], "openai");
+            assert_eq!(row["connection_enabled"], false);
+            assert!(row["price"].is_null());
+            assert_eq!(row["data_policy"]["data_collection"], "unknown");
+            assert!(row["features"].is_array());
+            if path.ends_with("deployments") {
+                assert_eq!(row["routing"]["priority"], 0);
+                assert_eq!(row["routing"]["weight"], 1);
+                assert_eq!(row["health"]["circuit"], "closed");
+            }
             assert!(row.get("credential_ref").is_none());
             assert!(!body.to_string().contains("PRIVATE_REFERENCE"));
         }

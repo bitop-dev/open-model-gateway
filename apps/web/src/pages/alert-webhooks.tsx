@@ -2,6 +2,7 @@ import { useId, useLayoutEffect, useRef, useState } from "react";
 import { useQueryClient } from "@tanstack/react-query";
 import { Plus, Webhook } from "lucide-react";
 import { api, ApiError, type RequestOptions, type Session } from "../lib/api";
+import { invalidateApiPaths } from "../lib/query-invalidation";
 import { deliveryErrorText, deliveryLabels, deliveryStates, webhookBody, webhookDraft, webhookDraftErrors, webhookError, webhookItemPath, webhookPath, type AlertWebhook, type WebhookDeliveries, type WebhookDraft } from "../lib/alert-webhooks";
 import { Alert, Button, ErrorNotice, FormField, Heading, Input, Stack, Status, useAction, useApi } from "../components/ui";
 import { LocalTable } from "../components/people";
@@ -32,7 +33,7 @@ function useWebhookWrite(session: Session) {
     try {
       const result = await api(path, { ...options, signal: options.signal ? AbortSignal.any([options.signal, controller.signal]) : controller.signal });
       controller.signal.throwIfAborted();
-      void client.invalidateQueries({ queryKey: ["api"] }); return result;
+      void invalidateApiPaths(client, [webhookPath]); return result;
     } catch (error) {
       if (error instanceof ApiError && error.status === 403) {
         void client.invalidateQueries({ queryKey: ["session"] }); window.dispatchEvent(new Event("omg:access-refresh"));

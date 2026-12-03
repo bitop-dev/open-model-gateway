@@ -68,18 +68,42 @@ const code = (value: string) => <code className={s.mono}>{value}</code>;
 // ---------------------------------------------------------------------------
 // Route data shared by both pages
 // ---------------------------------------------------------------------------
-/** GET /platform/deployments/{id} (contract §10); every addition is optional for older gateways. */
-export type RouteDetail = Deployment & { provider?: string; connection_enabled?: boolean; region?: string | null; residency?: string | null; protocols?: ModelProtocol[]; workload?: WorkloadKind; data_policy?: { data_collection: string; basis: string }; price?: (Omit<Price, "deployment_id"> & { deployment_id?: string }) | null; features?: string[] };
+/** GET /platform/deployments and /platform/deployments/{id} (contract §10); every addition is optional for older gateways. */
+export type RouteDetail = Deployment & {
+  provider?: string;
+  connection_enabled?: boolean;
+  region?: string | null;
+  residency?: string | null;
+  protocols?: ModelProtocol[];
+  workload?: WorkloadKind;
+  data_policy?: { data_collection: string; basis: string };
+  price?: (Omit<Price, "deployment_id"> & { deployment_id?: string }) | null;
+  features?: string[];
+  routing?: DeploymentRouting["routing"];
+  health?: DeploymentRouting["health"];
+};
 export type RouteRow = { id: string; route: Deployment; detail?: RouteDetail; routing?: DeploymentRouting; enabled: boolean; connectionEnabled?: boolean; priority?: number; weight?: number };
 export const routePath = (id: string) => `${platformPath}/deployments/${enc(id)}`;
 const routingPath = (id: string) => `${routePath(id)}/routing`;
 /** The model's routes with details and routing, in the Routes table order (default, fallback, not serving). */
 export function useModelRoutes(modelId: string) {
-  const scope = useApiScope(), list = useChoices<Deployment>(`${platformPath}/deployments?model_id=${enc(modelId)}`), policy = useApi<{ policy: ModelRouting }>(`${platformPath}/models/${enc(modelId)}/routing`);
-  const ids = list.data?.map(d => d.id) ?? [];
-  const details = useQueries({ queries: ids.map(id => ({ queryKey: ["api", scope, routePath(id)], retry: false, queryFn: ({ signal }: { signal: AbortSignal }) => api<RouteDetail>(routePath(id), { signal }) })) });
-  const routings = useQueries({ queries: ids.map(id => ({ queryKey: ["api", scope, routingPath(id)], retry: false, queryFn: ({ signal }: { signal: AbortSignal }) => api<DeploymentRouting>(routingPath(id), { signal }) })) });
-  const rows: RouteRow[] = (list.data ?? []).map((route, i) => { const detail = details[i]?.data?.id === route.id ? details[i].data : undefined, routing = routings[i]?.data; return { id: route.id, route, detail, routing, enabled: route.enabled, connectionEnabled: detail?.connection_enabled, priority: routing?.routing.priority, weight: routing?.routing.weight }; });
+  const scope = useApiScope(), list = useChoices<RouteDetail>(`${platformPath}/deployments?model_id=${enc(modelId)}`), policy = useApi<{ policy: ModelRouting }>(`${platformPath}/models/${enc(modelId)}/routing`);
+  const items = list.data ?? [];
+  // Only fall back to per-route detail/routing requests when an older gateway omits them from the list row.
+  const missingDetail = items.filter(d => d.provider === undefined || d.price === undefined);
+  const missingRouting = items.filter(d => d.routing === undefined || d.health === undefined);
+  const details = useQueries({ queries: missingDetail.map(d => ({ queryKey: ["api", scope, routePath(d.id)], retry: false, queryFn: ({ signal }: { signal: AbortSignal }) => api<RouteDetail>(routePath(d.id), { signal }) })) });
+  const routings = useQueries({ queries: missingRouting.map(d => ({ queryKey: ["api", scope, routingPath(d.id)], retry: false, queryFn: ({ signal }: { signal: AbortSignal }) => api<DeploymentRouting>(routingPath(d.id), { signal }) })) });
+  const detailById = new Map(missingDetail.map((d, i) => [d.id, details[i]?.data]));
+  const routingById = new Map(missingRouting.map((d, i) => [d.id, routings[i]?.data]));
+  const rows: RouteRow[] = items.map(route => {
+    const inlineDetail = route.provider !== undefined && route.price !== undefined ? route : undefined;
+    const fetchedDetail = detailById.get(route.id);
+    const detail = inlineDetail ?? (fetchedDetail?.id === route.id ? fetchedDetail : undefined);
+    const inlineRouting = route.routing !== undefined && route.health !== undefined ? { routing: route.routing, health: route.health } : undefined;
+    const routing = inlineRouting ?? routingById.get(route.id);
+    return { id: route.id, route, detail, routing, enabled: route.enabled, connectionEnabled: detail?.connection_enabled, priority: routing?.routing.priority, weight: routing?.routing.weight };
+  });
   const tiers = routeTiers(rows, policy.data?.policy);
   return { list, policy, rows, tiers, ordered: [...tiers.primary, ...tiers.fallback, ...tiers.unknown, ...tiers.inactive] };
 }

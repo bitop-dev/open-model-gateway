@@ -9,13 +9,32 @@
  * variants are used where they read well on both themes; a few brands use
  * color in light mode and mono in dark mode (see `brands`).
  */
-import { createElement, useId, type ReactNode } from "react";
+import { createElement, useEffect, useId, useState, type ReactNode } from "react";
 import { Box, Server } from "lucide-react";
 import { Badge } from "./ui/badge/badge";
 import st from "./provider-icon.module.css";
+export { IconCell, TitleWithIcon, WithIcon } from "./icon-layout";
 
-const sources = import.meta.glob<string>("../assets/provider-icons/*.svg", { query: "?raw", import: "default", eager: true });
-const fileSource = (file: string) => sources[`../assets/provider-icons/${file}`];
+let sources: Record<string, string> | undefined;
+let loadingSources: Promise<Record<string, string>> | undefined;
+
+/** Loads the split SVG source chunk on first use and caches it for synchronous renders afterwards. */
+export function loadProviderIconSources(): Promise<Record<string, string>> {
+  if (sources) return Promise.resolve(sources);
+  loadingSources ??= import("./provider-icon-sources").then(
+    module => {
+      sources = module.providerIconSources;
+      return sources;
+    },
+    error => {
+      loadingSources = undefined;
+      throw error;
+    },
+  );
+  return loadingSources;
+}
+
+const fileSource = (file: string) => sources?.[`../assets/provider-icons/${file}`];
 
 // ---------------------------------------------------------------------------
 // A strict parser for the vendored files. Anything outside the allowlist throws
@@ -173,9 +192,26 @@ export const inferLabFrom = (ids: (string | null | undefined)[]) => ids.map(infe
 export type IconSize = "sm" | "md" | "lg" | "xl" | number;
 const pixels = (size: IconSize = "md") => typeof size === "number" ? size : { sm: 14, md: 16, lg: 20, xl: 24 }[size];
 
-function BrandSvg({ file, px, prefix, className }: { file: string; px: number; prefix: string; className?: string }) {
-  const tree = iconTree(file);
-  if (!tree) return null;
+function BrandSvg({ file, px, prefix, className, fallback }: { file: string; px: number; prefix: string; className?: string; fallback: "model" | "server" | "none" }) {
+  const [ready, setReady] = useState(() => sources !== undefined);
+  const [failed, setFailed] = useState(false);
+  useEffect(() => {
+    if (ready) return;
+    let active = true;
+    void loadProviderIconSources().then(
+      () => { if (active) setReady(true); },
+      () => { if (active) setFailed(true); },
+    );
+    return () => { active = false; };
+  }, [ready]);
+  const tree = ready ? iconTree(file) : undefined;
+  if (!tree) {
+    if (failed && fallback !== "none") {
+      const Glyph = fallback === "server" ? Server : Box;
+      return <Glyph aria-hidden size={px} strokeWidth={1.75} className={className} />;
+    }
+    return <svg aria-hidden="true" focusable="false" width={px} height={px} className={className} />;
+  }
   return createElement("svg", { ...props(tree.attrs, prefix), width: px, height: px, focusable: "false", "aria-hidden": "true", className }, ...children(tree, prefix));
 }
 
@@ -190,8 +226,8 @@ export function BrandIcon({ brand: key, size, className, fallback = "model" }: {
   // useId output contains colons, which are invalid in url(#…) references without escaping.
   const prefix = `omg-icon-${id.replace(/[^A-Za-z0-9_-]/g, "")}-`;
   return <span aria-hidden="true" className={`${st.icon}${className ? ` ${className}` : ""}`} data-brand={key}>
-    {b.light === b.dark ? <BrandSvg file={fileOf(b, b.light)} px={px} prefix={prefix} />
-      : <><BrandSvg file={fileOf(b, b.light)} px={px} prefix={`${prefix}l-`} className={st.lightOnly} /><BrandSvg file={fileOf(b, b.dark)} px={px} prefix={`${prefix}d-`} className={st.darkOnly} /></>}
+    {b.light === b.dark ? <BrandSvg file={fileOf(b, b.light)} px={px} prefix={prefix} fallback={fallback} />
+      : <><BrandSvg file={fileOf(b, b.light)} px={px} prefix={`${prefix}l-`} className={st.lightOnly} fallback={fallback} /><BrandSvg file={fileOf(b, b.dark)} px={px} prefix={`${prefix}d-`} className={st.darkOnly} fallback={fallback} /></>}
   </span>;
 }
 
@@ -204,24 +240,6 @@ export function ProviderIcon({ profile, size, className }: { profile?: string | 
 export function LabIcon({ model, size, className, fallback = true }: { model?: string | null | (string | null | undefined)[]; size?: IconSize; className?: string; fallback?: boolean }) {
   const found = Array.isArray(model) ? inferLabFrom(model) : inferLab(model);
   return <BrandIcon brand={found?.icon} size={size} className={className} fallback={fallback ? "model" : "none"} />;
-}
-
-/** An icon beside text that stays on one line (labels, links). */
-export function WithIcon({ icon, children }: { icon: ReactNode; children: ReactNode }) {
-  return <span className={st.inline}>{icon}<span className={st.text}>{children}</span></span>;
-}
-
-/** A table cell: the icon beside a primary line and its secondary lines. */
-export function IconCell({ icon, children }: { icon: ReactNode; children: ReactNode }) {
-  return <span className={st.cell}>{icon}<span className={st.cellText}>{children}</span></span>;
-}
-
-/**
- * A record page's title with its logo on the left, like the list rows (ui-principles 11). The logo is decorative;
- * the heading's accessible name stays the title text.
- */
-export function TitleWithIcon({ icon, children }: { icon: ReactNode; children: ReactNode }) {
-  return <span className={st.title} data-title-icon="">{icon}<span className={st.text}>{children}</span></span>;
 }
 
 /** Header meta: the connection profile's name, with its logo unless the title already shows it (`icon={false}`). */

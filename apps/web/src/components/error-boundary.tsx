@@ -22,13 +22,16 @@ export function ErrorFallback({ onReset }: { onReset?: () => void }) {
   );
 }
 
-type ErrorBoundaryProps = { children: ReactNode; onError?: (error: Error, info: ErrorInfo) => void };
-type ErrorBoundaryState = { hasError: boolean };
+type ErrorBoundaryProps = { children: ReactNode; resetKey?: string; onError?: (error: Error, info: ErrorInfo) => void };
+type ErrorBoundaryState = { hasError: boolean; resetKey?: string };
 
 /** Root React error boundary so uncaught render errors show a recovery screen instead of a blank page. */
 export class ErrorBoundary extends Component<ErrorBoundaryProps, ErrorBoundaryState> {
-  override state: ErrorBoundaryState = { hasError: false };
-  static getDerivedStateFromError(): ErrorBoundaryState { return { hasError: true }; }
+  override state: ErrorBoundaryState = { hasError: false, resetKey: this.props.resetKey };
+  static getDerivedStateFromError(): Partial<ErrorBoundaryState> { return { hasError: true }; }
+  static getDerivedStateFromProps(props: ErrorBoundaryProps, state: ErrorBoundaryState): Partial<ErrorBoundaryState> | null {
+    return props.resetKey !== state.resetKey ? { hasError: false, resetKey: props.resetKey } : null;
+  }
   override componentDidCatch(error: Error, info: ErrorInfo) { this.props.onError?.(error, info); }
   reset = () => { this.setState({ hasError: false }); };
   override render() {

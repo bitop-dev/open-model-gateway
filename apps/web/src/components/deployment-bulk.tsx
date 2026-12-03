@@ -1,6 +1,7 @@
 import { useRef, useState } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { api, ApiError, platformPath, type DeploymentBulkOperation, type DeploymentPreview } from "../lib/api";
+import { invalidateApiPaths, invalidationForWritePath } from "../lib/query-invalidation";
 import { Button, ErrorNotice, Stack, useApiScope } from "./ui";
 import { Dialog } from "./ui/dialog/dialog";
 import { Alert } from "./ui/alert/alert";
@@ -36,7 +37,7 @@ export function BulkDisableDialog({ targets: selection, onClose, onDone }: { tar
   });
   const reviewed = previews.data && previews.data.every((p, i) => p.target.id === targets[i].id) ? previews.data : undefined;
   const names = new Map(targets.map(t => [t.id, t.name]));
-  const finish = (operation: DeploymentBulkOperation) => { setResult(operation); void client.invalidateQueries({ queryKey: ["api", scope] }); if (operation.completed) onDone(operation.items.filter(i => i.outcome === "committed" || i.outcome === "unchanged").map(i => i.id)); };
+  const finish = (operation: DeploymentBulkOperation) => { setResult(operation); void invalidateApiPaths(client, invalidationForWritePath(`${platformPath}/deployment-bulk-operations`).paths); if (operation.completed) onDone(operation.items.filter(i => i.outcome === "committed" || i.outcome === "unchanged").map(i => i.id)); };
   const run = async () => {
     if (!reviewed) return;
     setBusy(true); setError(null);

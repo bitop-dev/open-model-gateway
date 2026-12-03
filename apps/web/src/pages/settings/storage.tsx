@@ -9,6 +9,7 @@ import { useState } from "react";
 import { useQueryClient } from "@tanstack/react-query";
 import { HardDrive } from "lucide-react";
 import { api, type Session } from "../../lib/api";
+import { invalidateApiPaths } from "../../lib/query-invalidation";
 import { bytesText, bytesTitle } from "../../components/templates/storage-bar";
 import { settingsPath, storageBackendLabel, storageBody, storageDraft, storageErrors, storageErrorsOf, type StorageDraft, type StorageSettings, type StorageTestResult } from "../../lib/settings";
 import { Badge, Button, DateTime, ErrorNotice, Input, useApi } from "../../components/ui";
@@ -50,12 +51,12 @@ export function StorageSection({ session }: { session: Session }) {
   async function save() {
     setSubmitted(true); if (!form || invalid || busy) return;
     setBusy(true); setError(undefined);
-    try { await api(path, { method: "PUT", body: storageBody(form) }); await client.invalidateQueries({ queryKey: ["api"] }); setEdits(undefined); setSubmitted(false); toast.success("Storage settings saved"); }
-    catch (caught) { setError(caught); void client.invalidateQueries({ queryKey: ["api"] }); } finally { setBusy(false); }
+    try { await api(path, { method: "PUT", body: storageBody(form) }); await invalidateApiPaths(client, [path, `${settingsPath}/general`]); setEdits(undefined); setSubmitted(false); toast.success("Storage settings saved"); }
+    catch (caught) { setError(caught); void invalidateApiPaths(client, [path]); } finally { setBusy(false); }
   }
   async function runTest() {
     setTesting(true); setTest(undefined);
-    try { setTest(await api<StorageTestResult>(`${path}/test`, { method: "POST" })); void client.invalidateQueries({ queryKey: ["api"] }); }
+    try { setTest(await api<StorageTestResult>(`${path}/test`, { method: "POST" })); void invalidateApiPaths(client, [path, `${settingsPath}/general`]); }
     catch (caught) { setTest({ failed: caught }); } finally { setTesting(false); }
   }
   const actions = writable && !off ? <Button variant="secondary" size="sm" loading={testing} onClick={() => void runTest()}><HardDrive aria-hidden /> Test storage</Button> : undefined;

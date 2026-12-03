@@ -21,20 +21,34 @@ import s from "./shared.module.css";
 /** Where /admin/pricing now lives: the Models table, unpriced models only. */
 export const pricingSearch: DashboardSearch = { page: "models", layout: "table", pricing: "unpriced" };
 
+/** Deployment list row with optional inline latest price (present on gateways that embed route prices). */
+type PricedDeployment = Deployment & { price?: (Omit<Price, "deployment_id"> & { deployment_id?: string }) | null };
 /** One route with its latest price: undefined while loading, null when it has none (unknown cost, never free). */
 export type RoutePrice = { route: Deployment; price: Price | null | undefined; failed: boolean };
 /** Every route and its latest price, grouped by model. Only fetched when `enabled` (the Table view). */
 export function useRoutePrices(enabled: boolean) {
-  const scope = useApiScope(), routes = useChoices<Deployment>(`${platformPath}/deployments`, enabled);
-  const prices = useQueries({ queries: (enabled ? routes.data ?? [] : []).map(d => {
+  const scope = useApiScope(), routes = useChoices<PricedDeployment>(`${platformPath}/deployments`, enabled);
+  const items = enabled ? routes.data ?? [] : [];
+  // Only fall back to per-deployment price requests when an older gateway omits inline `price`.
+  const missing = items.filter(d => d.price === undefined);
+  const prices = useQueries({ queries: missing.map(d => {
     const path = `${platformPath}/deployments/${encodeURIComponent(d.id)}/prices?limit=1&offset=0`;
     return { queryKey: ["api", scope, path], retry: false, queryFn: ({ signal }: { signal: AbortSignal }) => api<Collection<Price>>(path, { signal }) };
   }) });
+  const fallbackById = new Map(missing.map((d, i) => [d.id, prices[i]]));
   const byModel = new Map<string, RoutePrice[]>();
-  (enabled ? routes.data ?? [] : []).forEach((route, i) => {
-    const q = prices[i], row: RoutePrice = { route, price: q?.data ? q.data.data[0] ?? null : undefined, failed: !!q?.isError };
-    byModel.set(route.model_id, [...byModel.get(route.model_id) ?? [], row]);
-  });
+  for (const route of items) {
+    let price: Price | null | undefined;
+    let failed = false;
+    if (route.price !== undefined) {
+      price = route.price ? { deployment_id: route.id, ...route.price } as Price : null;
+    } else {
+      const q = fallbackById.get(route.id);
+      price = q?.data ? q.data.data[0] ?? null : undefined;
+      failed = !!q?.isError;
+    }
+    byModel.set(route.model_id, [...byModel.get(route.model_id) ?? [], { route, price, failed }]);
+  }
   return { routes, byModel, loading: routes.isPending || prices.some(p => p.isPending) };
 }
 /** The amount of the workload's first headline meter, for picking the cheapest route (unknown sorts last). */

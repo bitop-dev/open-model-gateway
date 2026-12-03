@@ -1,6 +1,7 @@
 import { useEffect } from "react";
 import type { Field, Values } from "./forms";
 import type { WorkspaceKind } from "./api";
+import { plural } from "./text";
 
 /** Budget window: UTC day, ISO week (Monday 00:00 UTC), UTC calendar month, or lifetime (since the scope was created). */
 export type BudgetPeriod = "day" | "week" | "month" | "lifetime";
@@ -296,7 +297,6 @@ export function useHealthRefresh(health: RouteHealth | undefined, refetch: () =>
 }
 /** A route's health as the gateway computed it at `as_of`: no client clock is involved. */
 export function routeHealth(health: RouteHealth): RouteHealthView {
-  const plural = (n: number, one: string) => `${n} ${one}${n === 1 ? "" : "s"}`;
   const backoff = health.reopen_count > 0 ? `Opened ${plural(health.reopen_count, "time")} since its last complete success; each opening doubles the next cooldown, up to 300 seconds (or the cooldown, if longer).` : null;
   if (health.circuit === "open") return { state: "Cooling down · left out of routing", until: health.cooling_until ? { label: "Cooling until", value: health.cooling_until } : null, backoff };
   if (health.circuit === "half_open") return health.probe_in_progress

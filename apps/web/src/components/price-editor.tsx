@@ -7,6 +7,7 @@ import { Fragment, useEffect, useId, useRef, useState } from "react";
 import { useQueryClient } from "@tanstack/react-query";
 import { Download, Plus, X } from "lucide-react";
 import { ApiError, api, platformPath, type Deployment } from "../lib/api";
+import { invalidateApiPaths, invalidationForWritePath } from "../lib/query-invalidation";
 import type { Meter, Price, WorkloadKind } from "../lib/governance";
 import { METER_SPECS, METERS, acceptImportedCeilings, convertUsd, countNoun, draftBody, draftFromPrice, draftFromSuggestion, draftSummary, emptyDraft, exactAlternatives, formatUsd, markAllFree, meterModes, mergeImport, newRow, outputTokenMinimum, priceBound, priceDisplayLines, priceTokenCeilings, tokenCeilings, unpricedMeters, formatAudio, rowKey, tierLabel, unitFor, usdToMicroUsd, validateDraft, workloadLabels, type ImportInfo, type MeterDraft, type MeterMode, type PriceDraft, type PriceSuggestion, type RateRow } from "../lib/pricing";
 import { formatCount } from "../lib/reports";
@@ -140,10 +141,11 @@ export function PriceEditorDialog({ deployment, workload, profile, current, impo
     if (Object.keys(validation).length) { focusFirstPriceError(id, validation); return; }
     const request = new AbortController(); controller.current = request; inFlight.current = true; setBusy(true); setError(undefined);
     try {
-      await api(`${platformPath}/deployments/${encodeURIComponent(deployment.id)}/prices`, { method: "POST", body: draftBody(draft), signal: request.signal });
+      const pricePath = `${platformPath}/deployments/${encodeURIComponent(deployment.id)}/prices`;
+      await api(pricePath, { method: "POST", body: draftBody(draft), signal: request.signal });
       if (!mounted.current || request.signal.aborted) return;
       completed.current = true;
-      void client.invalidateQueries({ queryKey: ["api"] }); void client.invalidateQueries({ queryKey: ["session"] });
+      void invalidateApiPaths(client, invalidationForWritePath(pricePath).paths);
       toast.success("Price published."); onClose();
     } catch (caught) { if (mounted.current && !request.signal.aborted) { setError(caught); if (caught instanceof ApiError && caught.status === 403) void client.invalidateQueries({ queryKey: ["session"] }); } }
     finally { inFlight.current = false; if (mounted.current) setBusy(false); }

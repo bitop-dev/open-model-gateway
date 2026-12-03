@@ -1,12 +1,17 @@
 // @vitest-environment jsdom
-import { describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { cleanup, render, screen, waitFor } from "@testing-library/react";
+import { QueryClientProvider } from "@tanstack/react-query";
 import type { Model } from "../lib/api";
 import type { DeploymentRouting, Price } from "../lib/governance";
 import { routeTiers } from "../lib/model-setup";
-import { RoutesTable, routeColumns, tilePrices, type RouteDetail, type RouteRow, type RouteSet } from "../pages/model-page";
+import { RoutesTable, routeColumns, tilePrices, useModelRoutes, type RouteDetail, type RouteRow, type RouteSet } from "../pages/model-page";
+import { useRoutePrices } from "../pages/pricing-overview";
 import { basePrice } from "../lib/pricing";
 import { DashboardNavigationProvider } from "./navigation-link";
-import { markup, model } from "../lib/test-fixtures";
+import { markup, model, testClient } from "../lib/test-fixtures";
+
+afterEach(() => { cleanup(); vi.unstubAllGlobals(); vi.restoreAllMocks(); });
 
 const price = (id: string, input: string, output: string): Price => ({ id: `price-${id}`, deployment_id: id, pricing_version: 2, input_microusd_per_million: input, output_microusd_per_million: output, input_token_limit: 8000, output_token_limit: 64, cache_pricing: null, created_at: "2026-10-01T00:00:00Z" });
 const routing = (priority: number, weight = 1): DeploymentRouting => ({ routing: { priority, weight, residency: null, failure_threshold: 3, cooldown_seconds: 30 }, health: { consecutive_failures: 0, open_until: null, last_observed_at: null, circuit: "closed", cooling_until: null, probe_in_progress: false, probe_until: null, reopen_count: 0, observation: "none", as_of: "2026-11-26T10:00:41Z" } });
@@ -83,5 +88,52 @@ describe("Header price tiles", () => {
     const p = price("a", "100000", "500000");
     expect(tilePrices([basePrice(p, "input_tokens"), basePrice(p, "output_tokens")])).toEqual({ value: "$0.10 / $0.50", units: "per M input tokens / M output tokens" });
     expect(tilePrices([basePrice(null, "input_tokens")]).value).toBeNull();
+  });
+});
+
+describe("Deployment list inline hydration avoids N+1 waterfalls", () => {
+  it("useModelRoutes makes no per-route detail or routing requests when the list includes them", async () => {
+    const r = routing(1, 5);
+    const enriched: RouteDetail[] = [
+      { id: "d1", model_id: model.id, provider_connection_id: "c1", provider_name: "OpenAI prod", provider: "openai", upstream_model: "gpt-4o", enabled: true, connection_enabled: true, region: null, residency: null, protocols: ["chat_completions"], workload: "generation", data_policy: { data_collection: "unknown", basis: "not_configured" }, price: price("d1", "100000", "500000"), features: [], routing: r.routing, health: r.health },
+      { id: "d2", model_id: model.id, provider_connection_id: "c2", provider_name: "OpenRouter", provider: "openrouter", upstream_model: "openai/gpt-4o", enabled: true, connection_enabled: true, region: null, residency: null, protocols: ["chat_completions"], workload: "generation", data_policy: { data_collection: "deny", basis: "current_configuration" }, price: null, features: [], routing: r.routing, health: r.health },
+    ];
+    const fetchMock = vi.fn().mockImplementation((url: string) => {
+      if (url.startsWith(`/api/v1/platform/deployments?model_id=${model.id}`)) return Promise.resolve(Response.json({ data: enriched, has_more: false }));
+      if (url === `/api/v1/platform/models/${model.id}/routing`) return Promise.resolve(Response.json({ policy: { strategy: "priority", max_attempts: 2, allow_ambiguous_failover: false, required_residency: null } }));
+      throw new Error(`Unexpected N+1 request: ${url}`);
+    });
+    vi.stubGlobal("fetch", fetchMock);
+    function Probe() {
+      const set = useModelRoutes(model.id);
+      return <output>{set.rows.map(x => `${x.id}:${x.detail?.provider ?? "none"}:${x.priority ?? "none"}`).join(",")}</output>;
+    }
+    render(<QueryClientProvider client={testClient()}><Probe /></QueryClientProvider>);
+    await waitFor(() => expect(screen.getByRole("status").textContent).toBe("d1:openai:1,d2:openrouter:1"));
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+  });
+
+  it("useRoutePrices makes no per-deployment price requests when the list includes inline prices", async () => {
+    const fetchMock = vi.fn().mockImplementation((url: string) => {
+      if (url.startsWith("/api/v1/platform/deployments?")) {
+        return Promise.resolve(Response.json({
+          data: [
+            { id: "d1", model_id: "m1", provider_connection_id: "c1", upstream_model: "gpt-4o", enabled: true, price: price("d1", "100000", "500000") },
+            { id: "d2", model_id: "m1", provider_connection_id: "c2", upstream_model: "gpt-4o-mini", enabled: true, price: null },
+          ],
+          has_more: false,
+        }));
+      }
+      throw new Error(`Unexpected N+1 request: ${url}`);
+    });
+    vi.stubGlobal("fetch", fetchMock);
+    function Probe() {
+      const { byModel, loading } = useRoutePrices(true);
+      const list = byModel.get("m1") ?? [];
+      return <output>{loading ? "loading" : list.map(x => `${x.route.id}:${x.price ? x.price.id : "none"}`).join(",")}</output>;
+    }
+    render(<QueryClientProvider client={testClient()}><Probe /></QueryClientProvider>);
+    await waitFor(() => expect(screen.getByRole("status").textContent).toBe("d1:price-d1,d2:none"));
+    expect(fetchMock).toHaveBeenCalledTimes(1);
   });
 });

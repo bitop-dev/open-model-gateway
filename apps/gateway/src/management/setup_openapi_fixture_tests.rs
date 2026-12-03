@@ -348,6 +348,12 @@ async fn price_views<'a>(
     .await;
     j.request(
         "GET",
+        &format!("/api/v1/platform/deployments?model_id={}", models.0),
+        None,
+    )
+    .await;
+    j.request(
+        "GET",
         &format!(
             "/api/v1/platform/models/compare?ids={},{}",
             models.0, models.1
@@ -1597,6 +1603,12 @@ async fn slice3_fixtures(pool: PgPool, shard: usize) -> PositiveFixtures {
         None,
     )
     .await;
+    j.request(
+        "GET",
+        &format!("/api/v1/platform/deployments?model_id={model}"),
+        None,
+    )
+    .await;
     // The cooldown passes (written: the fixture does not wait 30 s) and a
     // request claims the half-open route's probe slot.
     sqlx::query("UPDATE deployment_health SET open_until=clock_timestamp()-interval '1 second' WHERE deployment_id=$1")
@@ -1619,6 +1631,12 @@ async fn slice3_fixtures(pool: PgPool, shard: usize) -> PositiveFixtures {
     j.request(
         "GET",
         &format!("/api/v1/platform/deployments/{deployment}/routing"),
+        None,
+    )
+    .await;
+    j.request(
+        "GET",
+        &format!("/api/v1/platform/deployments?model_id={model}"),
         None,
     )
     .await;
