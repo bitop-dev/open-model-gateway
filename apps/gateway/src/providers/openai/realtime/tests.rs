@@ -626,38 +626,46 @@ async fn connect_rejects_multi_frame_pre_ack_structural_weight_flood() {
 }
 
 #[tokio::test]
-async fn connect_forwards_max_default_client_message() {
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let addr = listener.local_addr().unwrap();
-    let (tx_received, rx_received) = tokio::sync::oneshot::channel::<String>();
-    tokio::spawn(async move {
-        let (stream, _) = listener.accept().await.unwrap();
-        let mut ws = tokio_tungstenite::accept_async(stream).await.unwrap();
-        let _ = ws.next().await;
-        let _ = ws.send(Message::Text(safe_session_updated().into())).await;
-        if let Some(Ok(Message::Text(text))) = ws.next().await {
-            let _ = tx_received.send(text.to_string());
-        }
-    });
-    let adapter = test_adapter(std::sync::Arc::new(Resolver), format!("http://{addr}/v1"));
-    let mut upstream = adapter
-        .connect_realtime_for_test(&target(), &setup())
-        .await
-        .expect("handshake must succeed");
-    let max_bytes = crate::inference::realtime::RealtimeLimits::default().max_message_bytes;
-    let prefix = r#"{"type":"input_audio_buffer.append","audio":""#;
-    let suffix = r#""}"#;
-    let payload = format!(
-        "{prefix}{}{suffix}",
-        "A".repeat(max_bytes - prefix.len() - suffix.len())
-    );
-    assert_eq!(payload.len(), max_bytes);
-    upstream
-        .sink
-        .send(payload.clone())
-        .await
-        .expect("forwarding a max_message_bytes frame must succeed");
-    let received = rx_received.await.expect("upstream must receive the frame");
-    assert_eq!(received.len(), max_bytes);
-    assert_eq!(received, payload);
+async fn connect_forwards_max_configured_client_messages() {
+    for max_bytes in [
+        crate::inference::realtime::RealtimeLimits::default().max_message_bytes,
+        crate::inference::realtime::MAX_UPSTREAM_MESSAGE_BYTES,
+    ] {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (tx_received, rx_received) = tokio::sync::oneshot::channel::<usize>();
+        tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let config = tokio_tungstenite::tungstenite::protocol::WebSocketConfig::default()
+                .max_message_size(Some(max_bytes + 1024))
+                .max_frame_size(Some(max_bytes + 1024));
+            let mut ws = tokio_tungstenite::accept_async_with_config(stream, Some(config))
+                .await
+                .unwrap();
+            let _ = ws.next().await;
+            let _ = ws.send(Message::Text(safe_session_updated().into())).await;
+            if let Some(Ok(Message::Text(text))) = ws.next().await {
+                let _ = tx_received.send(text.len());
+            }
+        });
+        let adapter = test_adapter(std::sync::Arc::new(Resolver), format!("http://{addr}/v1"));
+        let mut upstream = adapter
+            .connect_realtime_for_test(&target(), &setup())
+            .await
+            .expect("handshake must succeed");
+        let prefix = r#"{"type":"input_audio_buffer.append","audio":""#;
+        let suffix = r#""}"#;
+        let payload = format!(
+            "{prefix}{}{suffix}",
+            "A".repeat(max_bytes - prefix.len() - suffix.len())
+        );
+        assert_eq!(payload.len(), max_bytes);
+        upstream
+            .sink
+            .send(payload)
+            .await
+            .expect("forwarding a max_message_bytes frame must succeed");
+        let received_len = rx_received.await.expect("upstream must receive the frame");
+        assert_eq!(received_len, max_bytes);
+    }
 }

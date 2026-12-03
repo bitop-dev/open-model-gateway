@@ -793,5 +793,69 @@ async fn duplicate_key_smuggling_over_websocket_closes_and_never_reaches_upstrea
         assert_eq!(v["type"], "session.update");
         assert_eq!(v["event_id"], "gw_session_init");
     }
+
+    // A compact JSON payload that passes raw wire size and structural weight
+    // limits but expands past max_message_bytes + 256 during canonical
+    // serialization (e.g. `1e15` -> `1000000000000000.0`) must close with
+    // 1009 (too large) without forwarding or faulting the upstream connection.
+    let mut expanding =
+        String::from(r#"{"type":"conversation.item.create","item":{"type":"function_call","n":["#);
+    for i in 0..60_000 {
+        if i > 0 {
+            expanding.push(',');
+        }
+        expanding.push_str("1e15");
+    }
+    expanding.push_str("]}}");
+    let default_limit = RealtimeLimits::default().max_message_bytes;
+    assert!(expanding.len() < default_limit);
+    assert!(crate::inference::json_weight::within_budget(
+        expanding.as_bytes()
+    ));
+    let (mut client, _) = tokio_tungstenite::connect_async(format!("ws://{address}/v1/realtime"))
+        .await
+        .unwrap();
+    let mut saw_updated = false;
+    for _ in 0..4 {
+        let msg = timeout(Duration::from_secs(10), client.next())
+            .await
+            .expect("session init")
+            .unwrap()
+            .unwrap();
+        if let ClientMessage::Text(text) = msg {
+            let v: Value = serde_json::from_str(text.as_str()).unwrap();
+            if v["type"] == "session.updated" {
+                saw_updated = true;
+                break;
+            }
+        }
+    }
+    assert!(saw_updated);
+    client
+        .send(ClientMessage::Text(expanding.into()))
+        .await
+        .unwrap();
+    let mut close_code = None;
+    for _ in 0..4 {
+        let msg = timeout(Duration::from_secs(10), client.next())
+            .await
+            .expect("gateway must close oversized re-serialized frame")
+            .unwrap()
+            .unwrap();
+        if let ClientMessage::Close(Some(frame)) = msg {
+            close_code = Some(u16::from(frame.code));
+            break;
+        }
+    }
+    assert_eq!(close_code, Some(1009));
+
+    let received_after = mock.shared.received.lock().unwrap().clone();
+    assert_eq!(
+        received_after.len(),
+        payloads.len() + 1,
+        "expanding frame must never reach upstream"
+    );
+    let last_frame: Value = serde_json::from_str(received_after.last().unwrap()).unwrap();
+    assert_eq!(last_frame["event_id"], "gw_session_init");
     server.abort();
 }
