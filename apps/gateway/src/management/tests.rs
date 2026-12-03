@@ -228,7 +228,7 @@ async fn fixture(pool: &PgPool) -> Fixture {
         personal,
     }
 }
-async fn call(
+pub(crate) async fn call(
     s: &Store,
     u: &BrowserPrincipal,
     method: &str,

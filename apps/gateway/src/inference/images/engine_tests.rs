@@ -33,8 +33,8 @@ impl InferenceRepository for Repo {
         &self,
         _deployment: Uuid,
         _planned: Option<&str>,
-    ) -> std::result::Result<bool, crate::inference::error::InferenceError> {
-        Ok(true)
+    ) -> std::result::Result<(), crate::inference::error::InferenceError> {
+        Ok(())
     }
     async fn guardrails(
         &self,

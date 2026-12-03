@@ -15,6 +15,7 @@
 use std::sync::LazyLock;
 
 use regex::{Regex, RegexSet};
+use regex_automata::Input;
 
 use super::detector::{
     Budget, BudgetSpent, DetectContext, Detector, DetectorError, Finding, Findings, Inspected,
@@ -219,7 +220,7 @@ pub struct PatternDetector {
     categories: Vec<Category>,
     secrets: bool,
     kinds: Vec<Kind>,
-    custom: Vec<Regex>,
+    custom: Vec<super::patterns::CustomRegex>,
     /// The longest match of the custom patterns (`None`: unbounded).
     reach: Option<usize>,
 }
@@ -324,7 +325,7 @@ impl PatternDetector {
                 while pos < text.len() {
                     budget.check()?;
                     let end = boundary(text, (pos + WINDOW).min(text.len()));
-                    let Some(cut) = pattern.find_at(&text[..end], pos) else {
+                    let Some(cut) = pattern.find(Input::new(text).span(pos..end)) else {
                         if end == text.len() {
                             break;
                         }
@@ -333,15 +334,16 @@ impl PatternDetector {
                         continue;
                     };
                     // A match within `OVERLAP` of a cut window may be a
-                    // shorter alternative of one that runs past the cut (or
-                    // exist only because of the cut): search the same start
-                    // again with the text going on. A first match nearer the
-                    // start needs no second call, so dense matches cost one
-                    // call each.
+                    // shorter alternative of one that runs past the cut:
+                    // search the same start again with the window extended.
+                    // `Input::span` preserves the real haystack bounds so `$`,
+                    // `\z` and `\b` never match artificially at `end` or
+                    // `further`. A first match nearer the start needs no
+                    // second call, so dense matches cost one call each.
                     let found_here = if end < text.len() && cut.end() + OVERLAP > end {
                         budget.check()?;
                         let further = boundary(text, (cut.start() + EXTEND).min(text.len()));
-                        pattern.find_at(&text[..further], pos)
+                        pattern.find(Input::new(text).span(pos..further))
                     } else {
                         Some(cut)
                     };

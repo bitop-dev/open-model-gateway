@@ -58,8 +58,8 @@ impl InferenceRepository for MemoryRepository {
         &self,
         _deployment: Uuid,
         _planned: Option<&str>,
-    ) -> Result<bool, InferenceError> {
-        Ok(true)
+    ) -> Result<(), InferenceError> {
+        Ok(())
     }
     async fn guardrails(
         &self,

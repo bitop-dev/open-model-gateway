@@ -88,6 +88,10 @@ tokio-rustls = { version = "=0.26.6", default-features = false, features = ["rin
 # patterns compile under fixed size limits (guardrails/patterns.rs). Also the
 # dev-only SQL tokenizer of the UUID binding policy.
 regex = "=1.13.1"
+# The engine `regex` wraps (same locked version and feature subset): custom
+# guardrail patterns search bounded `Input::span` windows without inventing
+# `$`/`\z`/`\b` anchors at slice ends (guardrails/secrets.rs).
+regex-automata = { version = "=0.4.18", default-features = false, features = ["std", "syntax", "meta"] }
 # The parser `regex` itself uses (same locked version): guardrails/patterns.rs
 # refuses a custom pattern whose minimum match length is 0. Tests also use it
 # to tokenize literal SQL for the UUID binding policy.

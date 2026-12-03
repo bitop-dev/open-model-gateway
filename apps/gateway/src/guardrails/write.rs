@@ -649,7 +649,10 @@ fn tightening_fits(base: &Rule, t: &Tightening, target: Uuid) -> Result<(), Refu
     if t.input_action == Some(InputAction::Redact) && !redacts_only_generation(base) {
         return Err(Refusal::RedactGenerationOnly);
     }
-    if t.threshold.is_some() && base.threshold.is_none() {
+    let base_threshold = base
+        .threshold
+        .or_else(|| base.detector.kind.default_threshold());
+    if t.threshold.is_some() && base_threshold.is_none() {
         // A threshold for a rule whose detector does not score.
         return Err(Refusal::Invalid);
     }
@@ -674,7 +677,11 @@ fn loosens(base: &Rule, t: &Tightening) -> bool {
         || t.input_action.is_some_and(|a| a < base.input_action)
         || t.output_mode.is_some_and(|m| m < base.output_mode)
         || t.on_error.is_some_and(|o| o < base.on_error)
-        || match (t.threshold, base.threshold) {
+        || match (
+            t.threshold,
+            base.threshold
+                .or_else(|| base.detector.kind.default_threshold()),
+        ) {
             (Some(_), None) => true,
             (Some(a), Some(b)) => a > b,
             (None, _) => false,

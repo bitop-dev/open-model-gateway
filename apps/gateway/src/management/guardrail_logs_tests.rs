@@ -491,3 +491,161 @@ async fn a_request_whose_output_was_blocked_is_listed_once(pool: PgPool) {
     );
     assert_eq!(row["guardrail"]["refused"], true);
 }
+
+#[dbtest::test]
+async fn streamed_filter_keeps_matching_refused_requests(pool: PgPool) {
+    let f = fixture(&pool).await;
+    let k = key(&pool, f.team, f.owner.user_id).await;
+    let streamed_root = Uuid::now_v7();
+    let plain_root = Uuid::now_v7();
+    for (root, streamed) in [(streamed_root, true), (plain_root, false)] {
+        sqlx::query("INSERT INTO guardrail_events(id,root_request_id,workspace_id,api_key_id,operation,model,streamed,stage,rule_set_id,rule_id,revision,layer,detector_kind,category,action,count,refused,refuses) VALUES(gen_random_uuid(),$1,$2,$3,'chat_completions','company/smart',$4,'input',gen_random_uuid(),gen_random_uuid(),1,'type_default','pattern','secret','blocked',1,true,true)")
+            .bind(root)
+            .bind(f.team)
+            .bind(k)
+            .bind(streamed)
+            .execute(&pool)
+            .await
+            .unwrap();
+    }
+    for (actor, base) in [
+        (&f.owner, format!("/api/v1/workspaces/{}/requests", f.team)),
+        (&f.auditor, "/api/v1/platform/logs/requests".to_owned()),
+    ] {
+        let (status, streamed_page) = call(
+            &f.s,
+            actor,
+            "GET",
+            &format!("{base}?streamed=true"),
+            Value::Null,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{streamed_page}");
+        let ids = roots(&streamed_page);
+        assert!(
+            ids.contains(&streamed_root.to_string()),
+            "{base}?streamed=true dropped streamed refused request: {streamed_page}"
+        );
+        assert!(
+            !ids.contains(&plain_root.to_string()),
+            "{base}?streamed=true included non-streamed refused request: {streamed_page}"
+        );
+        let (status, plain_page) = call(
+            &f.s,
+            actor,
+            "GET",
+            &format!("{base}?streamed=false"),
+            Value::Null,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{plain_page}");
+        let ids = roots(&plain_page);
+        assert!(
+            ids.contains(&plain_root.to_string()),
+            "{base}?streamed=false dropped non-streamed refused request: {plain_page}"
+        );
+        assert!(
+            !ids.contains(&streamed_root.to_string()),
+            "{base}?streamed=false included streamed refused request: {plain_page}"
+        );
+    }
+}
+
+#[dbtest::test]
+async fn refused_requests_preserve_session_and_app_with_visibility_in_sessions_views(pool: PgPool) {
+    let f = fixture(&pool).await;
+    let member_key = key(&pool, f.team, f.member.user_id).await;
+    let owner_key = key(&pool, f.team, f.owner.user_id).await;
+    let private_key = key(&pool, f.personal, f.owner.user_id).await;
+    let insert = "INSERT INTO guardrail_events(id,root_request_id,workspace_id,api_key_id,operation,model,streamed,stage,rule_set_id,rule_id,revision,layer,detector_kind,category,action,count,refused,refuses,client_session_id,client_app) VALUES(gen_random_uuid(),$1,$2,$3,'chat_completions','company/smart',true,'input',gen_random_uuid(),gen_random_uuid(),1,'type_default','pattern','secret','blocked',1,true,true,$4,$5)";
+    let (member_root, owner_root, private_root) = (Uuid::now_v7(), Uuid::now_v7(), Uuid::now_v7());
+    for (root, ws, k, sid, app) in [
+        (member_root, f.team, member_key, "member-sess", "Member CLI"),
+        (owner_root, f.team, owner_key, "owner-sess", "Owner CLI"),
+        (
+            private_root,
+            f.personal,
+            private_key,
+            "private-sess",
+            "Private CLI",
+        ),
+    ] {
+        sqlx::query(insert)
+            .bind(root)
+            .bind(ws)
+            .bind(k)
+            .bind(sid)
+            .bind(app)
+            .execute(&pool)
+            .await
+            .unwrap();
+    }
+    // Member sees only their own refused session, not the owner's.
+    let (status, m_sessions) = call(
+        &f.s,
+        &f.member,
+        "GET",
+        &format!("/api/v1/workspaces/{}/sessions", f.team),
+        Value::Null,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{m_sessions}");
+    let m_ids: Vec<&str> = m_sessions["data"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|s| s["session_id"].as_str().unwrap())
+        .collect();
+    assert_eq!(m_ids, ["member-sess"]);
+    assert_eq!(m_sessions["data"][0]["app"], "Member CLI");
+    let (status, _) = call(
+        &f.s,
+        &f.member,
+        "GET",
+        &format!("/api/v1/workspaces/{}/sessions/owner-sess", f.team),
+        Value::Null,
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+
+    // Platform auditor sees team refused sessions/requests, never personal workspace's.
+    let (status, p_sessions) = call(
+        &f.s,
+        &f.auditor,
+        "GET",
+        "/api/v1/platform/logs/sessions",
+        Value::Null,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{p_sessions}");
+    let p_ids: Vec<&str> = p_sessions["data"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|s| s["session_id"].as_str().unwrap())
+        .collect();
+    assert!(p_ids.contains(&"member-sess") && p_ids.contains(&"owner-sess"));
+    assert!(!p_ids.contains(&"private-sess"));
+
+    let (status, p_detail) = call(
+        &f.s,
+        &f.auditor,
+        "GET",
+        &format!("/api/v1/platform/logs/sessions/{}/owner-sess", f.team),
+        Value::Null,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{p_detail}");
+    assert_eq!(p_detail["app"], "Owner CLI");
+    assert_eq!(p_detail["requests"], "1");
+    assert_eq!(p_detail["attempts"], "0");
+    let (status, _) = call(
+        &f.s,
+        &f.auditor,
+        "GET",
+        &format!("/api/v1/platform/logs/sessions/{}/private-sess", f.personal),
+        Value::Null,
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+}

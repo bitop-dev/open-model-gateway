@@ -23698,9 +23698,8 @@
             ]
           },
           "attempts": {
-            "description": "Attempts of the session's requests: at least one per request, so at least 1.",
-            "pattern": "^[1-9][0-9]*$",
-            "type": "string"
+            "$ref": "#/components/schemas/IdentityUnsignedDecimal",
+            "description": "Attempts of the session's requests; 0 when every request in the session was refused by a guardrail before an attempt."
           },
           "cost_microusd": {
             "$ref": "#/components/schemas/IdentityNullableDecimal"
