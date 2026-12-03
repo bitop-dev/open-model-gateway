@@ -1,8 +1,8 @@
 # Guardrails design (issue #36)
 
-**Status:** phase 1 (#840) complete: the policy model of §5 (migration 0092), input enforcement (the pattern detector, the engine step for generation and embeddings, the client errors of §6, `guardrail_events` in migration 0095, the metrics and Logs) and the dashboard pages of §5 ("Dashboard"; [dashboard](dashboard.md#guardrails-840)). Phase 2 (#841) complete: personal-data detection ([§14](#personal-data-kinds-841)), the handling of content a rule cannot read ([§14](#content-a-rule-cannot-read-841)) and the redact action ([§14](#redaction-841)). Phase 3 (#842) complete: the output monitor ([§14](#output-monitor-842)). Phase 4 (#843) complete: the System One detector on input, its detector calls, the write API and the dashboard (model rules on output come with #844). Phases 3–6 are #842–#845; phase 7 (external detectors, was #846) is not scheduled ([roadmap](roadmap.md#later-not-scheduled)). **Date:** 2026-10-13; implementation notes 2026-11-25 ([§14](#14-implementation-notes-phase-1)).
+**Status:** phases 1–6 (`#840–#845`) complete: phase 1 (#840) policy model of §5 (migration 0092), input enforcement (pattern detector for generation and embeddings, client errors of §6, `guardrail_events` in migration 0095, metrics, Logs and dashboard pages of §5; [dashboard](dashboard.md#guardrails-840)); phase 2 (#841) personal-data detection ([§14](#personal-data-kinds-841)), handling of content a rule cannot read ([§14](#content-a-rule-cannot-read-841)) and redaction ([§14](#redaction-841)); phase 3 (#842) output monitor ([§14](#output-monitor-842)); phase 4 (#843) System One detector on input and detector-call accounting ([§14](#system-one-detector-843)); phase 5 (#844) LLM-judge detector on input and output with built-in and custom rubrics, output model rules for System One and LLM judge, and dashboard editing ([§14](#llm-judge-844), [§14](#output-model-rules-844)); phase 6 (#845) output blocking and streaming stop-mode with holdback ([§14](#output-blocking-845), [§14](#output-stopping-845)). Phase 7 (external detectors, was #846) is not scheduled ([roadmap](roadmap.md#later-not-scheduled)). **Date:** 2026-10-13; implementation notes in [§14](#14-implementation-notes-phase-1).
 
-*User decision* marks the user's decisions of 2026-10-13. **Recommendation** marks proposals that still need review. Today the gateway never inspects prompt or response text.
+*User decision* marks the user's decisions of 2026-10-13. **Recommendation** marks original design proposals (see [§14](#14-implementation-notes-phase-1) for what each phase shipped).
 
 ## 1. Goals and non-goals
 
@@ -100,7 +100,7 @@ The parent request already holds a permit from it, so under saturation detector 
 - **Gateway-run batch lines.** A line's detector calls go through the interactive path: billed to the line's key and workspace like the line, in its workspace's usage under `purpose=guardrail`, and not in the batch's own line cost totals.
 - **Share.** A detector call's workspace share travels with its pool permit: a call that finishes with a failure, or is dropped mid-attempt (its client went away), keeps both until its settlement in the background ends (bounded by the settlement deadline), so a workspace never holds more than its share of the pool.
 - **Lease.** A detector call's reservation is leased until about 5 to 6 seconds after the call's own deadline (what was left of it when its admission began, plus the settlement margin), never a whole request timeout: one cancelled while its admission commits stops counting toward requests at once that soon. Lease reconciliation then marks its hold unknown and keeps it, as for every expired lease (unknown cost retains holds).
-- **Requests at once.** A detector call counts toward the key's and workspace's requests at once while it runs. On input it runs before the client request is admitted, so the two never count together. On output (the monitor, #842) a detector call would run after the delivered attempt has ended; an output-stage call that runs while the attempt is still in flight (output `block`, #845) counts beside it, and #845 states how it is bounded.
+- **Requests at once.** A detector call counts toward the key's and workspace's requests at once while it runs. On input it runs before the client request is admitted, so the two never count together. On output (monitor #842, output model rules #844, and output block #845) the client's attempt is settled before the output check runs, so the client request no longer counts toward its key's requests at once while output detector calls run ([§14](#output-model-rules-844)).
 
 ### Output
 
@@ -251,9 +251,10 @@ Rejection reasons:
 | --- | --- |
 | 403 | `guardrail_loosen_not_allowed` (adds `rule`) |
 | 403 | `guardrail_egress_not_allowed` |
-| 400 | `guardrail_detector_unavailable` |
-| 400 | `guardrail_pattern_unbounded` (section 7) |
+| 400 | `guardrail_detector_unavailable` (adds `rule` when a PUT would drop an unwritable stored rule) |
+| 400 | `guardrail_pattern_unbounded` (section 7, #845) |
 | 400 | `guardrail_pattern_invalid`: a custom pattern does not compile within the limits ([§14](#14-implementation-notes-phase-1)) |
+| 400 | `guardrail_redact_generation_only`: a redact rule or tightening to redact covers a workload other than generation (#841) |
 | 400 | `guardrail_expected_required`: a write names no `expected` (#841) |
 | 409 | `guardrail_layer_changed`: the stored layer is not the one the write was built from (#841) |
 
@@ -268,7 +269,8 @@ Changes are audited as `guardrail_policy.updated`, with layer, rule IDs, actions
 - **Logs:** a `guardrail=monitored|redacted|blocked` badge and filter; request detail lists findings and linked detector requests with cost.
 - **Phase 1** ships the Workspace and Admin pages above (pattern rules only; no streaming hold, no detector requests or costs yet) and the Logs badge, filter and decisions; a personal workspace's platform override is set through the API.
 - **Usage & costs:** a `purpose: client|guardrail` breakdown.
-- **Phase 4 (#843)** adds the System One rule dialog in platform layers (the model picker, categories, action, threshold, timeout, scope with what it reads and costs, `on_error`), the sentence naming the model and providers the text goes to (from `model_status`), the status of a rule whose model is unusable, and Tighten by detector kind (no redaction or check of responses for a model rule; a stored one is marked as not applying and left out of the save). The request page lists a request's detector calls with their cost (#843, part 2b). A model rule's output mode comes with the judge's write (#844); see [dashboard](dashboard.md#guardrails-840).
+- **Phase 4 (#843)** adds the System One rule dialog in platform layers (the model picker, categories, action, threshold, timeout, scope with what it reads and costs, `on_error`), the sentence naming the model and providers the text goes to (from `model_status`), the status of a rule whose model is unusable, and Tighten by detector kind (no redaction or streaming stop for a model rule; a stored one is marked as not applying and left out of the save). The request page lists a request's detector calls with their cost (#843).
+- **Phases 5–6 (#844, #845)** add the Model judge (`llm_judge`) rule dialog in platform layers (Chat Completions model picker, built-in rubrics or custom single-line rubric), output modes on model rules (`off`, `monitor`, `block`) and pattern rules (`off`, `monitor`, `stop`, `block`, with `output_inactive_reason: pattern_unbounded` status and tightening marks), `fail_closed` tightening on response-enforcing and model rules, and the `Redacted` filter in Logs; see [dashboard](dashboard.md#guardrails-840).
 
 ## 6. Client-visible behavior
 

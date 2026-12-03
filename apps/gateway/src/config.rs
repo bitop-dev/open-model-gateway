@@ -42,7 +42,7 @@ pub struct Config {
     /// `GATEWAY_CONFIG_CACHE` (`on`, default, or `off`): per-replica caches of
     /// pre-admission reads (`crate::cache`). `off` reads everything live.
     pub config_cache: bool,
-    /// Preview OTLP trace transport; no engine instrumentation yet.
+    /// Optional opt-in OTLP/HTTP JSON trace transport for shared-workspace generation requests.
     pub traces: TraceConfig,
 }
 
