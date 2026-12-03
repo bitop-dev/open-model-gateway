@@ -6,7 +6,11 @@ The project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html). 
 
 ## [Unreleased]
 
-Changes after v0.23.0: [unreleased notes](docs/releases/unreleased.md).
+Changes after v0.24.0: [unreleased notes](docs/releases/unreleased.md).
+
+## [0.24.0]
+
+Performance, database pool resilience, Helm chart fixes, Web UI/SPA reliability, filestore safety, gateway cleanup, and documentation alignment. Same-term work-lease renewals no longer contend with in-flight job fences (migration **0109**); read-only management GETs avoid unnecessary locks, reporting replica connections release promptly, and default `GATEWAY_DATABASE_MAX_CONNECTIONS` rises from 10 to 20; backend N+1 queries and redundant authorization round trips are eliminated; realtime rate limiting uses `rate_minute_counters`, partitioned history queries prune partitions, and `audit_export` backlog scanning is bounded; inference and guardrails hot paths are optimized; filestore discard/drop avoids orphan blobs without risking committed/held blobs; the Helm chart fixes `fileStore` startup, CNPG pooler routing, OIDC PKCE, migrate Job, NetworkPolicy, and strict `values.schema.json` validation; the SPA adds route code splitting, immutable `/assets/*` caching, scoped query invalidation, React `ErrorBoundary` recovery, and dashboard bug fixes; dead `TOKEN_READY_ROUTES` code and duplicated gateway helpers are removed and large test modules extracted; and docs plus `.env.example` are synced with current behavior. Drain replicas, apply migration **0109**, and apply/verify runtime grants before starting the new binary. [Notes](docs/releases/v0.24.0.md).
 
 ## [0.23.0]
 
