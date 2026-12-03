@@ -181,27 +181,30 @@ impl ReadDeadline {
         }
     }
 
-    fn breach(&self) -> Poll<Option<Result<http_body::Frame<Bytes>, axum::Error>>> {
+    fn breach(&self) -> Poll<Option<Result<http_body::Frame<Bytes>, axum::BoxError>>> {
         if let Some(flag) = &self.timed_out {
             flag.store(true, Ordering::Release);
         }
-        Poll::Ready(Some(Err(axum::Error::new(BodyDeadline))))
+        Poll::Ready(Some(Err(Box::new(BodyDeadline))))
     }
 }
 
 impl http_body::Body for ReadDeadline {
     type Data = Bytes;
-    type Error = axum::Error;
+    // Unwrap inner `axum::Error` to `BoxError` so `Body::new(ReadDeadline)` does
+    // not double-wrap `axum::Error` and break `Bytes`/`Json` `LengthLimitError`
+    // (`413`) downcasting in `axum-core`.
+    type Error = axum::BoxError;
 
     fn poll_frame(
         self: Pin<&mut Self>,
         cx: &mut Context<'_>,
-    ) -> Poll<Option<Result<http_body::Frame<Bytes>, axum::Error>>> {
+    ) -> Poll<Option<Result<http_body::Frame<Bytes>, axum::BoxError>>> {
         let this = self.get_mut();
         if this.armed.is_none() {
             match Pin::new(&mut this.body).poll_frame(cx) {
                 Poll::Ready(None) => return Poll::Ready(None),
-                Poll::Ready(Some(Err(e))) => return Poll::Ready(Some(Err(e))),
+                Poll::Ready(Some(Err(e))) => return Poll::Ready(Some(Err(e.into_inner()))),
                 Poll::Ready(Some(Ok(frame))) => {
                     if !this.body.is_end_stream() {
                         let len = frame.data_ref().map_or(0, Bytes::len) as u64;
@@ -245,7 +248,7 @@ impl http_body::Body for ReadDeadline {
                 let next = Self::deadline_after(limits, armed.started, armed.received, now);
                 armed.next.as_mut().reset(next);
             }
-            return Poll::Ready(frame);
+            return Poll::Ready(frame.map(|r| r.map_err(axum::Error::into_inner)));
         }
         if armed.next.as_mut().poll(cx).is_ready() {
             return this.breach();
@@ -346,7 +349,7 @@ mod tests {
                 match body.frame().await {
                     None => return (start.elapsed(), false),
                     Some(Err(e)) => {
-                        let deadline = crate::inference::image_buffer::is_body_deadline(&e);
+                        let deadline = crate::inference::image_buffer::is_body_deadline(&*e);
                         return (start.elapsed(), deadline);
                     }
                     Some(Ok(_)) => {}
@@ -434,7 +437,7 @@ mod tests {
                 match body.frame().await {
                     None => return (start.elapsed(), false),
                     Some(Err(e)) => {
-                        let deadline = crate::inference::image_buffer::is_body_deadline(&e);
+                        let deadline = crate::inference::image_buffer::is_body_deadline(&*e);
                         return (start.elapsed(), deadline);
                     }
                     Some(Ok(_)) => {}
@@ -625,5 +628,19 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    }
+
+    #[tokio::test]
+    async fn read_deadline_preserves_length_limit_413_for_bytes_extractor() {
+        use axum::extract::FromRequest;
+        let inner = Body::new(http_body_util::Limited::new(Body::from(vec![b'x'; 64]), 16));
+        let wrapped = Body::new(ReadDeadline::with_flag(
+            inner,
+            ReadLimits::SMALL,
+            Arc::new(AtomicBool::new(false)),
+        ));
+        let req = Request::post("/v1/images/edits").body(wrapped).unwrap();
+        let err = Bytes::from_request(req, &()).await.unwrap_err();
+        assert_eq!(err.status(), StatusCode::PAYLOAD_TOO_LARGE);
     }
 }
