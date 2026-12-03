@@ -1484,3 +1484,209 @@ async fn file_first_uploads_stage_only_under_enabled_purpose_when_one_is_on(pool
             .unwrap();
     assert_eq!(user_rows_after, user_rows_before);
 }
+
+#[dbtest::test]
+async fn rejected_file_first_upload_with_failed_delete_retries_via_sweeper_without_quota_leak(
+    pool: PgPool,
+) {
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+    struct ToggleDeleteStore {
+        inner: Arc<dyn super::FileStore>,
+        fail_deletes: Arc<AtomicBool>,
+        deletes: Arc<AtomicUsize>,
+    }
+
+    #[async_trait::async_trait]
+    impl super::FileStore for ToggleDeleteStore {
+        async fn put(
+            &self,
+            key: &super::ObjectKey,
+            body: ByteStream,
+            meta: super::PutMeta,
+        ) -> Result<super::StoredObject, FileStoreError> {
+            self.inner.put(key, body, meta).await
+        }
+        async fn get(&self, key: &super::ObjectKey) -> Result<ByteStream, FileStoreError> {
+            self.inner.get(key).await
+        }
+        async fn delete(&self, key: &super::ObjectKey) -> Result<(), FileStoreError> {
+            self.deletes.fetch_add(1, Ordering::SeqCst);
+            if self.fail_deletes.load(Ordering::SeqCst) {
+                Err(FileStoreError::Unavailable)
+            } else {
+                self.inner.delete(key).await
+            }
+        }
+        async fn head(
+            &self,
+            key: &super::ObjectKey,
+        ) -> Result<Option<super::ObjectInfo>, FileStoreError> {
+            self.inner.head(key).await
+        }
+        async fn health(&self) -> Result<super::StoreHealth, FileStoreError> {
+            self.inner.health().await
+        }
+        async fn rekey(
+            &self,
+            key: &super::ObjectKey,
+            to: &str,
+        ) -> Result<super::Rekeyed, FileStoreError> {
+            self.inner.rekey(key, to).await
+        }
+    }
+
+    let f = fixture(pool.clone()).await;
+    allow(&pool, true, true).await;
+    set_quota(&pool, "personal", Some(100_000)).await;
+    let fail_deletes = Arc::new(AtomicBool::new(true));
+    let deletes = Arc::new(AtomicUsize::new(0));
+    let store = Arc::new(ToggleDeleteStore {
+        inner: super::memory_store(),
+        fail_deletes: fail_deletes.clone(),
+        deletes: deletes.clone(),
+    });
+    let rt = FileStoreRuntime::from_store(store, super::BackendKind::Memory, vec!["memory".into()]);
+    let app = app(&f.store, &rt);
+    let mine = bearer(&f, f.principal.workspace_id).await;
+
+    // File-first upload stages 60 KB under user_file, then fails batch JSONL
+    // sniffing after trailing fields arrive and discards the staged object
+    // while backend deletes are failing.
+    let (status, v) = json(
+        &app,
+        "POST",
+        "/v1/files",
+        &mine,
+        Some(file_first(
+            "notes.txt",
+            &[b'a'; 60_000],
+            &[("purpose", "batch")],
+        )),
+    )
+    .await;
+    assert_eq!(
+        (status, code(&v)),
+        (StatusCode::BAD_REQUEST, "invalid_request_error"),
+        "{v}"
+    );
+    assert_eq!(deletes.load(Ordering::SeqCst), 1);
+
+    let (abandoned_id, object_key, deleted_is_null, attempts, err_code): (
+        Uuid,
+        String,
+        bool,
+        i32,
+        Option<String>,
+    ) = sqlx::query_as(
+        "SELECT id,object_key,deleted_at IS NULL,delete_attempts,last_delete_error FROM stored_files WHERE workspace_id=$1",
+    )
+    .bind(f.principal.workspace_id)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert!(
+        deleted_is_null,
+        "row must stay sweep-eligible on delete failure"
+    );
+    assert_eq!((attempts, err_code.as_deref()), (1, Some("unavailable")));
+    let abandoned_key = super::ObjectKey::parse(&object_key).unwrap();
+    assert!(
+        rt.store()
+            .unwrap()
+            .head(&abandoned_key)
+            .await
+            .unwrap()
+            .is_some()
+    );
+
+    // Abandoned row is never returned by list, retrieve, content, or delete.
+    let (_, list) = json(&app, "GET", "/v1/files", &mine, None).await;
+    assert_eq!(list["data"], serde_json::json!([]));
+    let abandoned_pid = public_id(abandoned_id);
+    for (method, path) in [
+        ("GET", format!("/v1/files/{abandoned_pid}")),
+        ("GET", format!("/v1/files/{abandoned_pid}/content")),
+        ("DELETE", format!("/v1/files/{abandoned_pid}")),
+    ] {
+        let (status, v) = json(&app, method, &path, &mine, None).await;
+        assert_eq!(
+            (status, code(&v)),
+            (StatusCode::NOT_FOUND, "not_found"),
+            "{method} {path}: {v}"
+        );
+    }
+
+    // Storage quota is released immediately despite the pending sweeper retry.
+    let files = FileStorage::new(f.store.clone(), rt.clone());
+    assert_eq!(
+        files
+            .workspace_storage(f.principal.workspace_id)
+            .await
+            .unwrap()
+            .used_bytes,
+        0
+    );
+    let (status, kept) = json(
+        &app,
+        "POST",
+        "/v1/files",
+        &mine,
+        Some(form(
+            &[("purpose", "user_data")],
+            Some(("ok.bin", &[1u8; 60_000])),
+        )),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{kept}");
+    let (status, v) = json(
+        &app,
+        "POST",
+        "/v1/files",
+        &mine,
+        Some(form(
+            &[("purpose", "user_data")],
+            Some(("over.bin", &[2u8; 60_000])),
+        )),
+    )
+    .await;
+    assert_eq!(
+        (status, code(&v)),
+        (StatusCode::PAYLOAD_TOO_LARGE, "storage_quota_exceeded"),
+        "{v}"
+    );
+
+    // Once storage recovers and the retry lease passes, the sweeper deletes the
+    // orphaned staged blob and marks the row deleted while keeping the live file.
+    fail_deletes.store(false, Ordering::SeqCst);
+    sqlx::query(
+        "UPDATE stored_files SET last_delete_attempt_at=now()-interval '6 minutes' WHERE id=$1",
+    )
+    .bind(abandoned_id)
+    .execute(&pool)
+    .await
+    .unwrap();
+    let report = super::sweep::sweep_once(&f.store, &rt, 100).await.unwrap();
+    assert_eq!((report.claimed, report.deleted, report.failed), (1, 1, 0));
+    assert_eq!(
+        rt.store().unwrap().head(&abandoned_key).await.unwrap(),
+        None
+    );
+    let deleted: bool =
+        sqlx::query_scalar("SELECT deleted_at IS NOT NULL FROM stored_files WHERE id=$1")
+            .bind(abandoned_id)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert!(deleted);
+    let (status, content) = send(
+        &app,
+        "GET",
+        &format!("/v1/files/{}/content", kept["id"].as_str().unwrap()),
+        &mine,
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(content, vec![1u8; 60_000]);
+}

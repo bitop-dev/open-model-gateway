@@ -55,7 +55,7 @@ async fn reserve(
         // They need no usage sum because the effective quota cannot refuse them.
         ahead
     };
-    let updated = sqlx::query("UPDATE stored_files SET reserved_bytes=greatest(reserved_bytes,$2) WHERE id=$1 AND workspace_id=$3 AND committed_at IS NULL AND deleted_at IS NULL")
+    let updated = sqlx::query("UPDATE stored_files SET reserved_bytes=greatest(reserved_bytes,$2) WHERE id=$1 AND workspace_id=$3 AND committed_at IS NULL AND deleted_at IS NULL AND last_delete_attempt_at IS NULL AND created_at > now()-interval '1 day' AND coalesce(expires_at,'infinity') > now()")
         .bind(id)
         .bind(i64::try_from(reserved).map_err(|_| FileError::TooLarge)?)
         .bind(ws)
