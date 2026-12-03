@@ -245,7 +245,8 @@ async fn dashboard_upload_uses_the_files_pipeline(pool: PgPool) {
         out.extend_from_slice(b"\r\n--b--\r\n");
         ("multipart/form-data; boundary=b".to_owned(), out)
     };
-    // Purpose turned off: a structured 403 with the Files API reason.
+    // Purpose turned off: a structured 403 with the Files API reason, without
+    // staging any row for either field order.
     let (status, bytes) = call_files(
         &f.s,
         &f.member,
@@ -260,6 +261,28 @@ async fn dashboard_upload_uses_the_files_pipeline(pool: PgPool) {
         (status, v["error"]["reason"].as_str()),
         (StatusCode::FORBIDDEN, Some("file_purpose_disabled"))
     );
+    let file_first_body = {
+        let mut out =
+            b"--b\r\nContent-Disposition: form-data; name=\"file\"; filename=\"in.jsonl\"\r\n\r\n"
+                .to_vec();
+        out.extend_from_slice(&vec![b'x'; 8192]);
+        out.extend_from_slice(
+            b"\r\n--b\r\nContent-Disposition: form-data; name=\"purpose\"\r\n\r\nbatch\r\n--b--\r\n",
+        );
+        ("multipart/form-data; boundary=b".to_owned(), out)
+    };
+    let (status, bytes) =
+        call_files(&f.s, &f.member, &rt, "POST", &path, Some(file_first_body)).await;
+    let v: Value = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(
+        (status, v["error"]["reason"].as_str()),
+        (StatusCode::FORBIDDEN, Some("file_purpose_disabled"))
+    );
+    let staged_rows: i64 = sqlx::query_scalar("SELECT count(*) FROM stored_files")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(staged_rows, 0);
     enable(&pool).await;
     let (status, bytes) = call_files(
         &f.s,
