@@ -514,12 +514,14 @@ async fn management_openapi_review_middleware_throttle_raw_wire() {
             let concrete = path
                 .replace("{id}", &Uuid::nil().to_string())
                 .replace("{session}", &Uuid::nil().to_string());
+            let well_formed_unknown =
+                format!("Bearer omg_admin_{}.{}", "0".repeat(32), "0".repeat(64));
             let response = app
                 .oneshot(
                     Request::builder()
                         .method(method.to_ascii_uppercase().as_str())
                         .uri(concrete)
-                        .header(header::AUTHORIZATION, "Bearer omg_admin_unknown")
+                        .header(header::AUTHORIZATION, well_formed_unknown)
                         .body(Body::empty())
                         .unwrap(),
                 )

@@ -31,6 +31,8 @@ permissions:
 jobs:
   gateway-lint:
     runs-on: ubuntu-24.04
+    env:
+      CARGO_PROFILE_DEV_DEBUG: "0"
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # v1
@@ -52,7 +54,9 @@ jobs:
       matrix:
         package: [oauth2, openidconnect]
     env:
-      CARGO_BUILD_JOBS: 2
+      CARGO_BUILD_JOBS: 4
+      CARGO_PROFILE_DEV_DEBUG: "0"
+      CARGO_PROFILE_TEST_DEBUG: "0"
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # v1
@@ -590,12 +594,14 @@ jobs:
         ports:
           - 5432:5432
         options: >-
+          --tmpfs /var/lib/postgresql/data
           --health-cmd "pg_isready -U gateway -d gateway"
           --health-interval 5s
           --health-timeout 3s
           --health-retries 10
     env:
       OMG_BROWSER_ADMIN_DATABASE_URL: postgres://gateway:gateway@localhost:5432/gateway
+      CARGO_PROFILE_DEV_DEBUG: "0"
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       # Exact version from rust-toolchain.toml, not the floating 'stable' channel (#354);
@@ -645,6 +651,7 @@ jobs:
           context: .
           load: true
           tags: open-model-gateway:staging
+          build-args: CARGO_BUILD_JOBS=4
           # Cache scopes do not authenticate the job that supplied the layers.
           # Rehearse a fresh build, just as the published images are built.
           no-cache: true
@@ -707,7 +714,7 @@ jobs:
   # tags. On pushes to main and v* tags once the tests pass
   # (.github/workflows/image.yml).
   image:
-    needs: [gateway, web, browser]
+    needs: [gateway, web, browser, cargo-deny, npm-audit, secret-scan, helm]
     if: github.event_name == 'push' && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v'))
     permissions:
       contents: write # the release job (v* tags only) creates the GitHub Release

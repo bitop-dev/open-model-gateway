@@ -1,8 +1,10 @@
 import assert from "node:assert/strict";
-import { readFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
 import { fileURLToPath } from "node:url";
 import { join } from "node:path";
 import test from "node:test";
+import { runBash } from "./bash-preflight.mjs";
 
 const root = fileURLToPath(new URL("../", import.meta.url));
 const text = (path) => readFileSync(join(root, path), "utf8");
@@ -43,4 +45,44 @@ test("chart and default image identify the same release", () => {
 test("tagged notes exist and unreleased notes point to that baseline", () => {
   assert.ok(text(`docs/releases/v${target}.md`).startsWith(`# Open Model Gateway v${target}`));
   assert.ok(text("docs/releases/unreleased.md").includes(`[v${target}](v${target}.md)`));
+});
+
+test("github-release.sh tag validation matches publication-tags.py including hyphenated prereleases", () => {
+  const dir = mkdtempSync(join(tmpdir(), "github-release-test-"));
+  const bin = join(dir, "bin");
+  mkdirSync(bin);
+  const dockerLog = join(dir, "docker.calls");
+  writeFileSync(join(bin, "docker"), `#!/usr/bin/env bash
+printf '%s\\n' "$*" >> "${dockerLog}"
+printf '{"linux/amd64":{"SPDX":{"spdxVersion":"SPDX-2.3"}}}\\n'
+`, { mode: 0o755 });
+  chmodSync(join(bin, "docker"), 0o755);
+  const digest = "sha256:" + "a".repeat(64);
+  const baseVersion = target.split("-")[0];
+  try {
+    for (const tag of [`v${baseVersion}`, `v${baseVersion}-rc.1`, `v${baseVersion}-rc-1`, `v${baseVersion}-beta-2.0`]) {
+      const out = join(dir, `out-${tag}`);
+      const res = runBash([join(root, "scripts/github-release.sh")], {
+        cwd: root,
+        env: { ...process.env, PATH: `${bin}:${process.env.PATH}`, TAG: tag, DIGEST: digest, RELEASE_DRY_RUN: "1", RELEASE_OUT: out },
+        encoding: "utf8",
+      });
+      assert.equal(res.status, 0, `${tag}: ${res.stderr}`);
+      const notes = readFileSync(join(out, "notes.md"), "utf8");
+      if (tag.includes("-")) assert.match(notes, /Release candidate/);
+      else assert.doesNotMatch(notes, /Release candidate/);
+    }
+    rmSync(dockerLog, { force: true });
+    for (const bad of ["v1.0", "v1.0.0-", "v1.0.0-.rc", "v1.0.0-rc..1", "v1.0.0-rc.", "v1.0.0-01", "v1.0.0-rc.01", "v1.0.0+build", "v1.0.0-rc/1"]) {
+      const res = runBash([join(root, "scripts/github-release.sh")], {
+        cwd: root,
+        env: { ...process.env, PATH: `${bin}:${process.env.PATH}`, TAG: bad, DIGEST: digest, RELEASE_DRY_RUN: "1" },
+        encoding: "utf8",
+      });
+      assert.notEqual(res.status, 0, `expected failure for invalid tag ${bad}`);
+      assert.equal(existsSync(dockerLog), false, `invalid tag ${bad} must fail before invoking docker`);
+    }
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
 });

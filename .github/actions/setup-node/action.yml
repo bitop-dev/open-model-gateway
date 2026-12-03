@@ -12,7 +12,7 @@
 # and change the version in both URLs. There is no npm cache: `npm ci` fetches
 # packages, and npm verifies them against the integrity hashes in package-lock.json.
 name: Set up Node.js (pinned, checksum-verified)
-description: Installs Node.js 22.23.3 from nodejs.org after a SHA-256 check
+description: Installs Node.js 22.23.4 from nodejs.org after a SHA-256 check
 
 runs:
   using: composite
@@ -26,10 +26,10 @@ runs:
         # (tests/supply-chain.test.mjs).
         case "${RUNNER_ARCH}" in
           X64)
-            bash .github/scripts/fetch-verified.sh https://nodejs.org/dist/v22.23.3/node-v22.23.3-linux-x64.tar.xz df450af89261115ef9f9e3830c3eeb2cc9213b63c720b1af623cb5dcbe2e02de "${RUNNER_TEMP}/node.tar.xz"
+            bash .github/scripts/fetch-verified.sh https://nodejs.org/dist/v22.23.4/node-v22.23.4-linux-x64.tar.xz 1805bcd35e6815559bd2eb97db438d3fdb0eb3a5e6a977b7c1badca76337e9ce "${RUNNER_TEMP}/node.tar.xz"
             ;;
           ARM64)
-            bash .github/scripts/fetch-verified.sh https://nodejs.org/dist/v22.23.3/node-v22.23.3-linux-arm64.tar.xz a44aeb94849a299b22df10b9e622ec2f605c2183501bc40590705131de7c740f "${RUNNER_TEMP}/node.tar.xz"
+            bash .github/scripts/fetch-verified.sh https://nodejs.org/dist/v22.23.4/node-v22.23.4-linux-arm64.tar.xz 6287aa46b6c375d816e63ae66d024fbbfd70404825aabdfdf898a970871d2f4b "${RUNNER_TEMP}/node.tar.xz"
             ;;
           *)
             echo "::error::unsupported runner architecture ${RUNNER_ARCH}"
