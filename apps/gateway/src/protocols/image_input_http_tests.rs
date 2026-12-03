@@ -133,16 +133,6 @@ pub(super) struct World {
     _counters: tokio::sync::MutexGuard<'static, ()>,
 }
 
-impl World {
-    /// Pins the file-input UTC-minute rate clock while the returned guard lives.
-    pub(super) fn pin_file_clock(
-        &self,
-        epoch_secs: u64,
-    ) -> crate::inference::image_buffer::PinnedClock {
-        crate::inference::image_buffer::PinnedClock::pin(&self._counters, epoch_secs)
-    }
-}
-
 pub(super) async fn world(pool: PgPool, limits: ImageInputLimits, priced: bool) -> World {
     world_for(pool, limits, priced, "openai").await
 }

@@ -71,6 +71,10 @@ pub struct ImageInputLimits {
     /// process (`GATEWAY_FILE_INPUT_READS_PER_KEY_PER_MINUTE`,
     /// `protocols::file_input`).
     pub file_reads_per_key_per_minute: u32,
+    /// Per-instance UTC-second timestamp override for deterministic
+    /// minute-window tests (absent in production; `None` reads `SystemTime::now()`).
+    #[cfg(test)]
+    pub(crate) pinned_epoch_secs: Option<u64>,
 }
 
 impl Default for ImageInputLimits {
@@ -82,6 +86,8 @@ impl Default for ImageInputLimits {
             body_total: BODY_TOTAL,
             body_min_rate: BODY_MIN_RATE,
             file_reads_per_key_per_minute: FILE_READS_PER_KEY_PER_MINUTE,
+            #[cfg(test)]
+            pinned_epoch_secs: None,
         }
     }
 }
@@ -354,7 +360,7 @@ impl ImageBuffer {
     /// Admits `n` file lookups for `key` in this UTC minute, all or none, or
     /// the seconds until the next minute.
     pub fn admit_file_lookups(&self, key: Uuid, n: usize) -> Result<(), u32> {
-        let (minute, wait) = minute_and_wait();
+        let (minute, wait) = self.minute_and_wait();
         let n = u32::try_from(n).unwrap_or(u32::MAX);
         if self
             .file_lookups
@@ -371,12 +377,23 @@ impl ImageBuffer {
     pub fn admit_file_reads(&self, key: Uuid, n: usize) -> Result<(), Option<u32>> {
         let limit = self.limits.file_reads_per_key_per_minute;
         let n = u32::try_from(n).ok().filter(|n| *n <= limit).ok_or(None)?;
-        let (minute, wait) = minute_and_wait();
+        let (minute, wait) = self.minute_and_wait();
         if self.file_reads.admit_many(key, minute, limit, n) {
             Ok(())
         } else {
             Err(Some(wait))
         }
+    }
+    /// The current UTC minute, and the seconds until the next one.
+    fn minute_and_wait(&self) -> (i64, u32) {
+        #[cfg(test)]
+        let now = self
+            .limits
+            .pinned_epoch_secs
+            .unwrap_or_else(system_epoch_secs);
+        #[cfg(not(test))]
+        let now = system_epoch_secs();
+        minute_and_wait_at(now)
     }
 
     /// The MiB one key may hold at once ([`ImageInputLimits::key_share_mib`]).
@@ -450,57 +467,17 @@ impl ImageBuffer {
     }
 }
 
+fn system_epoch_secs() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs())
+}
+
 fn minute_and_wait_at(now: u64) -> (i64, u32) {
     (
         i64::try_from(now / 60).unwrap_or(i64::MAX),
         u32::try_from(60 - now % 60).unwrap_or(60),
     )
-}
-
-#[cfg(all(test, feature = "integration-tests"))]
-static TEST_EPOCH_SECS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-
-/// Pins the UTC-minute clock used by [`ImageBuffer::admit_file_reads`] and
-/// [`ImageBuffer::admit_file_lookups`] while held, so router integration tests
-/// do not cross a wall-clock minute boundary mid-assertion. Requires holding
-/// [`ROUTER_TESTS`] so concurrent tests never observe another test's pinned time.
-#[cfg(all(test, feature = "integration-tests"))]
-pub(crate) struct PinnedClock(u64);
-
-#[cfg(all(test, feature = "integration-tests"))]
-impl PinnedClock {
-    pub(crate) fn pin(_guard: &tokio::sync::MutexGuard<'static, ()>, epoch_secs: u64) -> Self {
-        assert!(epoch_secs > 0, "pinned epoch seconds must be non-zero");
-        let prev = TEST_EPOCH_SECS.swap(epoch_secs, std::sync::atomic::Ordering::SeqCst);
-        Self(prev)
-    }
-}
-
-#[cfg(all(test, feature = "integration-tests"))]
-impl Drop for PinnedClock {
-    fn drop(&mut self) {
-        TEST_EPOCH_SECS.store(self.0, std::sync::atomic::Ordering::SeqCst);
-    }
-}
-
-/// The current UTC minute, and the seconds until the next one.
-fn minute_and_wait() -> (i64, u32) {
-    #[cfg(all(test, feature = "integration-tests"))]
-    let now = {
-        let pinned = TEST_EPOCH_SECS.load(std::sync::atomic::Ordering::SeqCst);
-        if pinned != 0 {
-            pinned
-        } else {
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map_or(0, |d| d.as_secs())
-        }
-    };
-    #[cfg(not(all(test, feature = "integration-tests")))]
-    let now = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |d| d.as_secs());
-    minute_and_wait_at(now)
 }
 
 /// Held by every test that sends large bodies through a router, so each can
@@ -783,5 +760,16 @@ mod tests {
         assert_eq!(minute_and_wait_at(1_796_312_100), (29_938_535, 60));
         assert_eq!(minute_and_wait_at(1_796_312_159), (29_938_535, 1));
         assert_eq!(minute_and_wait_at(1_796_312_160), (29_938_536, 60));
+        let b = ImageBuffer::with_gauges(
+            ImageInputLimits {
+                file_reads_per_key_per_minute: 2,
+                pinned_epoch_secs: Some(1_796_312_120),
+                ..ImageInputLimits::default()
+            },
+            Gauge::default(),
+            &Gauge::default(),
+        );
+        assert_eq!(b.admit_file_reads(KEY, 2), Ok(()));
+        assert_eq!(b.admit_file_reads(KEY, 1), Err(Some(40)));
     }
 }
