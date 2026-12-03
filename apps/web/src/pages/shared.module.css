@@ -23,6 +23,10 @@
   color: var(--color-text-subtle);
 }
 
+.nowrap {
+  white-space: nowrap;
+}
+
 .dangerText {
   display: block;
   max-width: 20rem;

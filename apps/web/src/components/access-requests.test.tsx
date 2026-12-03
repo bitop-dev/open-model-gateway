@@ -91,6 +91,7 @@ describe("Request access (#83 slice A): discover and submit", () => {
     });
     const { user } = mount(<AccessRequestsPage onTabChange={() => {}} tab="mine" />);
     await screen.findByText("No reason given"); // reason is optional; never a blank/misleading cell
+    expect(screen.getAllByText("Oct 14, 2026, 8:00 AM UTC").length).toBe(2);
     expect(screen.getByRole("table", { name: "My requests" })).toBeTruthy();
     // Shows the workspace's name (frozen at submission time), never its raw ID (#83 UX fix).
     expect(screen.getAllByText("Research").length).toBeGreaterThan(0);
@@ -117,6 +118,7 @@ describe("Workspace access requests queue (#83 slice A): owner/admin approval", 
     // Shows the requester's display name/email (#83 UX fix), matching what the Members picker
     // already discloses to this owner/admin, never a raw requester ID.
     await screen.findByText("Outsider Person");
+    expect(screen.getByText("Oct 14, 2026, 8:00 AM UTC")).toBeTruthy();
     expect(screen.getByText("outsider@demo.invalid")).toBeTruthy();
     expect(screen.queryByText("outsider")).toBeNull();
     const trigger = screen.getByRole("button", { name: "Actions for Outsider Person" });
@@ -167,6 +169,7 @@ describe("Admin access requests (#83 slice A): platform queue, Auditor read-only
     const { user } = mount(<PlatformAccessRequestsPage session={admin} />);
     // Same identity disclosure as GET /platform/users for this Platform Admin (#83 UX fix).
     await screen.findByText("Outsider Person");
+    expect(screen.getByText("Oct 14, 2026, 8:00 AM UTC")).toBeTruthy();
     expect(screen.getByText("outsider@demo.invalid")).toBeTruthy();
     await user.click(screen.getByRole("button", { name: "Actions for Outsider Person" }));
     await user.click(await screen.findByRole("menuitem", { name: "Deny…" }));
