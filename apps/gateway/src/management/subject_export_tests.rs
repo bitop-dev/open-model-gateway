@@ -231,6 +231,11 @@ async fn extreme_dates_return_bad_request_without_panicking(pool: PgPool) {
     for path in [
         "/api/v1/me/export?to=-262143-01-01",
         "/api/v1/me/export?from=-262143-01-01&to=-262143-01-01",
+        "/api/v1/me/export?to=-5000-1-01",
+        "/api/v1/me/export?from=-99999-1-1&to=-99999-1-1",
+        "/api/v1/me/export?to=-4713-12-1",
+        "/api/v1/me/export?to=0000-01-01",
+        "/api/v1/me/export?to=%202024-1-01",
         "/api/v1/me/export?to=%2B262142-12-31",
         "/api/v1/me/export?to=9999-12-31",
     ] {
@@ -243,5 +248,5 @@ async fn extreme_dates_return_bad_request_without_panicking(pool: PgPool) {
         f.owner.user_id
     );
     let (status, _, _) = download(&f.s, &f.auditor, &platform).await;
-    assert_eq!(status, StatusCode::OK, "{platform}");
+    assert_eq!(status, StatusCode::OK, "platform export");
 }

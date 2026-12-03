@@ -75,7 +75,11 @@ fn resolve_range(
     if from > to || (to - from).whole_days() + 1 > MAX_DAYS || to > today {
         return Err(bad_range());
     }
-    if from.midnight().is_err() || next.midnight().is_err() {
+    if !(1..=9999).contains(&from.year())
+        || !(1..=9999).contains(&next.year())
+        || from.midnight().is_err()
+        || next.midnight().is_err()
+    {
         return Err(bad_range());
     }
     Ok((from, to))
@@ -340,8 +344,8 @@ mod tests {
         let max = CalendarDate::new(CalendarDate::MAX_YEAR, 12, 31).unwrap();
         assert!(q(None, Some(min)).is_err(), "min date underflow");
         assert!(
-            q(Some(min), Some(min)).is_ok(),
-            "explicit min date does not panic"
+            q(Some(min), Some(min)).is_err(),
+            "explicit out-of-range min date is rejected without panicking"
         );
         assert!(q(None, Some(max)).is_err(), "max date overflow");
         assert!(
@@ -351,6 +355,11 @@ mod tests {
         for (from, to) in [
             (None, Some("-262143-01-01")),
             (Some("-262143-01-01"), Some("-262143-01-01")),
+            (None, Some("-5000-1-01")),
+            (Some("-99999-1-1"), Some("-99999-1-1")),
+            (None, Some("-4713-12-1")),
+            (None, Some("0000-01-01")),
+            (None, Some(" 2024-1-01")),
             (None, Some("+262142-12-31")),
             (None, Some("9999-12-31")),
             (Some("2024-02-30"), None),
