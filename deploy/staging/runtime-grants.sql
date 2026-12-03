@@ -257,7 +257,8 @@ GRANT EXECUTE ON FUNCTION public.guardrail_kinds_valid(text[]) TO gateway_runtim
 -- changed or removed (append-only history, archived by the owner).
 -- #841 (0099): a personal-data decision's kind (a fixed label) is appended with it.
 -- #843 (0106): why a refusing detector failed is appended with its decision.
-GRANT SELECT,INSERT(id,root_request_id,workspace_id,api_key_id,operation,model,streamed,stage,rule_set_id,rule_id,revision,layer,detector_kind,category,action,count,refused,tightened,omitted,kind,refuses,failure) ON public.guardrail_events TO gateway_runtime;
+-- #960 (0108): optional client-supplied session and app labels are appended with decisions.
+GRANT SELECT,INSERT(id,root_request_id,workspace_id,api_key_id,operation,model,streamed,stage,rule_set_id,rule_id,revision,layer,detector_kind,category,action,count,refused,tightened,omitted,kind,refuses,failure,client_session_id,client_app) ON public.guardrail_events TO gateway_runtime;
 -- Installation spend rules (0026) edit their period and reference amount.
 GRANT UPDATE(name,enabled,budget_layers,thresholds,spike_factor_percent,min_spend_microusd,
  window_minutes,error_rate_percent,min_requests,consecutive_failures,provider_connection_id,
@@ -518,11 +519,13 @@ GRANT EXECUTE ON FUNCTION public.omg_scope_key(uuid),public.omg_type_key(text),
 -- updatable) and versions only move forward (trigger).
 GRANT SELECT,UPDATE(version,changed_at) ON public.config_versions TO gateway_runtime;
 GRANT EXECUTE ON FUNCTION public.omg_config_bump(text) TO gateway_runtime;
--- Work leases (0029): replicas take, renew, fence and release the seeded
--- singleton-job leases through these helpers. FOR SHARE fencing and report
--- management's calendar check need an UPDATE column. The bundle pin is
--- migration-owned. Lease names are seeded and never created, renamed or
--- removed at runtime; epochs only move forward (trigger).
+-- Work leases (0029, 0109): replicas take, renew, fence and release the seeded
+-- singleton-job leases through these helpers. FOR KEY SHARE fencing (mutually
+-- exclusive with term takeovers via work_leases_term_key, compatible with
+-- same-term expires_at renewals) and report management's FOR KEY SHARE calendar
+-- check need an UPDATE column. The bundle pin is migration-owned. Lease names
+-- are seeded and never created, renamed or removed at runtime; epochs only
+-- move forward (trigger).
 GRANT SELECT,UPDATE(holder,epoch,acquired_at,expires_at,last_completed_at,last_completed_epoch)
  ON public.work_leases TO gateway_runtime;
 GRANT EXECUTE ON FUNCTION public.omg_lease_acquire(text,uuid,integer),

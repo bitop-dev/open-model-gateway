@@ -313,7 +313,7 @@ roots AS (SELECT root_request_id,(array_agg(workspace_id ORDER BY attempt_number
 /// A refused output decision (#845) lands up to the request's deadline (an
 /// hour at most) after its execution started: an execution from 70 minutes
 /// before it on makes the request an ordinary one, listed once.
-const REFUSED: &str = " UNION ALL SELECT e.root_request_id,e.workspace_id,w.name,w.kind,min(e.created_at),min(e.created_at),NULL::bigint,(array_agg(e.model))[1],e.api_key_id,k.name,'blocked',0::bigint,0::numeric,0::numeric,0::numeric,0::numeric,0::numeric,0::numeric,0::numeric,NULL::uuid,NULL::text,NULL::text,(array_agg(CASE WHEN e.operation IN('chat_completions','responses','messages','count_tokens') THEN 'generation' ELSE e.operation END))[1],bool_or(e.streamed),NULL::text,NULL::bigint,NULL::bigint,NULL::bigint,NULL::bigint,NULL::text,NULL::text,NULL::text,NULL::text,NULL::text,'{}'::uuid[],NULL::uuid FROM guardrail_events e JOIN api_keys k ON k.id=e.api_key_id AND k.workspace_id=e.workspace_id JOIN workspaces w ON w.id=e.workspace_id WHERE {VISIBLE} AND e.refused AND {RFILTER} AND NOT EXISTS(SELECT 1 FROM inference_executions x WHERE x.root_request_id=e.root_request_id AND x.started_at>=e.created_at-interval '70 minutes' AND x.started_at<e.created_at+interval '10 minutes') GROUP BY e.root_request_id,e.workspace_id,w.name,w.kind,e.api_key_id,k.name";
+const REFUSED: &str = " UNION ALL SELECT e.root_request_id,e.workspace_id,w.name,w.kind,min(e.created_at),min(e.created_at),NULL::bigint,(array_agg(e.model))[1],e.api_key_id,k.name,'blocked',0::bigint,0::numeric,0::numeric,0::numeric,0::numeric,0::numeric,0::numeric,0::numeric,NULL::uuid,NULL::text,NULL::text,(array_agg(CASE WHEN e.operation IN('chat_completions','responses','messages','count_tokens') THEN 'generation' ELSE e.operation END))[1],bool_or(e.streamed),NULL::text,NULL::bigint,NULL::bigint,NULL::bigint,NULL::bigint,NULL::text,NULL::text,NULL::text,max(e.client_session_id),max(e.client_app),'{}'::uuid[],NULL::uuid FROM guardrail_events e JOIN api_keys k ON k.id=e.api_key_id AND k.workspace_id=e.workspace_id JOIN workspaces w ON w.id=e.workspace_id WHERE {VISIBLE} AND e.refused AND {RFILTER} AND NOT EXISTS(SELECT 1 FROM inference_executions x WHERE x.root_request_id=e.root_request_id AND x.started_at>=e.created_at-interval '70 minutes' AND x.started_at<e.created_at+interval '10 minutes') GROUP BY e.root_request_id,e.workspace_id,w.name,w.kind,e.api_key_id,k.name";
 /// One root row (requests list, detail summary). Its guardrail summary reads
 /// decisions from 10 minutes before to 70 minutes after the root started
 /// (output decisions land when the output check ends).
@@ -366,14 +366,18 @@ pub(super) fn roots_with_refused(scope: &LogScope, filter: &str, refused_filter:
         .replace("{FILTER}", filter)
 }
 /// The request list's roots: [`listed_roots`] and the refused requests in the
-/// period with the root-invariant filters (a refused request has no
-/// session and no streamed flag, so those two filters exclude it).
-pub(super) fn listed_roots_with_refused(scope: &LogScope) -> String {
-    roots_with_refused(
-        scope,
-        &listed_filter(scope, false),
-        "e.created_at>=$4 AND e.created_at<$5 AND ($6::text IS NULL OR e.model=$6) AND ($7::uuid IS NULL OR e.api_key_id=$7) AND $11::boolean IS NULL AND $12::text IS NULL",
-    )
+/// period with the root-invariant filters (model, key, streamed, session)
+/// pushed down.
+pub(super) fn listed_roots_with_refused(scope: &LogScope, sessions_only: bool) -> String {
+    let refused_filter = format!(
+        "e.created_at>=$4 AND e.created_at<$5 AND ($6::text IS NULL OR e.model=$6) AND ($7::uuid IS NULL OR e.api_key_id=$7) AND ($11::boolean IS NULL OR e.streamed=$11) AND ($12::text IS NULL OR e.client_session_id=$12){}",
+        if sessions_only {
+            " AND e.client_session_id IS NOT NULL"
+        } else {
+            ""
+        }
+    );
+    roots_with_refused(scope, &listed_filter(scope, sessions_only), &refused_filter)
 }
 pub(super) type PgQueryAs<'q, O> =
     sqlx::query::QueryAs<'q, Postgres, O, sqlx::postgres::PgArguments>;
@@ -465,7 +469,7 @@ pub(super) async fn list_requests(
     // Roots are selected by their first attempt's start inside the range.
     let sql = format!(
         "{} SELECT {ROW},started_at,root_request_id FROM roots WHERE {FILTERED}{}{} AND ($13::timestamptz IS NULL OR (started_at,root_request_id)<($13,$14)) ORDER BY started_at DESC,root_request_id DESC LIMIT $15",
-        listed_roots_with_refused(&scope),
+        listed_roots_with_refused(&scope, false),
         f.workload_sql("workload_kind"),
         f.guardrail_sql()
     );
@@ -518,7 +522,7 @@ const SESSIONS: &str = "{ROOTS}, s AS (SELECT workspace_id,(array_agg(workspace_
 const SESSION_ROW: &str = "jsonb_build_object('session_id',session_id,'workspace',jsonb_build_object('id',workspace_id,'name',workspace_name,'kind',workspace_kind),'requests',requests::text,'attempts',attempts::text,'failed_requests',failed::text,'in_progress_requests',in_progress::text,'input_tokens',input_tokens::text,'output_tokens',output_tokens::text,'cost_microusd',cost_microusd::text,'known_cost_microusd',known_cost_microusd::text,'held_microusd',held_microusd::text,'unresolved_requests',unresolved_requests::text,'first_at',first_at,'last_at',last_at,'models',to_jsonb(models),'model_count',model_count,'last_model',last_model,'app',app,'keys',keys)";
 fn sessions_sql(scope: &LogScope, f: &Filters) -> String {
     SESSIONS
-        .replace("{ROOTS}", &listed_roots(scope, true))
+        .replace("{ROOTS}", &listed_roots_with_refused(scope, true))
         .replace(
             "{FILTERED}",
             &format!("{FILTERED}{}", f.workload_sql("workload_kind")),

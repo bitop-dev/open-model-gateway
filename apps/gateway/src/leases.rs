@@ -1,14 +1,18 @@
-//! Work leases for singleton background jobs (migration 0029).
+//! Work leases for singleton background jobs (migrations 0029 and 0109).
 //!
 //! Every replica runs one [`Leases`] task that takes or renews each lease row
 //! every [`RENEW`] (term [`TTL`]). A job runs only on the replica whose term
 //! is current, and every job transaction starts with [`Fence::check`]
 //! (`omg_lease_fence`): it fails unless the term is still current and
-//! unexpired in the database, and holds the lease row `FOR SHARE` until
-//! commit, so a takeover waits for a running job transaction and a paused
-//! former leader can never commit work after its term ended. A replica that
-//! dies stops renewing; another takes over once the term expires (at most
-//! `TTL + RENEW` later). Graceful shutdown releases the terms at once.
+//! unexpired in the database, and holds the lease row `FOR KEY SHARE` until
+//! commit. Same-term renewal updates only `expires_at` (`FOR NO KEY UPDATE`),
+//! so a holder's in-flight fenced jobs never block its own lease renewals;
+//! takeover updates key columns (`epoch`, `holder`, part of
+//! `work_leases_term_key`), which takes `FOR UPDATE` and therefore waits for
+//! every running job transaction so a paused former leader can never commit
+//! work after its term ended. A replica that dies stops renewing; another
+//! takes over once the term expires (at most `TTL + RENEW` later). Graceful
+//! shutdown releases the terms at once.
 //!
 //! Locally a term is trusted until `TTL - MARGIN` after the renewal request
 //! was sent, which is never later than the database expiry.
@@ -102,7 +106,7 @@ pub struct Fence {
 
 impl Fence {
     /// First statement of a job transaction: fail unless this term is still
-    /// current, and hold the lease row (`FOR SHARE`) until commit.
+    /// current, and hold the lease row (`FOR KEY SHARE`) until commit.
     pub async fn check(&self, tx: &mut Transaction<'_, Postgres>) -> Result<(), sqlx::Error> {
         sqlx::query("SELECT omg_lease_fence($1,$2,$3)")
             .bind(self.lease.as_str())
@@ -162,6 +166,16 @@ impl Default for Leases {
     }
 }
 
+/// Upper bound on PostgreSQL lock waits during a single lease acquire/renew.
+/// Shorter than [`ACQUIRE_TIMEOUT`] so a blocked takeover terminates cleanly
+/// with SQLSTATE 55P03 and returns a reusable connection to the pool rather
+/// than timing out client-side and closing the connection.
+const ACQUIRE_LOCK_TIMEOUT: &str = "2000ms";
+/// Client-side upper bound on a single lease acquire/renew round-trip.
+const ACQUIRE_TIMEOUT: Duration = Duration::from_secs(5);
+/// Maximum concurrent lease acquires per renewal pass so one blocked lease
+/// never stalls the remaining leases while keeping pool usage bounded.
+const RENEW_CONCURRENCY: usize = 4;
 /// Upper bound on one lease release in [`Leases::release_all`].
 const RELEASE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
 
@@ -210,67 +224,90 @@ impl Leases {
         self.renew(pool, || false).await
     }
 
+    async fn acquire_one(&self, pool: &PgPool, lease: Lease) -> Result<Option<i64>, sqlx::Error> {
+        let is_report = lease == Lease::ReportScheduler;
+        let sql = if is_report {
+            "SELECT omg_lease_acquire($1,$2,$3) FROM set_config('lock_timeout',$4,true) AS lt,set_config('gateway.report_tzdb',$5,true) AS tz"
+        } else {
+            "SELECT omg_lease_acquire($1,$2,$3) FROM set_config('lock_timeout',$4,true)"
+        };
+        let query = sqlx::query_scalar(sql)
+            .bind(lease.as_str())
+            .bind(self.holder)
+            .bind(self.ttl.as_secs().clamp(1, 3600) as i32)
+            .bind(ACQUIRE_LOCK_TIMEOUT);
+        let query = if is_report {
+            query.bind(crate::scheduled_reports::calendar::TZDB_VERSION)
+        } else {
+            query
+        };
+        tokio::time::timeout(ACQUIRE_TIMEOUT, query.fetch_one(pool))
+            .await
+            .unwrap_or(Err(sqlx::Error::PoolTimedOut))
+    }
+
     /// [`Leases::renew_once`], sending no further acquire once `stopping`.
     async fn renew(&self, pool: &PgPool, stopping: impl Fn() -> bool) -> usize {
-        let mut held = 0;
-        for lease in Lease::ALL
+        use futures::stream::{FuturesUnordered, StreamExt};
+
+        let concurrency =
+            (pool.options().get_max_connections() as usize / 4).clamp(1, RENEW_CONCURRENCY);
+        let mut pending = Lease::ALL
             .into_iter()
-            .filter(|l| !self.excluded.contains(l))
-        {
-            if stopping() {
-                break;
-            }
-            // Observed takeover/expiry only: a graceful `release_all` never
-            // goes through this comparison.
-            let was_held = self.held(lease).is_some();
-            let sent = Instant::now();
-            let is_report = lease == Lease::ReportScheduler;
-            let sql = if is_report {
-                "SELECT omg_lease_acquire($1,$2,$3) FROM set_config('gateway.report_tzdb',$4,true)"
-            } else {
-                "SELECT omg_lease_acquire($1,$2,$3)"
-            };
-            let query = sqlx::query_scalar(sql)
-                .bind(lease.as_str())
-                .bind(self.holder)
-                .bind(self.ttl.as_secs().clamp(1, 3600) as i32);
-            let query = if is_report {
-                query.bind(crate::scheduled_reports::calendar::TZDB_VERSION)
-            } else {
-                query
-            };
-            let acquired: Result<Option<i64>, sqlx::Error> =
-                tokio::time::timeout(Duration::from_secs(5), query.fetch_one(pool))
-                    .await
-                    .unwrap_or(Err(sqlx::Error::PoolTimedOut));
-            let mut slot = self.terms[lease.index()]
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
-            match acquired {
-                Ok(Some(epoch)) => {
-                    if slot.is_none_or(|t| t.epoch != epoch) {
-                        crate::metrics::METRICS.observe_lease_term(lease.as_str());
-                        tracing::info!(lease = lease.as_str(), epoch, "work lease term started");
+            .filter(|l| !self.excluded.contains(l));
+        let mut in_flight = FuturesUnordered::new();
+        let mut held = 0;
+
+        loop {
+            while in_flight.len() < concurrency && !stopping() {
+                let Some(lease) = pending.next() else {
+                    break;
+                };
+                in_flight.push(async move {
+                    // Observed takeover/expiry only: a graceful `release_all` never
+                    // goes through this comparison.
+                    let was_held = self.held(lease).is_some();
+                    let sent = Instant::now();
+                    let acquired = self.acquire_one(pool, lease).await;
+                    let mut slot = self.terms[lease.index()]
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner());
+                    let lease_held = match acquired {
+                        Ok(Some(epoch)) => {
+                            if slot.is_none_or(|t| t.epoch != epoch) {
+                                crate::metrics::METRICS.observe_lease_term(lease.as_str());
+                                tracing::info!(
+                                    lease = lease.as_str(),
+                                    epoch,
+                                    "work lease term started"
+                                );
+                            }
+                            *slot = Some(Term {
+                                epoch,
+                                trusted_until: sent + self.ttl - self.margin,
+                            });
+                            true
+                        }
+                        // Another replica's term is current.
+                        Ok(None) => {
+                            *slot = None;
+                            false
+                        }
+                        // Unknown or lock timeout: keep trusting any still-unexpired
+                        // local term until its deadline.
+                        Err(_) => slot.is_some_and(|t| t.trusted_until > Instant::now()),
+                    };
+                    let now_held = slot.is_some_and(|t| t.trusted_until > Instant::now());
+                    crate::metrics::METRICS.set_lease_held(lease.as_str(), now_held);
+                    if was_held && !now_held {
+                        crate::ops_log::emit(crate::ops_log::OpsEvent::LeaseLost { lease });
                     }
-                    *slot = Some(Term {
-                        epoch,
-                        trusted_until: sent + self.ttl - self.margin,
-                    });
-                    held += 1;
-                }
-                // Another replica's term is current.
-                Ok(None) => *slot = None,
-                // Unknown: keep trusting the term until its local deadline.
-                Err(_) => {
-                    if slot.is_some_and(|t| t.trusted_until > Instant::now()) {
-                        held += 1;
-                    }
-                }
+                    lease_held
+                });
             }
-            let now_held = slot.is_some_and(|t| t.trusted_until > Instant::now());
-            crate::metrics::METRICS.set_lease_held(lease.as_str(), now_held);
-            if was_held && !now_held {
-                crate::ops_log::emit(crate::ops_log::OpsEvent::LeaseLost { lease });
+            match in_flight.next().await {
+                Some(lease_held) => held += usize::from(lease_held),
+                None => break,
             }
         }
         held
@@ -338,8 +375,8 @@ pub struct Renewal {
 }
 
 impl Renewal {
-    /// Stop renewing: no further acquire is sent, and the one in flight, if
-    /// any, is waited for (each is bounded by its own timeout) and its term
+    /// Stop renewing: no further acquire is sent, and those in flight, if
+    /// any, are waited for (each is bounded by its own timeout) and its term
     /// recorded. Only then may [`Leases::release_all`] run. Were the task
     /// dropped mid-acquire instead, the statement it already sent could
     /// still run at the server after the release, on another connection,

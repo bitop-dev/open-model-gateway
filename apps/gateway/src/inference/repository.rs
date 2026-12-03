@@ -162,16 +162,17 @@ pub struct ExecutionFinish {
 
 #[async_trait]
 pub trait InferenceRepository: Send + Sync {
-    /// Whether `deployment` still has the residency a request sending to it
-    /// was planned for (`governance::route_residency_admits`), for a path that
-    /// sends without an admission (a provider token count). Required, with no
-    /// default: a repository that omitted it would send past a residency
-    /// change.
+    /// Whether `deployment` is enabled, undrained and still has the residency
+    /// a request sending to it was planned for
+    /// (`governance::route_residency_admits`), for a path that sends without an
+    /// admission (a provider token count). Required, with no default: a
+    /// repository that omitted it would send past a residency, disable or
+    /// drain change.
     async fn residency_admits(
         &self,
         deployment: Uuid,
         planned: Option<&str>,
-    ) -> Result<bool, InferenceError>;
+    ) -> Result<(), InferenceError>;
     /// The workspace's compiled guardrail policy (an empty one when no rule
     /// applies). Required, with no default: a repository that omitted it
     /// would run requests without their guardrails.
@@ -438,7 +439,7 @@ impl InferenceRepository for Store {
         &self,
         deployment: Uuid,
         planned: Option<&str>,
-    ) -> Result<bool, InferenceError> {
+    ) -> Result<(), InferenceError> {
         crate::governance::route_residency_admits(self, deployment, planned).await
     }
     async fn guardrails(

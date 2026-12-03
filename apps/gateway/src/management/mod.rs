@@ -51,7 +51,7 @@ mod setup;
 mod storage_usage;
 mod subject_export;
 #[cfg(all(test, feature = "integration-tests"))]
-mod tests;
+pub(crate) mod tests;
 mod usage;
 mod workspace_templates;
 
