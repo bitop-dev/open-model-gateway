@@ -182,12 +182,7 @@ impl PriceLines {
         if self.0.iter().all(|l| l.meter.is_side_token()) {
             return Err(BillingError::InvalidRate);
         }
-        for m in Meter::ALL
-            .into_iter()
-            .chain(Meter::AUDIO_TOKENS)
-            .chain(Meter::VIDEO)
-            .chain(Meter::IMAGE_TOKENS)
-        {
+        for m in Meter::EVERY {
             let n = self.0.iter().filter(|l| l.meter == m).count();
             if n > 1 && self.0.iter().any(|l| l.meter == m && l.rate.is_none()) {
                 return Err(BillingError::InvalidRate);
@@ -220,18 +215,25 @@ impl PriceLines {
             .all(|m| self.not_applicable(m))
     }
     /// Every line is a zero rate or not applicable (an explicitly free price).
+    /// Every base meter ([`Meter::ALL`]) must be stated; workload-specific
+    /// meters may be absent, and when stated (or marked unknown) must be zero
+    /// or not applicable.
     pub fn all_free_or_not_applicable(&self) -> bool {
-        Meter::ALL.into_iter().all(|m| match group(self, m, None) {
-            Group::NotApplicable => true,
-            Group::Missing => false,
-            Group::Lines(_) => self
-                .of(m)
+        self.1.is_empty()
+            && Meter::EVERY
+                .into_iter()
+                .all(|m| match group(self, m, None) {
+                    Group::NotApplicable => self.of(m).iter().all(|l| l.rate.is_none()),
+                    Group::Missing => !m.is_base(),
+                    Group::Lines(_) => self
+                        .of(m)
+                        .iter()
+                        .all(|l| l.rate.is_some_and(|r| r.microusd_per_batch == 0)),
+                })
+            && self
+                .0
                 .iter()
-                .all(|l| l.rate.is_some_and(|r| r.microusd_per_batch == 0)),
-        }) && self
-            .of(Meter::OutputVideoSecondsMs)
-            .iter()
-            .all(|l| l.rate.is_none_or(|r| r.microusd_per_batch == 0))
+                .all(|l| l.rate.is_none_or(|r| r.microusd_per_batch == 0))
     }
 }
 impl Serialize for PriceLines {
@@ -1150,5 +1152,88 @@ mod tests {
             serde_json::from_value::<PriceLines>(json!([{"meter":"requests","unknown":true}]))
                 .is_err()
         );
+    }
+
+    #[test]
+    fn all_free_or_not_applicable_checks_side_token_and_video_meters() {
+        let base_free = || -> Vec<serde_json::Value> {
+            let mut out: Vec<serde_json::Value> = Meter::ALL
+                .into_iter()
+                .map(|m| json!({"meter": m, "not_applicable": true}))
+                .collect();
+            *out.last_mut().unwrap() = json!({
+                "meter": "requests",
+                "microusd_per_batch": "0",
+                "batch": 1,
+                "unit_label": "/request",
+                "sku_label": "Request"
+            });
+            out
+        };
+        assert!(lines(json!(base_free())).all_free_or_not_applicable());
+
+        let optional_cases: &[(Meter, u64, &str)] = &[
+            (Meter::InputImageTokens, 1_000_000, "/M tokens"),
+            (Meter::InputAudioTokens, 1_000_000, "/M tokens"),
+            (Meter::CacheReadAudioTokens, 1_000_000, "/M tokens"),
+            (Meter::OutputAudioTokens, 1_000_000, "/M tokens"),
+            (Meter::OutputVideoSecondsMs, 1_000, "/second"),
+        ];
+        for &(meter, batch, unit_label) in optional_cases {
+            let mut priced = base_free();
+            priced.push(json!({
+                "meter": meter,
+                "microusd_per_batch": "1",
+                "batch": batch,
+                "unit_label": unit_label,
+                "sku_label": "Paid"
+            }));
+            assert!(
+                !lines(json!(priced)).all_free_or_not_applicable(),
+                "{meter:?} with non-zero rate must not be treated as free"
+            );
+
+            let mut free = base_free();
+            free.push(json!({
+                "meter": meter,
+                "microusd_per_batch": "0",
+                "batch": batch,
+                "unit_label": unit_label,
+                "sku_label": "Free"
+            }));
+            assert!(
+                lines(json!(free)).all_free_or_not_applicable(),
+                "{meter:?} with zero rate stays free"
+            );
+
+            let mut na = base_free();
+            na.push(json!({"meter": meter, "not_applicable": true}));
+            assert!(
+                lines(json!(na)).all_free_or_not_applicable(),
+                "{meter:?} marked not_applicable stays free"
+            );
+
+            let mut unknown = base_free();
+            unknown.push(json!({"meter": meter, "unknown": true}));
+            assert!(
+                !lines(json!(unknown)).all_free_or_not_applicable(),
+                "{meter:?} marked explicitly unknown must not be treated as free"
+            );
+        }
+
+        // `Meter::EVERY` partitions cleanly into `Meter::ALL` (base) and the
+        // optional workload-specific meters, with no duplicates.
+        let every_set: BTreeSet<Meter> = Meter::EVERY.into_iter().collect();
+        assert_eq!(every_set.len(), Meter::EVERY.len());
+        let expected: BTreeSet<Meter> = Meter::ALL
+            .into_iter()
+            .chain(Meter::AUDIO_TOKENS)
+            .chain(Meter::VIDEO)
+            .chain(Meter::IMAGE_TOKENS)
+            .collect();
+        assert_eq!(every_set, expected);
+        for m in Meter::EVERY {
+            assert_eq!(m.is_base(), Meter::ALL.contains(&m));
+        }
     }
 }
