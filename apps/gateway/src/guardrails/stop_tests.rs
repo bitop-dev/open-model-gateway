@@ -181,6 +181,23 @@ fn personal_data_after_a_failed_candidate_is_stopped_in_stream() {
             "DE89 3704 0044 0532 0130 00",
         ),
         (Kind::Ip, "aa:bb:cc fe80:2606:4700::1111", "2606:4700::1111"),
+        (Kind::Phone, "+2026-11-27 415-555-2671", "415-555-2671"),
+        (Kind::Phone, "+2026-11-27 (415) 555-2671", "(415) 555-2671"),
+        (Kind::Phone, "+12  415-555-2671", "415-555-2671"),
+        (
+            Kind::Phone,
+            "+9999999999999999 415-555-2671",
+            "415-555-2671",
+        ),
+        (Kind::Phone, "+12  0044 20 7946 0958", "0044 20 7946 0958"),
+        (Kind::Card, "4000 0000 0000 6 1 1 1 1 1", "4000 0000 0000 6"),
+        (
+            Kind::Card,
+            "5000 0000 0000 09 1 1 1 1 1",
+            "5000 0000 0000 09",
+        ),
+        (Kind::Email, "x@alice.test@acme.com", "alice.test@acme.com"),
+        (Kind::Email, "x@alice.log@acme.com", "alice.log@acme.com"),
     ] {
         let p = policy(&[Category::PersonalData], &[kind], &[], OnError::FailClosed);
         let lead = filler(700);
