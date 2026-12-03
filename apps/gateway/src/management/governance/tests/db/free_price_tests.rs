@@ -653,3 +653,35 @@ async fn free_price_large_bucket_makes_bounded_progress(pool: PgPool) {
             .unwrap();
     assert_eq!(retained, 10_000);
 }
+
+#[dbtest::test]
+async fn free_price_resolve_sets_bounded_statement_timeout(pool: PgPool) {
+    let f = fixture(pool.clone()).await;
+    let free = v3(&f, |_| {}).await;
+    let _id = unknown(&f, Some(free), Some(0)).await;
+    sqlx::raw_sql(
+        "CREATE FUNCTION free_price_assert_timeout() RETURNS trigger LANGUAGE plpgsql AS $$ \
+         BEGIN \
+           IF current_setting('statement_timeout') = '0' THEN \
+             RAISE EXCEPTION 'free_price::resolve ran with unbounded statement_timeout'; \
+           END IF; \
+           RETURN NEW; \
+         END $$; \
+         CREATE TRIGGER free_price_assert_timeout BEFORE INSERT ON audit_events \
+         FOR EACH ROW WHEN (NEW.action = 'usage.free_price_resolved') \
+         EXECUTE FUNCTION free_price_assert_timeout();",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    let admin = user(f.owner, true);
+    let (status, _) = call(
+        &f,
+        &admin,
+        "POST",
+        PATH,
+        json!({"apply":true,"expected_count":"1","reason":"verify timeout"}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+}

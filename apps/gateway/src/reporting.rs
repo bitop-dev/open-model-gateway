@@ -20,12 +20,13 @@
 //!
 //! **Reporting replica.** When `GATEWAY_REPORTING_DATABASE_URL` is set,
 //! reports, usage and logs (never `/me`, `/v1/models`, admission, settlement
-//! or any write) authorize on the primary first, in their own snapshot, then
-//! read the data from a snapshot on the reporting pool. Authorization is
-//! therefore as fresh as on the primary; the data is as old as the replica's
-//! replay position, at most `GATEWAY_REPORTING_MAX_LAG_SECONDS` behind (a
-//! replica further behind, unreachable or failing is skipped, and the read
-//! uses the primary snapshot it already authorized in).
+//! or any write) authorize on the primary first, in their own snapshot, release
+//! that primary connection, and then read the data from a snapshot on the
+//! reporting pool. Authorization is therefore as fresh as on the primary; the
+//! data is as old as the replica's replay position, at most
+//! `GATEWAY_REPORTING_MAX_LAG_SECONDS` behind (a replica further behind,
+//! unreachable or failing is skipped, and the read opens a fresh primary
+//! snapshot instead without pinning a primary connection during the probe).
 use std::time::Duration;
 
 use sqlx::{PgPool, Postgres, Transaction};
@@ -74,9 +75,11 @@ impl Store {
     /// authorized in `authorized` (from [`Store::snapshot`]).
     ///
     /// Without a reporting pool this is `authorized` itself, so authorization
-    /// and data share one snapshot. With one, a fresh-enough replica snapshot
-    /// replaces it (the primary snapshot is released); on any replica error
-    /// or excessive lag the primary snapshot is returned instead.
+    /// and data share one snapshot. With one, `authorized` is committed before
+    /// probing the reporting pool so a slow or unreachable replica never pins a
+    /// primary pool connection; a fresh-enough replica snapshot is returned on
+    /// success, and on any replica error or excessive lag a fresh primary
+    /// snapshot is opened instead.
     pub async fn reporting(
         &self,
         authorized: Transaction<'static, Postgres>,
@@ -84,6 +87,7 @@ impl Store {
         let Some(pool) = &self.reporting else {
             return Ok(authorized);
         };
+        authorized.commit().await?;
         let replica = async {
             let mut tx = begin(pool).await?;
             let lag: f64 = sqlx::query_scalar(REPLAY_LAG).fetch_one(&mut *tx).await?;
@@ -91,16 +95,14 @@ impl Store {
         }
         .await;
         match replica {
-            Ok((tx, lag)) if fresh_enough(lag, self.reporting_max_lag) => {
-                authorized.commit().await?;
-                Ok(tx)
-            }
-            Ok((_, lag)) => {
+            Ok((tx, lag)) if fresh_enough(lag, self.reporting_max_lag) => Ok(tx),
+            Ok((tx, lag)) => {
+                drop(tx);
                 tracing::warn!(
                     lag_seconds = lag,
                     "reporting replica is behind; reading from the primary"
                 );
-                Ok(authorized)
+                self.snapshot().await
             }
             Err(error) => {
                 // No URL or credentials in the message: only the error kind.
@@ -108,7 +110,7 @@ impl Store {
                     error = error_kind(&error),
                     "reporting replica unavailable; reading from the primary"
                 );
-                Ok(authorized)
+                self.snapshot().await
             }
         }
     }

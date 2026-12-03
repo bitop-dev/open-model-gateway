@@ -286,8 +286,7 @@ pub(super) async fn platform_scope(
     u: &impl Actor,
     p: &LogQuery,
 ) -> Result<(Transaction<'static, Postgres>, LogScope), ApiError> {
-    let mut tx = s.snapshot().await?;
-    resources::platform_read_snapshot(&mut tx, u.user_id()).await?;
+    let tx = resources::platform_read_tx(s, u).await?;
     Ok((
         s.reporting(tx).await?,
         LogScope {

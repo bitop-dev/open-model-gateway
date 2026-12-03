@@ -630,3 +630,222 @@ async fn storage_errors_are_logged_sanitized_with_the_request_id(pool: PgPool) {
         assert!(!logged.contains(secret), "{logged}");
     }
 }
+
+#[dbtest::test]
+async fn migrated_management_reads_do_not_wait_for_held_installation_and_catalog_locks(
+    pool: PgPool,
+) {
+    let f = fixture(&pool).await;
+    let _a = activity(&f, &pool).await;
+    let key_id: Uuid = sqlx::query_scalar("SELECT id FROM api_keys WHERE workspace_id=$1 LIMIT 1")
+        .bind(f.team)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    let deployment_id: Uuid = sqlx::query_scalar("SELECT id FROM deployments LIMIT 1")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    let provider_id: Uuid = sqlx::query_scalar("SELECT id FROM provider_connections LIMIT 1")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    let model_id: Uuid = sqlx::query_scalar("SELECT id FROM models LIMIT 1")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    let r = range();
+
+    let mut blocker = pool.begin().await.unwrap();
+    sqlx::query("SELECT pg_advisory_xact_lock(72419502)")
+        .execute(&mut *blocker)
+        .await
+        .unwrap();
+    sqlx::query("SELECT id FROM installation WHERE singleton FOR UPDATE")
+        .execute(&mut *blocker)
+        .await
+        .unwrap();
+
+    let paths: Vec<(&BrowserPrincipal, String)> = vec![
+        (
+            &f.owner,
+            format!("/api/v1/workspaces/{}/key-safety", f.team),
+        ),
+        (&f.auditor, "/api/v1/platform/key-safety".into()),
+        (
+            &f.owner,
+            format!("/api/v1/workspaces/{}/usage/storage?{r}", f.team),
+        ),
+        (&f.auditor, format!("/api/v1/platform/usage/storage?{r}")),
+        (
+            &f.owner,
+            format!("/api/v1/workspaces/{}/keys/{key_id}", f.team),
+        ),
+        (
+            &f.owner,
+            format!("/api/v1/workspaces/{}/keys/{key_id}/stats", f.team),
+        ),
+        (&f.owner, format!("/api/v1/workspaces/{}/batches", f.team)),
+        (&f.auditor, "/api/v1/platform/batches".into()),
+        (&f.auditor, "/api/v1/platform/audit".into()),
+        (&f.auditor, "/api/v1/platform/server-policy".into()),
+        (&f.auditor, "/api/v1/platform/providers".into()),
+        (
+            &f.auditor,
+            format!("/api/v1/platform/providers/{provider_id}"),
+        ),
+        (&f.auditor, "/api/v1/platform/models".into()),
+        (&f.auditor, format!("/api/v1/platform/models/{model_id}")),
+        (&f.auditor, "/api/v1/platform/deployments".into()),
+        (
+            &f.auditor,
+            format!("/api/v1/platform/deployments/{deployment_id}"),
+        ),
+        (&f.owner, format!("/api/v1/workspaces/{}/audit", f.team)),
+        (&f.owner, format!("/api/v1/workspaces/{}", f.team)),
+        (
+            &f.auditor,
+            format!("/api/v1/platform/workspaces/{}", f.team),
+        ),
+        (&f.auditor, "/api/v1/platform/oidc/group-mappings".into()),
+        (&f.auditor, "/api/v1/platform/cost-centers".into()),
+        (
+            &f.auditor,
+            format!("/api/v1/platform/workspaces/{}/members", f.team),
+        ),
+        (
+            &f.owner,
+            format!("/api/v1/workspaces/{}/member-candidates?q=example", f.team),
+        ),
+        (&f.auditor, "/api/v1/platform/alerts/rules".into()),
+        (&f.auditor, "/api/v1/platform/alerts/events".into()),
+        (
+            &f.owner,
+            format!("/api/v1/workspaces/{}/alerts/rules", f.team),
+        ),
+        (
+            &f.owner,
+            format!("/api/v1/workspaces/{}/alerts/events", f.team),
+        ),
+        (&f.auditor, "/api/v1/platform/overview".into()),
+        (&f.owner, format!("/api/v1/workspaces/{}/catalog", f.team)),
+        (&f.owner, format!("/api/v1/workspaces/{}/files", f.team)),
+        (&f.auditor, "/api/v1/platform/catalogs".into()),
+        (&f.auditor, "/api/v1/platform/catalog-defaults".into()),
+        (
+            &f.auditor,
+            format!("/api/v1/platform/workspaces/{}/catalogs", f.team),
+        ),
+        (&f.owner, format!("/api/v1/workspaces/{}/models", f.team)),
+        (
+            &f.owner,
+            format!("/api/v1/workspaces/{}/available-models", f.team),
+        ),
+        (&f.owner, format!("/api/v1/workspaces/{}/access", f.team)),
+        (&f.owner, format!("/api/v1/workspaces/{}/policy", f.team)),
+        (
+            &f.auditor,
+            "/api/v1/platform/workspace-types/team/policy".into(),
+        ),
+        (
+            &f.auditor,
+            format!("/api/v1/platform/workspaces/{}/policy", f.team),
+        ),
+        (&f.auditor, "/api/v1/platform/guardrails/detectors".into()),
+        (
+            &f.auditor,
+            "/api/v1/platform/workspace-types/team/guardrails".into(),
+        ),
+        (
+            &f.auditor,
+            format!("/api/v1/platform/workspaces/{}/guardrails", f.team),
+        ),
+        (
+            &f.owner,
+            format!("/api/v1/workspaces/{}/guardrails", f.team),
+        ),
+        (&f.auditor, "/api/v1/platform/settings/general".into()),
+        (&f.auditor, "/api/v1/platform/settings/privacy".into()),
+        (&f.auditor, "/api/v1/platform/settings/email".into()),
+        (&f.auditor, "/api/v1/platform/settings/sign-in".into()),
+        (&f.auditor, "/api/v1/platform/settings/storage".into()),
+        (
+            &f.auditor,
+            format!("/api/v1/platform/deployments/{deployment_id}/prices"),
+        ),
+        (
+            &f.auditor,
+            format!("/api/v1/platform/deployments/{deployment_id}/routing"),
+        ),
+        (
+            &f.auditor,
+            format!("/api/v1/platform/deployments/{deployment_id}/drain"),
+        ),
+        (
+            &f.auditor,
+            format!("/api/v1/platform/deployments/{deployment_id}/batch-scheduling"),
+        ),
+        (
+            &f.auditor,
+            format!("/api/v1/platform/providers/{provider_id}/drain"),
+        ),
+        (
+            &f.auditor,
+            format!("/api/v1/platform/models/{model_id}/routing"),
+        ),
+    ];
+
+    for (u, path) in paths {
+        assert_eq!(status(&f.s, u, &path).await, StatusCode::OK, "{path}");
+    }
+    blocker.rollback().await.unwrap();
+}
+
+#[dbtest::test]
+async fn reporting_releases_primary_connection_before_probing_replica(pool: PgPool) {
+    let primary = sqlx::postgres::PgPoolOptions::new()
+        .max_connections(1)
+        .acquire_timeout(Duration::from_secs(5))
+        .connect_with((*pool.connect_options()).clone())
+        .await
+        .unwrap();
+    let replica = sqlx::postgres::PgPoolOptions::new()
+        .max_connections(1)
+        .acquire_timeout(Duration::from_secs(5))
+        .connect_with(
+            (*pool.connect_options())
+                .clone()
+                .application_name("omg_reporting_probe_test"),
+        )
+        .await
+        .unwrap();
+
+    // Hold the sole replica connection so reporting() blocks while probing it.
+    let replica_holder = replica.acquire().await.unwrap();
+    let store =
+        Store::new(primary.clone()).with_reporting(Some(replica.clone()), Duration::from_secs(30));
+
+    let authorized = store.snapshot().await.unwrap();
+    let reporting_store = store.clone();
+    let reporting_task = tokio::spawn(async move { reporting_store.reporting(authorized).await });
+
+    // Primary's sole connection must become available while reporting() waits on the replica.
+    let primary_conn = tokio::time::timeout(Duration::from_secs(2), primary.acquire())
+        .await
+        .expect("reporting() held the primary connection while probing the reporting replica")
+        .unwrap();
+    drop(primary_conn);
+
+    // Release the replica connection and verify reporting() completes on the replica.
+    drop(replica_holder);
+    let mut tx = tokio::time::timeout(Duration::from_secs(5), reporting_task)
+        .await
+        .expect("reporting() never completed after replica became available")
+        .unwrap()
+        .unwrap();
+    assert_eq!(served_by(&mut tx).await.0, "omg_reporting_probe_test");
+    tx.commit().await.unwrap();
+
+    primary.close().await;
+    replica.close().await;
+}

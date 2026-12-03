@@ -10,12 +10,16 @@
 //! rolls back on that connection), and the next lock-free snapshot fails with
 //! `25001 SET TRANSACTION ISOLATION LEVEL must be called before any query`.
 //!
-//! Every transaction therefore starts here: the begin (and any first setup
-//! statement) runs to completion in its own task, so dropping the caller can
-//! never interrupt it. A transaction nobody receives is dropped by the task,
-//! which queues its `ROLLBACK`; the pool flushes it on release. Direct
-//! `Pool::begin` and `Pool::begin_with` are rejected by `clippy.toml`
-//! (`disallowed-methods`) outside this sanctioned call site.
+//! Every transaction therefore starts here: pool acquisition runs in the
+//! caller's task (so a dropped caller leaves the pool waiter queue immediately
+//! instead of acquiring a connection only to `BEGIN` and `ROLLBACK`), and once
+//! a connection is acquired the `BEGIN` (and any first setup statement) runs
+//! to completion in its own task, so dropping the caller can never leave the
+//! connection inside an untracked server-side transaction. A transaction
+//! nobody receives is dropped by the task, which queues its `ROLLBACK`; the
+//! pool flushes it on release. Direct `Pool::begin`, `Pool::begin_with`, and
+//! `Transaction::begin` are rejected by `clippy.toml` (`disallowed-methods`)
+//! outside this sanctioned call site.
 use sqlx::{PgPool, Postgres, Transaction};
 
 pub(crate) mod accounting_failure;
@@ -24,6 +28,9 @@ pub(crate) mod diagnostics;
 pub(crate) mod startup;
 #[cfg(all(test, feature = "integration-tests"))]
 mod tests;
+
+/// Default per-replica primary/reporting pool size (`GATEWAY_DATABASE_MAX_CONNECTIONS`).
+pub const DEFAULT_DATABASE_MAX_CONNECTIONS: u32 = 20;
 
 /// Begin a READ COMMITTED transaction, inheriting the session's read-only policy.
 pub(crate) async fn begin(pool: &PgPool) -> sqlx::Result<Transaction<'static, Postgres>> {
@@ -44,16 +51,30 @@ async fn start(
     pool: &PgPool,
     setup: Option<&'static str>,
 ) -> sqlx::Result<Transaction<'static, Postgres>> {
-    let pool = pool.clone();
+    #[cfg(test)]
+    let begin_guard = diagnostics::start(diagnostics::Stage::PoolAcquireAndBegin);
+    let conn = match pool.acquire().await {
+        Ok(conn) => conn,
+        Err(error) => {
+            #[cfg(test)]
+            if let Some(guard) = begin_guard {
+                guard.finish_error(&error);
+            }
+            return Err(error);
+        }
+    };
     let start = async move {
         #[expect(
             clippy::disallowed_methods,
             reason = "the one sanctioned pool begin (cancellation-safe wrapper)"
         )]
-        let begin = pool.begin_with("BEGIN ISOLATION LEVEL READ COMMITTED");
+        let begin = Transaction::begin(conn, Some("BEGIN ISOLATION LEVEL READ COMMITTED".into()));
+        let started = begin.await;
         #[cfg(test)]
-        let begin = diagnostics::sql(diagnostics::Stage::PoolAcquireAndBegin, begin);
-        let mut tx = begin.await?;
+        if let Some(guard) = begin_guard {
+            guard.finish(&started);
+        }
+        let mut tx = started?;
         if let Some(sql) = setup {
             let setup = sqlx::Executor::execute(&mut *tx, sql);
             #[cfg(test)]
@@ -77,7 +98,8 @@ async fn start(
     };
     #[cfg(test)]
     let start = diagnostics::inherit(start);
-    // Preserve the uncancellable owner task: no database await moves into the caller.
+    // Preserve the uncancellable owner task once a connection is acquired: no
+    // transaction BEGIN or setup await moves into the caller.
     let task = tokio::spawn(start);
     match task.await {
         Ok(result) => result,

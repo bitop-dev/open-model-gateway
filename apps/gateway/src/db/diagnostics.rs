@@ -239,6 +239,21 @@ fn error_fields(error: &sqlx::Error) -> (Option<SqlxKind>, Option<String>) {
     };
     (Some(kind), sqlstate(error).map(|code| code.into_owned()))
 }
+pub(super) struct Guard(Operation);
+impl Guard {
+    pub(super) fn finish<T>(self, result: &Result<T, sqlx::Error>) {
+        match result {
+            Ok(_) => self.0.finish(Outcome::Success, None),
+            Err(error) => self.0.finish(Outcome::Error, Some(error)),
+        }
+    }
+    pub(super) fn finish_error(self, error: &sqlx::Error) {
+        self.0.finish(Outcome::Error, Some(error));
+    }
+}
+pub(super) fn start(stage: Stage) -> Option<Guard> {
+    current().map(|handle| Guard(Operation::new(handle, stage)))
+}
 pub(crate) fn observe_sqlx(stage: Stage, error: &sqlx::Error) {
     if let Some(handle) = current() {
         Operation::new(handle, stage).finish(Outcome::Error, Some(error));

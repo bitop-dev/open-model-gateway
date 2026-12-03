@@ -836,15 +836,14 @@ async fn platform_tx<'a>(
     u: &impl Actor,
     write: bool,
 ) -> Result<Transaction<'a, Postgres>, ApiError> {
-    let mut tx = resources::installation_tx(s).await?;
-    if write {
-        // Deferred to `lock_scope`/`put_layer`: every write call site below
-        // takes a Type/Workspace/Lineage scope lock later in this same
-        // transaction (the up-front lock exception; see `lock_scope`'s doc).
-        resources::platform_write_role_only(&mut tx, u.user_id()).await?;
-    } else {
-        resources::platform_read(&mut tx, u).await?;
+    if !write {
+        return resources::platform_read_tx(s, u).await;
     }
+    let mut tx = resources::installation_tx(s).await?;
+    // Deferred to `lock_scope`/`put_layer`: every write call site below
+    // takes a Type/Workspace/Lineage scope lock later in this same
+    // transaction (the up-front lock exception; see `lock_scope`'s doc).
+    resources::platform_write_role_only(&mut tx, u.user_id()).await?;
     Ok(tx)
 }
 pub(crate) struct Layers {
@@ -1274,7 +1273,7 @@ pub(super) async fn workspace_policy(
     Extension(u): Extension<ManagementPrincipal>,
     Path(ws): Path<Uuid>,
 ) -> ApiResult {
-    let (mut tx, a) = resources::workspace_tx(&s, &u, ws).await?;
+    let (mut tx, a) = resources::workspace_snapshot_tx(&s, &u, ws).await?;
     let value = response(&mut tx, ws, None, true, a.view_all_activity, false).await?;
     tx.commit().await?;
     Ok(Json(value))
@@ -1369,7 +1368,7 @@ pub(super) async fn key_policy(
     Extension(u): Extension<BrowserPrincipal>,
     Path((ws, key)): Path<(Uuid, Uuid)>,
 ) -> ApiResult {
-    let (mut tx, a) = resources::workspace_tx(&s, &u, ws).await?;
+    let (mut tx, a) = resources::workspace_snapshot_tx(&s, &u, ws).await?;
     let key = lineage(&mut tx, &u, ws, key, a.admin || a.owner).await?;
     let value = response(&mut tx, ws, Some(key), true, a.view_all_activity, false).await?;
     tx.commit().await?;

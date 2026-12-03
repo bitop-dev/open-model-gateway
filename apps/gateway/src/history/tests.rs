@@ -769,3 +769,22 @@ async fn seeded_history_upgrades_to_parent_checks(pool: PgPool) {
     );
     f.store.pool.close().await;
 }
+
+#[dbtest::test]
+async fn verify_sets_bounded_statement_timeout(pool: PgPool) {
+    let f = fixture(pool.clone()).await;
+    for since in [None, Some(UtcInstant::now() - TimeDelta::hours(1))] {
+        let mut tx = crate::db::begin_with_setup(&pool, verify_setup(since))
+            .await
+            .unwrap();
+        let timeout: String = sqlx::query_scalar("SHOW statement_timeout")
+            .fetch_one(&mut *tx)
+            .await
+            .unwrap();
+        assert_ne!(timeout, "0", "history::verify must set statement_timeout");
+        let report = verify_in(&mut tx, since).await.unwrap();
+        assert!(report.consistent());
+        tx.commit().await.unwrap();
+    }
+    let _ = f;
+}

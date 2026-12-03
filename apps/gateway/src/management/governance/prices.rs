@@ -84,8 +84,8 @@ pub(super) async fn prices(
     Path(id): Path<Uuid>,
     Query(page): Query<Page>,
 ) -> ApiResult {
-    let mut tx = resources::catalog_tx(&s, &u, false).await?;
-    exists(&mut tx, "deployments", id).await?;
+    let mut tx = resources::platform_read_tx(&s, &u).await?;
+    exists(&mut tx, "deployments", id, false).await?;
     let (limit, offset) = page.bounds()?;
     let mut data:Vec<Value>=sqlx::query_scalar("SELECT jsonb_build_object('id',id,'deployment_id',deployment_id,'input_microusd_per_million',input_microusd_per_million::text,'output_microusd_per_million',output_microusd_per_million::text,'input_token_limit',input_token_limit,'output_token_limit',output_token_limit,'pricing_version',pricing_version,'cache_pricing',cache_pricing,'price_lines',price_lines,'max_units',max_units,'batch_price_lines',batch_price_lines,'created_at',created_at) FROM deployment_prices WHERE deployment_id=$1 ORDER BY created_at DESC,id DESC LIMIT $2 OFFSET $3").bind(id).bind(limit+1).bind(offset).fetch_all(&mut *tx).await?;
     let more = data.len() > limit as usize;
@@ -96,8 +96,14 @@ pub(super) async fn prices(
     tx.commit().await?;
     Ok(Json(json!({"data":data,"has_more":more})))
 }
-async fn exists(tx: &mut Transaction<'_, Postgres>, table: &str, id: Uuid) -> Result<(), ApiError> {
-    sqlx::query_scalar::<_, Uuid>(&format!("SELECT id FROM {table} WHERE id=$1 FOR SHARE"))
+async fn exists(
+    tx: &mut Transaction<'_, Postgres>,
+    table: &str,
+    id: Uuid,
+    lock: bool,
+) -> Result<(), ApiError> {
+    let suffix = if lock { " FOR SHARE" } else { "" };
+    sqlx::query_scalar::<_, Uuid>(&format!("SELECT id FROM {table} WHERE id=$1{suffix}"))
         .bind(id)
         .fetch_optional(&mut **tx)
         .await?
@@ -307,7 +313,7 @@ pub(crate) async fn insert_price(
         input,
         output,
     } = v;
-    exists(tx, "deployments", deployment).await?;
+    exists(tx, "deployments", deployment, true).await?;
     if let Some(lines) = &p.price_lines {
         meters_complete(tx, deployment, lines).await?;
     }
@@ -375,7 +381,7 @@ pub(super) async fn model_routing(
     Extension(u): Extension<ManagementPrincipal>,
     Path(model): Path<Uuid>,
 ) -> ApiResult {
-    let mut tx = resources::catalog_tx(&s, &u, false).await?;
+    let mut tx = resources::platform_read_tx(&s, &u).await?;
     let p:Value=sqlx::query_scalar("SELECT jsonb_build_object('strategy',coalesce(r.strategy,'priority'),'max_attempts',coalesce(r.max_attempts,1),'allow_ambiguous_failover',coalesce(r.allow_ambiguous_failover,false),'required_residency',r.required_residency) FROM models m LEFT JOIN routing_policies r ON r.model_id=m.id WHERE m.id=$1").bind(model).fetch_optional(&mut *tx).await?.ok_or_else(missing)?;
     tx.commit().await?;
     Ok(Json(json!({"policy":p})))
@@ -395,7 +401,7 @@ pub(super) async fn put_model_routing(
         return Err(invalid());
     }
     let mut tx = resources::catalog_tx(&s, &u, true).await?;
-    exists(&mut tx, "models", model).await?;
+    exists(&mut tx, "models", model, true).await?;
     sqlx::query("INSERT INTO routing_policies(model_id,strategy,max_attempts,allow_ambiguous_failover,required_residency) VALUES($1,$2,$3,$4,$5) ON CONFLICT(model_id) DO UPDATE SET strategy=excluded.strategy,max_attempts=excluded.max_attempts,allow_ambiguous_failover=excluded.allow_ambiguous_failover,required_residency=excluded.required_residency").bind(model).bind(p.strategy).bind(p.max_attempts).bind(p.allow_ambiguous_failover).bind(p.required_residency).execute(&mut *tx).await?;
     resources::audit(
         &mut tx,
@@ -425,7 +431,7 @@ pub(super) async fn deployment_routing(
     Extension(u): Extension<ManagementPrincipal>,
     Path(id): Path<Uuid>,
 ) -> ApiResult {
-    let mut tx = resources::catalog_tx(&s, &u, false).await?;
+    let mut tx = resources::platform_read_tx(&s, &u).await?;
     // The health view is `routing::HEALTH_VIEW_SQL` (sanitized; computed at
     // this statement's time).
     let sql = format!(
@@ -456,7 +462,7 @@ pub(super) async fn put_deployment_routing(
         return Err(invalid());
     }
     let mut tx = resources::catalog_tx(&s, &u, true).await?;
-    exists(&mut tx, "deployments", id).await?;
+    exists(&mut tx, "deployments", id, true).await?;
     sqlx::query("INSERT INTO deployment_routing(deployment_id,priority,weight,residency,failure_threshold,cooldown_seconds) VALUES($1,$2,$3,$4,$5,$6) ON CONFLICT(deployment_id) DO UPDATE SET priority=excluded.priority,weight=excluded.weight,residency=excluded.residency,failure_threshold=excluded.failure_threshold,cooldown_seconds=excluded.cooldown_seconds").bind(id).bind(p.priority).bind(p.weight).bind(p.residency).bind(p.failure_threshold).bind(p.cooldown_seconds).execute(&mut *tx).await?;
     resources::audit(
         &mut tx,

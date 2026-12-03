@@ -79,7 +79,7 @@ pub(super) async fn workspace_storage_usage(
     Query(q): Query<StorageQuery>,
 ) -> ApiResult {
     let (start, end) = period(&q)?;
-    let (mut tx, a) = resources::workspace_tx(&s, &u, ws).await?;
+    let (mut tx, a) = resources::workspace_snapshot_tx(&s, &u, ws).await?;
     if !a.view_all_activity {
         return Err(denied());
     }
@@ -152,11 +152,7 @@ pub(super) async fn platform_storage_usage(
     Query(q): Query<StorageQuery>,
 ) -> ApiResult {
     let (start, end) = period(&q)?;
-    let mut tx = resources::installation_tx(&s).await?;
-    resources::platform_read(&mut tx, &u).await?;
-    sqlx::query("SET LOCAL statement_timeout='10s'")
-        .execute(&mut *tx)
-        .await?;
+    let mut tx = resources::platform_read_tx(&s, &u).await?;
     let through = recorded_through(&mut tx).await?;
     let used = crate::filestore::files::used_by_workspace_sql();
     let quota = QUOTA_SQL.replace("WHERE w.id=$1", "WHERE w.id=x.id");

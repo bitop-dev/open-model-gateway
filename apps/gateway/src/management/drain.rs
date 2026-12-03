@@ -149,7 +149,7 @@ pub(super) async fn deployment(
     Extension(u): Extension<ManagementPrincipal>,
     Path(id): Path<Uuid>,
 ) -> ApiResult {
-    let mut tx = resources::catalog_tx(&s, &u, false).await?;
+    let mut tx = resources::platform_read_tx(&s, &u).await?;
     let sql = format!(
         "SELECT jsonb_build_object('drain',{own},'connection',jsonb_build_object('id',p.id,'name',p.name,'drain',{conn}),'drained',{drained},'as_of',statement_timestamp()) FROM deployments d JOIN provider_connections p ON p.id=d.provider_connection_id WHERE d.id=$1",
         own = drain_json("d"),
@@ -172,7 +172,7 @@ pub(super) async fn connection(
     Extension(u): Extension<ManagementPrincipal>,
     Path(id): Path<Uuid>,
 ) -> ApiResult {
-    let mut tx = resources::catalog_tx(&s, &u, false).await?;
+    let mut tx = resources::platform_read_tx(&s, &u).await?;
     let sql = format!(
         "SELECT jsonb_build_object('drain',{conn},'routes',(SELECT count(*) FROM deployments d WHERE d.provider_connection_id=p.id AND d.enabled),'as_of',statement_timestamp()) FROM provider_connections p WHERE p.id=$1",
         conn = drain_json("p"),

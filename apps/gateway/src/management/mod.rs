@@ -447,7 +447,7 @@ async fn workspace_audit(
     Path(ws): Path<Uuid>,
     Query(p): Query<Page>,
 ) -> ApiResult {
-    let (mut tx, a) = resources::workspace_tx(&s, &u, ws).await?;
+    let (mut tx, a) = resources::workspace_snapshot_tx(&s, &u, ws).await?;
     resources::detail_access(&a)?;
     let (l, o) = p.bounds()?;
     // Names only where the caller could already see them: themselves, and for

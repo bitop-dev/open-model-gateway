@@ -111,7 +111,7 @@ pub(super) async fn key(
     Extension(u): Extension<BrowserPrincipal>,
     Path((ws, id)): Path<(Uuid, Uuid)>,
 ) -> ApiResult {
-    let (mut tx, a) = resources::workspace_tx(&s, &u, ws).await?;
+    let (mut tx, a) = resources::workspace_snapshot_tx(&s, &u, ws).await?;
     resources::detail_access(&a)?;
     let row: Value = sqlx::query_scalar(&format!("SELECT {}||jsonb_build_object('issued_to_name',(SELECT coalesce(nullif(btrim(x.display_name),''),x.email) FROM users x WHERE x.id=k.issued_to_user_id AND (x.id=$3 OR EXISTS(SELECT 1 FROM effective_workspace_memberships em WHERE em.workspace_id=k.workspace_id AND em.user_id=x.id)))) FROM api_keys k LEFT JOIN key_model_restrictions r ON r.workspace_id=k.workspace_id AND r.governance_key_id=k.governance_key_id WHERE k.workspace_id=$1 AND k.id=$4 AND ($2 OR k.issued_to_user_id=$3)",key_json())).bind(ws).bind(a.admin).bind(u.user_id).bind(id).fetch_optional(&mut *tx).await?.ok_or_else(missing)?;
     let mut rows = [row];
@@ -172,7 +172,7 @@ pub(super) async fn key_stats(
     Extension(u): Extension<BrowserPrincipal>,
     Path((ws, id)): Path<(Uuid, Uuid)>,
 ) -> ApiResult {
-    let (mut tx, a) = resources::workspace_tx(&s, &u, ws).await?;
+    let (mut tx, a) = resources::workspace_snapshot_tx(&s, &u, ws).await?;
     resources::detail_access(&a)?;
     let (lineage, status, last_used): (Uuid, String, Option<gateway_datetime_compat::UtcInstant>) = sqlx::query_as(&format!("SELECT k.governance_key_id,{KEY_STATUS},{LAST_USED} FROM api_keys k WHERE k.workspace_id=$1 AND k.id=$2 AND ($3 OR k.issued_to_user_id=$4)")).bind(ws).bind(id).bind(a.admin).bind(u.user_id).fetch_optional(&mut *tx).await?.ok_or_else(missing)?;
     let now: gateway_datetime_compat::UtcInstant = sqlx::query_scalar("SELECT clock_timestamp()")

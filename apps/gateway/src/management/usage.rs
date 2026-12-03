@@ -282,6 +282,7 @@ async fn scope(
             }
         }
         None => {
+            resources::revalidate_admin_token_snapshot(&mut tx, u).await?;
             resources::platform_read_snapshot(&mut tx, u.user_id()).await?;
             Scope {
                 workspace: filter,

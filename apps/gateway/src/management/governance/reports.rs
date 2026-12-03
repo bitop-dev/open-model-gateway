@@ -376,8 +376,7 @@ async fn platform_report_tx(
     s: &Store,
     u: &impl Actor,
 ) -> Result<Transaction<'static, Postgres>, ApiError> {
-    let mut tx = s.snapshot().await?;
-    resources::platform_read_snapshot(&mut tx, u.user_id()).await?;
+    let tx = resources::platform_read_tx(s, u).await?;
     Ok(s.reporting(tx).await?)
 }
 async fn workspace_report_tx(

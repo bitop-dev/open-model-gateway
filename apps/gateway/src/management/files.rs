@@ -97,7 +97,7 @@ async fn list(
         .as_deref()
         .map(|a| parse_public_id(a).ok_or_else(invalid))
         .transpose()?;
-    let (mut tx, a) = resources::workspace_tx(&s, &u, ws).await?;
+    let (mut tx, a) = resources::workspace_snapshot_tx(&s, &u, ws).await?;
     resources::detail_access(&a)?;
     let usage = crate::filestore::files::workspace_storage(&mut *tx, ws)
         .await
@@ -145,7 +145,7 @@ async fn visible(
     id: &str,
 ) -> Result<StoredFile, ApiError> {
     let id = parse_public_id(id).ok_or_else(missing)?;
-    let (tx, a) = resources::workspace_tx(s, u, ws).await?;
+    let (tx, a) = resources::workspace_snapshot_tx(s, u, ws).await?;
     resources::detail_access(&a)?;
     tx.commit().await?;
     files
