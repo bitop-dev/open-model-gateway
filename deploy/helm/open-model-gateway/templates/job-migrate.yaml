@@ -26,7 +26,7 @@ spec:
         app.kubernetes.io/component: migrate
     spec:
       restartPolicy: Never
-      serviceAccountName: {{ include "omg.serviceAccountName" . }}
+      serviceAccountName: {{ .Values.migrations.serviceAccountName | default (include "omg.serviceAccountName" .) | quote }}
       automountServiceAccountToken: false
       securityContext:
         runAsNonRoot: true

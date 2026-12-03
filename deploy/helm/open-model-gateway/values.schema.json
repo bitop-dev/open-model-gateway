@@ -3,6 +3,12 @@
   "type": "object",
   "additionalProperties": false,
   "definitions": {
+    "k8sDataKey": {
+      "type": "string",
+      "description": "A valid Kubernetes Secret or ConfigMap data key (disallowing . and ..).",
+      "pattern": "^[-._a-zA-Z0-9]+$",
+      "not": { "enum": [".", ".."] }
+    },
     "secretKeyRef": {
       "type": "object",
       "description": "A reference to a key in an existing Secret. Never an inline credential value.",
@@ -10,7 +16,7 @@
       "additionalProperties": false,
       "properties": {
         "name": { "type": "string", "minLength": 1 },
-        "key": { "type": "string", "minLength": 1 }
+        "key": { "$ref": "#/definitions/k8sDataKey" }
       }
     },
     "databaseSecretRef": {
@@ -18,7 +24,7 @@
       "additionalProperties": false,
       "properties": {
         "existingSecret": { "type": "string" },
-        "urlKey": { "type": "string", "minLength": 1 }
+        "urlKey": { "$ref": "#/definitions/k8sDataKey" }
       }
     },
     "providerKeySecretRef": {
@@ -27,7 +33,7 @@
       "properties": {
         "enabled": { "type": "boolean" },
         "existingSecret": { "type": "string" },
-        "key": { "type": "string", "minLength": 1 }
+        "key": { "$ref": "#/definitions/k8sDataKey" }
       }
     },
     "cnpgRole": {
@@ -36,8 +42,8 @@
       "properties": {
         "name": { "type": "string", "minLength": 1 },
         "existingSecret": { "type": "string" },
-        "usernameKey": { "type": "string", "minLength": 1 },
-        "passwordKey": { "type": "string", "minLength": 1 }
+        "usernameKey": { "$ref": "#/definitions/k8sDataKey" },
+        "passwordKey": { "$ref": "#/definitions/k8sDataKey" }
       }
     }
   },
@@ -66,9 +72,24 @@
           "description": "Non-secret environment variables rendered into the ConfigMap. Secret-bearing variables must use secrets.* or gateway.extraEnvFrom.",
           "additionalProperties": { "type": ["string", "number", "boolean", "null"] },
           "propertyNames": {
-            "not": {
-              "pattern": "^(DATABASE_URL|GATEWAY_LISTEN_DATABASE_URL|GATEWAY_REPORTING_DATABASE_URL|PGPASSWORD|AWS_SESSION_TOKEN|GATEWAY_FILE_ENCRYPTION_KEYS|.*_(SECRET|PASSWORD|PASSWD|API_KEY|ACCESS_KEY|TOKEN|PRIVATE_KEY|ENCRYPTION_KEYS))$"
-            }
+            "allOf": [
+              { "pattern": "^[A-Za-z_][A-Za-z0-9_]*$" },
+              {
+                "anyOf": [
+                  {
+                    "pattern": "^GATEWAY_(FILE_ENCRYPTION_KEYS|S3_ACCESS_KEY_ID|S3_SECRET_ACCESS_KEY|SCIM_TOKEN|AUDIT_WEBHOOK_SECRET|AUDIT_OTLP_HEADERS|TRACES_OTLP_HEADERS|METRICS_OTLP_HEADERS|LOGS_OTLP_HEADERS)_ENV$"
+                  },
+                  {
+                    "pattern": "^GATEWAY_(ALERT_WEBHOOK_SECRET_ENV_ALLOWLIST|AUDIT_SYSLOG_CLIENT_KEY_FILE)$"
+                  },
+                  {
+                    "not": {
+                      "pattern": "(^|_)([Dd][Aa][Tt][Aa][Bb][Aa][Ss][Ee]_[Uu][Rr][Ll]|[Pp][Gg][Pp][Aa][Ss][Ss][Ww][Oo][Rr][Dd]|[Aa][Ww][Ss]_[Aa][Cc][Cc][Ee][Ss][Ss]_[Kk][Ee][Yy]_[Ii][Dd]|[Aa][Ww][Ss]_[Ss][Ee][Ss][Ss][Ii][Oo][Nn]_[Tt][Oo][Kk][Ee][Nn]|[Ss][Ee][Cc][Rr][Ee][Tt]|[Pp][Aa][Ss][Ss][Ww]([Oo][Rr])?[Dd]|[Aa][Pp][Ii]_?[Kk][Ee][Yy]|[Aa][Cc][Cc][Ee][Ss][Ss]_?[Kk][Ee][Yy]|[Tt][Oo][Kk][Ee][Nn]|[Pp][Rr][Ii][Vv][Aa][Tt][Ee]_?[Kk][Ee][Yy]|[Ee][Nn][Cc][Rr][Yy][Pp][Tt][Ii][Oo][Nn]_?[Kk][Ee][Yy][Ss]?|[Oo][Tt][Ll][Pp]_[Hh][Ee][Aa][Dd][Ee][Rr][Ss])(_|$)|^[Oo][Tt][Ee][Ll]_[Ee][Xx][Pp][Oo][Rr][Tt][Ee][Rr]_[Oo][Tt][Ll][Pp]_.*[Hh][Ee][Aa][Dd][Ee][Rr][Ss]$"
+                    }
+                  }
+                ]
+              }
+            ]
           }
         },
         "extraEnv": { "type": "array", "items": { "type": "object" } },
@@ -243,7 +264,7 @@
               "properties": {
                 "enabled": { "type": "boolean" },
                 "existingSecret": { "type": "string" },
-                "urlKey": { "type": "string", "minLength": 1 },
+                "urlKey": { "$ref": "#/definitions/k8sDataKey" },
                 "maxLagSeconds": { "type": "integer", "minimum": 1 }
               }
             }
@@ -256,11 +277,15 @@
           "properties": {
             "enabled": { "type": "boolean" },
             "existingSecret": { "type": "string" },
-            "clientIdKey": { "type": "string", "minLength": 1 },
-            "issuerKey": { "type": "string", "minLength": 1 },
+            "clientIdKey": { "$ref": "#/definitions/k8sDataKey" },
+            "issuerKey": { "$ref": "#/definitions/k8sDataKey" },
             "clientSecretKey": {
-              "type": ["string", "null"],
-              "description": "Optional Secret key holding the OIDC client secret; leave empty or null for public PKCE clients."
+              "description": "Optional Secret key holding the OIDC client secret; leave empty or null for public PKCE clients.",
+              "anyOf": [
+                { "type": "null" },
+                { "const": "" },
+                { "$ref": "#/definitions/k8sDataKey" }
+              ]
             },
             "ca": {
               "type": "object",
@@ -269,7 +294,7 @@
                 "enabled": { "type": "boolean" },
                 "secretName": { "type": "string" },
                 "configMapName": { "type": "string" },
-                "key": { "type": "string", "minLength": 1 }
+                "key": { "$ref": "#/definitions/k8sDataKey" }
               }
             }
           }
@@ -292,9 +317,11 @@
               "type": "string",
               "description": "Environment variable name that receives the encryption keys via secretKeyRef and is named by GATEWAY_FILE_ENCRYPTION_KEYS_ENV.",
               "pattern": "^[A-Z_][A-Z0-9_]{0,127}$",
-              "not": { "const": "GATEWAY_FILE_ENCRYPTION_KEYS_ENV" }
+              "not": {
+                "pattern": "^(GATEWAY_FILE_ENCRYPTION_KEYS_ENV|DATABASE_URL|DATABASE_URL_FILE|GATEWAY_LISTEN_DATABASE_URL|GATEWAY_REPORTING_DATABASE_URL|OPENAI_API_KEY|OPENAI_API_KEY_FILE|ANTHROPIC_API_KEY|ANTHROPIC_API_KEY_FILE|OMG_DB_.*|GATEWAY_OIDC_.*|GATEWAY_ENV|GATEWAY_LISTEN|GATEWAY_METRICS_ADDR|GATEWAY_PUBLIC_URL|GATEWAY_SECRET_ENV_ALLOWLIST|GATEWAY_SMTP_SECRET_ENV_ALLOWLIST|GATEWAY_ALERT_WEBHOOK_SECRET_ENV_ALLOWLIST|GATEWAY_TRUSTED_PROXIES|GATEWAY_INFERENCE_BASE_URL|GATEWAY_SESSION_LIFETIME|GATEWAY_SESSION_IDLE_TIMEOUT|GATEWAY_LOGIN_RATE_PER_MINUTE|GATEWAY_SMTP_HOST_ALLOWLIST|GATEWAY_REPORTING_MAX_LAG_SECONDS|GATEWAY_LOCAL_UPSTREAMS)$"
+              }
             },
-            "encryptionKeysKey": { "type": "string", "minLength": 1 }
+            "encryptionKeysKey": { "$ref": "#/definitions/k8sDataKey" }
           }
         }
       }
@@ -307,6 +334,7 @@
         "backoffLimit": { "type": "integer", "minimum": 0 },
         "activeDeadlineSeconds": { "type": "integer", "minimum": 1 },
         "resources": { "type": "object" },
+        "serviceAccountName": { "type": "string" },
         "nodeSelector": { "type": "object" },
         "tolerations": { "type": "array", "items": { "type": "object" } }
       }

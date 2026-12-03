@@ -288,7 +288,7 @@ in sync.
 Two layers decide where gateway pods may connect, and they should agree:
 
 - **The gateway** ([outbound connections](operations.md#outbound-connections)) refuses metadata, link-local and reserved addresses, allows loopback only in development and private networks only from `GATEWAY_EGRESS_PRIVATE_ALLOW`. Set it with `gateway.env`, for example `GATEWAY_EGRESS_PRIVATE_ALLOW: "10.42.0.0/16"` for an in-cluster IdP or S3 store. The SMTP relay must also be on `gateway.smtpHostAllowlist`.
-- **The NetworkPolicy** default-denies, then allows DNS, the database, TCP 443 and `networkPolicy.egress.extraEgress` (and renders a separate least-privilege policy for migration Job pods allowing DNS and direct PostgreSQL egress only, with all ingress denied). By default TCP 443 is restricted with `ipBlock` to public IPv4 and IPv6 addresses (excluding RFC 1918, CGNAT, link-local/metadata, loopback, IPv6 ULA and IPv4-mapped IPv6), so TCP 443 never opens cluster-internal pods or the Kubernetes API server. Narrow or customize it:
+- **The NetworkPolicy** default-denies, then allows DNS, the database, TCP 443 and `networkPolicy.egress.extraEgress` (and renders a separate least-privilege policy for migration Job pods allowing DNS and direct PostgreSQL egress on port 5432 only — targeting CNPG instance pods `cnpg.io/podRole: instance` in CNPG mode — with all ingress denied). By default TCP 443 is restricted with `ipBlock` to public IPv4 (`0.0.0.0/0` excluding unspecified, RFC 1918, CGNAT, loopback, link-local/metadata, benchmarking, multicast and reserved ranges) and global unicast IPv6 (`2000::/3` excluding Teredo, benchmarking, documentation and 6to4), so TCP 443 never opens cluster-internal pods, cloud metadata or the Kubernetes API server. Narrow or customize it:
 
   ```yaml
   networkPolicy:
@@ -297,8 +297,10 @@ Two layers decide where gateway pods may connect, and they should agree:
       # proxy, the in-cluster IdP) ...
       # httpsCidrs: ["203.0.113.0/24"]
       # ... or: customize 443 exclusions per address family (only families with
-      # listed exclusions are emitted, so IPv4-only exclusions keep IPv6 closed).
-      # Not allowed together with httpsCidrs.
+      # listed exclusions are emitted, so IPv4-only exclusions keep IPv6 closed;
+      # mandatory non-routable/metadata exclusions such as 169.254.0.0/16,
+      # 127.0.0.0/8, 0.0.0.0/8, fe80::/10, ::1/128, ::ffff:0:0/96 and
+      # fd00:ec2::/32 are always merged). Not allowed together with httpsCidrs.
       httpsExceptCidrs: ["10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "100.64.0.0/10", "fc00::/7"]
       # SMTP isn't opened by default (587/465/25): add your relay.
       extraEgress:
@@ -306,9 +308,9 @@ Two layers decide where gateway pods may connect, and they should agree:
           ports: [{ protocol: TCP, port: 587 }]
   ```
 
-  Instance metadata (`169.254.169.254`, `fd00:ec2::254`) and EKS Pod Identity (`169.254.170.23`) listen on port 80, which the default-deny already blocks. That matters because the AWS SDK's credential lookup uses its own HTTP client, outside the gateway's policy: with instance-metadata or Pod Identity credentials, add an `extraEgress` rule for that address on port 80. IRSA needs STS on 443 instead (the public endpoint or an STS VPC endpoint), so keep it reachable under `httpsCidrs`.
+  Instance metadata (`169.254.169.254`, `fd00:ec2::254`) and EKS Pod Identity (`169.254.170.23`) listen on port 80, which the default-deny already blocks, and link-local/metadata ranges are also excluded on port 443 both by default and under custom `httpsExceptCidrs`. That matters because the AWS SDK's credential lookup uses its own HTTP client, outside the gateway's policy: with instance-metadata or Pod Identity credentials, add an `extraEgress` rule for that address on port 80. IRSA needs STS on 443 instead (the public endpoint or an STS VPC endpoint), so keep it reachable under `httpsCidrs` or `extraEgress`.
 
-A private destination needs both: its network in `GATEWAY_EGRESS_PRIVATE_ALLOW` and, if `httpsCidrs` is set, in `httpsCidrs` (or an `extraEgress` rule). With AWS PrivateLink (interface endpoints for Bedrock, STS or S3), list the VPC range in both. Over Tailscale, list only the tailnet addresses you need, never all of `100.64.0.0/10`.
+A private destination needs both: its network in `GATEWAY_EGRESS_PRIVATE_ALLOW` and an explicit NetworkPolicy allowance — an `extraEgress` rule (preferred for in-cluster or private targets) or its range listed in `httpsCidrs` (since the default NetworkPolicy excludes private ranges on 443 even when `httpsCidrs` is empty). With AWS PrivateLink (interface endpoints for Bedrock, STS or S3), list the VPC range in both. Over Tailscale, list only the tailnet addresses you need, never all of `100.64.0.0/10`.
 
 ### Traces (#98)
 
@@ -590,8 +592,11 @@ backup to be lost — see #146 and `docs/operations.md` "Backups and restore" fo
 - **Gateway pods `CrashLoopBackOff` on `_FILE` secrets:** a variable and its `_FILE` companion are
   both set (the binary refuses to start); check that only one of `GATEWAY_OIDC_CLIENT_SECRET`/`_FILE`
   etc. is present (the chart only ever sets the `_FILE` form).
-- **NetworkPolicy blocks egress to a provider:** with `networkPolicy.egress.httpsCidrs` set, 443 reaches
-  only those networks; add the provider's range or an egress proxy (see [outbound traffic](#outbound-traffic)).
+- **NetworkPolicy blocks egress to a provider or IdP:** by default TCP 443 reaches public IPv4/IPv6
+  addresses only (excluding private, link-local/metadata and reserved ranges), and when
+  `networkPolicy.egress.httpsCidrs` is set it reaches only those networks. For a private or
+  in-cluster destination add an `extraEgress` rule or list the range in `httpsCidrs` alongside
+  `GATEWAY_EGRESS_PRIVATE_ALLOW` (see [outbound traffic](#outbound-traffic)).
   Email that never arrives with `connection` errors usually means SMTP isn't opened: add an
   `extraEgress` rule for the relay's port.
 - **The gateway refuses a destination** (`gateway_egress_denied_total`, a log naming

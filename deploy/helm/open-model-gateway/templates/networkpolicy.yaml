@@ -118,26 +118,63 @@ spec:
         - ipBlock:
             cidr: {{ . | quote }}
         {{- end }}
+        {{- else if not $except }}
+        # Default public-only ipBlock boundary: IPv4 excludes unspecified,
+        # private, CGNAT, loopback, link-local/metadata, benchmarking,
+        # multicast and reserved ranges; IPv6 allows global unicast 2000::/3
+        # minus Teredo, benchmarking, documentation and 6to4 (automatically
+        # closing ::/96, 64:ff9b::/96, fc00::/7, fe80::/10, fec0::/10, ff00::/8,
+        # ::1/128 and ::/128).
+        - ipBlock:
+            cidr: "0.0.0.0/0"
+            except:
+              - "0.0.0.0/8"
+              - "10.0.0.0/8"
+              - "100.64.0.0/10"
+              - "127.0.0.0/8"
+              - "169.254.0.0/16"
+              - "172.16.0.0/12"
+              - "192.168.0.0/16"
+              - "198.18.0.0/15"
+              - "224.0.0.0/4"
+              - "240.0.0.0/4"
+        - ipBlock:
+            cidr: "2000::/3"
+            except:
+              - "2001::/32"
+              - "2001:2::/48"
+              - "2001:db8::/32"
+              - "2002::/16"
+              - "3fff::/20"
         {{- else }}
-        {{- $effectiveExcept := $except }}
-        {{- if not $effectiveExcept }}
-        {{- $effectiveExcept = list "10.0.0.0/8" "172.16.0.0/12" "192.168.0.0/16" "100.64.0.0/10" "169.254.0.0/16" "127.0.0.0/8" "fc00::/7" "fe80::/10" "::1/128" "::ffff:0:0/96" }}
-        {{- end }}
         # Emit an address family only when exceptions are declared for it so
-        # IPv4-only exclusions never leave IPv6 ::/0 wide open (and vice versa).
+        # IPv4-only exclusions never leave IPv6 ::/0 wide open (and vice versa),
+        # and always merge mandatory non-routable/metadata exclusions.
+        {{- $mandatoryV4 := list "169.254.0.0/16" "127.0.0.0/8" "0.0.0.0/8" }}
+        {{- $mandatoryV6 := list "fe80::/10" "::1/128" "::ffff:0:0/96" "fd00:ec2::/32" }}
         {{- range (list "0.0.0.0/0" "::/0") }}
         {{- $all := . }}
+        {{- $isV6 := contains ":" $all }}
         {{- $matching := list }}
-        {{- range $effectiveExcept }}
-        {{- if eq (contains ":" .) (contains ":" $all) }}
+        {{- range $except }}
+        {{- if eq (contains ":" .) $isV6 }}
+        {{- if not (has . $matching) }}
         {{- $matching = append $matching . }}
         {{- end }}
         {{- end }}
-        {{- with $matching }}
+        {{- end }}
+        {{- if $matching }}
+        {{- $mandatory := $mandatoryV4 }}
+        {{- if $isV6 }}{{- $mandatory = $mandatoryV6 }}{{- end }}
+        {{- range $mandatory }}
+        {{- if not (has . $matching) }}
+        {{- $matching = append $matching . }}
+        {{- end }}
+        {{- end }}
         - ipBlock:
             cidr: {{ $all | quote }}
             except:
-              {{- range . }}
+              {{- range $matching }}
               - {{ . | quote }}
               {{- end }}
         {{- end }}
@@ -174,15 +211,19 @@ spec:
         - { protocol: TCP, port: 53 }
     {{- end }}
     {{- if .Values.cnpg.cluster.enabled }}
+    # Target CNPG PostgreSQL instance pods only (never PgBouncer Pooler pods,
+    # which also carry cnpg.io/cluster).
     - to:
         - podSelector:
             matchLabels:
               cnpg.io/cluster: {{ include "omg.cnpg.clusterName" . }}
+              cnpg.io/podRole: instance
       ports:
         - { protocol: TCP, port: 5432 }
     {{- else }}
+    # External database: migrations connect directly to PostgreSQL on 5432
+    # (never through a transaction-mode pooler on 6432).
     - ports:
         - { protocol: TCP, port: 5432 }
-        - { protocol: TCP, port: 6432 }
     {{- end }}
 {{- end }}

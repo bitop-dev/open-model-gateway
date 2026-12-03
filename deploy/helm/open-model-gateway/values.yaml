@@ -247,17 +247,21 @@ networkPolicy:
     dns: true
     # Allowed outbound 443 (OIDC issuer, provider APIs, S3). When both
     # httpsCidrs and httpsExceptCidrs are empty, the chart restricts 443 with
-    # ipBlock to public IPv4/IPv6 ranges (excluding RFC 1918, CGNAT,
-    # link-local/metadata, loopback, IPv6 ULA and IPv4-mapped IPv6) so TCP 443
-    # never opens cluster-internal pods or the Kubernetes API server.
+    # ipBlock to public IPv4 (0.0.0.0/0 excluding unspecified, RFC 1918, CGNAT,
+    # loopback, link-local/metadata, benchmarking, multicast and reserved
+    # ranges) and global unicast IPv6 (2000::/3 excluding Teredo, benchmarking,
+    # documentation and 6to4) so TCP 443 never opens cluster-internal pods,
+    # metadata or the Kubernetes API server.
     allowHttpsEgress: true
     # Explicit destinations 443 may reach (for example provider ranges or an
     # egress proxy). Overrides the default public-only ipBlock exclusions.
     httpsCidrs: []
     # With httpsCidrs empty: 443 anywhere except these, per address family.
-    # Only address families that list at least one exception are emitted, so
-    # IPv4-only exclusions never leave IPv6 ::/0 open. Not allowed together
-    # with httpsCidrs.
+    # Only address families that list at least one exception are emitted (so
+    # IPv4-only exclusions never leave IPv6 ::/0 open), and mandatory
+    # non-routable/metadata exclusions (169.254.0.0/16, 127.0.0.0/8, 0.0.0.0/8
+    # for IPv4; fe80::/10, ::1/128, ::ffff:0:0/96, fd00:ec2::/32 for IPv6) are
+    # always merged. Not allowed together with httpsCidrs.
     httpsExceptCidrs: []
     # Further rules, for example SMTP to your relay:
     #   - to: [{ ipBlock: { cidr: 203.0.113.25/32 } }]
@@ -368,6 +372,9 @@ migrations:
     limits:
       cpu: "1"
       memory: 512Mi
+  # Optional dedicated ServiceAccount for migration Jobs; empty shares the
+  # gateway ServiceAccount (with automountServiceAccountToken: false).
+  serviceAccountName: ""
   # Falls back to gateway.nodeSelector / gateway.tolerations when empty.
   nodeSelector: {}
   tolerations: []

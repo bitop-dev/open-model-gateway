@@ -417,7 +417,7 @@ function shutdownBudget(rendered) {
       assert.ok(!own[1], `${key} comes from a reference the chart cannot read`);
       return Number(own[2]);
     }
-    const mapped = configMaps.match(new RegExp(`^  ${key}: "?(\\d+)"?$`, "m"));
+    const mapped = configMaps.match(new RegExp(`^  "?${key}"?: "?(\\d+)"?$`, "m"));
     return mapped ? Number(mapped[1]) : fallback;
   };
   const drain = setting("GATEWAY_SHUTDOWN_DRAIN_SECONDS",
@@ -471,7 +471,7 @@ test("liveness is asked on the metrics listener, readiness on the public port (#
   assert.match(probe("readinessProbe"), /path: \/health\/ready\s+port: http/);
   assert.match(deployment, /- name: metrics\s+containerPort: 9464/);
   const [config] = docsOfKind(rendered, "ConfigMap");
-  assert.match(config, /GATEWAY_METRICS_ADDR: "0\.0\.0\.0:9464"/, "the listener liveness asks is configured");
+  assert.match(config, /"GATEWAY_METRICS_ADDR": "0\.0\.0\.0:9464"/, "the listener liveness asks is configured");
   // A metrics listener the kubelet cannot reach on 9464 would fail every
   // liveness probe: refused at render time, not found by restarts.
   const base = ["-f", join(chart, "ci/external-db-values.yaml")];
@@ -615,23 +615,40 @@ test("HTTPS egress restricts 443 with ipBlock by default, narrows per family, an
   const defaults = egress([]);
   assert.match(defaults, /port: 443/);
   // Default 443 egress must never omit `to:` (which would open cluster-internal pods and the Kubernetes API).
-  assert.match(defaults, /cidr: "0\.0\.0\.0\/0"\n\s+except:\n[\s\S]*- "10\.0\.0\.0\/8"[\s\S]*- "172\.16\.0\.0\/12"[\s\S]*- "192\.168\.0\.0\/16"[\s\S]*- "100\.64\.0\.0\/10"[\s\S]*- "169\.254\.0\.0\/16"[\s\S]*- "127\.0\.0\.0\/8"/);
-  assert.match(defaults, /cidr: "::\/0"\n\s+except:\n[\s\S]*- "fc00::\/7"[\s\S]*- "fe80::\/10"[\s\S]*- "::1\/128"[\s\S]*- "::ffff:0:0\/96"/);
+  assert.match(
+    defaults,
+    /cidr: "0\.0\.0\.0\/0"\n\s+except:\n[\s\S]*- "0\.0\.0\.0\/8"[\s\S]*- "10\.0\.0\.0\/8"[\s\S]*- "100\.64\.0\.0\/10"[\s\S]*- "127\.0\.0\.0\/8"[\s\S]*- "169\.254\.0\.0\/16"[\s\S]*- "172\.16\.0\.0\/12"[\s\S]*- "192\.168\.0\.0\/16"[\s\S]*- "198\.18\.0\.0\/15"[\s\S]*- "224\.0\.0\.0\/4"[\s\S]*- "240\.0\.0\.0\/4"/,
+  );
+  // Default IPv6 restricts to global unicast 2000::/3 minus non-public/translation ranges.
+  assert.match(
+    defaults,
+    /cidr: "2000::\/3"\n\s+except:\n[\s\S]*- "2001::\/32"[\s\S]*- "2001:2::\/48"[\s\S]*- "2001:db8::\/32"[\s\S]*- "2002::\/16"[\s\S]*- "3fff::\/20"/,
+  );
+  assert.doesNotMatch(defaults, /cidr: "::\/0"/, "default IPv6 rule uses 2000::/3 instead of ::/0");
   const narrowed = egress(["--set-json", 'networkPolicy.egress.httpsCidrs=["203.0.113.0/24","2001:db8::/32"]']);
   assert.match(narrowed, /cidr: "203\.0\.113\.0\/24"/);
   assert.match(narrowed, /cidr: "2001:db8::\/32"/);
-  assert.doesNotMatch(narrowed, /except:|0\.0\.0\.0\/0|::\/0/);
-  // Anywhere except the private ranges, per address family.
+  assert.doesNotMatch(narrowed, /except:|0\.0\.0\.0\/0|::\/0|2000::\/3/);
+  // Anywhere except the private ranges, per address family, always merging mandatory non-routable exclusions.
   const publicOnly = egress(["--set-json", 'networkPolicy.egress.httpsExceptCidrs=["10.0.0.0/8","192.168.0.0/16","fc00::/7"]']);
-  assert.match(publicOnly, /cidr: "0\.0\.0\.0\/0"\n\s+except:\n\s+- "10\.0\.0\.0\/8"\n\s+- "192\.168\.0\.0\/16"/);
-  assert.match(publicOnly, /cidr: "::\/0"\n\s+except:\n\s+- "fc00::\/7"/);
+  assert.match(
+    publicOnly,
+    /cidr: "0\.0\.0\.0\/0"\n\s+except:\n\s+- "10\.0\.0\.0\/8"\n\s+- "192\.168\.0\.0\/16"\n\s+- "169\.254\.0\.0\/16"\n\s+- "127\.0\.0\.0\/8"\n\s+- "0\.0\.0\.0\/8"/,
+  );
+  assert.match(
+    publicOnly,
+    /cidr: "::\/0"\n\s+except:\n\s+- "fc00::\/7"\n\s+- "fe80::\/10"\n\s+- "::1\/128"\n\s+- "::ffff:0:0\/96"\n\s+- "fd00:ec2::\/32"/,
+  );
   // IPv4-only exceptions must not open IPv6 ::/0; IPv6-only must not open IPv4 0.0.0.0/0.
   const ipv4Only = egress(["--set-json", 'networkPolicy.egress.httpsExceptCidrs=["10.0.0.0/8","192.168.0.0/16"]']);
-  assert.match(ipv4Only, /cidr: "0\.0\.0\.0\/0"\n\s+except:\n\s+- "10\.0\.0\.0\/8"\n\s+- "192\.168\.0\.0\/16"/);
-  assert.doesNotMatch(ipv4Only, /cidr: "::\/0"/);
+  assert.match(ipv4Only, /cidr: "0\.0\.0\.0\/0"\n\s+except:\n\s+- "10\.0\.0\.0\/8"\n\s+- "192\.168\.0\.0\/16"\n\s+- "169\.254\.0\.0\/16"\n\s+- "127\.0\.0\.0\/8"\n\s+- "0\.0\.0\.0\/8"/);
+  assert.doesNotMatch(ipv4Only, /cidr: "::\/0"|cidr: "2000::\/3"/);
   const ipv6Only = egress(["--set-json", 'networkPolicy.egress.httpsExceptCidrs=["fc00::/7"]']);
-  assert.match(ipv6Only, /cidr: "::\/0"\n\s+except:\n\s+- "fc00::\/7"/);
+  assert.match(ipv6Only, /cidr: "::\/0"\n\s+except:\n\s+- "fc00::\/7"\n\s+- "fe80::\/10"\n\s+- "::1\/128"\n\s+- "::ffff:0:0\/96"\n\s+- "fd00:ec2::\/32"/);
   assert.doesNotMatch(ipv6Only, /cidr: "0\.0\.0\.0\/0"/);
+  // Duplicate mandatory exclusions in user input are deduplicated cleanly.
+  const deduped = egress(["--set-json", 'networkPolicy.egress.httpsExceptCidrs=["169.254.0.0/16","10.0.0.0/8"]']);
+  assert.equal(deduped.match(/"169\.254\.0\.0\/16"/g)?.length, 1);
   // Both together could put an exception outside its CIDR, which the API server rejects.
   assert.throws(() => egress(["--set-json", 'networkPolicy.egress.httpsCidrs=["10.0.0.0/8"]', "--set-json", 'networkPolicy.egress.httpsExceptCidrs=["169.254.169.254/32"]']), /applies only when httpsCidrs is empty/);
   for (const doc of [defaults, narrowed, publicOnly, ipv4Only, ipv6Only]) assert.doesNotMatch(doc, /port: 587/, "SMTP is opened only through extraEgress");
@@ -650,9 +667,9 @@ test("trace export settings (#98 PR 3) reach the gateway container only, never t
     "--set", "gateway.env.GATEWAY_TRACES_OTLP_HEADERS_ENV=GATEWAY_TRACES_HEADERS",
   ]);
   const [configMap] = docsOfKind(set, "ConfigMap");
-  assert.match(configMap, /GATEWAY_TRACES_OTLP_URL: "https:\/\/collector\.observability\.svc\.cluster\.local:4318\/v1\/traces"/);
-  assert.match(configMap, /GATEWAY_TRACES_SAMPLE_RATIO: "0\.05"/);
-  assert.match(configMap, /GATEWAY_TRACES_OTLP_HEADERS_ENV: "GATEWAY_TRACES_HEADERS"/);
+  assert.match(configMap, /"GATEWAY_TRACES_OTLP_URL": "https:\/\/collector\.observability\.svc\.cluster\.local:4318\/v1\/traces"/);
+  assert.match(configMap, /"GATEWAY_TRACES_SAMPLE_RATIO": "0\.05"/);
+  assert.match(configMap, /"GATEWAY_TRACES_OTLP_HEADERS_ENV": "GATEWAY_TRACES_HEADERS"/);
 
   const [deployment] = docsOfKind(set, "Deployment").filter((d) => /component: migrate/.test(d) === false);
   assert.match(deployment, /configMapRef:\s+name: omg-test[\w-]*/, "the gateway container must read the ConfigMap via envFrom");
@@ -679,8 +696,8 @@ test("the actual secret header value for GATEWAY_TRACES_OTLP_HEADERS_ENV reaches
   // value), but must never define GATEWAY_TRACES_HEADERS itself as a key:
   // that would mean the chart put the secret-bearing value in the shared,
   // unencrypted ConfigMap instead of a Secret.
-  assert.doesNotMatch(configMap, /^\s*GATEWAY_TRACES_HEADERS:/m, "the header value's own variable must never become a ConfigMap key");
-  assert.match(configMap, /GATEWAY_TRACES_OTLP_HEADERS_ENV: "GATEWAY_TRACES_HEADERS"/, "the ConfigMap may still name which variable carries the secret");
+  assert.doesNotMatch(configMap, /^\s*"?GATEWAY_TRACES_HEADERS"?:/m, "the header value's own variable must never become a ConfigMap key");
+  assert.match(configMap, /"GATEWAY_TRACES_OTLP_HEADERS_ENV": "GATEWAY_TRACES_HEADERS"/, "the ConfigMap may still name which variable carries the secret");
   const [deployment] = docsOfKind(rendered, "Deployment");
   assert.match(deployment, /secretRef:\s+name: omg-trace-headers/);
 });
@@ -1072,14 +1089,14 @@ test("the OIDC issuer's private CA is mounted for GATEWAY_OIDC_CA_FILE from one 
   const [plain] = docsOfKind(helmTemplate(base), "Deployment");
   assert.doesNotMatch(plain, /GATEWAY_OIDC_CA_FILE|oidc-ca/);
   for (const [source, flag, volume] of [
-    ["Secret", "secrets.oidc.ca.secretName=issuer-ca", /- name: oidc-ca\n\s+secret:\n\s+secretName: issuer-ca\n\s+defaultMode: 0400\n\s+items:\n\s+- key: roots.pem\n\s+path: roots.pem/],
-    ["ConfigMap", "secrets.oidc.ca.configMapName=issuer-ca", /- name: oidc-ca\n\s+configMap:\n\s+name: issuer-ca\n\s+items:\n\s+- key: roots.pem\n\s+path: roots.pem/],
+    ["Secret", "secrets.oidc.ca.secretName=issuer-ca", /- name: oidc-ca\n\s+secret:\n\s+secretName: "issuer-ca"\n\s+defaultMode: 288\n\s+items:\n\s+- key: "roots\.pem"\n\s+path: "roots\.pem"/],
+    ["ConfigMap", "secrets.oidc.ca.configMapName=issuer-ca", /- name: oidc-ca\n\s+configMap:\n\s+name: "issuer-ca"\n\s+items:\n\s+- key: "roots\.pem"\n\s+path: "roots\.pem"/],
   ]) {
     const [deployment] = docsOfKind(
       helmTemplate([...base, "--set", "secrets.oidc.ca.enabled=true", "--set", flag, "--set", "secrets.oidc.ca.key=roots.pem"]),
       "Deployment",
     );
-    assert.match(deployment, /- name: GATEWAY_OIDC_CA_FILE\n\s+value: \/var\/run\/omg-secrets\/oidc-ca\/roots.pem/, source);
+    assert.match(deployment, /- name: GATEWAY_OIDC_CA_FILE\n\s+value: "\/var\/run\/omg-secrets\/oidc-ca\/roots\.pem"/, source);
     assert.match(deployment, /- name: oidc-ca\n\s+mountPath: \/var\/run\/omg-secrets\/oidc-ca\n\s+readOnly: true/, source);
     assert.match(deployment, volume, source);
     // Only the gateway container gets it; the schema-wait init container does not.
@@ -1121,7 +1138,7 @@ function imageMemory(rendered) {
       assert.ok(!own[1], `${key} comes from a reference the chart cannot read`);
       return Number(own[2]);
     }
-    const mapped = configMaps.match(new RegExp(`^  ${key}: "?(\\d+)"?$`, "m"));
+    const mapped = configMaps.match(new RegExp(`^  "?${key}"?: "?(\\d+)"?$`, "m"));
     return mapped ? Number(mapped[1]) : fallback;
   };
   const MIB = 1024 * 1024;
@@ -1149,7 +1166,7 @@ test("secrets.fileStore wires GATEWAY_FILE_ENCRYPTION_KEYS_ENV to a variable nam
     assert.match(deployment, /- name: GATEWAY_FILE_ENCRYPTION_KEYS_ENV\n\s+value: "GATEWAY_FILE_ENCRYPTION_KEYS"/, profile);
     assert.match(
       deployment,
-      /- name: GATEWAY_FILE_ENCRYPTION_KEYS\n\s+valueFrom:\n\s+secretKeyRef:\n\s+name: gateway-filestore-keys\n\s+key: GATEWAY_FILE_ENCRYPTION_KEYS/,
+      /- name: GATEWAY_FILE_ENCRYPTION_KEYS\n\s+valueFrom:\n\s+secretKeyRef:\n\s+name: "gateway-filestore-keys"\n\s+key: "GATEWAY_FILE_ENCRYPTION_KEYS"/,
       profile,
     );
   }
@@ -1164,12 +1181,23 @@ test("secrets.fileStore wires GATEWAY_FILE_ENCRYPTION_KEYS_ENV to a variable nam
   assert.match(custom, /- name: GATEWAY_FILE_ENCRYPTION_KEYS_ENV\n\s+value: "GATEWAY_FILE_KEYS"/);
   assert.match(
     custom,
-    /- name: GATEWAY_FILE_KEYS\n\s+valueFrom:\n\s+secretKeyRef:\n\s+name: gateway-filestore-keys\n\s+key: MASTER_KEYS/,
+    /- name: GATEWAY_FILE_KEYS\n\s+valueFrom:\n\s+secretKeyRef:\n\s+name: "gateway-filestore-keys"\n\s+key: "MASTER_KEYS"/,
   );
-  assertHelmRefuses(
-    [...profiles.cnpg, "--set", "secrets.fileStore.encryptionKeysEnvVar=GATEWAY_FILE_ENCRYPTION_KEYS_ENV"],
-    /encryptionKeysEnvVar/,
-  );
+  for (const colliding of [
+    "GATEWAY_FILE_ENCRYPTION_KEYS_ENV",
+    "DATABASE_URL",
+    "GATEWAY_LISTEN_DATABASE_URL",
+    "GATEWAY_REPORTING_DATABASE_URL",
+    "GATEWAY_OIDC_ISSUER",
+    "OMG_DB_RUNTIME_PASSWORD",
+    "OPENAI_API_KEY_FILE",
+    "ANTHROPIC_API_KEY_FILE",
+  ]) {
+    assertHelmRefuses(
+      [...profiles.cnpg, "--set", `secrets.fileStore.encryptionKeysEnvVar=${colliding}`],
+      /encryptionKeysEnvVar/,
+    );
+  }
   assertHelmRefuses(
     [...profiles.cnpg, "--set", "secrets.fileStore.encryptionKeysEnvVar=bad:name"],
     /encryptionKeysEnvVar/,
@@ -1177,6 +1205,15 @@ test("secrets.fileStore wires GATEWAY_FILE_ENCRYPTION_KEYS_ENV to a variable nam
   assertHelmRefuses(
     [...profiles.cnpg, "--set", "secrets.fileStore.existingSecret="],
     /secrets\.fileStore\.existingSecret is required/,
+  );
+  // Defining the fileStore target variable in gateway.env (ConfigMap) is refused.
+  assertHelmRefuses(
+    [
+      ...profiles.cnpg,
+      "--set", "secrets.fileStore.encryptionKeysEnvVar=CUSTOM_FILE_RING",
+      "--set", "gateway.env.CUSTOM_FILE_RING=k1:abc",
+    ],
+    /CUSTOM_FILE_RING|ConfigMap|secret/i,
   );
 });
 
@@ -1215,11 +1252,11 @@ test("public PKCE OIDC clients omit clientSecretKey cleanly without breaking OID
       ]),
       "Deployment",
     );
-    assert.match(deployment, /- name: GATEWAY_OIDC_ISSUER\n\s+valueFrom:\n\s+secretKeyRef:\n\s+name: gateway-oidc/);
-    assert.match(deployment, /- name: GATEWAY_OIDC_CLIENT_ID\n\s+valueFrom:\n\s+secretKeyRef:\n\s+name: gateway-oidc/);
+    assert.match(deployment, /- name: GATEWAY_OIDC_ISSUER\n\s+valueFrom:\n\s+secretKeyRef:\n\s+name: "gateway-oidc"/);
+    assert.match(deployment, /- name: GATEWAY_OIDC_CLIENT_ID\n\s+valueFrom:\n\s+secretKeyRef:\n\s+name: "gateway-oidc"/);
     assert.doesNotMatch(deployment, /GATEWAY_OIDC_CLIENT_SECRET_FILE/, clear);
     assert.doesNotMatch(deployment, /name: oidc-secret/, clear);
-    assert.match(deployment, /- name: GATEWAY_OIDC_CA_FILE\n\s+value: \/var\/run\/omg-secrets\/oidc-ca\/ca\.crt/, clear);
+    assert.match(deployment, /- name: GATEWAY_OIDC_CA_FILE\n\s+value: "\/var\/run\/omg-secrets\/oidc-ca\/ca\.crt"/, clear);
   }
   assertHelmRefuses(
     [...profiles.cnpg, "--set", "secrets.oidc.existingSecret="],
@@ -1236,22 +1273,24 @@ test("migrate Job includes serviceAccountName, imagePullSecrets, nodeSelector an
     "--set-json", 'gateway.tolerations=[{"key":"workload","operator":"Equal","value":"gateway","effect":"NoSchedule"}]',
   ]);
   const [job] = docsOfKind(rendered, "Job");
-  assert.match(job, /^      serviceAccountName: omg-test-open-model-gateway$/m);
+  assert.match(job, /^      serviceAccountName: "omg-test-open-model-gateway"$/m);
   assert.match(job, /^      imagePullSecrets:\n        - name: regcred$/m);
   assert.match(job, /^      nodeSelector:\n        kubernetes\.io\/arch: arm64$/m);
   assert.match(job, /^      tolerations:\n        - effect: NoSchedule\n          key: workload\n          operator: Equal\n          value: gateway$/m);
 
-  // Explicit migrations.nodeSelector/tolerations override gateway scheduling when set.
+  // Explicit migrations.serviceAccountName/nodeSelector/tolerations override gateway defaults when set.
   const [overrideJob] = docsOfKind(
     helmTemplate([
       ...profiles.cnpg,
       "--set", "migrations.run=true",
+      "--set", "migrations.serviceAccountName=omg-migrator-sa",
       "--set-json", 'gateway.nodeSelector={"pool":"gateway"}',
       "--set-json", 'migrations.nodeSelector={"pool":"migrate"}',
       "--set-json", 'migrations.tolerations=[{"key":"migrate-only","operator":"Exists","effect":"NoSchedule"}]',
     ]),
     "Job",
   );
+  assert.match(overrideJob, /^      serviceAccountName: "omg-migrator-sa"$/m);
   assert.match(overrideJob, /^      nodeSelector:\n        pool: migrate$/m);
   assert.match(overrideJob, /^      tolerations:\n        - effect: NoSchedule\n          key: migrate-only\n          operator: Exists$/m);
 });
@@ -1263,14 +1302,14 @@ test("NetworkPolicy includes least-privilege egress coverage for migrate Jobs (#
   assert.match(cnpgMigrate, /app\.kubernetes\.io\/component: migrate/);
   assert.match(cnpgMigrate, /policyTypes: \[Ingress, Egress\]/);
   assert.match(cnpgMigrate, /port: 53/);
-  assert.match(cnpgMigrate, /cnpg\.io\/cluster: omg-test-open-model-gateway-db[\s\S]*port: 5432/);
+  assert.match(cnpgMigrate, /cnpg\.io\/cluster: omg-test-open-model-gateway-db\n\s+cnpg\.io\/podRole: instance[\s\S]*port: 5432/);
   assert.doesNotMatch(cnpgMigrate, /port: 443|cnpg\.io\/poolerName|ingress:/, "migrate needs DNS and direct primary DB only");
 
   const extPolicies = docsOfKind(helmTemplate(profiles["external-db"]), "NetworkPolicy");
   const extMigrate = extPolicies.find((p) => /name: omg-test-open-model-gateway-migrate$/m.test(p));
   assert.ok(extMigrate, "expected a migrate NetworkPolicy in external-db mode");
-  assert.match(extMigrate, /port: 5432[\s\S]*port: 6432/);
-  assert.doesNotMatch(extMigrate, /port: 443/);
+  assert.match(extMigrate, /port: 5432/);
+  assert.doesNotMatch(extMigrate, /port: 6432|port: 443/, "migrations connect directly to PostgreSQL, never a transaction-mode pooler");
 
   // Spark replicas values continue to render cleanly with NetworkPolicy both enabled and disabled.
   for (const enabled of ["true", "false"]) {
@@ -1282,8 +1321,8 @@ test("NetworkPolicy includes least-privilege egress coverage for migrate Jobs (#
   }
 });
 
-test("values.schema.json validates barmanObjectStore, rejects typos, and blocks secrets in gateway.env (#971)", () => {
-  // barmanObjectStore: inline S3 credential strings and typo fields are refused.
+test("values.schema.json validates barmanObjectStore, rejects typos, and blocks secrets and YAML injection in gateway.env (#971)", () => {
+  // barmanObjectStore: inline S3 credential strings, typo fields, and blank destinationPath are refused.
   assertHelmRefuses(
     [
       ...profiles.cnpg,
@@ -1302,10 +1341,12 @@ test("values.schema.json validates barmanObjectStore, rejects typos, and blocks 
     ],
     /barmanObjectStore|unknownTypoField|additionalProperties|values don't meet the specifications/i,
   );
-  assertHelmRefuses(
-    [...profiles.cnpg, "--set", "cnpg.cluster.backup.enabled=true"],
-    /barmanObjectStore\.destinationPath is required/,
-  );
+  for (const extra of [[], ["--set-string", "cnpg.cluster.backup.barmanObjectStore.destinationPath=   "]]) {
+    assertHelmRefuses(
+      [...profiles.cnpg, "--set", "cnpg.cluster.backup.enabled=true", ...extra],
+      /barmanObjectStore\.destinationPath is required/,
+    );
+  }
 
   // Top-level and nested typos are rejected.
   for (const typo of [
@@ -1318,15 +1359,53 @@ test("values.schema.json validates barmanObjectStore, rejects typos, and blocks 
     assertHelmRefuses([...profiles.cnpg, "--set", typo], /additionalProperties|values don't meet the specifications/i);
   }
 
-  // Plaintext secrets in gateway.env (ConfigMap) are rejected.
+  // YAML key injection in gateway.env is rejected.
+  for (const injected of [
+    '{"BAD KEY":"x"}',
+    '{"BAD:KEY":"x"}',
+    '{"BAD\\nINJECTED: yes":"x"}',
+    '{"1STARTS_WITH_DIGIT":"x"}',
+  ]) {
+    assertHelmRefuses(
+      [...profiles.cnpg, "--set-json", `gateway.env=${injected}`],
+      /gateway\.env|values don't meet the specifications/i,
+    );
+  }
+
+  // Invalid Secret/ConfigMap keys (including path traversal) are rejected.
+  for (const badKey of [
+    "secrets.oidc.clientSecretKey=..",
+    "secrets.oidc.clientSecretKey=.",
+    "secrets.oidc.clientSecretKey=../escape",
+    "secrets.oidc.ca.key=dir/ca.crt",
+    "secrets.providers.openaiApiKey.key=bad key",
+    "secrets.fileStore.encryptionKeysKey=bad:key",
+  ]) {
+    assertHelmRefuses([...profiles.cnpg, "--set", badKey], /values don't meet the specifications/i);
+  }
+
+  // Plaintext secrets in gateway.env (ConfigMap) are rejected, including bare, infixed, lowercase, AWS, and OTLP header variants.
   for (const badEnv of [
     "gateway.env.DATABASE_URL=postgres://user:pw@host:5432/db",
+    "gateway.env.database_url=postgres://user:pw@host:5432/db",
     "gateway.env.GATEWAY_OIDC_CLIENT_SECRET=shh",
+    "gateway.env.gateway_oidc_client_secret=shh",
+    "gateway.env.SECRET=shh",
+    "gateway.env.MY_SECRET_VALUE=shh",
+    "gateway.env.PASSWORD=pw",
+    "gateway.env.MY_CUSTOM_PASSWORD=pw",
     "gateway.env.OPENAI_API_KEY=sk-test",
     "gateway.env.ANTHROPIC_API_KEY=sk-ant-test",
+    "gateway.env.AWS_ACCESS_KEY_ID=AKIAEXAMPLE",
+    "gateway.env.AWS_SECRET_ACCESS_KEY=secret",
     "gateway.env.GATEWAY_FILE_ENCRYPTION_KEYS=k1:abc",
-    "gateway.env.MY_CUSTOM_PASSWORD=pw",
     "gateway.env.SCIM_TOKEN=tok",
+    "gateway.env.AUTH_TOKEN_V2=tok",
+    "gateway.env.OTEL_EXPORTER_OTLP_HEADERS=Authorization=Bearer x",
+    "gateway.env.OTEL_EXPORTER_OTLP_TRACES_HEADERS=Authorization=Bearer x",
+    "gateway.env.GATEWAY_TRACES_OTLP_HEADERS=Authorization=Bearer x",
+    "gateway.env.GATEWAY_SECRET_ENV_ALLOWLIST=PROVIDER_CREDS",
+    "gateway.env.GATEWAY_SMTP_SECRET_ENV_ALLOWLIST=SMTP_CREDS",
   ]) {
     assertHelmRefuses([...profiles.cnpg, "--set", badEnv], /gateway\.env|values don't meet the specifications/i);
   }
@@ -1347,17 +1426,45 @@ test("values.schema.json validates barmanObjectStore, rejects typos, and blocks 
     ],
     /PROVIDER_CREDS.*extraEnvFrom|secret/i,
   );
+  // Defense in depth: even with --skip-schema-validation, gateway.env allowlist bypasses are rejected by configmap.yaml.
+  const bypass = spawnSync(
+    "helm",
+    [
+      "template", "omg-test", chart, ...profiles.cnpg, "--skip-schema-validation",
+      "--set", "gateway.env.GATEWAY_SECRET_ENV_ALLOWLIST=PROVIDER_CREDS",
+      "--set", "gateway.env.PROVIDER_CREDS=literal-secret",
+    ],
+    { encoding: "utf8", timeout: 30_000 },
+  );
+  assert.notEqual(bypass.status, 0);
+  assert.match(bypass.stderr, /PROVIDER_CREDS|GATEWAY_SECRET_ENV_ALLOWLIST/);
 });
 
-test("/tmp uses Memory-backed emptyDir and mounted secret volumes set defaultMode 0400 (#971)", () => {
+test("/tmp uses Memory-backed emptyDir and mounted secret volumes set decimal defaultMode 288 (0440) with fsGroup (#971)", () => {
   const [deployment] = docsOfKind(helmTemplate(profiles["external-db"]), "Deployment");
   assert.match(deployment, /- name: tmp\n\s+emptyDir:\n\s+medium: Memory\n\s+sizeLimit: 16Mi/);
   for (const volume of ["oidc-secret", "openai-secret", "anthropic-secret"]) {
-    assert.match(deployment, new RegExp(`- name: ${volume}\\n\\s+secret:\\n\\s+secretName: [^\\n]+\\n\\s+defaultMode: 0400`), volume);
+    assert.match(deployment, new RegExp(`- name: ${volume}\\n\\s+secret:\\n\\s+secretName: "[^"\\n]+"\\n\\s+defaultMode: 288`), volume);
   }
+  // Secret volume mounts require fsGroup so the non-root gateway can read root-owned 0440 files.
+  assertHelmRefuses(
+    [...profiles["external-db"], "--set", "gateway.podSecurityContext.fsGroup=null"],
+    /fsGroup/,
+  );
+  // Without any mounted secret volume, null fsGroup is accepted.
+  helmTemplate([
+    ...profiles.cnpg,
+    "--set", "secrets.oidc.clientSecretKey=",
+    "--set", "gateway.podSecurityContext.fsGroup=null",
+  ]);
 });
 
-test("CNPG password URL-character rules and TLS defaults are accurately documented (#971)", () => {
+test("NOTES.txt uses singular grammar when CNPG pooler is disabled (#971)", () => {
+  const notes = readFileSync(join(chart, "templates/NOTES.txt"), "utf8");
+  assert.match(notes, /and Pooler \([^)]+\) were\{\{ else \}\}A CNPG Cluster \([^)]+\) was\{\{ end \}\} rendered\./);
+});
+
+test("CNPG password URL-character rules, TLS defaults, and default 443 egress are accurately documented (#971)", () => {
   const values = readFileSync(join(chart, "values.yaml"), "utf8");
   const docs = readFileSync(join(root, "docs/kubernetes.md"), "utf8");
   assert.doesNotMatch(values, /CNPG does not enable TLS on the client port by default/i);
@@ -1365,4 +1472,5 @@ test("CNPG password URL-character rules and TLS defaults are accurately document
   assert.doesNotMatch(docs, /openssl rand -base64/, "base64 generates '/' which breaks postgres:// URLs");
   assert.doesNotMatch(docs, /URL-encode it yourself/, "percent-encoding breaks CNPG password equality");
   assert.match(docs, /openssl rand -hex 32/);
+  assert.doesNotMatch(docs, /and, if `httpsCidrs` is set, in `httpsCidrs`/, "default NetworkPolicy blocks private ranges even when httpsCidrs is empty");
 });
