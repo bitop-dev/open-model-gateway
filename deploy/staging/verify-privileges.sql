@@ -1404,6 +1404,15 @@ BEGIN
  BEGIN INSERT INTO guardrail_events(id,root_request_id,workspace_id,api_key_id,operation,model,stage,rule_set_id,rule_id,revision,layer,detector_kind,category,action,count,refuses)
   VALUES(gen_random_uuid(),gen_random_uuid(),personal,k,'chat_completions','probe-model','input',gen_random_uuid(),gen_random_uuid(),1,'type_default','pattern','secret','blocked',1,true);
   RAISE EXCEPTION 'guardrail event names another workspace''s key'; EXCEPTION WHEN foreign_key_violation THEN NULL; END;
+ -- #960 (0108): optional client-supplied session and app labels on guardrail decisions.
+ INSERT INTO guardrail_events(id,root_request_id,workspace_id,api_key_id,operation,model,stage,rule_set_id,rule_id,revision,layer,detector_kind,category,action,count,refused,refuses,client_session_id,client_app)
+  VALUES(gen_random_uuid(),gen_random_uuid(),ws,k,'chat_completions','probe-model','input',gen_random_uuid(),gen_random_uuid(),1,'type_default','pattern','secret','blocked',1,true,true,'probe session','Probe app');
+ BEGIN INSERT INTO guardrail_events(id,root_request_id,workspace_id,api_key_id,operation,model,stage,rule_set_id,rule_id,revision,layer,detector_kind,category,action,count,refuses,client_session_id)
+  VALUES(gen_random_uuid(),gen_random_uuid(),ws,k,'chat_completions','probe-model','input',gen_random_uuid(),gen_random_uuid(),1,'type_default','pattern','secret','blocked',1,true,' padded');
+  RAISE EXCEPTION 'guardrail event session label constraint absent'; EXCEPTION WHEN check_violation THEN NULL; END;
+ BEGIN INSERT INTO guardrail_events(id,root_request_id,workspace_id,api_key_id,operation,model,stage,rule_set_id,rule_id,revision,layer,detector_kind,category,action,count,refuses,client_app)
+  VALUES(gen_random_uuid(),gen_random_uuid(),ws,k,'chat_completions','probe-model','input',gen_random_uuid(),gen_random_uuid(),1,'type_default','pattern','secret','blocked',1,true,' padded');
+  RAISE EXCEPTION 'guardrail event app label constraint absent'; EXCEPTION WHEN check_violation THEN NULL; END;
  SET CONSTRAINTS ALL IMMEDIATE;
  IF (SELECT bool_or((versions_before->>topic)::bigint+1<>version) FROM config_versions) THEN RAISE EXCEPTION 'configuration versions not bumped once per transaction'; END IF;
  BEGIN UPDATE config_versions SET version=0 WHERE topic='keys'; RAISE EXCEPTION 'configuration version rollback allowed'; EXCEPTION WHEN check_violation THEN NULL; END;

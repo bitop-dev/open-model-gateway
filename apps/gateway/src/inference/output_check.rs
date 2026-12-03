@@ -91,6 +91,7 @@ pub(super) struct Facts {
     operation: &'static str,
     model: String,
     streamed: bool,
+    client: super::client::ClientMetadata,
     /// Stop rules that let a window go unread (`skipped`, once each),
     /// recorded with whatever this attempt's output records.
     pub(super) skipped: Vec<crate::guardrails::enforce::Event>,
@@ -113,6 +114,7 @@ impl Facts {
             operation: "chat_completions",
             model: "company/smart".into(),
             streamed: false,
+            client: Default::default(),
             skipped: Vec::new(),
         }
     }
@@ -272,6 +274,7 @@ pub(super) async fn check_unenforced(facts: Facts, mut text: OutputText) {
         operation: facts.operation,
         model: facts.model.clone(),
         streamed: facts.streamed,
+        client: facts.client.clone(),
         skipped: Vec::new(),
     };
     let mut place = Some(pending);
@@ -611,6 +614,7 @@ async fn record(facts: &Facts, decision: &Decision) {
         operation: facts.operation,
         model: &facts.model,
         streamed: facts.streamed,
+        client: &facts.client,
         stage: "output",
         events: &events,
         omitted,
@@ -699,6 +703,7 @@ impl super::Engine {
                 operation: scope.operation,
                 model: scope.request.model.clone(),
                 streamed: scope.streamed,
+                client: scope.labels.clone(),
             },
             released: watch.released,
         };

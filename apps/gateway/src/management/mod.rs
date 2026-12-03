@@ -51,7 +51,7 @@ mod setup;
 mod storage_usage;
 mod subject_export;
 #[cfg(all(test, feature = "integration-tests"))]
-mod tests;
+pub(crate) mod tests;
 mod usage;
 mod workspace_templates;
 
@@ -148,6 +148,10 @@ struct Name {
 pub fn router(identity: IdentityState) -> Router<Store> {
     let sign_in = settings::SignIn(identity.clone());
     routes()
+        .route_layer(middleware::from_fn_with_state(
+            crate::http::read_deadline::ReadLimits::SMALL,
+            crate::http::read_deadline::enforce,
+        ))
         .route_layer(middleware::from_fn_with_state(
             identity.store().clone(),
             authorization::require_route_access,

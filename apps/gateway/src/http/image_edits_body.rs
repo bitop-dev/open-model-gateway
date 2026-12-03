@@ -25,7 +25,13 @@
 //! copy of the body is held: it is read into a buffer of its declared
 //! length frame by frame, and the parsed request and the upstream body are
 //! slices of it.
-use std::time::Duration;
+use std::{
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::Duration,
+};
 
 use axum::{
     Router,
@@ -133,9 +139,19 @@ async fn image_edits_body(
         Some(Some(n)) if n > cap => return too_large(cap),
         Some(Some(n)) if n > TEXT_BODY_BYTES => n,
         _ => {
+            let timed_out = Arc::new(AtomicBool::new(false));
             let (parts, body) = request.into_parts();
-            let body = axum::body::Body::new(http_body_util::Limited::new(body, TEXT_BODY_BYTES));
-            return next.run(Request::from_parts(parts, body)).await;
+            let body = axum::body::Body::new(read_deadline::ReadDeadline::with_flag(
+                axum::body::Body::new(http_body_util::Limited::new(body, TEXT_BODY_BYTES)),
+                read_deadline::ReadLimits::SMALL,
+                timed_out.clone(),
+            ));
+            let response = next.run(Request::from_parts(parts, body)).await;
+            if timed_out.load(Ordering::Acquire) && response.status() != StatusCode::REQUEST_TIMEOUT
+            {
+                return read_deadline::timeout_response("/v1/images/edits");
+            }
+            return response;
         }
     };
     let permit = match buffer.reserve(length, key) {
