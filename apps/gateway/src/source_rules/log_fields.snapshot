@@ -59,3 +59,4 @@ jobs/video_output.rs :: impl Jobs::stored_output :: error :: job_id=%job.id
 protocols/file_input.rs :: storage_failed :: warn :: reason=reason
 protocols/realtime.rs :: handle :: error :: -
 providers/anthropic.rs :: encode_within :: error :: -
+providers/anthropic/turns.rs :: validate_within :: error :: -

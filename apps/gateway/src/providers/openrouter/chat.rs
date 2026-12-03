@@ -118,23 +118,34 @@ pub(super) fn decode_chat(bytes: &[u8], messages: bool) -> Result<ChatResponse> 
     Ok(response)
 }
 
+enum NormalizedFrame {
+    Done,
+    Value {
+        value: Value,
+        cost: Option<i64>,
+        reasoning: Option<String>,
+    },
+}
+
 /// Normalize one SSE data frame. `finish` is the first finish reason seen.
-/// Returns the frame for the shared decoder, its cost and reasoning text.
+/// Parses the JSON frame once with duplicate-key rejection (`object`),
+/// extracts exact `usage.cost` only when `usage` is present, and returns the
+/// normalized value for `StreamState::decode_value` without re-serializing.
 fn normalize_frame(
     data: &[u8],
     finish: &mut Option<String>,
     messages: bool,
-) -> Result<(Vec<u8>, Option<i64>, Option<String>)> {
+) -> Result<NormalizedFrame> {
     if data == b"[DONE]" {
-        return Ok((data.to_vec(), None, None));
+        return Ok(NormalizedFrame::Done);
     }
-    let mut value: Value =
-        serde_json::from_slice(data).map_err(|_| InferenceError::InvalidUpstream)?;
-    if !value.is_object() {
-        return Err(InferenceError::InvalidUpstream);
-    }
+    let mut value = object(data)?;
     stream_embedded_error(&value, messages)?;
-    let cost = provider_cost(data)?;
+    let cost = if value["usage"].is_null() {
+        None
+    } else {
+        provider_cost(data)?
+    };
     let reasoning = normalize_choices(&mut value)?;
     // For Messages, a frame carrying reasoning is content, never the
     // accounting repeat; other clients never receive reasoning.
@@ -162,45 +173,80 @@ fn normalize_frame(
     {
         *finish = Some(reason.to_owned());
     }
-    Ok((
-        serde_json::to_vec(&value).map_err(|_| InferenceError::InvalidUpstream)?,
+    Ok(NormalizedFrame::Value {
+        value,
         cost,
         reasoning,
-    ))
+    })
 }
 
 pub(super) fn decode_chat_stream(response: reqwest::Response, messages: bool) -> EventStream {
     Box::pin(async_stream::try_stream! {
         let mut chunks = response.bytes_stream();
-        let mut decoder = openai::SseDecoder::new();
+        let mut decoder = super::super::framing::SseDecoder::new();
         let mut state = openai::StreamState::new(None, messages);
         let mut finish = None;
         while let Some(chunk) = chunks.next().await {
             let chunk = chunk.map_err(transport)?;
-            for &byte in chunk.iter() {
-                if let Some(data) = decoder.push(byte)? {
-                    let (frame, cost, reasoning) = normalize_frame(&data, &mut finish, messages)?;
-                    // The frame is validated before its reasoning is released.
-                    let events = state.decode(&frame)?;
-                    if let Some(reasoning) = reasoning.filter(|_| messages) {
-                        yield ChatEvent::Reasoning(reasoning);
+            let mut rest = chunk.as_ref();
+            while let Some(data) = decoder.next_frame(&mut rest)? {
+                let (events, cost, reasoning) = match normalize_frame(&data, &mut finish, messages)? {
+                    NormalizedFrame::Done => (state.decode_done()?, None, None),
+                    NormalizedFrame::Value { value, cost, reasoning } => {
+                        // The frame is validated before its reasoning is released.
+                        (state.decode_value(&value)?, cost, reasoning)
                     }
-                    for event in events {
-                        let event = match event {
-                            ChatEvent::Usage(mut usage) => {
-                                usage.provider_cost_microusd = cost;
-                                ChatEvent::Usage(usage)
-                            }
-                            other => other,
-                        };
-                        let done = matches!(event, ChatEvent::Done);
-                        yield event;
-                        if done { return; }
-                    }
+                };
+                if let Some(reasoning) = reasoning.filter(|_| messages) {
+                    yield ChatEvent::Reasoning(reasoning);
+                }
+                for event in events {
+                    let event = match event {
+                        ChatEvent::Usage(mut usage) => {
+                            usage.provider_cost_microusd = cost;
+                            ChatEvent::Usage(usage)
+                        }
+                        other => other,
+                    };
+                    let done = matches!(event, ChatEvent::Done);
+                    yield event;
+                    if done { return; }
                 }
             }
         }
         // Only [DONE] proves completion.
         Err(super::super::framing::TRANSPORT)?;
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn normalize_frame_rejects_duplicate_keys_and_decodes_single_pass() {
+        let mut finish = None;
+        let dup = br#"{"choices":[{"index":0,"delta":{"content":"a"}}],"choices":[]}"#;
+        assert_eq!(
+            normalize_frame(dup, &mut finish, false).err(),
+            Some(InferenceError::InvalidUpstream)
+        );
+        let token = br#"{"choices":[{"index":0,"delta":{"content":"hi"},"finish_reason":null}]}"#;
+        let NormalizedFrame::Value {
+            value,
+            cost,
+            reasoning,
+        } = normalize_frame(token, &mut finish, false).unwrap()
+        else {
+            panic!("expected value frame");
+        };
+        assert_eq!(cost, None);
+        assert_eq!(reasoning, None);
+        let mut state = openai::StreamState::new(None, false);
+        let events = state.decode_value(&value).unwrap();
+        assert!(matches!(
+            events.as_slice(),
+            [ChatEvent::Delta { text: Some(t), .. }] if t == "hi"
+        ));
+    }
 }

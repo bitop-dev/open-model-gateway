@@ -536,7 +536,7 @@ async fn shared_text_chat_contract_and_fragmented_stream() {
         let usage: Vec<_> = events
             .iter()
             .filter_map(|e| match e {
-                Ok(ChatEvent::Usage(u)) => Some(*u),
+                Ok(ChatEvent::Usage(u)) => Some(**u),
                 _ => None,
             })
             .collect();

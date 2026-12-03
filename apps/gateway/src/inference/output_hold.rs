@@ -50,10 +50,9 @@ use crate::guardrails::output::OutputText;
 pub(super) const QUEUE_FACTOR: usize = 16;
 
 /// An event as it waits in a hold: the same content in a compact form
-/// (`ChatEvent` keeps usage inline, about half a kilobyte per event; a
-/// native block's tree is several times its JSON), turned back into the
-/// same event when it is released (a block's JSON parses to the same tree,
-/// its maps being ordered).
+/// (a native block's JSON tree is several times its serialized JSON), turned
+/// back into the same event when it is released (a block's JSON parses to the
+/// same tree, its maps being ordered).
 pub(super) enum HeldEvent {
     Delta(Option<Box<str>>, Box<[ToolCallDelta]>),
     Reasoning(Box<str>),
@@ -78,7 +77,7 @@ impl HeldEvent {
                 Err(_) => Self::MessagesTree(Box::new(v)),
             },
             ChatEvent::Finish(reason) => Self::Finish(reason),
-            ChatEvent::Usage(usage) => Self::Usage(Box::new(usage)),
+            ChatEvent::Usage(usage) => Self::Usage(usage),
             ChatEvent::Done => return None,
         })
     }
@@ -96,7 +95,7 @@ impl HeldEvent {
             }
             Self::MessagesTree(v) => ChatEvent::MessagesBlock(*v),
             Self::Finish(reason) => ChatEvent::Finish(reason),
-            Self::Usage(usage) => ChatEvent::Usage(*usage),
+            Self::Usage(usage) => ChatEvent::Usage(usage),
         })
     }
 }

@@ -309,11 +309,11 @@ impl ProviderAdapter for LocalAdapter {
             ))
         } else {
             let value = framing::body_limit(response, request.response_limit()).await?;
-            ProviderOutput::Complete(openai::decode_complete_protocol(
+            ProviderOutput::Complete(Box::new(openai::decode_complete_protocol(
                 &value,
                 Some(self.id()),
                 request.messages_options.is_some(),
-            )?)
+            )?))
         };
         Ok(super::messages::thinking_display(&request, output))
     }

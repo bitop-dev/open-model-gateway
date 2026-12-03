@@ -229,7 +229,7 @@ async fn scheduled_reports_read_uses_one_clock_at_expiry(pool: PgPool) {
         )
         .await
         .unwrap();
-    f.s.pool = clock_pool.clone();
+    f.s.inner_mut().pool = clock_pool.clone();
     for (mode, expired) in [
         ("moving", false),
         ("live", false),

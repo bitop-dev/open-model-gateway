@@ -85,21 +85,21 @@ impl ProviderAdapter for Upstream {
             ..Default::default()
         };
         Ok(match self.behaviour {
-            Behaviour::Complete => ProviderOutput::Complete(ChatResponse {
+            Behaviour::Complete => ProviderOutput::Complete(Box::new(ChatResponse {
                 messages_content: None,
                 reasoning: None,
                 content: Some("ok".into()),
                 tool_calls: vec![],
                 finish_reason: FinishReason::Stop,
                 usage,
-            }),
+            })),
             Behaviour::Stream => ProviderOutput::Stream(Box::pin(futures_util::stream::iter([
                 Ok(ChatEvent::Delta {
                     text: Some("ok".into()),
                     tool_calls: vec![],
                 }),
                 Ok(ChatEvent::Finish(FinishReason::Stop)),
-                Ok(ChatEvent::Usage(usage)),
+                Ok(ChatEvent::Usage(Box::new(usage))),
                 Ok(ChatEvent::Done),
             ]))),
             Behaviour::Stalled => ProviderOutput::Stream(Box::pin(

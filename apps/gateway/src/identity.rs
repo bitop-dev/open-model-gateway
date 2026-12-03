@@ -76,8 +76,21 @@ pub(crate) struct ScimRuntime {
     pub(crate) base_url: String,
 }
 
+/// Cloneable handle to shared identity state. Clones increment one `Arc`
+/// refcount rather than cloning each limiter, store handle, and proxy policy.
 #[derive(Clone)]
-pub struct IdentityState {
+pub struct IdentityState(Arc<IdentityInner>);
+
+impl std::ops::Deref for IdentityState {
+    type Target = IdentityInner;
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+#[doc(hidden)]
+#[derive(Clone)]
+pub struct IdentityInner {
     store: Store,
     provider: Option<Arc<Provider>>,
     scim: Option<Arc<ScimRuntime>>,
@@ -154,7 +167,7 @@ impl IdentityState {
             .as_ref()
             .map_or_else(SessionPolicy::default, |p| p.config.session_policy);
         let trusted_proxies = trusted_proxies(provider.as_deref())?;
-        Ok(Self {
+        Ok(Self(Arc::new(IdentityInner {
             store,
             provider,
             scim: None,
@@ -167,13 +180,14 @@ impl IdentityState {
             admin_token_replica_limiter: Arc::new(throttle::ReplicaLimiter::new(
                 ADMIN_TOKEN_REPLICA_RATE_PER_MINUTE,
             )),
-        })
+        })))
     }
 
     /// Enable SCIM provisioning. SCIM groups feed the configured issuer's group
     /// mappings, so SCIM requires OIDC.
     pub fn with_scim(mut self, scim: Option<crate::scim::ScimConfig>) -> anyhow::Result<Self> {
-        self.scim = match (scim, &self.provider) {
+        let inner = Arc::make_mut(&mut self.0);
+        inner.scim = match (scim, &inner.provider) {
             (None, _) => None,
             (Some(_), None) => anyhow::bail!("GATEWAY_SCIM_TOKEN_ENV requires OIDC sign-in"),
             (Some(scim), Some(provider)) => Some(Arc::new(ScimRuntime {
@@ -194,7 +208,7 @@ impl IdentityState {
     /// (`management::authz_matrix_tests`, outside this module's own tree).
     #[cfg(all(test, feature = "integration-tests"))]
     pub(crate) fn with_trusted_proxies(mut self, proxies: throttle::TrustedProxies) -> Self {
-        self.trusted_proxies = proxies;
+        Arc::make_mut(&mut self.0).trusted_proxies = proxies;
         self
     }
 
@@ -207,9 +221,10 @@ impl IdentityState {
         per_token_per_minute: u32,
         replica_per_minute: u32,
     ) -> Self {
-        self.admin_token_per_token_limiter =
+        let inner = Arc::make_mut(&mut self.0);
+        inner.admin_token_per_token_limiter =
             Arc::new(throttle::TokenLimiter::new(per_token_per_minute));
-        self.admin_token_replica_limiter =
+        inner.admin_token_replica_limiter =
             Arc::new(throttle::ReplicaLimiter::new(replica_per_minute));
         self
     }
@@ -217,7 +232,8 @@ impl IdentityState {
     /// Set a low per-IP admin-token authentication rate for tests.
     #[cfg(all(test, feature = "integration-tests"))]
     pub(crate) fn with_admin_token_client_limit(mut self, per_ip_per_minute: u32) -> Self {
-        self.admin_token_limiter = Arc::new(throttle::Limiter::new(per_ip_per_minute));
+        Arc::make_mut(&mut self.0).admin_token_limiter =
+            Arc::new(throttle::Limiter::new(per_ip_per_minute));
         self
     }
 
@@ -700,3 +716,16 @@ pub(crate) mod test_pki;
 #[cfg(test)]
 #[path = "identity/tests.rs"]
 pub(crate) mod tests;
+
+#[cfg(test)]
+mod size_tests {
+    use super::*;
+
+    #[test]
+    fn identity_state_is_single_arc_pointer() {
+        assert_eq!(
+            std::mem::size_of::<IdentityState>(),
+            std::mem::size_of::<usize>()
+        );
+    }
+}

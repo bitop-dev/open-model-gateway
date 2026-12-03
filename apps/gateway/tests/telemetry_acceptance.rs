@@ -67,7 +67,7 @@ impl ProviderAdapter for FixtureAdapter {
     ) -> Result<ProviderOutput, InferenceError> {
         open_model_gateway::inference::dispatch::started();
         assert_eq!(target.upstream_model, "fixture-upstream-id");
-        Ok(ProviderOutput::Complete(ChatResponse {
+        Ok(ProviderOutput::Complete(Box::new(ChatResponse {
             messages_content: None,
             reasoning: None,
             content: Some("hello".into()),
@@ -78,7 +78,7 @@ impl ProviderAdapter for FixtureAdapter {
                 output_tokens: Some(13),
                 ..Default::default()
             },
-        }))
+        })))
     }
 }
 

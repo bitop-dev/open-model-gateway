@@ -39,7 +39,9 @@ pub(super) async fn execute(
         .map_err(send_error(crate::egress::UpstreamClient::Openai))?;
     status(response.status())?;
     if !request.stream {
-        return Ok(ProviderOutput::Complete(decode(&body(response).await?)?));
+        return Ok(ProviderOutput::Complete(Box::new(decode(
+            &body(response).await?,
+        )?)));
     }
     check_sse(&response)?;
     Ok(ProviderOutput::Stream(Box::pin(
@@ -577,7 +579,7 @@ impl State {
         }
         Ok(vec![
             ChatEvent::Finish(response.finish_reason),
-            ChatEvent::Usage(response.usage),
+            ChatEvent::Usage(Box::new(response.usage)),
             ChatEvent::Done,
         ])
     }

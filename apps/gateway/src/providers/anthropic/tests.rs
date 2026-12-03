@@ -495,12 +495,8 @@ fn tool_deltas_and_ordering() {
         .unwrap();
     let events = state.push(json!({"type":"message_stop"})).unwrap();
     assert!(matches!(
-        events[0],
-        ChatEvent::Usage(Usage {
-            input_tokens: Some(4),
-            output_tokens: None,
-            ..
-        })
+        &events[0],
+        ChatEvent::Usage(u) if u.input_tokens == Some(4) && u.output_tokens.is_none()
     ));
     assert!(matches!(events[1], ChatEvent::Done));
 }
@@ -551,7 +547,7 @@ fn cumulative_cache_usage_has_one_finish_and_one_final_usage() {
             .is_err()
     );
     let terminal = state.push(json!({"type":"message_stop"})).unwrap();
-    let ChatEvent::Usage(u) = terminal[0] else {
+    let ChatEvent::Usage(ref u) = terminal[0] else {
         panic!()
     };
     assert_eq!(u.input_tokens, Some(6));
@@ -581,7 +577,8 @@ fn thinking_tokens_and_reported_model_are_telemetry_only() {
     let mut state = State::default();
     state.push(json!({"type":"message_start","message":{"type":"message","role":"assistant","model":"claude-served-1","content":[],"stop_reason":null,"usage":{"input_tokens":4,"output_tokens":1,"output_tokens_details":{"thinking_tokens":0}}}})).unwrap();
     state.push(json!({"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":9}})).unwrap();
-    let ChatEvent::Usage(u) = state.push(json!({"type":"message_stop"})).unwrap()[0] else {
+    let terminal = state.push(json!({"type":"message_stop"})).unwrap();
+    let ChatEvent::Usage(ref u) = terminal[0] else {
         panic!()
     };
     assert_eq!(
@@ -594,7 +591,8 @@ fn thinking_tokens_and_reported_model_are_telemetry_only() {
     state.push(stream()[0].clone()).unwrap();
     state.push(json!({"type":"message_delta","delta":{"stop_reason":null},"usage":{"output_tokens":5,"output_tokens_details":{"thinking_tokens":3}}})).unwrap();
     state.push(json!({"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":8,"output_tokens_details":{"thinking_tokens":6}}})).unwrap();
-    let ChatEvent::Usage(u) = state.push(json!({"type":"message_stop"})).unwrap()[0] else {
+    let terminal = state.push(json!({"type":"message_stop"})).unwrap();
+    let ChatEvent::Usage(ref u) = terminal[0] else {
         panic!()
     };
     assert_eq!((u.output_tokens, u.reasoning_tokens), (Some(8), Some(6)));
@@ -954,4 +952,108 @@ async fn the_native_count_sends_a_system_message_with_its_cache_hint() {
         json!({"type":"ephemeral"})
     );
     assert!(sent.get("max_tokens").is_none());
+}
+
+#[test]
+fn validate_matches_encode_on_valid_and_refused_requests() {
+    let adapter = AnthropicAdapter::for_test(Arc::new(Resolver), "http://127.0.0.1:9/v1".into());
+    let text = |role: Role, t: &str| Message {
+        role,
+        content: Some(t.into()),
+        tool_calls: vec![],
+        tool_call_id: None,
+        tool_result_is_error: false,
+    };
+
+    let mut cases: Vec<(&str, ChatRequest)> = vec![("valid baseline", request(false))];
+
+    let mut bad_temp = request(false);
+    bad_temp.temperature = Some(1.5);
+    cases.push(("temperature > 1", bad_temp));
+
+    let mut strict_non_messages = request(false);
+    strict_non_messages.tools = Arc::new(vec![FunctionTool {
+        name: "f".into(),
+        description: None,
+        parameters: json!({"type":"object"}),
+        strict: Some(true),
+    }]);
+    cases.push(("strict tool outside Messages", strict_non_messages));
+
+    let mut sys_with_tools = request(false);
+    sys_with_tools.messages.insert(
+        0,
+        Message {
+            role: Role::System,
+            content: Some("sys".into()),
+            tool_calls: vec![ToolCall {
+                id: "c1".into(),
+                name: "f".into(),
+                arguments: "{}".into(),
+            }],
+            tool_call_id: None,
+            tool_result_is_error: false,
+        },
+    );
+    cases.push(("system with tool_calls", sys_with_tools));
+
+    let mut bad_tool_args_json = request(false);
+    bad_tool_args_json.messages.push(Message {
+        role: Role::Assistant,
+        content: None,
+        tool_calls: vec![ToolCall {
+            id: "c1".into(),
+            name: "f".into(),
+            arguments: "{not json".into(),
+        }],
+        tool_call_id: None,
+        tool_result_is_error: false,
+    });
+    cases.push(("malformed tool_calls json", bad_tool_args_json));
+
+    let mut bad_tool_args_array = request(false);
+    bad_tool_args_array.messages.push(Message {
+        role: Role::Assistant,
+        content: None,
+        tool_calls: vec![ToolCall {
+            id: "c1".into(),
+            name: "f".into(),
+            arguments: "[]".into(),
+        }],
+        tool_call_id: None,
+        tool_result_is_error: false,
+    });
+    cases.push(("non-object tool_calls json", bad_tool_args_array));
+
+    let mut bad_mid_sys = request(false);
+    bad_mid_sys.messages = vec![
+        text(Role::User, "hi"),
+        text(Role::Assistant, "ok"),
+        text(Role::System, "after assistant"),
+    ];
+    cases.push(("mid-conversation system after assistant", bad_mid_sys));
+
+    let mut bad_mid_sys_before_user = request(false);
+    bad_mid_sys_before_user.messages = vec![
+        text(Role::User, "hi"),
+        text(Role::System, "mid"),
+        text(Role::User, "next"),
+    ];
+    cases.push((
+        "mid-conversation system before user",
+        bad_mid_sys_before_user,
+    ));
+
+    let mut native_tool_mismatch = request(false);
+    native_tool_mismatch.messages_options = Some(Arc::new(MessagesOptions {
+        native_tools: vec![json!({"name": "f", "input_schema": {}})],
+        ..Default::default()
+    }));
+    cases.push(("native_tools count mismatch", native_tool_mismatch));
+
+    for (label, req) in cases {
+        let encoded = encode("upstream", &req).map(|_| ());
+        let validated = adapter.validate_chat_request(&req);
+        assert_eq!(validated, encoded, "validation drifted on case: {label}");
+    }
 }

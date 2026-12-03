@@ -4,7 +4,7 @@ use futures_util::{Stream, StreamExt};
 use serde_json::Value;
 pub(super) type Result<T> = std::result::Result<T, InferenceError>;
 pub(super) const BODY_LIMIT: usize = 4 * 1024 * 1024;
-const SSE_LIMIT: usize = 1024 * 1024;
+pub(super) const SSE_LIMIT: usize = 1024 * 1024;
 /// The class of a returned stream that ends before its protocol's terminal
 /// event (a clean EOF, with or without a partial frame behind it). That is a
 /// transport failure, like a reset or a body error (`transport`), and counts
@@ -233,58 +233,116 @@ pub(super) fn check_sse(response: &reqwest::Response) -> Result<()> {
     }
     Ok(())
 }
+/// Incremental slice-based SSE framing: UTF-8 is decoded only on complete
+/// lines, so codepoints, CRLF pairs, and frames may span arbitrary network
+/// chunks. Wire bytes (including the LF half of CRLF) are bounded per frame
+/// by `SSE_LIMIT`; a trailing LF after a frame boundary is conservatively
+/// charged to the next frame.
 #[derive(Default)]
-struct Decoder {
+pub(super) struct SseDecoder {
     line: Vec<u8>,
     data: Vec<u8>,
     size: usize,
     skip_lf: bool,
     started: bool,
 }
-impl Decoder {
-    fn push(&mut self, byte: u8) -> Result<Option<Vec<u8>>> {
-        // Count wire bytes, including the LF half of CRLF. A trailing LF
-        // after a frame boundary is conservatively charged to the next frame.
-        self.size += 1;
-        if self.size > SSE_LIMIT {
-            return Err(InferenceError::InvalidUpstream);
-        }
-        if self.skip_lf {
-            self.skip_lf = false;
-            if byte == b'\n' {
+impl SseDecoder {
+    pub(super) fn new() -> Self {
+        Self::default()
+    }
+    pub(super) fn next_frame(&mut self, input: &mut &[u8]) -> Result<Option<Vec<u8>>> {
+        while !input.is_empty() {
+            if self.skip_lf {
+                self.skip_lf = false;
+                if input[0] == b'\n' {
+                    *input = &input[1..];
+                    self.size = self
+                        .size
+                        .checked_add(1)
+                        .ok_or(InferenceError::InvalidUpstream)?;
+                    if self.size > SSE_LIMIT {
+                        return Err(InferenceError::InvalidUpstream);
+                    }
+                    continue;
+                }
+            }
+            let Some(eol) = input.iter().position(|&b| b == b'\r' || b == b'\n') else {
+                self.size = self
+                    .size
+                    .checked_add(input.len())
+                    .ok_or(InferenceError::InvalidUpstream)?;
+                if self.size > SSE_LIMIT {
+                    return Err(InferenceError::InvalidUpstream);
+                }
+                self.line.extend_from_slice(input);
+                *input = &[];
                 return Ok(None);
+            };
+            let consumed = eol + 1;
+            self.size = self
+                .size
+                .checked_add(consumed)
+                .ok_or(InferenceError::InvalidUpstream)?;
+            if self.size > SSE_LIMIT {
+                return Err(InferenceError::InvalidUpstream);
+            }
+            let term = input[eol];
+            let segment = &input[..eol];
+            *input = &input[consumed..];
+            self.skip_lf = term == b'\r';
+            let frame = if self.line.is_empty() {
+                finish_sse_line(segment, &mut self.data, &mut self.size, &mut self.started)?
+            } else {
+                self.line.extend_from_slice(segment);
+                let res = finish_sse_line(
+                    &self.line,
+                    &mut self.data,
+                    &mut self.size,
+                    &mut self.started,
+                );
+                self.line.clear();
+                res?
+            };
+            if let Some(frame) = frame {
+                return Ok(Some(frame));
             }
         }
-        if byte != b'\r' && byte != b'\n' {
-            self.line.push(byte);
-            return Ok(None);
-        }
-        self.skip_lf = byte == b'\r';
-        let line = std::str::from_utf8(&self.line).map_err(|_| InferenceError::InvalidUpstream)?;
-        let line = if !self.started {
-            line.strip_prefix('\u{feff}').unwrap_or(line)
-        } else {
-            line
-        };
-        self.started = true;
-        if line.is_empty() {
-            self.line.clear();
-            self.size = 0;
-            if self.data.is_empty() {
-                return Ok(None);
-            }
-            self.data.pop();
-            return Ok(Some(std::mem::take(&mut self.data)));
-        }
-        let (field, value) = line.split_once(':').unwrap_or((line, ""));
-        if field == "data" {
-            self.data
-                .extend_from_slice(value.strip_prefix(' ').unwrap_or(value).as_bytes());
-            self.data.push(b'\n');
-        }
-        self.line.clear();
         Ok(None)
     }
+    #[cfg(test)]
+    pub(super) fn push(&mut self, byte: u8) -> Result<Option<Vec<u8>>> {
+        let mut slice = std::slice::from_ref(&byte);
+        self.next_frame(&mut slice)
+    }
+}
+fn finish_sse_line(
+    raw: &[u8],
+    data: &mut Vec<u8>,
+    size: &mut usize,
+    started: &mut bool,
+) -> Result<Option<Vec<u8>>> {
+    let line = std::str::from_utf8(raw).map_err(|_| InferenceError::InvalidUpstream)?;
+    let line = if !*started {
+        line.strip_prefix('\u{feff}').unwrap_or(line)
+    } else {
+        line
+    };
+    *started = true;
+    if line.is_empty() {
+        *size = 0;
+        if data.is_empty() {
+            return Ok(None);
+        }
+        data.pop();
+        return Ok(Some(std::mem::take(data)));
+    }
+    let (field, value) = line.split_once(':').unwrap_or((line, ""));
+    if field == "data" {
+        let value = value.strip_prefix(' ').unwrap_or(value);
+        data.extend_from_slice(value.as_bytes());
+        data.push(b'\n');
+    }
+    Ok(None)
 }
 pub(super) fn frames(response: reqwest::Response) -> impl Stream<Item = Result<Value>> + Send {
     frames_with(response, |data| frame_json(&data))
@@ -299,12 +357,13 @@ pub(super) fn frames_with<T: Send>(
     decode: impl Fn(Vec<u8>) -> Result<T> + Send,
 ) -> impl Stream<Item = Result<T>> + Send {
     async_stream::try_stream! {
-        let mut stream = response.bytes_stream(); let mut decoder = Decoder::default();
+        let mut stream = response.bytes_stream();
+        let mut decoder = SseDecoder::new();
         while let Some(chunk) = stream.next().await {
-            for byte in chunk.map_err(transport)?.iter() {
-                if let Some(data) = decoder.push(*byte)? {
-                    yield decode(data)?;
-                }
+            let chunk = chunk.map_err(transport)?;
+            let mut rest = chunk.as_ref();
+            while let Some(data) = decoder.next_frame(&mut rest)? {
+                yield decode(data)?;
             }
         }
         // A protocol's explicit terminal event must cause the consumer to return first.
@@ -455,7 +514,7 @@ mod tests {
     }
     #[test]
     fn malformed_utf8_and_usage_are_rejected() {
-        let mut d = Decoder::default();
+        let mut d = SseDecoder::new();
         d.push(0xff).unwrap();
         assert!(d.push(b'\n').is_err());
         assert!(usage(&serde_json::json!({"input_tokens":-1})).is_err());
@@ -467,21 +526,45 @@ mod tests {
     }
     #[test]
     fn framing_utf8_crlf_multiline_and_bound() {
-        let mut d = Decoder::default();
-        let mut frames = vec![];
-        for b in "\u{feff}:comment\r\ndata: {\r\ndata: \"text\":\"世界\"}\r\n\r\n".bytes() {
-            if let Some(v) = d.push(b).unwrap() {
-                frames.push(v);
+        let wire =
+            "\u{feff}:comment\r\ndata: {\r\ndata: \"text\":\"世界\"}\r\n\r\ndata: second\r\n\r\n";
+        // Whole-slice and every chunk size (including 1-byte and CRLF-splitting)
+        // must produce the exact same frames.
+        for chunk_len in [1, 2, 3, 7, wire.len()] {
+            let mut d = SseDecoder::new();
+            let mut frames = vec![];
+            for chunk in wire.as_bytes().chunks(chunk_len) {
+                let mut rest = chunk;
+                while let Some(v) = d.next_frame(&mut rest).unwrap() {
+                    frames.push(v);
+                }
             }
+            assert_eq!(frames.len(), 2, "chunk_len={chunk_len}");
+            assert_eq!(
+                serde_json::from_slice::<Value>(&frames[0]).unwrap()["text"],
+                "世界"
+            );
+            assert_eq!(frames[1], b"second");
         }
-        assert_eq!(
-            serde_json::from_slice::<Value>(&frames[0]).unwrap()["text"],
-            "世界"
-        );
-        let mut d = Decoder::default();
+        let mut d = SseDecoder::new();
         for _ in 0..SSE_LIMIT {
             d.push(b'x').unwrap();
         }
         assert!(d.push(b'x').is_err());
+        // CRLF counts both CR and LF wire bytes against SSE_LIMIT.
+        let mut d = SseDecoder::new();
+        let line = b"data: a\r\n";
+        let repeats = SSE_LIMIT / line.len();
+        for _ in 0..repeats {
+            let mut rest = &line[..];
+            assert!(d.next_frame(&mut rest).unwrap().is_none());
+        }
+        let rem = SSE_LIMIT - repeats * line.len();
+        let mut fill = vec![b'x'; rem];
+        let mut rest = fill.as_slice();
+        assert!(d.next_frame(&mut rest).unwrap().is_none());
+        fill.truncate(1);
+        let mut over = fill.as_slice();
+        assert!(d.next_frame(&mut over).is_err());
     }
 }

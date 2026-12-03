@@ -100,7 +100,7 @@ async fn an_expired_cooldown_admits_one_probe_across_replicas(pool: PgPool) {
     );
     // Two replicas (each with its own caches) claim at once: one wins.
     let mut other = f.store.clone();
-    other.caches = std::sync::Arc::new(crate::cache::Caches::new());
+    other.inner_mut().caches = std::sync::Arc::new(crate::cache::Caches::new());
     let (a, b) = tokio::join!(
         claim_probe(&f.store, deployment.id, Uuid::new_v4(), HOLD),
         claim_probe(&other, deployment.id, Uuid::new_v4(), HOLD),

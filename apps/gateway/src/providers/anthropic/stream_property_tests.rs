@@ -1145,7 +1145,7 @@ fn usage_of(start_usage: Value) -> Usage {
     for e in events {
         for ev in state.push(e).expect("accepted") {
             if let ChatEvent::Usage(u) = ev {
-                found = Some(u);
+                found = Some(*u);
             }
         }
     }

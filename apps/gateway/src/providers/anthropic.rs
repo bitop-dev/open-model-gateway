@@ -106,13 +106,11 @@ impl ProviderAdapter for AnthropicAdapter {
     fn forwards_cache_controls(&self) -> bool {
         true
     }
-    /// Reuses the real, pure request-encoding conversion (`encode`) so
-    /// pre-admission validation can never drift from what `execute` would
-    /// actually reject: the model id is irrelevant to validation (it is only
-    /// ever copied verbatim into the payload), so a placeholder is safe and
-    /// the encoded payload itself is discarded.
+    /// Validates the request without building the full wire JSON payload on
+    /// text-only requests; requests carrying images or documents still check
+    /// the exact serialized request-size limit via `encode_within`.
     fn validate_chat_request(&self, request: &ChatRequest) -> Result<()> {
-        encode("", request).map(|_| ())
+        turns::validate_within(request, &images::LIMITS)
     }
     fn native_batch(&self, target: &Deployment, endpoint: BatchEndpoint) -> bool {
         batches::native_batch(target, endpoint)
@@ -206,10 +204,10 @@ impl ProviderAdapter for AnthropicAdapter {
             response
         };
         if !request.stream {
-            return Ok(ProviderOutput::Complete(decode_for(
+            return Ok(ProviderOutput::Complete(Box::new(decode_for(
                 &super::framing::body_limit(response, request.response_limit()).await?,
                 request.messages_options.is_some(),
-            )?));
+            )?)));
         }
         check_sse(&response)?;
         Ok(ProviderOutput::Stream(Box::pin(
@@ -370,8 +368,8 @@ fn encode_within(
     set_tool_choice(&mut value, request);
     if request.has_images() || request.has_documents() {
         // The body without its images' and documents' data (each still a
-        // placeholder).
-        let other = serde_json::to_vec(&value).map_or(usize::MAX, |b| b.len());
+        // placeholder), counted without allocating a full byte buffer.
+        let other = super::image_body::json_byte_len(&value).unwrap_or(usize::MAX);
         super::image_body::check_request_size(request, other, limits)?;
         super::image_body::check_document_request_size(request, other, &images::DOCUMENTS)?;
     }
@@ -540,7 +538,7 @@ impl State {
                 if !self.finished {
                     return Err(InferenceError::InvalidUpstream);
                 }
-                events.push(ChatEvent::Usage(self.usage));
+                events.push(ChatEvent::Usage(Box::new(self.usage)));
                 events.push(ChatEvent::Done);
             }
             _ => return Err(InferenceError::InvalidUpstream),

@@ -303,11 +303,11 @@ async fn native_lifecycle_sequence_and_final_snapshot() {
             }],
         }),
         Ok(ChatEvent::Finish(FinishReason::ToolCalls)),
-        Ok(ChatEvent::Usage(Usage {
+        Ok(ChatEvent::Usage(Box::new(Usage {
             input_tokens: Some(2),
             output_tokens: Some(3),
             ..Usage::default()
-        })),
+        }))),
         Ok(ChatEvent::Done),
     ]);
     let b = body(render(output, "resp_test".into(), "public".into(), 1)).await;
@@ -370,7 +370,7 @@ async fn native_terminal_outcomes_map_to_coarse_incomplete_json_and_sse() {
             };
             let complete: Value = serde_json::from_str(
                 &body(render(
-                    ProviderOutput::Complete(response),
+                    ProviderOutput::Complete(Box::new(response)),
                     "r".into(),
                     "m".into(),
                     1,

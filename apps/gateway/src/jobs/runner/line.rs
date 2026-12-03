@@ -712,7 +712,7 @@ impl LineRun {
                 .execute_protocol(principal, r, execution, self.endpoint.protocol())
                 .await?
             {
-                ProviderOutput::Complete(response) => Ok(BatchResponse::Chat(response)),
+                ProviderOutput::Complete(response) => Ok(BatchResponse::Chat(*response)),
                 ProviderOutput::Stream(_) => Err(InferenceError::InvalidUpstream),
             },
             BatchRequest::Embeddings(r) => self

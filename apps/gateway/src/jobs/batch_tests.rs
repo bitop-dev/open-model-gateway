@@ -302,23 +302,23 @@ impl ProviderAdapter for Fake {
                 let billing = cached.billing.as_mut().unwrap();
                 billing.uncached_input_tokens = Some(2);
                 billing.cache_read_input_tokens = Some(5);
-                Ok(ProviderOutput::Complete(ChatResponse {
+                Ok(ProviderOutput::Complete(Box::new(ChatResponse {
                     messages_content: None,
                     reasoning: None,
                     content: Some("cached answer".into()),
                     tool_calls: vec![],
                     finish_reason: FinishReason::Stop,
                     usage: cached,
-                }))
+                })))
             }
-            "oversized-result" => Ok(ProviderOutput::Complete(ChatResponse {
+            "oversized-result" => Ok(ProviderOutput::Complete(Box::new(ChatResponse {
                 messages_content: None,
                 reasoning: None,
                 content: Some("\0".repeat(super::io::RESULT_LINE_BYTES / 6)),
                 tool_calls: vec![],
                 finish_reason: FinishReason::Stop,
                 usage: usage(10, 5),
-            })),
+            }))),
             "fail" => Err(InferenceError::UpstreamUnavailable),
             // Fails its first execution only (a provider that recovers).
             "fail-once"
@@ -337,31 +337,31 @@ impl ProviderAdapter for Fake {
             "busy" => Err(InferenceError::Busy),
             "slow" => {
                 tokio::time::sleep(Duration::from_millis(300)).await;
-                Ok(ProviderOutput::Complete(ChatResponse {
+                Ok(ProviderOutput::Complete(Box::new(ChatResponse {
                     messages_content: None,
                     reasoning: None,
                     content: Some("ok".into()),
                     tool_calls: vec![],
                     finish_reason: FinishReason::Stop,
                     usage: usage(10, 5),
-                }))
+                })))
             }
-            "huge" => Ok(ProviderOutput::Complete(ChatResponse {
+            "huge" => Ok(ProviderOutput::Complete(Box::new(ChatResponse {
                 messages_content: None,
                 reasoning: None,
                 content: Some("ok".into()),
                 tool_calls: vec![],
                 finish_reason: FinishReason::Stop,
                 usage: usage(5000, 5),
-            })),
-            _ => Ok(ProviderOutput::Complete(ChatResponse {
+            }))),
+            _ => Ok(ProviderOutput::Complete(Box::new(ChatResponse {
                 messages_content: None,
                 reasoning: None,
                 content: Some(format!("answer to {text}")),
                 tool_calls: vec![],
                 finish_reason: FinishReason::Stop,
                 usage: usage(10, 5),
-            })),
+            }))),
         }
     }
     async fn execute_protocol(

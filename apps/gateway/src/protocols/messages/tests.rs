@@ -353,11 +353,11 @@ async fn native_message_blocks_and_usage() {
             }],
         }),
         Ok(ChatEvent::Finish(FinishReason::ToolCalls)),
-        Ok(ChatEvent::Usage(Usage {
+        Ok(ChatEvent::Usage(Box::new(Usage {
             input_tokens: Some(5),
             output_tokens: None,
             ..Usage::default()
-        })),
+        }))),
         Ok(ChatEvent::Done),
     ]);
     let b = body(render(output, "msg_test".into(), "public".into())).await;
@@ -409,11 +409,11 @@ async fn message_start_usage_has_vendor_shape() {
             tool_calls: vec![],
         }),
         Ok(ChatEvent::Finish(FinishReason::Stop)),
-        Ok(ChatEvent::Usage(Usage {
+        Ok(ChatEvent::Usage(Box::new(Usage {
             input_tokens: Some(13),
             output_tokens: Some(14),
             ..Usage::default()
-        })),
+        }))),
         Ok(ChatEvent::Done),
     ]);
     let b = body(render(output, "msg_test".into(), "public".into())).await;
@@ -565,11 +565,11 @@ async fn incremental_text_then_whole_tool_blocks_and_final_usage() {
             }],
         }),
         Ok(ChatEvent::Finish(FinishReason::ToolCalls)),
-        Ok(ChatEvent::Usage(Usage {
+        Ok(ChatEvent::Usage(Box::new(Usage {
             input_tokens: Some(5),
             output_tokens: Some(7),
             ..Usage::default()
-        })),
+        }))),
         Ok(ChatEvent::Done),
     ]);
     let e = parse_events(&body(render(output, "msg_r".into(), "m".into())).await);

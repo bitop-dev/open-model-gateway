@@ -218,18 +218,18 @@ impl ProviderAdapter for Recording {
         Ok(if request.stream {
             ProviderOutput::Stream(Box::pin(futures_util::stream::iter([
                 Ok(ChatEvent::Finish(FinishReason::Stop)),
-                Ok(ChatEvent::Usage(usage)),
+                Ok(ChatEvent::Usage(Box::new(usage))),
                 Ok(ChatEvent::Done),
             ])))
         } else {
-            ProviderOutput::Complete(ChatResponse {
+            ProviderOutput::Complete(Box::new(ChatResponse {
                 messages_content: None,
                 reasoning: None,
                 content: Some("ok".into()),
                 tool_calls: vec![],
                 finish_reason: FinishReason::Stop,
                 usage,
-            })
+            }))
         })
     }
 }
@@ -365,7 +365,7 @@ impl ProviderAdapter for CeilingSensitive {
         request: ChatRequest,
     ) -> Result<ProviderOutput, InferenceError> {
         self.seen.lock().unwrap().push(request.max_output_tokens);
-        Ok(ProviderOutput::Complete(ChatResponse {
+        Ok(ProviderOutput::Complete(Box::new(ChatResponse {
             messages_content: None,
             reasoning: None,
             content: Some("ok".into()),
@@ -376,7 +376,7 @@ impl ProviderAdapter for CeilingSensitive {
                 output_tokens: Some(1),
                 ..Default::default()
             },
-        }))
+        })))
     }
 }
 #[dbtest::test]
