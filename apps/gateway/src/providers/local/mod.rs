@@ -168,12 +168,10 @@ impl LocalAdapter {
         }
         let mut value = openai::encode(&target.upstream_model, request);
         // Older compatible servers use max_tokens. Every local profile pins that dialect.
-        if let Some(tokens) = value
-            .as_object_mut()
-            .unwrap()
-            .remove("max_completion_tokens")
+        if let Some(obj) = value.as_object_mut()
+            && let Some(tokens) = obj.remove("max_completion_tokens")
         {
-            value["max_tokens"] = tokens;
+            obj.insert("max_tokens".into(), tokens);
         }
         if let Some(priority) = self.batch_priority(target) {
             value["priority"] = priority.into();

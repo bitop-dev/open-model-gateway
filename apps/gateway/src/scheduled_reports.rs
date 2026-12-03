@@ -387,7 +387,10 @@ async fn reconcile_cursor(
     s: &Schedule,
     due: UtcInstant,
 ) -> Result<(), sqlx::Error> {
-    set_cursor(tx, s, due, s.next_period_end.unwrap(), None).await?;
+    let Some(period_end) = s.next_period_end else {
+        return Err(sqlx::Error::Protocol("missing report period cursor".into()));
+    };
+    set_cursor(tx, s, due, period_end, None).await?;
     // Claims for a stale cursor were made under the former calendar. The
     // lease cutover fences their publishers; release their slots immediately.
     sqlx::query("UPDATE report_generation_claims SET expires_at=clock_timestamp() WHERE schedule_id=$1 AND expires_at>clock_timestamp()")
@@ -450,14 +453,14 @@ async fn reconcile_calendar_page(
         for s in schedules {
             // Advance past a zone removed from the bundle and revisit it on
             // the next pass without preventing other schedules from running.
-            let Ok(due) = s.reconciled_due(cutoff) else {
+            let (Some(period_end), Ok(due)) = (s.next_period_end, s.reconciled_due(cutoff)) else {
                 tracing::warn!(schedule_id=%s.id, "could not reconcile report calendar");
                 continue;
             };
             ids.push(s.id);
             revisions.push(s.configuration_revision);
             due_times.push(due);
-            period_ends.push(s.next_period_end.unwrap());
+            period_ends.push(period_end);
         }
         sqlx::query("SELECT omg_report_set_cursor(id,revision,$5,due_at,period_end,NULL) FROM unnest($1::uuid[],$2::bigint[],$3::timestamptz[],$4::timestamptz[]) AS c(id,revision,due_at,period_end)")
             .bind(&ids).bind(revisions).bind(due_times).bind(period_ends).bind(calendar::TZDB_VERSION)

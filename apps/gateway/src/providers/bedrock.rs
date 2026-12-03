@@ -594,14 +594,14 @@ impl Turns {
         // Tool results from one assistant turn must be sent together as one user message.
         // Do not otherwise collapse user/assistant boundaries or alter turn ordering.
         if message.role == Role::Tool
-            && self.messages.last().is_some_and(|m| {
+            && let Some(last) = self.messages.last_mut().filter(|m| {
                 m.role == aws::ConversationRole::User
                     && m.content
                         .iter()
                         .all(|b| matches!(b, aws::ContentBlock::ToolResult(_)))
             })
         {
-            self.messages.last_mut().unwrap().content.extend(content);
+            last.content.extend(content);
         } else {
             self.messages.push(
                 aws::Message::builder()

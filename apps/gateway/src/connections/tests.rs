@@ -400,3 +400,119 @@ async fn an_http2_connection_is_closed() {
     assert!(read.is_ok() || answer.is_empty(), "{read:?}");
     assert!(answer.is_empty(), "an HTTP/2 answer: {answer:?}");
 }
+
+/// A partial second request head that arrived in the same TCP read as the
+/// first request (after a bodyless request, a fixed-length body, or a
+/// chunked body) is bounded by `header_read`, not the much longer `idle`
+/// timeout.
+#[tokio::test]
+async fn prebuffered_partial_next_head_uses_header_read_not_idle() {
+    let bounds = Bounds {
+        header_read: Duration::from_millis(400),
+        idle: Duration::from_millis(2500),
+        ..BOUNDS
+    };
+    let addr = server(bounds).await;
+    for (label, wire) in [
+        (
+            "bodyless",
+            &b"GET /ok HTTP/1.1\r\nhost: g\r\n\r\nGET /o"[..],
+        ),
+        (
+            "content-length",
+            b"POST /upload HTTP/1.1\r\nhost: g\r\ncontent-length: 4\r\n\r\nabcdGET /o",
+        ),
+        (
+            "chunked",
+            b"POST /upload HTTP/1.1\r\nhost: g\r\ntransfer-encoding: chunked\r\n\r\n4\r\nabcd\r\n0\r\n\r\nGET /o",
+        ),
+    ] {
+        let mut stream = TcpStream::connect(addr).await.unwrap();
+        stream.write_all(wire).await.unwrap();
+        let text = response(&mut stream).await;
+        assert!(text.starts_with("http/1.1 200"), "{label}: {text}");
+        let waited = closed_after(&mut stream).await;
+        assert!(
+            around(waited, bounds.header_read) && waited < bounds.idle - Duration::from_millis(500),
+            "{label}: closed after {waited:?} (expected ~{:?}, not idle {:?})",
+            bounds.header_read,
+            bounds.idle
+        );
+    }
+
+    // Two complete pipelined requests followed by a partial third head:
+    // both complete requests are served, then the partial third head closes
+    // at `header_read`.
+    let mut stream = TcpStream::connect(addr).await.unwrap();
+    stream
+        .write_all(b"GET /ok HTTP/1.1\r\nhost: g\r\n\r\nGET /ok HTTP/1.1\r\nhost: g\r\n\r\nGET /o")
+        .await
+        .unwrap();
+    let mut both = Vec::new();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while String::from_utf8_lossy(&both)
+            .to_ascii_lowercase()
+            .matches("http/1.1 200")
+            .count()
+            < 2
+            || !both.ends_with(b"ok")
+        {
+            let mut chunk = [0; 4096];
+            let n = stream.read(&mut chunk).await.expect("no reset");
+            assert!(n > 0, "closed before both responses: {both:?}");
+            both.extend_from_slice(&chunk[..n]);
+        }
+    })
+    .await
+    .expect("both pipelined responses");
+    let waited = closed_after(&mut stream).await;
+    assert!(
+        around(waited, bounds.header_read) && waited < bounds.idle - Duration::from_millis(500),
+        "pipelined third head: closed after {waited:?}"
+    );
+
+    // A normal keep-alive connection after a POST body with no trailing
+    // bytes still gets the full `idle` bound, not `header_read`.
+    let mut stream = TcpStream::connect(addr).await.unwrap();
+    stream
+        .write_all(b"POST /upload HTTP/1.1\r\nhost: g\r\ncontent-length: 4\r\n\r\nabcd")
+        .await
+        .unwrap();
+    assert!(response(&mut stream).await.starts_with("http/1.1 200"));
+    tokio::time::sleep(bounds.header_read + Duration::from_millis(300)).await;
+    assert!(get_on(&mut stream, "/ok").await.starts_with("http/1.1 200"));
+
+    // Bare-LF request head, comma-separated identical Content-Length, and
+    // OWS/zero-padded Content-Length (>128 bytes) followed by a partial
+    // pipelined Request 2 head must all close at `header_read`, never `idle`.
+    let long_padded_cl = format!(
+        "GET /ok HTTP/1.1\r\nhost: g\r\ncontent-length: {pad}0\r\n\r\nGET /o",
+        pad = " ".repeat(140)
+    );
+    let long_zero_cl = format!(
+        "GET /ok HTTP/1.1\r\nhost: g\r\ncontent-length: {zeros}0\r\n\r\nGET /o",
+        zeros = "0".repeat(140)
+    );
+    for (label, wire) in [
+        ("bare-LF", b"GET /ok HTTP/1.1\nhost: g\n\nGET /o".as_slice()),
+        (
+            "duplicate identical CL",
+            b"GET /ok HTTP/1.1\r\nhost: g\r\ncontent-length: 0\r\ncontent-length: 0\r\n\r\nGET /o"
+                .as_slice(),
+        ),
+        ("OWS-padded CL", long_padded_cl.as_bytes()),
+        ("zero-padded CL", long_zero_cl.as_bytes()),
+    ] {
+        let mut stream = TcpStream::connect(addr).await.unwrap();
+        stream.write_all(wire).await.unwrap();
+        assert!(
+            response(&mut stream).await.starts_with("http/1.1 200"),
+            "{label}: first request succeeds"
+        );
+        let waited = closed_after(&mut stream).await;
+        assert!(
+            around(waited, bounds.header_read) && waited < bounds.idle - Duration::from_millis(500),
+            "{label}: closed after {waited:?}"
+        );
+    }
+}

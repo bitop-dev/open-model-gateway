@@ -49,7 +49,7 @@ use uuid::Uuid;
 use super::{
     Engine,
     error::InferenceError,
-    types::{ApiProtocol, ChatRequest, Content},
+    types::{ApiProtocol, ChatRequest, Content, Deployment},
 };
 use crate::auth::Principal;
 
@@ -376,49 +376,75 @@ impl Engine {
         )
         .await
         .map_err(|_| InferenceError::Timeout)??;
-        let deployment = plan
-            .deployment_ids
-            .first()
-            .and_then(|id| candidates.iter().find(|d| d.id == *id))
-            .ok_or(InferenceError::Configuration)?;
-        let adapter = self
-            .registry
-            .get(&deployment.provider)
-            .ok_or(InferenceError::Configuration)?;
-        if local || !adapter.counts_input_tokens() {
-            return Ok(estimated(&request)?);
-        }
-        // Checked only now, so a refused or estimated count never spends the
-        // connection's window.
-        if !self.counts.connections.admit(
-            connection(deployment),
-            minute,
-            self.limits.counts_per_connection_per_minute,
-        ) {
-            return Err(Limited);
-        }
-        // A provider count sends the prompt: the route's residency is read
-        // again, as admission reads it, so a change committed after the plan
-        // sends nothing (#893).
-        let admits = self
-            .repository
-            .residency_admits(deployment.id, plan.residency.as_deref());
-        if !timeout_at(deadline, admits)
+        self.count_on_plan(&plan, &candidates, &request, local, minute, deadline)
             .await
-            .map_err(|_| InferenceError::Timeout)??
-        {
-            return Err(InferenceError::ModelUnavailable.into());
-        }
-        let counted = timeout_at(deadline, adapter.count_input_tokens(deployment, &request))
+    }
+
+    async fn count_on_plan(
+        &self,
+        plan: &crate::routing::RoutePlan,
+        candidates: &[Deployment],
+        request: &ChatRequest,
+        local: bool,
+        minute: i64,
+        deadline: Instant,
+    ) -> Result<TokenCount, CountError> {
+        let mut passed = super::route_use::Passed::default();
+        for id in &plan.deployment_ids {
+            let Some(deployment) = candidates.iter().find(|d| d.id == *id) else {
+                continue;
+            };
+            let adapter = self
+                .registry
+                .get(&deployment.provider)
+                .ok_or(InferenceError::Configuration)?;
+            // Recheck enabled, drain and residency under the shared catalog
+            // lock, as admission reads them, so a change committed after the
+            // plan or cached in the health table never serves or sends to a
+            // drained, disabled or residency-mismatched route.
+            match timeout_at(
+                deadline,
+                self.repository
+                    .residency_admits(deployment.id, plan.residency.as_deref()),
+            )
             .await
-            .map_err(|_| InferenceError::Timeout)??;
-        Ok(match counted {
-            Some(input_tokens) => TokenCount {
-                input_tokens,
-                source: TokenCountSource::Provider,
-            },
-            None => estimated(&request)?,
-        })
+            .map_err(|_| InferenceError::Timeout)?
+            {
+                Ok(()) => {}
+                Err(InferenceError::RouteDrained(seconds)) => {
+                    passed.drain(seconds);
+                    continue;
+                }
+                Err(e) => return Err(e.into()),
+            }
+            if local || !adapter.counts_input_tokens() {
+                return Ok(estimated(request)?);
+            }
+            // Checked only now, so a refused or estimated count never spends
+            // the connection's window.
+            if !self.counts.connections.admit(
+                connection(deployment),
+                minute,
+                self.limits.counts_per_connection_per_minute,
+            ) {
+                return Err(Limited);
+            }
+            let counted = timeout_at(deadline, adapter.count_input_tokens(deployment, request))
+                .await
+                .map_err(|_| InferenceError::Timeout)??;
+            return Ok(match counted {
+                Some(input_tokens) => TokenCount {
+                    input_tokens,
+                    source: TokenCountSource::Provider,
+                },
+                None => estimated(request)?,
+            });
+        }
+        Err(match super::route_use::exhausted(passed, 0, None) {
+            e @ InferenceError::RouteDrained(_) => e,
+            _ => InferenceError::Configuration,
+        }
+        .into())
     }
 }
 

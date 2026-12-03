@@ -64,7 +64,7 @@ impl LineRepository {
         let held_probe = self
             .probes
             .lock()
-            .expect("probes")
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
             .get(&request_id)
             .copied()
             .filter(|(route, _)| *route == deployment);
@@ -98,22 +98,38 @@ impl LineRepository {
     ) {
         self.pins
             .lock()
-            .expect("pins")
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
             .insert(execution, (deployment, price));
         if claimed {
-            self.claimed.lock().expect("claimed").insert(execution);
+            self.claimed
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .insert(execution);
         }
         if let Some(probe) = probe {
-            self.probes.lock().expect("probes").insert(execution, probe);
+            self.probes
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .insert(execution, probe);
         }
     }
     /// The attempt ended. A probe slot it claimed and the engine did not end
     /// (the line stopped before its attempt was made) is freed in the
     /// background; for one the engine ended this is a fenced no-op.
     pub(super) fn unpin(&self, execution: Uuid) {
-        self.pins.lock().expect("pins").remove(&execution);
-        self.claimed.lock().expect("claimed").remove(&execution);
-        let probe = self.probes.lock().expect("probes").remove(&execution);
+        self.pins
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(&execution);
+        self.claimed
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(&execution);
+        let probe = self
+            .probes
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(&execution);
         if let Some((route, epoch)) = probe
             && let Ok(runtime) = tokio::runtime::Handle::try_current()
         {
@@ -128,7 +144,10 @@ impl LineRepository {
     /// at dispatch - never merely whether it carries a routing/pricing plan
     /// (those are different facts kept in `pins` and `claimed`).
     fn gated(&self, execution: Uuid) -> bool {
-        self.claimed.lock().expect("claimed").contains(&execution)
+        self.claimed
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .contains(&execution)
     }
     /// An ungated attempt reaching admission (#243): the runner's dispatch
     /// decision (`Runner::plan_route_inner`) found no route to claim for
@@ -162,7 +181,7 @@ impl InferenceRepository for LineRepository {
         &self,
         deployment: Uuid,
         planned: Option<&str>,
-    ) -> Result<bool, InferenceError> {
+    ) -> Result<(), InferenceError> {
         self.store.residency_admits(deployment, planned).await
     }
     // A batch line runs under its workspace's guardrails like an
@@ -210,7 +229,7 @@ impl InferenceRepository for LineRepository {
         let pinned = self
             .pins
             .lock()
-            .expect("pins")
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
             .get(&request_id)
             .map(|p| p.0);
         Ok(match pinned {
@@ -247,7 +266,7 @@ impl InferenceRepository for LineRepository {
         let price = self
             .pins
             .lock()
-            .expect("pins")
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
             .get(&record.id)
             .and_then(|p| p.1);
         crate::governance::batch::admit_line(
@@ -339,7 +358,7 @@ impl InferenceRepository for LineRepository {
         let pinned = self
             .pins
             .lock()
-            .expect("pins")
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
             .get(&request_id)
             .map(|p| p.0);
         match pinned {
@@ -364,7 +383,7 @@ impl InferenceRepository for LineRepository {
         let pinned = self
             .pins
             .lock()
-            .expect("pins")
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
             .get(&request_id)
             .map(|p| p.0);
         match pinned {

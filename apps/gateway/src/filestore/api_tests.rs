@@ -1168,3 +1168,319 @@ async fn file_first_forms_are_staged_then_resolved(pool: PgPool) {
         .unwrap();
     assert_eq!(usage.used_bytes, lines.len() as u64 + 8);
 }
+
+/// A `FileStore` wrapper that records every backend `put` and `delete` call so
+/// tests can verify refused uploads never touch object storage.
+struct CountingStore {
+    inner: Arc<dyn super::FileStore>,
+    puts: Arc<std::sync::atomic::AtomicUsize>,
+    deletes: Arc<std::sync::atomic::AtomicUsize>,
+}
+
+#[async_trait::async_trait]
+impl super::FileStore for CountingStore {
+    async fn put(
+        &self,
+        key: &super::ObjectKey,
+        body: ByteStream,
+        meta: super::PutMeta,
+    ) -> Result<super::StoredObject, FileStoreError> {
+        self.puts.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        self.inner.put(key, body, meta).await
+    }
+    async fn get(&self, key: &super::ObjectKey) -> Result<ByteStream, FileStoreError> {
+        self.inner.get(key).await
+    }
+    async fn delete(&self, key: &super::ObjectKey) -> Result<(), FileStoreError> {
+        self.deletes
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        self.inner.delete(key).await
+    }
+    async fn head(
+        &self,
+        key: &super::ObjectKey,
+    ) -> Result<Option<super::ObjectInfo>, FileStoreError> {
+        self.inner.head(key).await
+    }
+    async fn health(&self) -> Result<super::StoreHealth, FileStoreError> {
+        self.inner.health().await
+    }
+    async fn rekey(
+        &self,
+        key: &super::ObjectKey,
+        to: &str,
+    ) -> Result<super::Rekeyed, FileStoreError> {
+        self.inner.rekey(key, to).await
+    }
+}
+
+fn counting_runtime() -> (
+    FileStoreRuntime,
+    Arc<std::sync::atomic::AtomicUsize>,
+    Arc<std::sync::atomic::AtomicUsize>,
+) {
+    let puts = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let deletes = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let store = Arc::new(CountingStore {
+        inner: super::memory_store(),
+        puts: puts.clone(),
+        deletes: deletes.clone(),
+    });
+    (
+        FileStoreRuntime::from_store(store, super::BackendKind::Memory, vec!["memory".into()]),
+        puts,
+        deletes,
+    )
+}
+
+#[dbtest::test]
+async fn file_first_uploads_do_not_stage_when_all_purposes_are_disabled(pool: PgPool) {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let f = fixture(pool.clone()).await;
+    // Storage configured (e.g. for exports/branding) with both Files API
+    // purposes disabled and no workspace storage cap.
+    allow(&pool, false, false).await;
+    set_quota(&pool, "personal", None).await;
+    let (rt, puts, deletes) = counting_runtime();
+    let app = app(&f.store, &rt);
+    let mine = bearer(&f, f.principal.workspace_id).await;
+    let payload = vec![b'x'; 128 * 1024];
+
+    for (name, purpose) in [("in.jsonl", "batch"), ("notes.txt", "user_data")] {
+        let (status, v) = json(
+            &app,
+            "POST",
+            "/v1/files",
+            &mine,
+            Some(file_first(name, &payload, &[("purpose", purpose)])),
+        )
+        .await;
+        assert_eq!(
+            (
+                status,
+                code(&v),
+                v["error"]["type"].as_str(),
+                v["error"]["param"].as_str()
+            ),
+            (
+                StatusCode::FORBIDDEN,
+                "file_purpose_disabled",
+                Some("permission_error"),
+                Some("purpose"),
+            ),
+            "{name}/{purpose}: {v}"
+        );
+    }
+
+    // Purpose-first unsupported purpose still returns 400 unsupported_capability
+    // before touching the store.
+    let (status, v) = json(
+        &app,
+        "POST",
+        "/v1/files",
+        &mine,
+        Some(form(&[("purpose", "fine-tune")], Some(("a.jsonl", b"{}")))),
+    )
+    .await;
+    assert_eq!(
+        (status, code(&v)),
+        (StatusCode::BAD_REQUEST, "unsupported_capability"),
+        "{v}"
+    );
+
+    // Neither object storage nor stored_files may be touched.
+    assert_eq!(
+        puts.load(Ordering::SeqCst),
+        0,
+        "must not stage to object store"
+    );
+    assert_eq!(deletes.load(Ordering::SeqCst), 0);
+    let total_rows: i64 = sqlx::query_scalar("SELECT count(*) FROM stored_files")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(total_rows, 0, "must not insert pending stored_files rows");
+
+    // Directly on the upload pipeline: file-first refusal stops at the part
+    // header without pulling the rest of the file body.
+    let files = FileStorage::new(f.store.clone(), rt.clone());
+    let who = Uploader {
+        workspace_id: f.principal.workspace_id,
+        api_key_id: Some(f.principal.key_id),
+        user_id: f.principal.user_id,
+    };
+    let ct = format!("multipart/form-data; boundary={BOUNDARY}");
+    let body = file_first(
+        "big.jsonl",
+        &vec![b'a'; 200 * 1024],
+        &[("purpose", "batch")],
+    );
+    let pulled = Arc::new(AtomicUsize::new(0));
+    let counter = pulled.clone();
+    let chunks: Vec<_> = body
+        .chunks(1024)
+        .map(|c| Ok::<_, std::io::Error>(Bytes::copy_from_slice(c)))
+        .collect();
+    let chunks = futures::stream::iter(chunks).inspect(move |_| {
+        counter.fetch_add(1, Ordering::SeqCst);
+    });
+    assert_eq!(
+        receive(&files, who, Some(&ct), chunks, 1 << 20)
+            .await
+            .unwrap_err(),
+        UploadError::PurposeOff
+    );
+    assert_eq!(
+        pulled.load(Ordering::SeqCst),
+        1,
+        "must stop at the chunk holding the file part header"
+    );
+    assert_eq!(puts.load(Ordering::SeqCst), 0);
+    let total_rows: i64 = sqlx::query_scalar("SELECT count(*) FROM stored_files")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(total_rows, 0);
+
+    // When the store itself is off, file-first still reports 503 StoreOff.
+    let off = self::app(&f.store, &FileStoreRuntime::off());
+    let (status, v) = json(
+        &off,
+        "POST",
+        "/v1/files",
+        &mine,
+        Some(file_first(
+            "notes.txt",
+            b"hello",
+            &[("purpose", "user_data")],
+        )),
+    )
+    .await;
+    assert_eq!(
+        (status, code(&v)),
+        (
+            StatusCode::SERVICE_UNAVAILABLE,
+            "file_storage_not_configured"
+        ),
+        "{v}"
+    );
+}
+
+#[dbtest::test]
+async fn file_first_uploads_stage_only_under_enabled_purpose_when_one_is_on(pool: PgPool) {
+    use std::sync::atomic::Ordering;
+
+    let f = fixture(pool.clone()).await;
+    let (rt, puts, deletes) = counting_runtime();
+    let app = app(&f.store, &rt);
+    let mine = bearer(&f, f.principal.workspace_id).await;
+    let lines = jsonl(2);
+
+    // Only user_files enabled: a .jsonl file-first upload for evals stages
+    // directly under user_file without restaging or touching batch_input.
+    allow(&pool, false, true).await;
+    let (status, v) = json(
+        &app,
+        "POST",
+        "/v1/files",
+        &mine,
+        Some(file_first("evals.jsonl", &lines, &[("purpose", "evals")])),
+    )
+    .await;
+    assert_eq!(
+        (status, v["purpose"].as_str()),
+        (StatusCode::OK, Some("evals")),
+        "{v}"
+    );
+    assert_eq!(puts.load(Ordering::SeqCst), 1);
+    assert_eq!(deletes.load(Ordering::SeqCst), 0);
+    let (_, bytes) = send(
+        &app,
+        "GET",
+        &format!("/v1/files/{}/content", v["id"].as_str().unwrap()),
+        &mine,
+        None,
+    )
+    .await;
+    assert_eq!(bytes, lines);
+    // File-first upload claiming disabled batch purpose is rejected and never
+    // creates a batch_input row.
+    let (status, v) = json(
+        &app,
+        "POST",
+        "/v1/files",
+        &mine,
+        Some(file_first("in.jsonl", &lines, &[("purpose", "batch")])),
+    )
+    .await;
+    assert_eq!(
+        (status, code(&v)),
+        (StatusCode::FORBIDDEN, "file_purpose_disabled"),
+        "{v}"
+    );
+    let batch_rows: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM stored_files WHERE purpose='batch_input'")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(batch_rows, 0);
+
+    // Only batch enabled: a non-.jsonl file-first upload for batch stages
+    // directly under batch_input without restaging or touching user_file.
+    allow(&pool, true, false).await;
+    let puts_before = puts.load(Ordering::SeqCst);
+    let deletes_before = deletes.load(Ordering::SeqCst);
+    let user_rows_before: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM stored_files WHERE purpose='user_file'")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    let (status, v) = json(
+        &app,
+        "POST",
+        "/v1/files",
+        &mine,
+        Some(file_first("requests.txt", &lines, &[("purpose", "batch")])),
+    )
+    .await;
+    assert_eq!(
+        (status, v["purpose"].as_str()),
+        (StatusCode::OK, Some("batch")),
+        "{v}"
+    );
+    assert_eq!(puts.load(Ordering::SeqCst), puts_before + 1);
+    assert_eq!(deletes.load(Ordering::SeqCst), deletes_before);
+    let (_, bytes) = send(
+        &app,
+        "GET",
+        &format!("/v1/files/{}/content", v["id"].as_str().unwrap()),
+        &mine,
+        None,
+    )
+    .await;
+    assert_eq!(bytes, lines);
+    let (status, v) = json(
+        &app,
+        "POST",
+        "/v1/files",
+        &mine,
+        Some(file_first(
+            "notes.txt",
+            b"hello",
+            &[("purpose", "user_data")],
+        )),
+    )
+    .await;
+    assert_eq!(
+        (status, code(&v)),
+        (StatusCode::FORBIDDEN, "file_purpose_disabled"),
+        "{v}"
+    );
+    let user_rows_after: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM stored_files WHERE purpose='user_file'")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(user_rows_after, user_rows_before);
+}

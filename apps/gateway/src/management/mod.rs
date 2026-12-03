@@ -51,7 +51,7 @@ mod setup;
 mod storage_usage;
 mod subject_export;
 #[cfg(all(test, feature = "integration-tests"))]
-mod tests;
+pub(crate) mod tests;
 mod usage;
 mod workspace_templates;
 
@@ -148,6 +148,10 @@ struct Name {
 pub fn router(identity: IdentityState) -> Router<Store> {
     let sign_in = settings::SignIn(identity.clone());
     routes()
+        .route_layer(middleware::from_fn_with_state(
+            crate::http::read_deadline::ReadLimits::SMALL,
+            crate::http::read_deadline::enforce,
+        ))
         .route_layer(middleware::from_fn_with_state(
             identity.store().clone(),
             authorization::require_route_access,
@@ -462,4 +466,26 @@ async fn workspace_audit(
       END) FROM audit_events a WHERE a.workspace_id=$1 AND ($2 OR a.actor_user_id=$3) ORDER BY a.created_at DESC,a.id LIMIT $4 OFFSET $5").bind(ws).bind(a.view_all_activity).bind(u.user_id).bind(l).bind(o).bind(shared(&a.kind) && a.admin).fetch_all(&mut *tx).await?;
     tx.commit().await?;
     Ok(Json(json!({"data":data})))
+}
+
+/// Exclusive catalog write transaction targeting one or more users: acquires
+/// the exclusive catalog and installation locks, checks live admin role
+/// without an early User-scope lock, merges the targets' authority scopes
+/// (personal workspaces, users, key lineages) with any admin token's owner
+/// scope in one canonical `governance::locks::exclusive` call, and finishes
+/// token revalidation. Holding the exclusive catalog lock also serializes
+/// against shared-catalog handlers such as admin-token create/revoke so user
+/// row locks and token row locks never form an AB-BA cycle.
+pub(super) async fn catalog_user_write_tx<'a>(
+    s: &'a Store,
+    u: &impl Actor,
+    users: &[Uuid],
+) -> Result<Transaction<'a, Postgres>, ApiError> {
+    let mut tx = crate::db::begin(&s.pool).await?;
+    resources::catalog_lock(&mut tx, true).await?;
+    resources::installation_lock(&mut tx).await?;
+    resources::platform_write_role_only(&mut tx, u.user_id()).await?;
+    crate::lifecycle::lock_users_with(&mut tx, users, resources::owner_scope(u)).await?;
+    resources::revalidate_admin_token_locked(&mut tx, u).await?;
+    Ok(tx)
 }

@@ -1040,9 +1040,34 @@ async fn personal_data_after_a_failed_candidate_is_blocked_and_redacted_end_to_e
             "2606:4700::1111",
             "[REDACTED:IP_1]",
         ),
+        (
+            "phone",
+            "+2026-11-27 415-555-2671",
+            "415-555-2671",
+            "[REDACTED:PHONE_1]",
+        ),
+        (
+            "card",
+            "4000 0000 0000 6 1 1 1 1 1",
+            "4000 0000 0000 6",
+            "[REDACTED:CARD_1]",
+        ),
+        (
+            "email",
+            "x@alice.test@acme.com",
+            "alice.test@acme.com",
+            "[REDACTED:EMAIL_1]",
+        ),
     ];
 
-    type_default_with(&w, "block", "{personal_data}", &[], &["card", "iban", "ip"]).await;
+    type_default_with(
+        &w,
+        "block",
+        "{personal_data}",
+        &[],
+        &["card", "iban", "ip", "phone", "email"],
+    )
+    .await;
     for (kind, prompt, _, _) in cases {
         let body = json!({
             "model": "company/smart",
@@ -1070,7 +1095,7 @@ async fn personal_data_after_a_failed_candidate_is_blocked_and_redacted_end_to_e
         "redact",
         "{personal_data}",
         &[],
-        &["card", "iban", "ip"],
+        &["card", "iban", "ip", "phone", "email"],
     )
     .await;
     for (kind, prompt, raw, placeholder) in cases {
@@ -1084,4 +1109,121 @@ async fn personal_data_after_a_failed_candidate_is_blocked_and_redacted_end_to_e
         assert!(sent.contains(placeholder), "{kind}: placeholder missing");
         assert!(!sent.contains(raw), "{kind}: raw value leaked upstream");
     }
+}
+
+#[dbtest::test]
+async fn input_refused_request_keeps_session_id_and_app_in_logs_and_sessions(pool: PgPool) {
+    let w = world(pool, "'chat_completions'").await;
+    type_default(&w, "block", "{secret}", &[]).await;
+    let http = reqwest::Client::builder().no_proxy().build().unwrap();
+    let sid = "refused-session-42";
+    let app = "Refused Client App";
+    let response = http
+        .post(format!("{}/v1/chat/completions", w.base))
+        .bearer_auth(&w.token)
+        .header("x-session-id", sid)
+        .header("x-title", app)
+        .json(&json!({
+            "model": "company/smart",
+            "stream": true,
+            "messages": [{"role": "user", "content": format!("leak {}", secret())}]
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    assert_eq!(w.hits.load(Ordering::SeqCst), 0);
+
+    let owner = crate::identity::BrowserPrincipal {
+        user_id: w.f.owner,
+        email: "owner@test.invalid".into(),
+        platform_admin: true,
+        platform_auditor: true,
+    };
+    let ws = w.f.principal.workspace_id;
+
+    // ?session_id= and ?streamed=true both find the input-refused request with session_id + app.
+    let (status, list) = crate::management::tests::call(
+        &w.f.store,
+        &owner,
+        "GET",
+        &format!("/api/v1/workspaces/{ws}/requests?session_id={sid}&streamed=true"),
+        Value::Null,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{list}");
+    let rows = list["data"].as_array().unwrap();
+    assert_eq!(
+        rows.len(),
+        1,
+        "expected 1 refused request for session: {list}"
+    );
+    assert_eq!(rows[0]["status"], "blocked");
+    assert_eq!(rows[0]["streamed"], true);
+    assert_eq!(rows[0]["session_id"], sid);
+    assert_eq!(rows[0]["app"], app);
+
+    // Request detail carries session_id and app (not null).
+    let root = rows[0]["root_request_id"].as_str().unwrap();
+    let (status, detail) = crate::management::tests::call(
+        &w.f.store,
+        &owner,
+        "GET",
+        &format!("/api/v1/workspaces/{ws}/requests/{root}"),
+        Value::Null,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{detail}");
+    assert_eq!(detail["session_id"], sid);
+    assert_eq!(detail["app"], app);
+
+    // Sessions list and detail include the input-refused session.
+    let (status, sessions) = crate::management::tests::call(
+        &w.f.store,
+        &owner,
+        "GET",
+        &format!("/api/v1/workspaces/{ws}/sessions"),
+        Value::Null,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{sessions}");
+    let srows = sessions["data"].as_array().unwrap();
+    assert_eq!(
+        srows.len(),
+        1,
+        "expected refused session in list: {sessions}"
+    );
+    assert_eq!(srows[0]["session_id"], sid);
+    assert_eq!(srows[0]["app"], app);
+    assert_eq!(srows[0]["requests"], "1");
+    assert_eq!(srows[0]["attempts"], "0");
+
+    let (status, sdetail) = crate::management::tests::call(
+        &w.f.store,
+        &owner,
+        "GET",
+        &format!("/api/v1/workspaces/{ws}/sessions/{sid}"),
+        Value::Null,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{sdetail}");
+    assert_eq!(sdetail["session_id"], sid);
+    assert_eq!(sdetail["app"], app);
+    assert_eq!(sdetail["requests"], "1");
+    assert_eq!(sdetail["attempts"], "0");
+
+    // Platform logs still exclude personal-workspace sessions and requests.
+    let (status, platform_sessions) = crate::management::tests::call(
+        &w.f.store,
+        &owner,
+        "GET",
+        &format!("/api/v1/platform/logs/sessions?session_id={sid}"),
+        Value::Null,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{platform_sessions}");
+    assert!(
+        platform_sessions["data"].as_array().unwrap().is_empty(),
+        "personal workspace refused session must stay hidden from platform logs: {platform_sessions}"
+    );
 }

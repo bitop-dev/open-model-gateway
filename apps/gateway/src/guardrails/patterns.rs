@@ -3,7 +3,11 @@
 //! stored patterns uses `compile` too, so it holds the same limits. The
 //! `regex` crate matches in time linear in the input (no backtracking); these
 //! limits bound what a compiled pattern may hold, and so the work per byte.
-use regex::{Regex, RegexBuilder};
+use regex_automata::{MatchKind, meta, util::syntax};
+
+/// Compiled custom guardrail pattern supporting true-bounds `Input::span`
+/// window searches.
+pub type CustomRegex = meta::Regex;
 
 /// Who wrote a pattern, which sets its program limit.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -85,13 +89,13 @@ pub async fn in_slot_within<T: Send + 'static>(
 }
 
 /// Compile one custom pattern within the limits of a local layer.
-pub fn compile(pattern: &str) -> Option<Regex> {
+pub fn compile(pattern: &str) -> Option<CustomRegex> {
     compile_within(pattern, Limit::Local)
 }
 
 /// Compile one custom pattern within `limit`. The byte limit is checked
 /// before anything parses the pattern, so parsing is bounded too.
-pub fn compile_within(pattern: &str, limit: Limit) -> Option<Regex> {
+pub fn compile_within(pattern: &str, limit: Limit) -> Option<CustomRegex> {
     // PostgreSQL text cannot hold NUL, so such a pattern is never storable.
     if pattern.is_empty()
         || pattern.len() > super::policy::MAX_PATTERN_BYTES
@@ -99,11 +103,16 @@ pub fn compile_within(pattern: &str, limit: Limit) -> Option<Regex> {
     {
         return None;
     }
-    let regex = RegexBuilder::new(pattern)
-        .size_limit(limit.program())
-        .dfa_size_limit(limit.dfa())
-        .nest_limit(NEST_LIMIT)
-        .build()
+    let regex = meta::Builder::new()
+        .configure(
+            meta::Config::new()
+                .match_kind(MatchKind::LeftmostFirst)
+                .utf8_empty(true)
+                .nfa_size_limit(Some(limit.program()))
+                .hybrid_cache_capacity(limit.dfa()),
+        )
+        .syntax(syntax::Config::new().utf8(true).nest_limit(NEST_LIMIT))
+        .build(pattern)
         .ok()?;
     // A pattern that can match the empty string matches at every position:
     // it finds nothing and costs a scan of every byte, so it is refused.

@@ -191,7 +191,10 @@ impl State {
                     _ => return Err(invalid()),
                 }
             }
-            Some(aws::ContentBlockDelta::ToolUse(tool)) if block.tool.is_some() => {
+            Some(aws::ContentBlockDelta::ToolUse(tool)) => {
+                let Some(index) = block.tool else {
+                    return Err(invalid());
+                };
                 self.size += tool.input.len();
                 if self.size > self.limit.unwrap_or(OUTPUT_LIMIT) {
                     return Err(invalid());
@@ -200,7 +203,7 @@ impl State {
                 result.push(ChatEvent::Delta {
                     text: None,
                     tool_calls: vec![ToolCallDelta {
-                        index: block.tool.unwrap(),
+                        index,
                         id: None,
                         name: None,
                         arguments: Some(tool.input),
