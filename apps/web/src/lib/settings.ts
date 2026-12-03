@@ -137,11 +137,10 @@ export function daysError(value: string, min: number, max: number, label: string
   const n = Number(value.trim());
   return n < min || n > max ? `Enter ${min}–${max} days.` : undefined;
 }
-/** TCP port number in 1..=65535 (ASCII digits only; rejects signs, decimals, whitespace and out-of-range values). */
+/** TCP port number in 1..=65535 (ASCII digits without leading zeros, signs, decimals, or whitespace). */
 export function portError(value: string): string | undefined {
-  if (!/^\d{1,5}$/.test(value)) return "Enter a port from 1 to 65535.";
-  const n = Number(value);
-  return n < 1 || n > 65535 ? "Enter a port from 1 to 65535." : undefined;
+  if (!/^[1-9]\d{0,4}$/.test(value)) return "Enter a port from 1 to 65535.";
+  return Number(value) > 65535 ? "Enter a port from 1 to 65535." : undefined;
 }
 export const isLoopback = (host: string) => /^(localhost|127(?:\.\d{1,3}){3}|\[?::1\]?)$/i.test(host.trim());
 export function hostError(value: string): string | undefined {

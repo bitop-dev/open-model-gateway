@@ -252,7 +252,7 @@ describe("settings validation", () => {
     for (const validPort of ["1", "25", "465", "587", "10000", "25000", "65535"]) {
       expect(emailErrors({ ...draft, port: validPort }), validPort).toEqual({});
     }
-    for (const badPort of ["", "0", "65536", "100000", "+587", "-587", " 587", "587 ", "587.0", "587.5", "1e3", "abc"]) {
+    for (const badPort of ["", "0", "0587", "00001", "65536", "99999", "100000", "+587", "-587", " 587", "587 ", "587.0", "587.5", "1e3", "abc"]) {
       expect(emailErrors({ ...draft, port: badPort }).port, badPort).toBe("Enter a port from 1 to 65535.");
     }
   });

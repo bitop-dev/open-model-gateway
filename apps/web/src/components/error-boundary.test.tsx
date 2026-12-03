@@ -21,6 +21,7 @@ describe("ErrorBoundary and router errorComponent", () => {
     expect(screen.getByRole("alert")).toBeTruthy();
     expect(screen.getByRole("heading", { name: "Something went wrong", level: 1 })).toBeTruthy();
     expect(screen.getByRole("link", { name: "Return home" }).getAttribute("href")).toBe("/home");
+    expect(screen.queryByText(/unexpected render crash/)).toBeNull();
     shouldThrow = false;
     await user.click(screen.getByRole("button", { name: "Try again" }));
     expect(await screen.findByText("Recovered content")).toBeTruthy();
@@ -48,6 +49,7 @@ describe("ErrorBoundary and router errorComponent", () => {
     render(<RouterProvider router={testRouter} />);
     expect(await screen.findByRole("heading", { name: "Something went wrong", level: 1 })).toBeTruthy();
     expect(screen.getByRole("link", { name: "Return home" }).getAttribute("href")).toBe("/home");
+    expect(screen.queryByText(/Invalid time value/)).toBeNull();
     shouldThrow = false;
     await user.click(screen.getByRole("button", { name: "Try again" }));
     expect(await screen.findByText("Route recovered")).toBeTruthy();

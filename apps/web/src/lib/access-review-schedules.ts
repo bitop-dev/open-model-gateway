@@ -64,7 +64,7 @@ export function lastRunText(run: ScheduleRun | null): string {
 
 /** A period start or run time as its UTC date ("1 Dec 2026 UTC"): periods are defined in UTC, so the viewer's time zone never moves the day. Invalid values are returned as given. */
 export function utcDate(iso: string): string {
-  const datePrefix = /^(\d{4}-\d{2}-\d{2})(?:$|[T\s])/.exec(iso)?.[1];
+  const datePrefix = /^(\d{4}-\d{2}-\d{2})(?:$|[TtZz\s])/.exec(iso)?.[1];
   if (datePrefix && !isRealUtcDate(datePrefix)) return iso;
   const d = new Date(iso);
   if (!Number.isFinite(d.getTime())) return iso;

@@ -39,15 +39,24 @@ describe("Your data (#74)", () => {
     await expect(downloadExport("/api/v1/me/export", "x.json")).rejects.toThrow("did not return an export");
   });
   it("parses structured gateway error envelopes as well as string error fallbacks", async () => {
-    vi.stubGlobal("fetch", vi.fn().mockResolvedValue(Response.json({ error: { code: "400", message: "Choose a range of up to 93 days, ending today or earlier" } }, { status: 400 })));
+    vi.stubGlobal("fetch", vi.fn().mockResolvedValue(Response.json({ error: { code: " 400 ", message: " Choose a range of up to 93 days, ending today or earlier " } }, { status: 400 })));
     await expect(downloadExport("/api/v1/me/export", "x.json")).rejects.toMatchObject({ status: 400, code: "400", message: "Choose a range of up to 93 days, ending today or earlier" });
     vi.stubGlobal("fetch", vi.fn().mockResolvedValue(Response.json({ error: { code: "503", message: "Exports are busy; try again shortly" } }, { status: 503 })));
     await expect(downloadExport("/api/v1/me/export", "x.json")).rejects.toMatchObject({ status: 503, code: "503", message: "Exports are busy; try again shortly" });
-    vi.stubGlobal("fetch", vi.fn().mockResolvedValue(Response.json({ error: "Legacy string error" }, { status: 400 })));
+    vi.stubGlobal("fetch", vi.fn().mockResolvedValue(Response.json({ error: " Legacy string error " }, { status: 400 })));
     await expect(downloadExport("/api/v1/me/export", "x.json")).rejects.toMatchObject({ status: 400, code: "export_failed", message: "Legacy string error" });
     vi.stubGlobal("fetch", vi.fn().mockResolvedValue(Response.json({ error: { code: "400", message: "   " } }, { status: 400 })));
     await expect(downloadExport("/api/v1/me/export", "x.json")).rejects.toMatchObject({ status: 400, message: "Export failed (400)." });
+    vi.stubGlobal("fetch", vi.fn().mockResolvedValue(new Response("", { status: 500 })));
+    await expect(downloadExport("/api/v1/me/export", "x.json")).rejects.toMatchObject({ status: 500, code: "export_failed", message: "Export failed (500)." });
     vi.stubGlobal("fetch", vi.fn().mockResolvedValue(new Response("bad gateway", { status: 502 })));
     await expect(downloadExport("/api/v1/me/export", "x.json")).rejects.toMatchObject({ status: 502, message: "Export failed (502)." });
+    vi.stubGlobal("fetch", vi.fn().mockRejectedValue(new TypeError("Failed to fetch")));
+    await expect(downloadExport("/api/v1/me/export", "x.json")).rejects.toMatchObject({ status: 0, code: "network_error", message: "Cannot reach the gateway. Check your connection and try again." });
+    const controller = new AbortController();
+    const abortError = new DOMException("Aborted", "AbortError");
+    controller.abort(abortError);
+    vi.stubGlobal("fetch", vi.fn().mockRejectedValue(abortError));
+    await expect(downloadExport("/api/v1/me/export", "x.json", controller.signal)).rejects.toBe(abortError);
   });
 });
