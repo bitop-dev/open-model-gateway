@@ -2295,6 +2295,7 @@ function assertPublicationGraph(flows) {
   assert.deepEqual(index.env, {
     TAGS: "${{ needs.meta.outputs.tags }}", ANNOTATIONS: "${{ needs.meta.outputs.annotations }}",
     GITHUB_REF: "${{ github.ref }}", GITHUB_SHA: "${{ github.sha }}", GITHUB_REPOSITORY: "${{ github.repository }}",
+    GITHUB_REPOSITORY_DESCRIPTION: "${{ github.event.repository.description }}",
     DIGEST_AMD64: "${{ needs.import-amd64.outputs.digest_linux_amd64 }}", DIGEST_ARM64: "${{ needs.import-arm64.outputs.digest_linux_arm64 }}",
   });
   assert.ok(index.run.includes('sources=("${IMAGE}@${DIGEST_AMD64}" "${IMAGE}@${DIGEST_ARM64}")'));
@@ -2424,6 +2425,7 @@ function assertPublicationTagGuard(image) {
       GITHUB_REF: "${{ github.ref }}",
       GITHUB_SHA: "${{ github.sha }}",
       GITHUB_REPOSITORY: "${{ github.repository }}",
+      GITHUB_REPOSITORY_DESCRIPTION: "${{ github.event.repository.description }}",
     },
     run: "python3 -I .github/scripts/publication-tags.py",
   });
@@ -2440,6 +2442,7 @@ function assertPublicationTagGuard(image) {
   assert.equal(index.env.GITHUB_REF, guard.env.GITHUB_REF);
   assert.equal(index.env.GITHUB_SHA, guard.env.GITHUB_SHA);
   assert.equal(index.env.GITHUB_REPOSITORY, guard.env.GITHUB_REPOSITORY);
+  assert.equal(index.env.GITHUB_REPOSITORY_DESCRIPTION, guard.env.GITHUB_REPOSITORY_DESCRIPTION);
   assert.equal(index.env.IMAGE, undefined);
 }
 
@@ -2504,7 +2507,7 @@ function nativeIndexFixture() {
   const repo = "bitop-dev/open-model-gateway";
   const sha = "a".repeat(40);
   const indexAnnotations = {
-    "org.opencontainers.image.created": "2026-12-01T12:36:03.054Z",
+    "org.opencontainers.image.created": new Date().toISOString(),
     "org.opencontainers.image.description": "Fixture unicode-é",
     "org.opencontainers.image.licenses": "MIT",
     "org.opencontainers.image.revision": sha,
@@ -2519,7 +2522,8 @@ function nativeIndexFixture() {
   raced.manifests[1].annotations["vnd.docker.reference.digest"] = raced.manifests[0].digest;
   const env = { ...process.env, PATH: `${bin}:${process.env.PATH}`, RUNNER_TEMP: dir,
     IMAGE: `ghcr.io/${repo}`, FIXTURE_DIR: dir, GITHUB_OUTPUT: join(dir, "output"),
-    GITHUB_REF: "refs/tags/v0.9.0", GITHUB_SHA: sha, GITHUB_REPOSITORY: repo };
+    GITHUB_REF: "refs/tags/v0.9.0", GITHUB_SHA: sha, GITHUB_REPOSITORY: repo,
+    GITHUB_REPOSITORY_DESCRIPTION: "Fixture unicode-é" };
   for (const [file, value] of Object.entries({ amd, arm, index, raced })) {
     const raw = JSON.stringify(value);
     writeFileSync(join(dir, file + ".json"), raw);
@@ -2622,6 +2626,7 @@ test("actual native publication fails closed on unapproved or mismatched annotat
   for (const overrides of [
     { ANNOTATIONS: "index:org.opencontainers.image.title=open-model-gateway" },
     { GITHUB_REPOSITORY: "evil/open-model-gateway" },
+    { GITHUB_REPOSITORY_DESCRIPTION: "Unrelated description" },
   ]) {
     const f = nativeIndexFixture();
     try {

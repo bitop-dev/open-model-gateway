@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Refuse native publication outside the trusted ref's exact tag and annotation sets."""
-from datetime import datetime
+from datetime import datetime, timedelta, timezone
 import os
 import re
 import sys
@@ -9,6 +9,7 @@ REPO = "bitop-dev/open-model-gateway"
 IMAGE = f"ghcr.io/{REPO}"
 VERSION = re.compile(r"refs/tags/(v([0-9]+)\.([0-9]+)\.[0-9]+)(?:-([0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*))?")
 CREATED = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(?:\.[0-9]{1,9})?Z")
+CREATED_WINDOW = timedelta(hours=24)
 MAX_DESCRIPTION_LEN = 256
 OPTIONAL_ANNOTATIONS = frozenset({"org.opencontainers.image.description"})
 
@@ -45,12 +46,15 @@ def validate(tags, ref, sha):
         raise ValueError("tags do not exactly match the trusted publication ref")
 
 
-def validate_annotations(annotations, ref, sha, repository=REPO):
+def validate_annotations(annotations, ref, sha, repository=REPO, description=None, now=None):
     if repository != REPO:
         raise ValueError("unsupported publication repository")
     version, _ = _parse_ref(ref, sha)
     if type(annotations) is not str or not annotations:
         raise ValueError("annotations must not be empty")
+    if description is not None and type(description) is not str:
+        raise ValueError("invalid expected description")
+    current = datetime.now(timezone.utc) if now is None else now
     expected_fixed = {
         "org.opencontainers.image.title": "open-model-gateway",
         "org.opencontainers.image.licenses": "MIT",
@@ -80,13 +84,17 @@ def validate_annotations(annotations, ref, sha, repository=REPO):
             if not CREATED.fullmatch(value):
                 raise ValueError("invalid org.opencontainers.image.created timestamp")
             try:
-                datetime.strptime(value[:19], "%Y-%m-%dT%H:%M:%S")
+                created_at = datetime.strptime(value[:19], "%Y-%m-%dT%H:%M:%S").replace(tzinfo=timezone.utc)
             except ValueError:
                 raise ValueError("invalid org.opencontainers.image.created calendar date") from None
+            if abs(current - created_at) > CREATED_WINDOW:
+                raise ValueError("org.opencontainers.image.created outside allowed window")
         elif key == "org.opencontainers.image.description":
             if (not value or len(value) > MAX_DESCRIPTION_LEN or value != value.strip()
                     or not all(ch == " " or (ch.isprintable() and not ch.isspace()) for ch in value)):
                 raise ValueError("invalid org.opencontainers.image.description value")
+            if not description or value != description:
+                raise ValueError("index annotation value mismatch for org.opencontainers.image.description")
         parsed[key] = value
     missing = required_keys - parsed.keys()
     if missing:
@@ -101,7 +109,13 @@ def main():
         ref = os.environ["GITHUB_REF"]
         sha = os.environ["GITHUB_SHA"]
         validate(os.environ["TAGS"], ref, sha)
-        validate_annotations(os.environ["ANNOTATIONS"], ref, sha, os.environ["GITHUB_REPOSITORY"])
+        validate_annotations(
+            os.environ["ANNOTATIONS"],
+            ref,
+            sha,
+            os.environ["GITHUB_REPOSITORY"],
+            description=os.environ.get("GITHUB_REPOSITORY_DESCRIPTION", ""),
+        )
     except (KeyError, ValueError) as error:
         print(f"publication-tags: {error}", file=sys.stderr)
         return 1

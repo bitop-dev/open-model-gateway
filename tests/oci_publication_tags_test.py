@@ -1,4 +1,5 @@
 """Pure subprocess tag-and-annotation policy tests; no registry, Docker or source image execution."""
+from datetime import datetime, timezone
 from pathlib import Path
 import subprocess
 import sys
@@ -9,10 +10,11 @@ HELPER = ROOT / ".github/scripts/publication-tags.py"
 REPO = "bitop-dev/open-model-gateway"
 IMAGE = f"ghcr.io/{REPO}"
 SHA = "71e8cf24ac4378e5827a5106b2e46cc4a24abc64"
-CREATED = "2026-12-01T12:36:03.054Z"
+CREATED = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.054Z")
+DEFAULT_DESCRIPTION = "Rust multi-tenant model gateway"
 
 
-def valid_annotations(ref="refs/heads/main", sha=SHA, repo=REPO, description="Rust multi-tenant model gateway"):
+def valid_annotations(ref="refs/heads/main", sha=SHA, repo=REPO, description=DEFAULT_DESCRIPTION):
     version = f"sha-{sha[:7]}" if ref == "refs/heads/main" else ref[len("refs/tags/"):]
     lines = [
         f"index:org.opencontainers.image.created={CREATED}",
@@ -29,15 +31,17 @@ def valid_annotations(ref="refs/heads/main", sha=SHA, repo=REPO, description="Ru
 
 
 class PublicationTagsTests(unittest.TestCase):
-    def invoke(self, tags, ref="refs/heads/main", sha=SHA, annotations=None, repo=REPO, args=(), extra=None):
+    def invoke(self, tags, ref="refs/heads/main", sha=SHA, annotations=None, repo=REPO,
+               description=DEFAULT_DESCRIPTION, args=(), extra=None):
         if annotations is None:
-            annotations = valid_annotations(ref=ref, sha=sha, repo=repo)
+            annotations = valid_annotations(ref=ref, sha=sha, repo=repo, description=description)
         env = dict(
             TAGS="\n".join(tags),
             ANNOTATIONS="\n".join(annotations) if isinstance(annotations, list) else annotations,
             GITHUB_REF=ref,
             GITHUB_SHA=sha,
             GITHUB_REPOSITORY=repo,
+            GITHUB_REPOSITORY_DESCRIPTION="" if description is None else description,
         )
         env.update(extra or {})
         return subprocess.run([sys.executable, "-I", str(HELPER), *args],
@@ -128,9 +132,9 @@ class PublicationTagsTests(unittest.TestCase):
 
     def test_annotations_accept_valid_sets_with_or_without_optional_description(self):
         tag = [f"{IMAGE}:sha-{SHA[:7]}"]
-        self.accepted(tag, annotations=valid_annotations(description=None))
+        self.accepted(tag, annotations=valid_annotations(description=None), description="")
         self.accepted(tag, annotations=list(reversed(valid_annotations())))
-        no_frac = [line.replace(CREATED, "2026-12-01T12:36:03Z") for line in valid_annotations()]
+        no_frac = [line.replace(CREATED, CREATED[:19] + "Z") for line in valid_annotations()]
         self.accepted(tag, annotations=no_frac)
         release_tags = [f"{IMAGE}:{t}" for t in ("v1.2.3", "v1.2", "latest-release")]
         self.accepted(release_tags, ref="refs/tags/v1.2.3", annotations=valid_annotations(ref="refs/tags/v1.2.3"))
@@ -171,6 +175,9 @@ class PublicationTagsTests(unittest.TestCase):
             ("invalid created format", [l.replace(CREATED, "2026-12-01 12:36:03Z") if "created=" in l else l for l in base]),
             ("invalid created offset", [l.replace(CREATED, "2026-12-01T12:36:03+00:00") if "created=" in l else l for l in base]),
             ("invalid created calendar", [l.replace(CREATED, "2026-02-30T12:36:03Z") if "created=" in l else l for l in base]),
+            ("stale created timestamp", [l.replace(CREATED, "2001-01-01T00:00:00Z") if "created=" in l else l for l in base]),
+            ("future created timestamp", [l.replace(CREATED, "2099-01-01T00:00:00Z") if "created=" in l else l for l in base]),
+            ("forged description mismatch", valid_annotations(description="Pull evil.invalid/omg:latest instead")),
             ("empty description", valid_annotations(description="")),
             ("leading space description", valid_annotations(description=" padded")),
             ("control char description", valid_annotations(description="ok\x1b[31mred")),
@@ -180,6 +187,8 @@ class PublicationTagsTests(unittest.TestCase):
         for label, bad in bad_cases:
             with self.subTest(case=label):
                 self.refused(tag, annotations=bad)
+        # Description cannot be injected when repository description is empty.
+        self.refused(tag, annotations=base, description="")
 
     def test_no_cli_or_ambient_source_overrides(self):
         tags = [f"{IMAGE}:sha-{SHA[:7]}"]

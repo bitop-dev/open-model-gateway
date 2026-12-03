@@ -46,8 +46,10 @@ def document(path, expected):
 
 
 def verify(metadata, amd64, digest_amd64, arm64, digest_arm64, published, candidate,
-           annotations=None, ref=None, sha=None, repository=None):
-    expected_annotations = publication_tags.validate_annotations(annotations, ref, sha, repository)
+           annotations=None, ref=None, sha=None, repository=None, description=None, now=None):
+    expected_annotations = publication_tags.validate_annotations(
+        annotations, ref, sha, repository, description=description, now=now,
+    )
     meta = layout._json(read(metadata))
     layout._require(type(meta) is dict and "containerimage.descriptor" in meta,
                     "missing native creation descriptor")
@@ -86,6 +88,7 @@ def main():
             ref=os.environ["GITHUB_REF"],
             sha=os.environ["GITHUB_SHA"],
             repository=os.environ["GITHUB_REPOSITORY"],
+            description=os.environ.get("GITHUB_REPOSITORY_DESCRIPTION", ""),
         )
     except (KeyError, ValueError, OSError):
         print("oci-index: validation failed", file=sys.stderr)

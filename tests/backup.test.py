@@ -731,6 +731,52 @@ class ObjectStoreTests(unittest.TestCase):
                 self.client.list("backups", "gw/")
         self.assertIn("larger than expected", str(raised.exception))
 
+    def test_list_rejects_xml_dtd_object_cap_and_bad_continuation_tokens(self):
+        # XML DTD / entity expansion must be rejected before Expat expands it.
+        dtd = (
+            b'<?xml version="1.0"?>'
+            b'<!DOCTYPE l [<!ENTITY a "xxxxxxxxxx"><!ENTITY b "&a;&a;&a;">]>'
+            b'<ListBucketResult><IsTruncated>false</IsTruncated>'
+            b'<Contents><Key>&b;</Key><Size>1</Size></Contents></ListBucketResult>'
+        )
+        with self.assertRaises(backup.BackupError) as raised:
+            backup._parse_s3_xml(dtd)
+        self.assertIn("unreadable response", str(raised.exception))
+
+        # Total object cap across pages prevents unbounded memory growth.
+        manifest_path = self.encrypted()
+        backup.upload(self.client, manifest_path, "backups", "gw/")
+        with self.assertRaises(backup.BackupError) as raised:
+            self.client.list("backups", "gw/", object_limit=1)
+        self.assertIn("too many objects", str(raised.exception))
+
+        # Repeated continuation token breaks cycles immediately.
+        repeat_xml = (
+            b'<?xml version="1.0"?><ListBucketResult><IsTruncated>true</IsTruncated>'
+            b'<Contents><Key>gw/a</Key><Size>1</Size></Contents>'
+            b'<NextContinuationToken>same-token</NextContinuationToken></ListBucketResult>'
+        )
+        fake_conn = mock.MagicMock()
+        fake_resp = mock.MagicMock()
+        fake_resp.status = 200
+        with mock.patch.object(self.client, "_send", return_value=(fake_conn, fake_resp)), \
+             mock.patch.object(self.client, "_read", side_effect=lambda _r, _op, sink: sink(repeat_xml)):
+            with self.assertRaises(backup.BackupError) as raised:
+                self.client.list("backups", "gw/")
+        self.assertIn("repeated a continuation token", str(raised.exception))
+
+        # Oversized continuation token is rejected before being sent back.
+        huge_token = "t" * (backup.MAX_CONTINUATION_TOKEN_BYTES + 1)
+        huge_xml = (
+            f'<?xml version="1.0"?><ListBucketResult><IsTruncated>true</IsTruncated>'
+            f'<NextContinuationToken>{huge_token}</NextContinuationToken></ListBucketResult>'
+        ).encode()
+        with mock.patch.object(self.client, "_send", return_value=(fake_conn, fake_resp)), \
+             mock.patch.object(self.client, "_read", side_effect=lambda _r, _op, sink: sink(huge_xml)):
+            with self.assertRaises(backup.BackupError) as raised:
+                self.client.list("backups", "gw/")
+        self.assertIn("continuation token is larger", str(raised.exception))
+
 
 @unittest.skipUnless(os.environ.get("BACKUP_TEST_DATABASE_URL"), "set BACKUP_TEST_DATABASE_URL to a disposable loopback server")
 class DisposableDatabaseTests(unittest.TestCase):

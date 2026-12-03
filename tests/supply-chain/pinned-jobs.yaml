@@ -720,6 +720,7 @@ jobs:
             GITHUB_REF: ${{ github.ref }}
             GITHUB_SHA: ${{ github.sha }}
             GITHUB_REPOSITORY: ${{ github.repository }}
+            GITHUB_REPOSITORY_DESCRIPTION: ${{ github.event.repository.description }}
           run: python3 -I .github/scripts/publication-tags.py
         - name: Require the runner's own Buildx
           run: docker buildx version
@@ -741,6 +742,7 @@ jobs:
             GITHUB_REF: ${{ github.ref }}
             GITHUB_SHA: ${{ github.sha }}
             GITHUB_REPOSITORY: ${{ github.repository }}
+            GITHUB_REPOSITORY_DESCRIPTION: ${{ github.event.repository.description }}
             DIGEST_AMD64: ${{ needs.import-amd64.outputs.digest_linux_amd64 }}
             DIGEST_ARM64: ${{ needs.import-arm64.outputs.digest_linux_arm64 }}
           run: |

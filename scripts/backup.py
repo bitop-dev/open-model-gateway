@@ -43,6 +43,7 @@ import threading
 from datetime import datetime, timezone
 from urllib.parse import parse_qs, quote, unquote, urlsplit
 import xml.etree.ElementTree as ElementTree
+from xml.parsers import expat
 
 MANIFEST_FORMAT = "omg-backup-v1"
 SCHEMA_FAMILY = "enterprise_v1"
@@ -70,6 +71,25 @@ EMPTY_SHA256 = hashlib.sha256(b"").hexdigest()
 MAX_SINGLE_PUT = 5 * 1024 ** 3
 MAX_MANIFEST_BYTES = 1 << 20
 MAX_LIST_PAGE_BYTES = 8 << 20
+MAX_LIST_OBJECTS = 100_000
+MAX_CONTINUATION_TOKEN_BYTES = 4096
+
+
+def _parse_s3_xml(raw):
+    """Parse S3 XML without allowing DTD or entity declarations."""
+    def _forbid(*_args):
+        raise BackupError("S3 list returned an unreadable response")
+
+    guard = expat.ParserCreate()
+    guard.StartDoctypeDeclHandler = _forbid
+    guard.EntityDeclHandler = _forbid
+    guard.UnparsedEntityDeclHandler = _forbid
+    guard.ExternalEntityRefHandler = _forbid
+    try:
+        guard.Parse(raw, True)
+    except expat.ExpatError:
+        raise BackupError("S3 list returned an unreadable response") from None
+    return ElementTree.fromstring(raw)
 
 
 class BackupError(Exception):
@@ -837,10 +857,11 @@ class S3:
         finally:
             connection.close()
 
-    def list(self, bucket, prefix, page_limit=None):
+    def list(self, bucket, prefix, page_limit=None, object_limit=None):
         """Objects directly under prefix: [{key, size}] (ListObjectsV2, delimiter '/')."""
         limit = MAX_LIST_PAGE_BYTES if page_limit is None else page_limit
-        objects, token = [], None
+        max_objects = MAX_LIST_OBJECTS if object_limit is None else object_limit
+        objects, token, seen_tokens = [], None, set()
         for _ in range(10000):
             query = {"list-type": "2", "prefix": prefix, "delimiter": "/"}
             if token:
@@ -848,9 +869,9 @@ class S3:
             data = bytearray()
 
             def sink(block):
-                data.extend(block)
-                if len(data) > limit:
+                if len(data) + len(block) > limit:
                     raise BackupError("S3 list response is larger than expected")
+                data.extend(block)
 
             connection, response = self._send("GET", bucket, "", "list", query=query)
             try:
@@ -858,17 +879,26 @@ class S3:
             finally:
                 connection.close()
             try:
-                root = ElementTree.fromstring(bytes(data))
+                root = _parse_s3_xml(bytes(data))
                 for item in root.findall("{*}Contents"):
+                    if len(objects) >= max_objects:
+                        raise BackupError("S3 list returned too many objects")
                     objects.append({"key": item.findtext("{*}Key"), "size": int(item.findtext("{*}Size"))})
                 truncated = (root.findtext("{*}IsTruncated") or "").strip().lower() == "true"
                 token = root.findtext("{*}NextContinuationToken")
+            except BackupError:
+                raise
             except (ElementTree.ParseError, TypeError, ValueError):
                 raise BackupError("S3 list returned an unreadable response") from None
             if not truncated:
                 return objects
             if not token:
                 raise BackupError("S3 list is truncated without a continuation token")
+            if len(token.encode("utf-8")) > MAX_CONTINUATION_TOKEN_BYTES:
+                raise BackupError("S3 list continuation token is larger than expected")
+            if token in seen_tokens:
+                raise BackupError("S3 list repeated a continuation token")
+            seen_tokens.add(token)
         raise BackupError("S3 list returned too many pages")
 
 
