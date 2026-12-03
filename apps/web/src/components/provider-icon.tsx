@@ -21,10 +21,16 @@ let loadingSources: Promise<Record<string, string>> | undefined;
 /** Loads the split SVG source chunk on first use and caches it for synchronous renders afterwards. */
 export function loadProviderIconSources(): Promise<Record<string, string>> {
   if (sources) return Promise.resolve(sources);
-  loadingSources ??= import("./provider-icon-sources").then(module => {
-    sources = module.providerIconSources;
-    return sources;
-  });
+  loadingSources ??= import("./provider-icon-sources").then(
+    module => {
+      sources = module.providerIconSources;
+      return sources;
+    },
+    error => {
+      loadingSources = undefined;
+      throw error;
+    },
+  );
   return loadingSources;
 }
 
@@ -186,18 +192,26 @@ export const inferLabFrom = (ids: (string | null | undefined)[]) => ids.map(infe
 export type IconSize = "sm" | "md" | "lg" | "xl" | number;
 const pixels = (size: IconSize = "md") => typeof size === "number" ? size : { sm: 14, md: 16, lg: 20, xl: 24 }[size];
 
-function BrandSvg({ file, px, prefix, className }: { file: string; px: number; prefix: string; className?: string }) {
+function BrandSvg({ file, px, prefix, className, fallback }: { file: string; px: number; prefix: string; className?: string; fallback: "model" | "server" | "none" }) {
   const [ready, setReady] = useState(() => sources !== undefined);
+  const [failed, setFailed] = useState(false);
   useEffect(() => {
     if (ready) return;
     let active = true;
-    void loadProviderIconSources().then(() => {
-      if (active) setReady(true);
-    });
+    void loadProviderIconSources().then(
+      () => { if (active) setReady(true); },
+      () => { if (active) setFailed(true); },
+    );
     return () => { active = false; };
   }, [ready]);
   const tree = ready ? iconTree(file) : undefined;
-  if (!tree) return null;
+  if (!tree) {
+    if (failed && fallback !== "none") {
+      const Glyph = fallback === "server" ? Server : Box;
+      return <Glyph aria-hidden size={px} strokeWidth={1.75} className={className} />;
+    }
+    return <svg aria-hidden="true" focusable="false" width={px} height={px} className={className} />;
+  }
   return createElement("svg", { ...props(tree.attrs, prefix), width: px, height: px, focusable: "false", "aria-hidden": "true", className }, ...children(tree, prefix));
 }
 
@@ -212,8 +226,8 @@ export function BrandIcon({ brand: key, size, className, fallback = "model" }: {
   // useId output contains colons, which are invalid in url(#…) references without escaping.
   const prefix = `omg-icon-${id.replace(/[^A-Za-z0-9_-]/g, "")}-`;
   return <span aria-hidden="true" className={`${st.icon}${className ? ` ${className}` : ""}`} data-brand={key}>
-    {b.light === b.dark ? <BrandSvg file={fileOf(b, b.light)} px={px} prefix={prefix} />
-      : <><BrandSvg file={fileOf(b, b.light)} px={px} prefix={`${prefix}l-`} className={st.lightOnly} /><BrandSvg file={fileOf(b, b.dark)} px={px} prefix={`${prefix}d-`} className={st.darkOnly} /></>}
+    {b.light === b.dark ? <BrandSvg file={fileOf(b, b.light)} px={px} prefix={prefix} fallback={fallback} />
+      : <><BrandSvg file={fileOf(b, b.light)} px={px} prefix={`${prefix}l-`} className={st.lightOnly} fallback={fallback} /><BrandSvg file={fileOf(b, b.dark)} px={px} prefix={`${prefix}d-`} className={st.darkOnly} fallback={fallback} /></>}
   </span>;
 }
 

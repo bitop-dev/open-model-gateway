@@ -106,12 +106,17 @@ export async function apiUpload<T>(
     let response: Response;
     try { response = await fetch(path, { method: options.method, headers, body: options.body, credentials: "same-origin", cache: "no-store", redirect: "error", signal: tracked.signal }); }
     catch (error) { if (tracked.signal.aborted) throw error; throw new ApiError(0, "network_error", "Cannot reach the gateway. Check your connection and try again."); }
-    let body: unknown; try { body = await response.json(); } catch { body = undefined; }
-    tracked.signal.throwIfAborted();
     if (response.status === 401 && typeof window !== "undefined") window.dispatchEvent(new Event("omg:unauthorized"));
+    let body: unknown; try { body = response.status === 204 ? undefined : await response.json(); } catch { body = undefined; }
+    tracked.signal.throwIfAborted();
     if (!response.ok) {
       const error = body && typeof body === "object" && "error" in body && body.error && typeof body.error === "object" ? body.error as Record<string, unknown> : {};
       throw new ApiError(response.status, typeof error.code === "string" ? error.code : "request_failed", typeof error.message === "string" ? error.message : `Upload failed (${response.status}).`, typeof error.reason === "string" ? error.reason : undefined);
+    }
+    if (body === undefined && response.status !== 204) throw new ApiError(response.status, "invalid_response", "The gateway returned an invalid response.");
+    if (writeListeners.size > 0) {
+      const cleanPath = path.split("?")[0];
+      for (const listener of writeListeners) listener(cleanPath);
     }
     return body as T;
   } finally { tracked.release(); }

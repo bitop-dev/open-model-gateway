@@ -8,6 +8,7 @@ import { clearRememberedPortals, landingSearch, resolveDashboardSearch, isAdminP
 import { parseCompareIds } from "../lib/model-compare";
 import { ActionProvider, ApiScopeProvider, Button, ErrorNotice, Heading, Alert, Stack } from "../components/ui";
 import { DashboardNavigationProvider } from "../components/navigation-link";
+import { ErrorBoundary } from "../components/error-boundary";
 import { DashboardShell } from "../components/layout/shell";
 import { InstallationLogo } from "../components/layout/installation-logo";
 import { AlertDialog } from "../components/ui/dialog/dialog";
@@ -310,7 +311,8 @@ function DashboardView({ session, search, workspace, navigate, workspaceUnavaila
   }
 }
 export function DashboardContent(props: { session: Session; search: DashboardSearch; workspace?: Workspace; navigate: (next: DashboardSearch) => void; workspaceUnavailable?: boolean }) {
-  return <Suspense fallback={<PageFallback />}><DashboardView {...props} /></Suspense>;
+  const boundaryKey = `${props.search.page}:${props.workspace?.id ?? ""}:${props.search.record ?? ""}:${props.search.tab ?? ""}:${props.search.run ?? ""}`;
+  return <ErrorBoundary key={boundaryKey}><Suspense fallback={<PageFallback />}><DashboardView {...props} /></Suspense></ErrorBoundary>;
 }
 declare module "@tanstack/history" {
   interface HistoryState { workspaceUnavailable?: boolean }

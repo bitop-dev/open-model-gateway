@@ -110,20 +110,31 @@ async fn sync_users(
     let mut scope: BTreeSet<String> = managed_values(tx).await?.into_iter().collect();
     scope.extend(extra_scope.iter().cloned());
     let scope: Vec<String> = scope.into_iter().collect();
+    let user_ids: Vec<Uuid> = users.into_iter().collect();
     // Grant/membership changes, entitlement loss and key revocation of every
     // affected user: authority scope locks first, in canonical order.
-    lifecycle::lock_users(tx, &users.iter().copied().collect::<Vec<_>>()).await?;
-    for user in users {
-        let live: Option<Uuid> = sqlx::query_scalar(
-            "SELECT id FROM users WHERE id=$1 AND cleaned_at IS NULL FOR UPDATE",
-        )
-        .bind(user)
-        .fetch_optional(&mut **tx)
-        .await?;
-        if live.is_none() {
-            continue;
-        }
-        let groups = member_values(tx, user).await?;
+    lifecycle::lock_users(tx, &user_ids).await?;
+    let live_users: Vec<Uuid> = sqlx::query_scalar(
+        "SELECT id FROM users WHERE id=ANY($1) AND cleaned_at IS NULL ORDER BY id FOR UPDATE",
+    )
+    .bind(&user_ids)
+    .fetch_all(&mut **tx)
+    .await?;
+    if live_users.is_empty() {
+        return Ok(());
+    }
+    let group_rows: Vec<(Uuid, String)> = sqlx::query_as(
+        "SELECT DISTINCT m.user_id,v FROM scim_group_members m JOIN scim_groups g ON g.id=m.group_id CROSS JOIN LATERAL (VALUES (g.display_name),(g.external_id)) x(v) WHERE m.user_id=ANY($1) AND v IS NOT NULL",
+    )
+    .bind(&live_users)
+    .fetch_all(&mut **tx)
+    .await?;
+    let mut groups_by_user: HashMap<Uuid, Vec<String>> = HashMap::with_capacity(live_users.len());
+    for (user, value) in group_rows {
+        groups_by_user.entry(user).or_default().push(value);
+    }
+    for user in live_users {
+        let groups = groups_by_user.remove(&user).unwrap_or_default();
         lifecycle::synchronize_scim_groups(tx, user, &rt.issuer, &groups, &scope).await?;
     }
     Ok(())

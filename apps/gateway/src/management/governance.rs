@@ -8,16 +8,18 @@ mod batch_envelopes;
 mod free_price;
 mod holds;
 mod policies;
+mod usage_batch;
 #[cfg(all(test, feature = "integration-tests"))]
 pub(crate) use policies::budgets_parse;
 pub(super) use policies::{
     BudgetInput, Limits, MAX_KEY_ISSUANCES, check_initial_key_limits, initial_key_limits,
-    json_budgets, json_limits, key_limits, key_usage, layers_with, lineage, lineage_budget_windows,
-    store_initial_key_limits, workspace_budget_windows,
+    json_budgets, json_limits, key_limits, layers_with, lineage, lineage_budget_windows,
+    store_initial_key_limits,
 };
 pub(crate) use policies::{apply_template_limits, template_limits_valid};
 #[cfg(all(test, feature = "integration-tests"))]
 pub(crate) use prices::batch_meters_refused;
+pub(super) use usage_batch::{key_usage_batch, workspace_budget_windows_batch};
 #[cfg(all(test, feature = "integration-tests"))]
 mod holds_tests;
 pub(super) mod prices;

@@ -38,7 +38,7 @@ fn management_openapi_slice3_policy_request_vectors() {
     }
 }
 
-use crate::governance::{BudgetPeriod, budget_consumption};
+use crate::governance::BudgetPeriod;
 use gateway_datetime_compat::UtcInstant;
 use std::collections::BTreeMap;
 
@@ -965,8 +965,7 @@ pub(crate) async fn budget_windows(
     let mut facts = read_budget_report(tx, &windows, now).await?.into_iter();
     let mut out = Vec::new();
     for (layer, budgets, _lineage, visible, created) in entries {
-        for (period, amount) in budgets.iter() {
-            let (start, end) = period.window(now);
+        for (&period, &amount) in budgets.iter() {
             let report = if *visible {
                 facts.next().ok_or(ApiError(
                     StatusCode::SERVICE_UNAVAILABLE,
@@ -975,29 +974,9 @@ pub(crate) async fn budget_windows(
             } else {
                 None
             };
-            let used = report.map(|r| r.used().to_string());
-            let unresolved = report.map(|r| r.unresolved);
-            let remaining = report.and_then(|r| r.remaining(*amount));
-            let status = if !*visible {
-                "restricted"
-            } else {
-                match report {
-                    None => "unknown",
-                    Some(r) if r.unknown_cost_requests > 0 => "unknown",
-                    Some(_) => "known",
-                }
-            };
-            let exhausted = used
-                .as_deref()
-                .and_then(|u| u.parse::<i128>().ok())
-                .map(|u| u >= i128::from(*amount));
-            let lifetime = *period == BudgetPeriod::Lifetime;
-            out.push(json!({"layer":layer,"period":period.as_str(),"amount_microusd":amount.to_string(),"monthly_budget_microusd":amount.to_string(),"budget_period":period.as_str(),"window_start":if lifetime {*created} else {start},"window_end":if lifetime {None} else {Some(end)},"usage_visible":visible,"used_microusd":used,"unresolved_usage":unresolved,"exhausted":exhausted,
-                "settled_microusd":report.map(|r|r.settled_microusd.to_string()),
-                "pending_held_microusd":report.map(|r|r.pending_held_microusd.to_string()),
-                "unknown_held_microusd":report.map(|r|r.unknown_held_microusd.to_string()),
-                "unknown_cost_requests":report.map(|r|r.unknown_cost_requests.to_string()),
-                "remaining_microusd":remaining,"headroom_status":status}));
+            out.push(super::usage_batch::budget_window_json(
+                layer, period, amount, *visible, *created, report, now,
+            ));
         }
     }
     Ok(out)
@@ -1035,31 +1014,6 @@ pub(crate) async fn lineage_created(
     .fetch_one(&mut **tx)
     .await?)
 }
-/// The key lineage's primary (smallest) key-layer budget and its current use.
-pub(crate) async fn key_usage(
-    tx: &mut Transaction<'_, Postgres>,
-    ws: Uuid,
-    lineage: Uuid,
-) -> Result<Value, ApiError> {
-    let k = key_limits(tx, ws, lineage).await?;
-    let (period, limit) = k
-        .legacy()
-        .map_or((BudgetPeriod::Month, None), |(p, a)| (p, Some(a)));
-    let now: UtcInstant = sqlx::query_scalar("SELECT clock_timestamp()")
-        .fetch_one(&mut **tx)
-        .await?;
-    let (start, end) = period.window(now);
-    let (used, unresolved) = budget_consumption(tx, ws, Some(lineage), period, now).await?;
-    let lifetime = period == BudgetPeriod::Lifetime;
-    let start = if lifetime {
-        lineage_created(tx, ws, lineage).await?
-    } else {
-        start
-    };
-    Ok(
-        json!({"period":period.as_str(),"used_microusd":used,"limit_microusd":limit.map(|a|a.to_string()),"window_start":start,"window_end":if lifetime {None} else {Some(end)},"unresolved_usage":unresolved}),
-    )
-}
 /// Platform, local and key-lineage budget windows for one key (key usage always visible).
 pub(crate) async fn lineage_budget_windows(
     tx: &mut Transaction<'_, Postgres>,
@@ -1089,23 +1043,6 @@ pub(crate) async fn lineage_budget_windows(
                 l.created_at,
             ),
             ("key", &k.budgets, Some(lineage), true, created),
-        ],
-    )
-    .await
-}
-/// Workspace-wide platform and local budget windows (usage always included;
-/// callers must hold workspace-wide visibility).
-pub(crate) async fn workspace_budget_windows(
-    tx: &mut Transaction<'_, Postgres>,
-    ws: Uuid,
-) -> Result<Vec<Value>, ApiError> {
-    let l = layers(tx, ws).await?;
-    budget_windows(
-        tx,
-        ws,
-        &[
-            ("platform", &l.platform.budgets, None, true, l.created_at),
-            ("local", &l.local.budgets, None, true, l.created_at),
         ],
     )
     .await
