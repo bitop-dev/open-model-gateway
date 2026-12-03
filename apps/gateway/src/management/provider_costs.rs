@@ -43,6 +43,10 @@ pub(super) fn upload_routes() -> Router<Store> {
         .layer(tower_http::limit::RequestBodyLimitLayer::new(
             parser::MAX_BYTES,
         ))
+        .layer(middleware::from_fn_with_state(
+            crate::http::read_deadline::ReadLimits::for_body_limit(parser::MAX_BYTES),
+            crate::http::read_deadline::enforce,
+        ))
 }
 
 // Do not format the rejection or call IntoResponse: Axum's default response

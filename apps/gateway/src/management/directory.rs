@@ -527,10 +527,7 @@ fn platform_role_valid(r: &str) -> bool {
     matches!(r, "user" | "auditor" | "admin")
 }
 pub(super) fn email_valid(s: &str) -> bool {
-    super::chars_at_most(s, 320)
-        && s.split('@').count() == 2
-        && s.split('@').all(|s| !s.is_empty())
-        && !s.chars().any(|c| c.is_whitespace() || c.is_control())
+    crate::text::email_valid(s)
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -603,7 +600,7 @@ async fn update_user(
     Path(id): Path<Uuid>,
     Json(b): Json<UserUpdate>,
 ) -> ApiResult {
-    let mut tx = resources::catalog_tx(&s, &u, true).await?;
+    let mut tx = super::catalog_user_write_tx(&s, &u, &[id]).await?;
     let email = b.email.map(|s| s.trim().to_lowercase());
     let valid_email = email.as_deref().filter(|s| email_valid(s));
     // Prior state, so the audit records only what this request changed.
@@ -706,8 +703,7 @@ async fn remove_personal_data(
     Extension(u): Extension<ManagementPrincipal>,
     Path(id): Path<Uuid>,
 ) -> ApiResult {
-    let mut tx = resources::catalog_tx(&s, &u, true).await?;
-    crate::lifecycle::lock_users(&mut tx, &[id]).await?;
+    let mut tx = super::catalog_user_write_tx(&s, &u, &[id]).await?;
     let (suspended, cleaned): (bool, bool) = sqlx::query_as(
         "SELECT disabled_at IS NOT NULL,cleaned_at IS NOT NULL FROM users WHERE id=$1 FOR UPDATE",
     )
@@ -802,7 +798,7 @@ async fn revoke_role(
     Extension(u): Extension<ManagementPrincipal>,
     Path((id, role)): Path<(Uuid, String)>,
 ) -> ApiResult {
-    let mut tx = resources::catalog_tx(&s, &u, true).await?;
+    let mut tx = super::catalog_user_write_tx(&s, &u, &[id]).await?;
     if !platform_role_valid(&role) {
         return Err(invalid());
     }
@@ -812,10 +808,11 @@ async fn revoke_role(
 }
 /// Revokes a person's manual and bootstrap grants of `role` (or, with
 /// `only`, that one grant: #90 access review removals, where every other
-/// grant is its own item) under the exclusive catalog lock
-/// (`catalog_tx(write)`): the last Platform Admin and any workspace's last
-/// owner protected, counting every grant that stays; the person deactivated
-/// if no platform role remains (entitlement loss); audited.
+/// grant is its own item) under the installation lock and the target user's
+/// exclusive authority locks (or the exclusive catalog lock): the last
+/// Platform Admin and any workspace's last owner protected, counting every
+/// grant that stays; the person deactivated if no platform role remains
+/// (entitlement loss); audited.
 pub(super) async fn revoke_role_locked(
     tx: &mut Transaction<'_, Postgres>,
     u: &impl Actor,

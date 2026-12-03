@@ -181,7 +181,7 @@ impl InferenceRepository for LineRepository {
         &self,
         deployment: Uuid,
         planned: Option<&str>,
-    ) -> Result<bool, InferenceError> {
+    ) -> Result<(), InferenceError> {
         self.store.residency_admits(deployment, planned).await
     }
     // A batch line runs under its workspace's guardrails like an

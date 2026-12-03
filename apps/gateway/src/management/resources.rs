@@ -100,7 +100,7 @@ pub(crate) async fn installation_tx(s: &Store) -> Result<Transaction<'_, Postgre
     installation_lock(&mut tx).await?;
     Ok(tx)
 }
-async fn installation_lock(tx: &mut Transaction<'_, Postgres>) -> Result<(), ApiError> {
+pub(super) async fn installation_lock(tx: &mut Transaction<'_, Postgres>) -> Result<(), ApiError> {
     sqlx::query_scalar::<_, Uuid>("SELECT id FROM installation WHERE singleton FOR NO KEY UPDATE")
         .fetch_optional(&mut **tx)
         .await?
@@ -196,8 +196,9 @@ pub(crate) async fn platform_write(
 /// [`platform_write`]'s role check alone, with no admin-token revalidation
 /// and no lock: for the handful of exception call sites
 /// (governance/policies.rs `lock_scope`, catalogs.rs `change_model`,
-/// members.rs `manual_member`/`unset_member`) that must instead merge
-/// [`owner_scope`] into their own later `governance::locks::exclusive` call
+/// members.rs `manual_member`/`unset_member`, `catalog_user_write_tx` in
+/// directory.rs/legal_holds.rs) that must instead merge [`owner_scope`] into
+/// their own later `governance::locks::exclusive` call
 /// -- taking the owner's user-scope lock here, early, would be acquired
 /// before a Type/Workspace scope those sites lock afterward (violating the
 /// canonical Type<Workspace<User<Lineage order, `docs/governance.md`), or

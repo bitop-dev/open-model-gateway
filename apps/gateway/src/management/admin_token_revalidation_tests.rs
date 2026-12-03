@@ -558,3 +558,269 @@ async fn cross_admin_role_demotion_via_tokens_is_bounded_and_the_loser_is_refuse
         "exactly one token-attributed role.revoked audit row, correctly attributing the winner's token against the loser as its target"
     );
 }
+
+async fn bearer_json(
+    app: &Router,
+    method: &str,
+    path: &str,
+    token: &str,
+    body: Option<Value>,
+) -> StatusCode {
+    let mut builder = Request::builder()
+        .method(method)
+        .uri(path)
+        .header("authorization", format!("Bearer {token}"));
+    let body = match body {
+        Some(value) => {
+            builder = builder.header("content-type", "application/json");
+            Body::from(value.to_string())
+        }
+        None => Body::empty(),
+    };
+    app.clone()
+        .oneshot(builder.body(body).unwrap())
+        .await
+        .unwrap()
+        .status()
+}
+
+/// Inserts a user with a personal workspace and an issued API key so
+/// `lifecycle::lock_users` acquires Workspace, User and Lineage scopes.
+async fn user_with_personal_workspace_and_key(
+    pool: &PgPool,
+    id: Uuid,
+    email: &str,
+    role: &str,
+) -> (Uuid, Uuid) {
+    sqlx::query("INSERT INTO users(id,email) VALUES($1,$2)")
+        .bind(id)
+        .bind(email)
+        .execute(pool)
+        .await
+        .unwrap();
+    sqlx::query(
+        "INSERT INTO platform_role_grants(id,user_id,role,source) VALUES($1,$2,$3,'manual')",
+    )
+    .bind(Uuid::new_v4())
+    .bind(id)
+    .bind(role)
+    .execute(pool)
+    .await
+    .unwrap();
+    let ws = Uuid::new_v4();
+    sqlx::query(
+        "INSERT INTO workspaces(id,name,kind,owner_user_id) VALUES($1,'Personal','personal',$2)",
+    )
+    .bind(ws)
+    .bind(id)
+    .execute(pool)
+    .await
+    .unwrap();
+    sqlx::query("INSERT INTO workspace_membership_grants(id,workspace_id,user_id,role,source) VALUES($1,$2,$3,'owner','manual')")
+        .bind(Uuid::new_v4())
+        .bind(ws)
+        .bind(id)
+        .execute(pool)
+        .await
+        .unwrap();
+    let key_id = Uuid::new_v4();
+    let secret_hash: [u8; 32] = <sha2::Sha256 as sha2::Digest>::digest(key_id.as_bytes()).into();
+    sqlx::query("INSERT INTO api_keys(id,governance_key_id,workspace_id,name,secret_hash,issued_to_user_id) VALUES($1,$1,$2,'personal-key',$3,$4)")
+        .bind(key_id)
+        .bind(ws)
+        .bind(secret_hash.as_slice())
+        .bind(id)
+        .execute(pool)
+        .await
+        .unwrap();
+    (ws, key_id)
+}
+
+#[dbtest::test]
+async fn remove_personal_data_via_admin_token_respects_canonical_scope_lock_order(pool: PgPool) {
+    let f = fixture(&pool).await;
+    // Target UUID with first 32 bits smaller than most random UUIDs so any
+    // out-of-order User-class acquisition also trips canonical ordering.
+    let target = Uuid::parse_str("00000001-0000-4000-8000-000000000001").unwrap();
+    let (personal_ws, key_id) =
+        user_with_personal_workspace_and_key(&pool, target, "departed@example.test", "user").await;
+    let (token_id, token) = mint_with_secret(&pool, f.admin.user_id, &["access:write"]).await;
+
+    let identity = IdentityState::new(f.s.clone(), None).await.unwrap();
+    let app = router(identity).with_state(f.s.clone());
+    let path = format!("/api/v1/platform/users/{target}/remove-personal-data");
+
+    // Refusal case: active user must be suspended first (409), never 503.
+    let active_status = bearer_json(&app, "POST", &path, &token, None).await;
+    assert_eq!(active_status, StatusCode::CONFLICT);
+
+    // Suspend the user through the real admin-token route first.
+    let suspend_status = bearer_json(
+        &app,
+        "PATCH",
+        &format!("/api/v1/platform/users/{target}"),
+        &token,
+        Some(json!({"disabled": true})),
+    )
+    .await;
+    assert_eq!(suspend_status, StatusCode::OK);
+
+    // Now remove personal data via admin token under `omg.scope_lock_audit='on'`.
+    let status = bearer_json(&app, "POST", &path, &token, None).await;
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "remove_personal_data must acquire Workspace < User < Lineage + owner_scope in canonical order"
+    );
+
+    let (cleaned, ws_disabled, key_revoked): (bool, bool, bool) = sqlx::query_as(
+        "SELECT (SELECT cleaned_at IS NOT NULL FROM users WHERE id=$1), \
+                (SELECT disabled_at IS NOT NULL FROM workspaces WHERE id=$2), \
+                (SELECT revoked_at IS NOT NULL FROM api_keys WHERE id=$3)",
+    )
+    .bind(target)
+    .bind(personal_ws)
+    .bind(key_id)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert!(cleaned && ws_disabled && key_revoked);
+
+    let audited_token: Option<Uuid> = sqlx::query_scalar(
+        "SELECT admin_token_id FROM audit_events \
+         WHERE action='user.personal_data_removed' AND resource_id=$1",
+    )
+    .bind(target)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(audited_token, Some(token_id));
+
+    // Refusal case: revoked admin token must fail authentication (401).
+    let mut revoke_tx = crate::db::begin(&pool).await.unwrap();
+    assert!(
+        admin_tokens::revoke_admin_token(&mut revoke_tx, token_id)
+            .await
+            .unwrap()
+    );
+    revoke_tx.commit().await.unwrap();
+    let revoked_status = bearer_json(&app, "POST", &path, &token, None).await;
+    assert_eq!(revoked_status, StatusCode::UNAUTHORIZED);
+}
+
+#[dbtest::test]
+async fn update_user_and_revoke_role_via_admin_token_respect_canonical_scope_lock_order(
+    pool: PgPool,
+) {
+    let f = fixture(&pool).await;
+    let target = Uuid::parse_str("00000001-0000-4000-8000-000000000002").unwrap();
+    let (_personal_ws, key_id) =
+        user_with_personal_workspace_and_key(&pool, target, "target@example.test", "user").await;
+    let (_token_id, token) = mint_with_secret(&pool, f.admin.user_id, &["access:write"]).await;
+
+    let identity = IdentityState::new(f.s.clone(), None).await.unwrap();
+    let app = router(identity).with_state(f.s.clone());
+
+    // Update email via admin token (target key < admin key).
+    assert_eq!(
+        bearer_json(
+            &app,
+            "PATCH",
+            &format!("/api/v1/platform/users/{target}"),
+            &token,
+            Some(json!({"email": "renamed@example.test"})),
+        )
+        .await,
+        StatusCode::OK
+    );
+
+    // Placing a user legal hold via an admin token (target key < admin key,
+    // target owns a personal workspace) must acquire Workspace < User < Lineage
+    // in canonical order without tripping `omg.scope_lock_audit='on'`.
+    let (_, gov_token) = mint_with_secret(&pool, f.admin.user_id, &["governance:write"]).await;
+    assert_eq!(
+        bearer_json(
+            &app,
+            "POST",
+            "/api/v1/platform/legal-holds",
+            &gov_token,
+            Some(json!({"user_id": target, "reference": "CASE-959"})),
+        )
+        .await,
+        StatusCode::CREATED
+    );
+
+    // Revoking target's only role deactivates the user and revokes their API key
+    // under `omg.scope_lock_audit='on'` while holding the exclusive catalog lock.
+    assert_eq!(
+        bearer_json(
+            &app,
+            "DELETE",
+            &format!("/api/v1/platform/users/{target}/roles/user"),
+            &token,
+            None,
+        )
+        .await,
+        StatusCode::OK
+    );
+    let (disabled, key_revoked): (bool, bool) = sqlx::query_as(
+        "SELECT (SELECT disabled_at IS NOT NULL FROM users WHERE id=$1), \
+                (SELECT revoked_at IS NOT NULL FROM api_keys WHERE id=$2)",
+    )
+    .bind(target)
+    .bind(key_id)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert!(disabled && key_revoked);
+
+    // Concurrent cross-admin suspension via real admin tokens must not deadlock
+    // and must commit exactly one side while refusing the loser.
+    let admin_b = user(&pool, "admin_suspend_b", "admin").await;
+    let _safety_admin = user(&pool, "safety_suspend_admin", "admin").await;
+    let (token_a_id, token_a) = mint_with_secret(&pool, f.admin.user_id, &["access:write"]).await;
+    let (token_b_id, token_b) = mint_with_secret(&pool, admin_b.user_id, &["access:write"]).await;
+    let a_suspends_b = format!("/api/v1/platform/users/{}", admin_b.user_id);
+    let b_suspends_a = format!("/api/v1/platform/users/{}", f.admin.user_id);
+    let (r1, r2) = tokio::time::timeout(Duration::from_secs(10), async {
+        tokio::join!(
+            bearer_json(
+                &app,
+                "PATCH",
+                &a_suspends_b,
+                &token_a,
+                Some(json!({"disabled": true}))
+            ),
+            bearer_json(
+                &app,
+                "PATCH",
+                &b_suspends_a,
+                &token_b,
+                Some(json!({"disabled": true}))
+            ),
+        )
+    })
+    .await
+    .expect("cross-admin suspension deadlocked or hung");
+    let outcomes = [r1, r2];
+    assert_eq!(
+        outcomes.iter().filter(|s| **s == StatusCode::OK).count(),
+        1,
+        "{outcomes:?}"
+    );
+    assert_eq!(
+        outcomes
+            .iter()
+            .filter(|s| matches!(**s, StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN))
+            .count(),
+        1,
+        "{outcomes:?}"
+    );
+    let (winner_token, loser_token) = if r1 == StatusCode::OK {
+        (token_a_id, token_b_id)
+    } else {
+        (token_b_id, token_a_id)
+    };
+    assert!(!token_revoked(&pool, winner_token).await);
+    assert!(token_revoked(&pool, loser_token).await);
+}

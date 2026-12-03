@@ -617,14 +617,6 @@ pub(super) async fn assign(
     let Some((closed, ws, subject, key)) = state else {
         return Err(missing().into());
     };
-    if subject == Some(u.user_id) {
-        return Err(ManagementError::detailed(
-            StatusCode::CONFLICT,
-            "access_review_own_access",
-            "Another Platform Admin decides who reviews your own access".into(),
-            json!({}),
-        ));
-    }
     if closed {
         return Err(ManagementError::detailed(
             StatusCode::CONFLICT,
@@ -634,13 +626,28 @@ pub(super) async fn assign(
         ));
     }
     // Keys are reviewed by their workspace's owners and admins, and never
-    // assigned: refusing every reviewer alike tells a platform reader
-    // nothing about the key's holder.
-    if key && b.user_id.is_some() {
+    // assigned: check this before `subject == Some(u.user_id)` so refusing
+    // every reviewer alike (and treating a clear as a no-op without inserting
+    // an assignment row) tells a platform reader nothing about the key's holder.
+    if key {
+        if b.user_id.is_some() {
+            return Err(ManagementError::detailed(
+                StatusCode::CONFLICT,
+                "access_review_reviewer_ineligible",
+                "Keys are reviewed by the workspace's owners and admins and cannot be assigned"
+                    .into(),
+                json!({}),
+            ));
+        }
+        let result = one_item(&mut tx, item, true).await?;
+        tx.commit().await?;
+        return Ok(result);
+    }
+    if subject == Some(u.user_id) {
         return Err(ManagementError::detailed(
             StatusCode::CONFLICT,
-            "access_review_reviewer_ineligible",
-            "Keys are reviewed by the workspace's owners and admins and cannot be assigned".into(),
+            "access_review_own_access",
+            "Another Platform Admin decides who reviews your own access".into(),
             json!({}),
         ));
     }

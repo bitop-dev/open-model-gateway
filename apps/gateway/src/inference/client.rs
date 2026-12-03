@@ -31,11 +31,17 @@ tokio::task_local! {
     static CLIENT: ClientMetadata;
 }
 
-/// A bounded printable label: 1..=max characters, no control characters and
-/// no leading/trailing whitespace. The database enforces the same rule.
+/// A bounded printable label: 1..=max characters, no control or Unicode
+/// line/paragraph separator characters (`U+2028`/`U+2029`, which glibc
+/// `[[:cntrl:]]` rejects on `inference_executions`), and no leading/trailing
+/// whitespace.
 pub fn valid_label(value: &str, max: usize) -> bool {
     let chars = value.chars().count();
-    (1..=max).contains(&chars) && !value.chars().any(char::is_control) && value.trim() == value
+    (1..=max).contains(&chars)
+        && !value
+            .chars()
+            .any(|c| c.is_control() || matches!(c, '\u{2028}' | '\u{2029}'))
+        && value.trim() == value
 }
 pub fn valid_session_id(value: &str) -> bool {
     valid_label(value, MAX_SESSION_CHARS)
@@ -117,7 +123,16 @@ mod tests {
         assert!(valid_session_id("abc"));
         assert!(valid_session_id("conversation 42/α"));
         assert!(valid_session_id(&"x".repeat(128)));
-        for bad in ["", " a", "a ", "a\nb", "a\u{7f}", &"x".repeat(129)] {
+        for bad in [
+            "",
+            " a",
+            "a ",
+            "a\nb",
+            "a\u{7f}",
+            "a\u{2028}b",
+            "a\u{2029}b",
+            &"x".repeat(129),
+        ] {
             assert!(!valid_session_id(bad), "{bad:?}");
         }
     }

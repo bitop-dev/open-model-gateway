@@ -159,6 +159,10 @@ pub(crate) fn router(state: ScimState) -> Router<Store> {
         )
         .route("/scim", any(unknown))
         .route("/scim/{*rest}", any(unknown))
+        .route_layer(middleware::from_fn_with_state(
+            crate::http::read_deadline::ReadLimits::SMALL,
+            crate::http::read_deadline::enforce,
+        ))
         .route_layer(middleware::from_fn_with_state(state.clone(), authenticate))
         .with_state(state)
 }
@@ -220,6 +224,18 @@ impl ScimError {
 
 fn not_found() -> ScimError {
     ScimError::new(StatusCode::NOT_FOUND, None, "Resource not found")
+}
+pub(crate) fn body_timeout() -> Response {
+    let mut response = ScimError::new(
+        StatusCode::REQUEST_TIMEOUT,
+        None,
+        "The request body did not arrive in time",
+    )
+    .into_response();
+    response
+        .headers_mut()
+        .insert(header::CONNECTION, HeaderValue::from_static("close"));
+    response
 }
 fn invalid_value(detail: &'static str) -> ScimError {
     ScimError::new(StatusCode::BAD_REQUEST, Some("invalidValue"), detail)
@@ -436,10 +452,7 @@ fn boolean(value: &Value) -> Result<bool, ScimError> {
 }
 
 fn email_valid(s: &str) -> bool {
-    crate::text::chars_at_most(s, 320)
-        && s.split('@').count() == 2
-        && s.split('@').all(|part| !part.is_empty())
-        && !s.chars().any(|c| c.is_whitespace() || c.is_control())
+    crate::text::email_valid(s)
 }
 
 fn email_text(value: &Value) -> Result<String, ScimError> {
