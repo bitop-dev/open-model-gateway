@@ -280,11 +280,13 @@ mod settlement;
 pub mod totals;
 /// Video admission: the route's options and video rate (#52).
 mod video;
-pub(crate) use admission::generation_bound;
 use admission::{EnvelopeTransfer, LimitMode, enforce_limits, reservation_bounds};
 pub use admission::{
     admit, admit_embeddings_for_deployment, admit_for_deployment, admit_generation,
     admit_video_for_deployment, admit_workload_for_deployment,
+};
+pub(crate) use admission::{
+    admit_video_for_deployment_at, admit_workload_for_deployment_at, generation_bound,
 };
 pub(crate) use policy::BUDGETS;
 pub use policy::BudgetPeriod;
@@ -365,7 +367,13 @@ async fn admit_unobserved(
     generation_request: Option<&ChatRequest>,
     video: Option<&VideoCheck>,
     timer: &mut crate::metrics::PhaseTimer,
-) -> Result<crate::inference::repository::GenerationAdmission, InferenceError> {
+) -> Result<
+    (
+        crate::inference::repository::GenerationAdmission,
+        UtcInstant,
+    ),
+    InferenceError,
+> {
     if !(1..=86_400).contains(&lease_seconds) {
         return Err(InferenceError::Configuration);
     }
@@ -604,7 +612,7 @@ async fn admit_unobserved(
     if !job {
         pressure::record(now, workspace, lineage, lock_wait);
     }
-    Ok(admission)
+    Ok((admission, now))
 }
 #[cfg(all(test, feature = "integration-tests"))]
 mod accounting_failure_tests;
@@ -641,6 +649,8 @@ mod image_tests;
 mod lock_stall_tests;
 #[cfg(all(test, feature = "integration-tests"))]
 mod locks_tests;
+#[cfg(all(test, feature = "integration-tests"))]
+mod partition_pruning_tests;
 #[cfg(test)]
 mod period_tests;
 #[cfg(all(test, feature = "integration-tests"))]

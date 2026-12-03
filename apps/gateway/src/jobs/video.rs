@@ -326,6 +326,7 @@ impl Jobs {
         let recorded = crate::governance::jobs::accept_job(
             &self.store,
             request_id,
+            attempt.admitted_at,
             deadline + LEASE_GRACE,
             async |conn| {
                 store::insert_job(conn, new)
