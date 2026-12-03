@@ -22,7 +22,7 @@ pub(crate) mod json_body;
 mod json_structure;
 pub(crate) use json_structure::inner_refusal;
 pub use json_structure::{BodyWeight, TextBytes};
-mod read_deadline;
+pub(crate) mod read_deadline;
 pub(crate) mod refused_body;
 
 use crate::{
@@ -142,6 +142,10 @@ fn inference_routes(store: &Store) -> Router<Store> {
             post(realtime::unsupported_route),
         )
         .route("/v1/realtime/calls", post(realtime::unsupported_route))
+        .route_layer(middleware::from_fn_with_state(
+            read_deadline::ReadLimits::SMALL,
+            read_deadline::enforce,
+        ))
         .route_layer(middleware::from_fn(client_labels))
         .route_layer(middleware::from_fn_with_state(
             store.clone(),
@@ -215,19 +219,7 @@ async fn image_input_body(
         return shaped(crate::protocols::invalid_request());
     };
     match buffer.admit(length, key) {
-        Admission::Text => {
-            // These routes parse only JSON, and their extractor
-            // (`http::json_body`) refuses any other type unread: such a body
-            // goes to it unmeasured.
-            if !json_content_type(&parts.headers) {
-                return next.run(Request::from_parts(parts, body)).await;
-            }
-            let body = axum::body::Body::new(http_body_util::Limited::new(body, TEXT_BODY_BYTES));
-            match json_structure::measured(parts, body, TEXT_BODY_BYTES).await {
-                json_structure::Measured::Run(request) => next.run(request).await,
-                json_structure::Measured::Refused(response) => response,
-            }
-        }
+        Admission::Text => admit_text_image_body(parts, body, next).await,
         Admission::TooLarge => {
             METRICS.image_input_refused("too_large");
             shaped(crate::protocols::image_input_too_large())
@@ -302,6 +294,29 @@ async fn image_input_body(
     }
 }
 
+/// Reads and measures an `Admission::Text` image-input request body under the
+/// shared text size and small-body read deadlines.
+async fn admit_text_image_body(
+    parts: axum::http::request::Parts,
+    body: axum::body::Body,
+    next: Next,
+) -> Response {
+    use crate::inference::image_buffer::TEXT_BODY_BYTES;
+    // These routes parse only JSON, and their extractor (`http::json_body`)
+    // refuses any other type unread: such a body goes to it unmeasured.
+    if !json_content_type(&parts.headers) {
+        return next.run(Request::from_parts(parts, body)).await;
+    }
+    let body = axum::body::Body::new(read_deadline::ReadDeadline::with_limits(
+        body,
+        read_deadline::ReadLimits::SMALL,
+    ));
+    match json_structure::measured(parts, body, TEXT_BODY_BYTES).await {
+        json_structure::Measured::Run(request) => next.run(request).await,
+        json_structure::Measured::Refused(response) => response,
+    }
+}
+
 /// Whether `Content-Type` is JSON exactly as Axum 0.8's `Json` extractor
 /// decides it (`axum::json::json_content_type`, not exported): a parsed
 /// `application/json`, or an `application/*` type with a `json` suffix.
@@ -368,6 +383,10 @@ fn workload_routes(store: &Store, engine: &Engine) -> Router<Store> {
         route
             .layer::<_, std::convert::Infallible>(DefaultBodyLimit::max(bytes))
             .layer(RequestBodyLimitLayer::new(bytes))
+            .layer(middleware::from_fn_with_state(
+                read_deadline::ReadLimits::for_body_limit(bytes),
+                read_deadline::enforce,
+            ))
     };
     Router::new()
         .route(
@@ -418,18 +437,28 @@ fn job_routes(store: &Store) -> Router<Store> {
     // Async jobs (`crate::jobs`): video create and the streamed batch-file
     // upload have their own caps; everything else keeps 2 MiB.
     let job_limits = crate::jobs::limits();
-    let cap = |bytes: usize, route: MethodRouter<Store>| -> MethodRouter<Store> {
+    let cap = |bytes: usize,
+               limits: read_deadline::ReadLimits,
+               route: MethodRouter<Store>|
+     -> MethodRouter<Store> {
         route
             .layer::<_, std::convert::Infallible>(DefaultBodyLimit::max(bytes))
             .layer(RequestBodyLimitLayer::new(bytes))
+            .layer(middleware::from_fn_with_state(
+                limits,
+                read_deadline::enforce,
+            ))
     };
     let file_bytes = crate::filestore::upload::limits().body_bytes();
     let small = 2 * 1024 * 1024;
+    let small_cap =
+        |route: MethodRouter<Store>| cap(small, read_deadline::ReadLimits::SMALL, route);
     Router::new()
         .route(
             "/v1/videos",
             cap(
                 job_limits.video_body_bytes,
+                read_deadline::ReadLimits::for_body_limit(job_limits.video_body_bytes),
                 // The video handler reads a loosely typed body as JSON (its
                 // media type before any `;`): measured whatever its type.
                 json_post(videos::create, job_limits.video_body_bytes, true).get(videos::list),
@@ -437,28 +466,29 @@ fn job_routes(store: &Store) -> Router<Store> {
         )
         .route(
             "/v1/videos/{id}",
-            cap(small, get(videos::retrieve).delete(videos::delete)),
+            small_cap(get(videos::retrieve).delete(videos::delete)),
         )
-        .route("/v1/videos/{id}/content", cap(small, get(videos::content)))
+        .route("/v1/videos/{id}/content", small_cap(get(videos::content)))
         // Gateway-owned Files API on the encrypted file store (docs/files-api.md).
         .route(
             "/v1/files",
-            cap(file_bytes, post(files::upload).get(files::list)),
+            cap(
+                file_bytes,
+                read_deadline::ReadLimits::file_upload(),
+                post(files::upload).get(files::list),
+            ),
         )
         .route(
             "/v1/files/{id}",
-            cap(small, get(files::retrieve).delete(files::delete)),
+            small_cap(get(files::retrieve).delete(files::delete)),
         )
-        .route("/v1/files/{id}/content", cap(small, get(files::content)))
+        .route("/v1/files/{id}/content", small_cap(get(files::content)))
         .route(
             "/v1/batches",
-            cap(
-                small,
-                json_post(batches::create, small, false).get(batches::list),
-            ),
+            small_cap(json_post(batches::create, small, false).get(batches::list)),
         )
-        .route("/v1/batches/{id}", cap(small, get(batches::retrieve)))
-        .route("/v1/batches/{id}/cancel", cap(small, post(batches::cancel)))
+        .route("/v1/batches/{id}", small_cap(get(batches::retrieve)))
+        .route("/v1/batches/{id}/cancel", small_cap(post(batches::cancel)))
         .route_layer(middleware::from_fn(client_labels))
         .route_layer(middleware::from_fn_with_state(store.clone(), authenticate))
 }

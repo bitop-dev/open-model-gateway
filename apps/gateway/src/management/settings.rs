@@ -71,10 +71,8 @@ pub(super) async fn write_tx<'a>(
     resources::platform_write(&mut tx, u).await?;
     Ok(tx)
 }
-async fn read_tx<'a>(s: &'a Store, u: &impl Actor) -> Result<Transaction<'a, Postgres>, ApiError> {
-    let mut tx = resources::installation_tx(s).await?;
-    resources::platform_read(&mut tx, u).await?;
-    Ok(tx)
+async fn read_tx(s: &Store, u: &impl Actor) -> Result<Transaction<'static, Postgres>, ApiError> {
+    resources::platform_read_tx(s, u).await
 }
 /// The address a test email goes to: a browser session's verified claim,
 /// or (for an admin token, which has no session) the owner's current
@@ -270,17 +268,21 @@ fn privacy_json(policy: &str, retention: Option<i32>, updated_at: Value) -> Valu
 }
 async fn load_privacy(
     tx: &mut Transaction<'_, Postgres>,
+    lock: bool,
 ) -> Result<(String, Option<i32>, Value), ApiError> {
-    Ok(sqlx::query_as("SELECT openrouter_data_collection,request_log_retention_days,to_jsonb(updated_at) FROM installation_settings WHERE singleton FOR NO KEY UPDATE")
-        .fetch_one(&mut **tx)
-        .await?)
+    let sql = if lock {
+        "SELECT openrouter_data_collection,request_log_retention_days,to_jsonb(updated_at) FROM installation_settings WHERE singleton FOR NO KEY UPDATE"
+    } else {
+        "SELECT openrouter_data_collection,request_log_retention_days,to_jsonb(updated_at) FROM installation_settings WHERE singleton"
+    };
+    Ok(sqlx::query_as(sql).fetch_one(&mut **tx).await?)
 }
 async fn privacy(
     State(s): State<Store>,
     Extension(u): Extension<ManagementPrincipal>,
 ) -> ApiResult {
     let mut tx = read_tx(&s, &u).await?;
-    let (policy, retention, updated) = load_privacy(&mut tx).await?;
+    let (policy, retention, updated) = load_privacy(&mut tx, false).await?;
     tx.commit().await?;
     Ok(Json(privacy_json(&policy, retention, updated)))
 }
@@ -303,7 +305,7 @@ async fn update_privacy(
     {
         return Err(invalid());
     }
-    let (stored, stored_retention, _) = load_privacy(&mut tx).await?;
+    let (stored, stored_retention, _) = load_privacy(&mut tx, true).await?;
     // A locked setting may be resent unchanged, never changed here.
     if (DataCollection::env_override().is_some() && policy.as_str() != stored)
         || (env_retention().is_some() && b.request_log_retention_days != stored_retention)
@@ -326,7 +328,7 @@ async fn update_privacy(
         json!({"mode": policy.as_str(), "count": b.request_log_retention_days}),
     )
     .await?;
-    let (policy_now, retention, updated) = load_privacy(&mut tx).await?;
+    let (policy_now, retention, updated) = load_privacy(&mut tx, true).await?;
     tx.commit().await?;
     // This replica applies it now; others follow on their next maintenance tick.
     DataCollection::set_installation_default(policy);

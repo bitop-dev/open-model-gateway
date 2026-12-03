@@ -1750,3 +1750,135 @@ fn a_rubric_is_written_on_a_custom_judge_rule_only() {
         "patterns and a rubric"
     );
 }
+
+#[test]
+fn tighten_preserves_local_threshold_when_platform_rule_has_no_threshold() {
+    for (kind, default_threshold) in [
+        (
+            DetectorKind::Systemone,
+            crate::guardrails::systemone::DEFAULT_THRESHOLD,
+        ),
+        (
+            DetectorKind::LlmJudge,
+            crate::guardrails::judge::DEFAULT_THRESHOLD,
+        ),
+    ] {
+        let base = Rule {
+            name: "Model".into(),
+            protection: Protection::Moderation,
+            detector: Detector {
+                kind,
+                categories: BTreeSet::from([Category::Moderation]),
+                patterns: Vec::new(),
+                kinds: BTreeSet::new(),
+                reference: Some("company/guard".into()),
+                scope: Some(DetectorScope::NewContent),
+                rubric: None,
+            },
+            input_action: InputAction::Monitor,
+            redact_scope: RedactScope::UserText,
+            output_mode: OutputMode::Off,
+            threshold: None,
+            on_error: OnError::FailOpen,
+            timeout_ms: Some(5000),
+            workloads: BTreeSet::from([Workload::Generation]),
+            uninspectable: Uninspectable::Deny,
+        };
+        let stricter = Tightening {
+            threshold: Some(300),
+            ..Default::default()
+        };
+        assert_eq!(
+            tighten(&base, &stricter).threshold,
+            Some(300),
+            "{kind:?}: local threshold below default must apply"
+        );
+        let looser = Tightening {
+            threshold: Some(700),
+            ..Default::default()
+        };
+        assert_eq!(
+            tighten(&base, &looser).threshold,
+            Some(default_threshold),
+            "{kind:?}: local threshold above default must never loosen"
+        );
+        // Write validation matches tighten(): accepts stricter, refuses looser.
+        let rule_id = Uuid::now_v7();
+        let platform = set(
+            Layer::TypeDefault,
+            Some(false),
+            vec![StoredRule {
+                id: rule_id,
+                entry: Entry::Rule(Box::new(base)),
+            }],
+        );
+        assert!(
+            write(
+                Layer::WorkspaceLocal,
+                Some(&platform),
+                None,
+                body(None, json!([{"tightens": rule_id, "threshold": 0.3}]))
+            )
+            .is_ok(),
+            "{kind:?}: tightening below default threshold should succeed"
+        );
+        assert_eq!(
+            write(
+                Layer::WorkspaceLocal,
+                Some(&platform),
+                None,
+                body(None, json!([{"tightens": rule_id, "threshold": 0.7}]))
+            )
+            .unwrap_err(),
+            Refusal::LoosenNotAllowed(rule_id),
+            "{kind:?}: threshold above default must be refused as loosening"
+        );
+    }
+    // Pattern rule (no scoring) with threshold: None still ignores threshold in tighten().
+    let p = platform_with("monitor", false);
+    let (_, pattern_rule) = only_rule(&p);
+    assert_eq!(
+        tighten(
+            pattern_rule,
+            &Tightening {
+                threshold: Some(300),
+                ..Default::default()
+            }
+        )
+        .threshold,
+        None
+    );
+}
+
+#[test]
+fn llm_judge_defaults_to_judge_default_threshold() {
+    let judge_rule = json!({
+        "name": "Judge",
+        "protection": "moderation",
+        "detector": {"kind": "llm_judge", "categories": ["moderation"], "model": "company/guard"},
+        "input": {"action": "block"}
+    });
+    let (_, rules) = write(
+        Layer::TypeDefault,
+        None,
+        None,
+        body(Some(false), json!([judge_rule])),
+    )
+    .unwrap();
+    let Entry::Rule(r) = &rules[0].entry else {
+        panic!("a rule")
+    };
+    assert_eq!(
+        r.threshold,
+        Some(crate::guardrails::judge::DEFAULT_THRESHOLD)
+    );
+    assert_eq!(
+        DetectorKind::LlmJudge.default_threshold(),
+        Some(crate::guardrails::judge::DEFAULT_THRESHOLD)
+    );
+    assert_eq!(
+        DetectorKind::Systemone.default_threshold(),
+        Some(crate::guardrails::systemone::DEFAULT_THRESHOLD)
+    );
+    assert_eq!(DetectorKind::Pattern.default_threshold(), None);
+}

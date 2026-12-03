@@ -43,10 +43,15 @@ export function utcPeriod(start: string, endExclusive: string): string {
   return `${day(a, !sameYear)} – ${day(b, true)} (UTC)`;
 }
 
-/** "Oct 1, 2026" for a YYYY-MM-DD UTC date in prose (never the raw ISO date). */
+/** "Oct 1, 2026" for a YYYY-MM-DD UTC date or ISO timestamp in UTC (never the raw ISO date or viewer-zone drift). */
 export function utcDay(date: string): string {
-  const d = new Date(`${date}T00:00:00Z`);
+  const d = new Date(/^\d{4}-\d{2}-\d{2}$/.test(date) ? `${date}T00:00:00Z` : date);
   return valid(d) ? new Intl.DateTimeFormat("en-US", { month: "short", day: "numeric", year: "numeric", timeZone: "UTC" }).format(d) : date;
+}
+
+/** "Oct 8, 2026, 2:30 AM UTC" for timestamps formatted in UTC across all viewer time zones. */
+export function utcDateTime(iso: string): string {
+  return detailTime(iso, "UTC");
 }
 
 /** "$0.10 / M input tokens" (a space on both sides of the slash); a missing rate is "Unknown". */

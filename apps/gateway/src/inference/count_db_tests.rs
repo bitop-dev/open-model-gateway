@@ -901,6 +901,146 @@ async fn a_stale_cache_never_counts_past_a_residency_change(pool: PgPool) {
     assert_eq!(anthropic.lock().unwrap().len(), 1, "nothing sent");
 }
 
+#[dbtest::test]
+async fn a_stale_cache_never_counts_on_a_drained_deployment(pool: PgPool) {
+    let World {
+        f,
+        base,
+        personal,
+        anthropic,
+        _servers,
+        ..
+    } = world_with(
+        pool,
+        Setup {
+            stale_cache: true,
+            ..Default::default()
+        },
+    )
+    .await;
+    assert_eq!(count(&base, &personal, &body("company/smart")).await.0, 200);
+    assert_eq!(anthropic.lock().unwrap().len(), 1);
+    sqlx::query(
+        "UPDATE deployments SET drain_reason='maintenance',drained_by=$2,drained_at=now(),drain_until=now()+interval '120 seconds' WHERE model_id=$1 AND enabled",
+    )
+    .bind(f.model)
+    .bind(f.owner)
+    .execute(&f.store.pool)
+    .await
+    .unwrap();
+    let response = reqwest::Client::builder()
+        .no_proxy()
+        .build()
+        .unwrap()
+        .post(format!("{base}/v1/messages/count_tokens"))
+        .header("x-api-key", &personal)
+        .header("anthropic-version", "2023-06-01")
+        .json(&body("company/smart"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status().as_u16(), 503);
+    assert!(
+        response.headers().get("retry-after").is_some(),
+        "expected Retry-After header for bounded drain"
+    );
+    assert_eq!(
+        anthropic.lock().unwrap().len(),
+        1,
+        "nothing sent to drained deployment"
+    );
+}
+
+#[dbtest::test]
+async fn a_stale_cache_never_counts_on_a_drained_connection(pool: PgPool) {
+    let World {
+        f,
+        base,
+        personal,
+        anthropic,
+        _servers,
+        ..
+    } = world_with(
+        pool,
+        Setup {
+            stale_cache: true,
+            ..Default::default()
+        },
+    )
+    .await;
+    assert_eq!(count(&base, &personal, &body("company/smart")).await.0, 200);
+    assert_eq!(anthropic.lock().unwrap().len(), 1);
+    sqlx::query(
+        "UPDATE provider_connections SET drain_reason='maintenance',drained_by=$2,drained_at=now() WHERE id IN (SELECT provider_connection_id FROM deployments WHERE model_id=$1 AND enabled)",
+    )
+    .bind(f.model)
+    .bind(f.owner)
+    .execute(&f.store.pool)
+    .await
+    .unwrap();
+    let (status, _, reply) = count(&base, &personal, &body("company/smart")).await;
+    assert_eq!(status, 503, "{reply}");
+    assert_eq!(
+        anthropic.lock().unwrap().len(),
+        1,
+        "nothing sent to drained connection"
+    );
+}
+
+#[dbtest::test]
+async fn route_residency_admits_rejects_disabled_deployment_and_connection(pool: PgPool) {
+    let World { f, _servers, .. } = world(pool).await;
+    let (deployment, connection): (Uuid, Uuid) = sqlx::query_as(
+        "SELECT id,provider_connection_id FROM deployments WHERE model_id=$1 AND enabled LIMIT 1",
+    )
+    .bind(f.model)
+    .fetch_one(&f.store.pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        crate::governance::route_residency_admits(&f.store, deployment, None).await,
+        Ok(())
+    );
+    sqlx::query("UPDATE deployments SET enabled=false WHERE id=$1")
+        .bind(deployment)
+        .execute(&f.store.pool)
+        .await
+        .unwrap();
+    assert_eq!(
+        crate::governance::route_residency_admits(&f.store, deployment, None).await,
+        Err(InferenceError::ModelUnavailable)
+    );
+    sqlx::query("UPDATE deployments SET enabled=true WHERE id=$1")
+        .bind(deployment)
+        .execute(&f.store.pool)
+        .await
+        .unwrap();
+    sqlx::query("UPDATE provider_connections SET enabled=false WHERE id=$1")
+        .bind(connection)
+        .execute(&f.store.pool)
+        .await
+        .unwrap();
+    assert_eq!(
+        crate::governance::route_residency_admits(&f.store, deployment, None).await,
+        Err(InferenceError::ModelUnavailable)
+    );
+    sqlx::query("UPDATE provider_connections SET enabled=true WHERE id=$1")
+        .bind(connection)
+        .execute(&f.store.pool)
+        .await
+        .unwrap();
+    sqlx::query("UPDATE deployments SET drain_reason='maintenance',drained_by=$2,drained_at=now() WHERE id=$1")
+        .bind(deployment)
+        .bind(f.owner)
+        .execute(&f.store.pool)
+        .await
+        .unwrap();
+    assert_eq!(
+        crate::governance::route_residency_admits(&f.store, deployment, None).await,
+        Err(InferenceError::RouteDrained(None))
+    );
+}
+
 /// A model the key may use but whose deployments do not serve `messages`
 /// is 501, as for generation; the 404 cases are the model being unknown,
 /// ungranted or restricted.

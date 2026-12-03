@@ -7,7 +7,7 @@
 //! workspace scope = the caller's own activity (workspace-wide for shared
 //! administrators); platform scope = Team/Project activity only, aggregated,
 //! never personal workspaces.
-use super::logs::{FILTERED, LogQuery, LogScope, bind_filters, listed_roots};
+use super::logs::{LogQuery, LogScope, listed_roots_for_models};
 use super::models_ux::WORKLOAD;
 use super::resources::{ENABLED_ROUTE, PRICED_ROUTE};
 use super::*;
@@ -97,6 +97,18 @@ pub(crate) fn normalized_price(raw: &Value) -> Value {
 }
 /// Observed metrics of one model's root requests over the default 30-day window.
 const METRICS: &str = "jsonb_build_object('requests',count(*)::text,'completed',count(*) FILTER(WHERE status<>'in_progress')::text,'failed',count(*) FILTER(WHERE status='failed')::text,'error_rate',CASE WHEN count(*) FILTER(WHERE status<>'in_progress')>0 THEN round(count(*) FILTER(WHERE status='failed')::numeric/count(*) FILTER(WHERE status<>'in_progress'),4)::text END,'latency_p50_ms',percentile_disc(0.5) WITHIN GROUP (ORDER BY latency_ms),'ttft_p50_ms',percentile_disc(0.5) WITHIN GROUP (ORDER BY ttft_ms),'ttft_requests',count(ttft_ms)::text,'tokens_per_second',CASE WHEN coalesce(sum(decode_ms) FILTER(WHERE decode_ms>0),0)>0 THEN round(sum(final_output_tokens) FILTER(WHERE decode_ms>0)*1000.0/sum(decode_ms) FILTER(WHERE decode_ms>0),2)::text END)";
+fn empty_metrics() -> Value {
+    json!({
+        "requests": "0",
+        "completed": "0",
+        "failed": "0",
+        "error_rate": Value::Null,
+        "latency_p50_ms": Value::Null,
+        "ttft_p50_ms": Value::Null,
+        "ttft_requests": "0",
+        "tokens_per_second": Value::Null,
+    })
+}
 async fn compare(
     mut tx: Transaction<'_, Postgres>,
     scope: LogScope,
@@ -114,25 +126,36 @@ async fn compare(
     }
     let window = LogQuery::default();
     let period = window.filters()?;
+    let model_names: Vec<String> = rows
+        .iter()
+        .filter_map(|(_, m, _)| m["public_name"].as_str().map(str::to_owned))
+        .collect();
     let sql = format!(
-        "{}, f AS (SELECT * FROM roots WHERE {FILTERED}) SELECT {METRICS} FROM f",
-        listed_roots(&scope, false)
+        "{}, f AS (SELECT * FROM roots WHERE started_at>=$4 AND started_at<$5 AND model=ANY($6)) SELECT model,{METRICS} FROM f GROUP BY model",
+        listed_roots_for_models(&scope)
     );
-    let mut data = Vec::new();
+    let metric_rows: Vec<(String, Value)> = sqlx::query_as(&sql)
+        .bind(scope.workspace)
+        .bind(scope.all)
+        .bind(scope.user)
+        .bind(period.start)
+        .bind(period.end)
+        .bind(&model_names)
+        .fetch_all(&mut *tx)
+        .await?;
+    let mut metrics_by_model: std::collections::HashMap<String, Value> =
+        metric_rows.into_iter().collect();
+    let mut data = Vec::with_capacity(ids.len());
     for id in &ids {
         let (_, mut model, price) = rows
             .iter()
             .find(|r| r.0 == *id)
             .cloned()
             .ok_or_else(missing)?;
-        let q = LogQuery {
-            model: model["public_name"].as_str().map(str::to_owned),
-            ..LogQuery::default()
-        };
-        let f = q.filters()?;
-        let (metrics,): (Value,) = bind_filters(sqlx::query_as(&sql), &scope, &f)
-            .fetch_one(&mut *tx)
-            .await?;
+        let metrics = model["public_name"]
+            .as_str()
+            .and_then(|name| metrics_by_model.remove(name))
+            .unwrap_or_else(empty_metrics);
         model["price"] = price.as_ref().map_or(Value::Null, normalized_price);
         model["metrics"] = metrics;
         data.push(model);

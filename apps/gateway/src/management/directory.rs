@@ -278,27 +278,15 @@ async fn workspace(
     Extension(u): Extension<ManagementPrincipal>,
     Path(ws): Path<Uuid>,
 ) -> ApiResult {
-    let (mut tx, a) = resources::workspace_tx(&s, &u, ws).await?;
+    let (mut tx, a) = resources::workspace_snapshot_tx(&s, &u, ws).await?;
     // Object visibility (0038) exists for shared workspaces only.
-    let mut v:Value=sqlx::query_scalar("SELECT jsonb_strip_nulls(jsonb_build_object('object_visibility',CASE WHEN w.kind IN ('team','project') THEN w.object_visibility END))||jsonb_build_object('id',w.id,'name',w.name,'kind',w.kind,'owner_user_id',w.owner_user_id,'cost_center_id',w.cost_center_id,'cost_center',CASE WHEN c.id IS NULL THEN NULL ELSE jsonb_build_object('id',c.id,'name',c.name,'code',c.code) END,'created_at',w.created_at) FROM workspaces w LEFT JOIN cost_centers c ON c.id=w.cost_center_id WHERE w.id=$1").bind(ws).fetch_one(&mut *tx).await?;
-    let membership: Option<String> = sqlx::query_scalar(
-        "SELECT role FROM effective_workspace_memberships WHERE workspace_id=$1 AND user_id=$2",
+    let mut v: Value = sqlx::query_scalar(
+        "SELECT jsonb_strip_nulls(jsonb_build_object('object_visibility',CASE WHEN w.kind IN ('team','project') THEN w.object_visibility END))||jsonb_build_object('id',w.id,'name',w.name,'kind',w.kind,'owner_user_id',w.owner_user_id,'cost_center_id',w.cost_center_id,'cost_center',CASE WHEN c.id IS NULL THEN NULL ELSE jsonb_build_object('id',c.id,'name',c.name,'code',c.code) END,'created_at',w.created_at,'role',CASE WHEN w.kind='personal' THEN 'owner' ELSE (SELECT role FROM effective_workspace_memberships WHERE workspace_id=w.id AND user_id=$2) END,'membership_source',CASE WHEN w.kind='personal' THEN 'manual' ELSE (SELECT CASE WHEN count(DISTINCT source)>1 THEN 'mixed' ELSE min(source) END FROM workspace_membership_grants WHERE workspace_id=w.id AND user_id=$2 AND revoked_at IS NULL) END) FROM workspaces w LEFT JOIN cost_centers c ON c.id=w.cost_center_id WHERE w.id=$1",
     )
     .bind(ws)
     .bind(u.user_id())
-    .fetch_optional(&mut *tx)
+    .fetch_one(&mut *tx)
     .await?;
-    let source:Option<String>=sqlx::query_scalar("SELECT CASE WHEN count(DISTINCT source)>1 THEN 'mixed' ELSE min(source) END FROM workspace_membership_grants WHERE workspace_id=$1 AND user_id=$2 AND revoked_at IS NULL").bind(ws).bind(u.user_id()).fetch_one(&mut *tx).await?;
-    v["role"] = json!(if a.kind == "personal" {
-        Some("owner")
-    } else {
-        membership.as_deref()
-    });
-    v["membership_source"] = json!(if a.kind == "personal" {
-        Some("manual")
-    } else {
-        source.as_deref()
-    });
     v["capabilities"] = a.capabilities();
     tx.commit().await?;
     Ok(Json(v))
@@ -308,7 +296,7 @@ async fn platform_workspace(
     Extension(u): Extension<ManagementPrincipal>,
     Path(ws): Path<Uuid>,
 ) -> ApiResult {
-    let mut tx = resources::catalog_tx(&s, &u, false).await?;
+    let mut tx = resources::platform_read_tx(&s, &u).await?;
     let sql =
         format!("SELECT {SHARED_WORKSPACE_JSON} WHERE w.id=$1 AND w.kind IN ('team','project')");
     let v: Value = sqlx::query_scalar(&sql)
@@ -462,7 +450,8 @@ async fn update_own_workspace(
 }
 // Shared by the user list and detail. Sign-in dates come from browser session
 // creation; the count covers Team/Project grants only, never personal workspaces.
-const USER_JSON: &str = "jsonb_build_object('id',u.id,'email',u.email,'display_name',u.display_name,'platform_role',r.role,'disabled_at',u.disabled_at,'cleanup_due_at',u.cleanup_due_at,'cleaned_at',u.cleaned_at,'disable_reason',u.disable_reason,'oidc_link_allowed',u.oidc_link_allowed,'created_at',u.created_at,'last_sign_in_at',u.last_signed_in_at,'shared_workspace_count',(SELECT count(DISTINCT g.workspace_id) FROM workspace_membership_grants g JOIN workspaces w ON w.id=g.workspace_id WHERE g.user_id=u.id AND g.revoked_at IS NULL AND w.kind IN ('team','project')),'role_grants',coalesce((SELECT jsonb_agg(jsonb_build_object('id',g.id,'role',g.role,'source',g.source,'mapping_id',g.mapping_id,'revoked_at',g.revoked_at) ORDER BY g.created_at,g.id) FROM platform_role_grants g WHERE g.user_id=u.id),'[]'::jsonb)) FROM users u LEFT JOIN effective_platform_roles r ON r.user_id=u.id";
+const USER_JSON_OBJ: &str = "jsonb_build_object('id',u.id,'email',u.email,'display_name',u.display_name,'platform_role',r.role,'disabled_at',u.disabled_at,'cleanup_due_at',u.cleanup_due_at,'cleaned_at',u.cleaned_at,'disable_reason',u.disable_reason,'oidc_link_allowed',u.oidc_link_allowed,'created_at',u.created_at,'last_sign_in_at',u.last_signed_in_at,'shared_workspace_count',(SELECT count(DISTINCT g.workspace_id) FROM workspace_membership_grants g JOIN workspaces w ON w.id=g.workspace_id WHERE g.user_id=u.id AND g.revoked_at IS NULL AND w.kind IN ('team','project')),'role_grants',coalesce((SELECT jsonb_agg(jsonb_build_object('id',g.id,'role',g.role,'source',g.source,'mapping_id',g.mapping_id,'revoked_at',g.revoked_at) ORDER BY g.created_at,g.id) FROM platform_role_grants g WHERE g.user_id=u.id),'[]'::jsonb))";
+const USER_JSON_FROM: &str = "FROM users u LEFT JOIN effective_platform_roles r ON r.user_id=u.id";
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct UserQuery {
@@ -478,7 +467,7 @@ struct UserQuery {
 /// [`USER_JSON`] run only for returned rows, never for skipped ones.
 pub(super) fn users_list_sql() -> String {
     format!(
-        "WITH page AS (SELECT u.id,u.email FROM users u LEFT JOIN effective_platform_roles r ON r.user_id=u.id WHERE ($1::text IS NULL OR strpos(lower(coalesce(u.email,'')||' '||coalesce(u.display_name,'')),lower($1))>0) AND ($2::text IS NULL OR ($2='none' AND r.role IS NULL) OR ($2='any' AND r.role IS NOT NULL) OR r.role=$2) AND ($3::text IS NULL OR ($3='active')=(u.disabled_at IS NULL AND u.cleaned_at IS NULL)) ORDER BY u.email,u.id LIMIT $4 OFFSET $5) SELECT {USER_JSON} JOIN page ON page.id=u.id ORDER BY page.email,page.id"
+        "WITH page AS (SELECT u.id,u.email FROM users u LEFT JOIN effective_platform_roles r ON r.user_id=u.id WHERE ($1::text IS NULL OR strpos(lower(coalesce(u.email,'')||' '||coalesce(u.display_name,'')),lower($1))>0) AND ($2::text IS NULL OR ($2='none' AND r.role IS NULL) OR ($2='any' AND r.role IS NOT NULL) OR r.role=$2) AND ($3::text IS NULL OR ($3='active')=(u.disabled_at IS NULL AND u.cleaned_at IS NULL)) ORDER BY u.email,u.id LIMIT $4 OFFSET $5) SELECT {USER_JSON_OBJ} {USER_JSON_FROM} JOIN page ON page.id=u.id ORDER BY page.email,page.id"
     )
 }
 async fn users(
@@ -521,29 +510,16 @@ async fn platform_user(
     Path(id): Path<Uuid>,
 ) -> ApiResult {
     let mut tx = resources::platform_read_tx(&s, &u).await?;
-    let sql = format!("SELECT {USER_JSON} WHERE u.id=$1");
-    let mut data: Value = sqlx::query_scalar(&sql)
+    let live = super::sessions::LIVE;
+    // Session and legal-hold fields are counts only; shared memberships cover Team/Project only.
+    let sql = format!(
+        "SELECT {USER_JSON_OBJ}||jsonb_build_object('active_sessions',(SELECT count(*) FROM browser_sessions WHERE user_id=u.id AND {live}),'legal_holds',(SELECT count(*) FROM legal_holds WHERE user_id=u.id AND released_at IS NULL),'first_sign_in_at',u.first_signed_in_at,'shared_memberships',coalesce((SELECT jsonb_agg(m ORDER BY m->>'name',m->>'workspace_id') FROM (SELECT jsonb_build_object('workspace_id',w.id,'name',w.name,'kind',w.kind,'disabled_at',w.disabled_at,'role',CASE max(CASE g.role WHEN 'owner' THEN 3 WHEN 'admin' THEN 2 ELSE 1 END) WHEN 3 THEN 'owner' WHEN 2 THEN 'admin' ELSE 'member' END,'sources',jsonb_agg(DISTINCT g.source),'grants',jsonb_agg(jsonb_build_object('role',g.role,'source',g.source) ORDER BY g.source,g.role)) AS m FROM workspace_membership_grants g JOIN workspaces w ON w.id=g.workspace_id WHERE g.user_id=u.id AND g.revoked_at IS NULL AND w.kind IN ('team','project') GROUP BY w.id,w.name,w.kind,w.disabled_at) x),'[]'::jsonb)) {USER_JSON_FROM} WHERE u.id=$1"
+    );
+    let data: Value = sqlx::query_scalar(&sql)
         .bind(id)
         .fetch_optional(&mut *tx)
         .await?
         .ok_or_else(missing)?;
-    // A count only: an admin never sees another person's devices.
-    data["active_sessions"] = json!(super::sessions::live_count(&mut tx, id).await?);
-    // Stored on the user, so deleting ended sessions leaves it intact.
-    // Active legal holds (#75): a count; the holds page has the details.
-    data["legal_holds"] = json!(super::legal_holds::active_for_user(&mut tx, id).await?);
-    data["first_sign_in_at"] = sqlx::query_scalar::<_, Option<Value>>(
-        "SELECT to_jsonb(first_signed_in_at) FROM users WHERE id=$1",
-    )
-    .bind(id)
-    .fetch_one(&mut *tx)
-    .await?
-    .unwrap_or(Value::Null);
-    // Team/Project grants only: personal workspaces, keys and activity are never returned.
-    data["shared_memberships"] = sqlx::query_scalar("SELECT coalesce(jsonb_agg(m ORDER BY m->>'name',m->>'workspace_id'),'[]'::jsonb) FROM (SELECT jsonb_build_object('workspace_id',w.id,'name',w.name,'kind',w.kind,'disabled_at',w.disabled_at,'role',CASE max(CASE g.role WHEN 'owner' THEN 3 WHEN 'admin' THEN 2 ELSE 1 END) WHEN 3 THEN 'owner' WHEN 2 THEN 'admin' ELSE 'member' END,'sources',jsonb_agg(DISTINCT g.source),'grants',jsonb_agg(jsonb_build_object('role',g.role,'source',g.source) ORDER BY g.source,g.role)) AS m FROM workspace_membership_grants g JOIN workspaces w ON w.id=g.workspace_id WHERE g.user_id=$1 AND g.revoked_at IS NULL AND w.kind IN ('team','project') GROUP BY w.id,w.name,w.kind,w.disabled_at) x")
-        .bind(id)
-        .fetch_one(&mut *tx)
-        .await?;
     tx.commit().await?;
     Ok(Json(data))
 }
@@ -625,29 +601,20 @@ async fn update_user(
     Json(b): Json<UserUpdate>,
 ) -> ApiResult {
     let mut tx = super::catalog_user_write_tx(&s, &u, &[id]).await?;
+    let email = b.email.map(|s| s.trim().to_lowercase());
+    let valid_email = email.as_deref().filter(|s| email_valid(s));
     // Prior state, so the audit records only what this request changed.
-    let (was_disabled, link_allowed) = sqlx::query_as::<_, (bool, bool)>(
-        "SELECT disabled_at IS NOT NULL,oidc_link_allowed FROM users WHERE id=$1 AND cleaned_at IS NULL FOR UPDATE",
+    let (was_disabled, link_allowed, email_changed) = sqlx::query_as::<_, (bool, bool, bool)>(
+        "SELECT disabled_at IS NOT NULL,oidc_link_allowed,($2::text IS NOT NULL AND lower(email) IS DISTINCT FROM lower($2::text)) FROM users WHERE id=$1 AND cleaned_at IS NULL FOR UPDATE",
     )
     .bind(id)
+    .bind(valid_email)
     .fetch_optional(&mut *tx)
     .await?
     .ok_or_else(missing)?;
-    let email = b.email.map(|s| s.trim().to_lowercase());
-    if email.as_ref().is_some_and(|s| !email_valid(s)) {
+    if email.is_some() && valid_email.is_none() {
         return Err(invalid());
     }
-    let email_changed = if let Some(ref new_email) = email {
-        sqlx::query_scalar::<_, bool>(
-            "SELECT lower(email) IS DISTINCT FROM lower($2::text) FROM users WHERE id=$1",
-        )
-        .bind(id)
-        .bind(new_email)
-        .fetch_one(&mut *tx)
-        .await?
-    } else {
-        false
-    };
     if b.disabled == Some(true) {
         protect_admin(&mut tx, id).await?;
         protect_owners(&mut tx, id).await?;
@@ -1090,7 +1057,7 @@ async fn mappings(
     Extension(u): Extension<ManagementPrincipal>,
     Query(p): Query<Page>,
 ) -> ApiResult {
-    let mut tx = resources::catalog_tx(&s, &u, false).await?;
+    let mut tx = resources::platform_read_tx(&s, &u).await?;
     let (l, o) = p.bounds()?;
     let data:Vec<Value>=sqlx::query_scalar("SELECT to_jsonb(m)||jsonb_build_object('workspace_name',w.name,'workspace_kind',w.kind) FROM oidc_group_mappings m LEFT JOIN workspaces w ON w.id=m.workspace_id ORDER BY m.issuer,m.group_value,m.id LIMIT $1 OFFSET $2").bind(l).bind(o).fetch_all(&mut *tx).await?;
     tx.commit().await?;
@@ -1228,7 +1195,7 @@ async fn cost_centers(
     Extension(u): Extension<ManagementPrincipal>,
     Query(p): Query<Page>,
 ) -> ApiResult {
-    let mut tx = resources::catalog_tx(&s, &u, false).await?;
+    let mut tx = resources::platform_read_tx(&s, &u).await?;
     let (l, o) = p.bounds()?;
     let data: Vec<Value> = sqlx::query_scalar(
         "SELECT to_jsonb(c) FROM cost_centers c ORDER BY name,id LIMIT $1 OFFSET $2",
@@ -1245,7 +1212,7 @@ async fn cost_center(
     Extension(u): Extension<ManagementPrincipal>,
     Path(id): Path<Uuid>,
 ) -> ApiResult {
-    let mut tx = resources::catalog_tx(&s, &u, false).await?;
+    let mut tx = resources::platform_read_tx(&s, &u).await?;
     let v: Value = sqlx::query_scalar("SELECT to_jsonb(c) FROM cost_centers c WHERE id=$1")
         .bind(id)
         .fetch_optional(&mut *tx)

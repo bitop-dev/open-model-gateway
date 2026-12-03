@@ -1,7 +1,7 @@
-use std::{net::SocketAddr, path::PathBuf, time::Duration};
-
+pub use crate::db::DEFAULT_DATABASE_MAX_CONNECTIONS;
 use anyhow::{Context, Result, bail};
 use sqlx::postgres::PgPoolOptions;
+use std::{net::SocketAddr, path::PathBuf, time::Duration};
 
 /// Deliberately not Debug: DATABASE_URL may contain credentials.
 pub struct Config {
@@ -22,7 +22,7 @@ pub struct Config {
     /// Optional, disabled-by-default OTLP operational logs (#294); never a
     /// readiness dependency and never a tracing-subscriber bridge.
     pub logs_export: LogsExportConfig,
-    /// `GATEWAY_DATABASE_MAX_CONNECTIONS` (default 10) per replica.
+    /// `GATEWAY_DATABASE_MAX_CONNECTIONS` (default 20) per replica.
     pub database_max_connections: u32,
     /// Optional `GATEWAY_REPORTING_DATABASE_URL`: a read-only reporting
     /// replica (or reporting pooler) for reports, usage and logs only. Unset
@@ -680,7 +680,7 @@ fn inference_limits_from_env() -> Result<crate::inference::EngineLimits> {
 
 fn database_max_connections_from_env() -> Result<u32> {
     std::env::var("GATEWAY_DATABASE_MAX_CONNECTIONS")
-        .unwrap_or_else(|_| "10".into())
+        .unwrap_or_else(|_| crate::db::DEFAULT_DATABASE_MAX_CONNECTIONS.to_string())
         .parse::<u32>()
         .ok()
         .filter(|n| (2..=500).contains(n))

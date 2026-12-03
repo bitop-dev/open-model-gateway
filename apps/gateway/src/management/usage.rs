@@ -267,35 +267,43 @@ async fn scope(
     filter: Option<Uuid>,
     f: &Filters,
 ) -> Result<(Transaction<'static, Postgres>, Scope), ApiError> {
-    let mut tx = s.snapshot().await?;
-    let scope = match ws {
-        Some(ws) => {
-            if filter.is_some_and(|f| f != ws) {
-                return Err(invalid());
-            }
-            let a = resources::workspace_access_snapshot(&mut tx, u, ws).await?;
-            Scope {
-                workspace: Some(ws),
-                own: (!a.view_all_activity).then_some(u.user_id()),
-                platform: false,
-                members: a.view_all_activity,
-            }
-        }
-        None => {
-            resources::platform_read_snapshot(&mut tx, u.user_id()).await?;
-            Scope {
-                workspace: filter,
-                own: None,
-                platform: true,
-                members: true,
-            }
-        }
-    };
-    // A per-member filter is a member breakdown: workspace-wide visibility only.
-    if f.member.is_some() && !scope.members {
-        return Err(member_visibility());
+    if let Some(ws) = ws
+        && filter.is_some_and(|f| f != ws)
+    {
+        return Err(invalid());
     }
-    Ok((s.reporting(tx).await?, scope))
+    let has_member_filter = f.member.is_some();
+    s.reporting_with(u, |tx, u| {
+        Box::pin(async move {
+            let scope = match ws {
+                Some(ws) => {
+                    let a = resources::workspace_access_snapshot(tx, u, ws).await?;
+                    Scope {
+                        workspace: Some(ws),
+                        own: (!a.view_all_activity).then_some(u.user_id()),
+                        platform: false,
+                        members: a.view_all_activity,
+                    }
+                }
+                None => {
+                    resources::revalidate_admin_token_snapshot(tx, u).await?;
+                    resources::platform_read_snapshot(tx, u.user_id()).await?;
+                    Scope {
+                        workspace: filter,
+                        own: None,
+                        platform: true,
+                        members: true,
+                    }
+                }
+            };
+            // A per-member filter is a member breakdown: workspace-wide visibility only.
+            if has_member_filter && !scope.members {
+                return Err(member_visibility());
+            }
+            Ok(scope)
+        })
+    })
+    .await
 }
 async fn deadline<T>(
     future: impl std::future::Future<Output = Result<T, ApiError>>,

@@ -147,6 +147,7 @@ export function WorkspaceGuardrailsAdmin({ id, writable }: { id: string; writabl
   if (q.isPending) return <p role="status">Loading guardrails…</p>;
   if (q.isError) return <ErrorNotice error={q.error} retry={() => void q.refetch()} />;
   const g = q.data, override = g.override, localOnly = !!override?.local_only;
+  const platformNames = Object.fromEntries((g.platform.rule_set?.rules ?? []).filter((e): e is StoredRule => !isTightening(e)).map(r => [r.id, r.name]));
   // A tightening names the platform rule it tightens: the override's rules are
   // new rules, so tightenings of the rules it replaces stop applying.
   const dropped = (replaced: RuleSet | null, rules: string) => {
@@ -171,11 +172,11 @@ export function WorkspaceGuardrailsAdmin({ id, writable }: { id: string; writabl
           onLocalOnly={(value, signal) => fresh(putPlatformLayer(path, override, value, override.rules.map(toInput), signal))} models />
       : <LayerEditor title={`${kindLabels[g.kind]} default`} description="Applies here: this workspace has no override. Edit it under Settings › Guardrails." set={g.type_default} writable={false} save={() => Promise.resolve()} empty="No default rules." />}
     {writable && <div><Button size="sm" variant={override ? "ghost" : "secondary"} onClick={override ? reset : create}>{override ? "Reset to default" : "Override the default"}</Button></div>}
-    {g.local_visible && g.local && <LayerEditor title="This workspace's rules" description="Set by its owners and admins." set={g.local} writable={false} save={() => Promise.resolve()} empty="None." />}
+    {g.local_visible && g.local && <LayerEditor title="This workspace's rules" description="Set by its owners and admins." set={g.local} writable={false} save={() => Promise.resolve()} names={platformNames} empty="None." />}
     <Card title="Decisions this month" titleAs="h2" description="Counts recorded by the gateway (UTC month). Findings are distinct matched values; no text is kept. Not readable counts the decisions of rules that could not read a request: rules that refuse what they can't read apart from rules that let it through unread. A request refused because no check could run then (the gateway was busy) writes no row and is not counted here." flush={g.decisions_this_month.length > 0}>
       {g.decisions_this_month.length === 0 ? <p className={s.note}>No decisions this month.</p> :
-        <Table caption="Guardrail decisions this month" columns={["Outcome", "Looked for", { label: "Decisions", numeric: true }, { label: "Findings", numeric: true }]}>{g.decisions_this_month.map(t => <Tr key={`${t.stage ?? "input"}:${t.action}:${t.category}:${t.kind ?? ""}:${t.refuses ?? ""}`}>
-          <Td>{outcomeName(t)}</Td><Td>{categoryNames[t.category] ?? t.category}{t.kind ? ` · ${kindLabel(t.kind)}` : ""}</Td><Td>{t.decisions}</Td><Td>{matching.has(t.action) ? t.findings : "—"}</Td>
+        <Table caption="Guardrail decisions this month" stack columns={["Outcome", "Looked for", { label: "Decisions", numeric: true }, { label: "Findings", numeric: true }]}>{g.decisions_this_month.map(t => <Tr key={`${t.stage ?? "input"}:${t.action}:${t.category}:${t.kind ?? ""}:${t.refuses ?? ""}`}>
+          <Td>{outcomeName(t)}</Td><Td>{categoryNames[t.category] ?? t.category}{t.kind ? ` · ${kindLabel(t.kind)}` : ""}</Td><Td numeric>{t.decisions}</Td><Td numeric>{matching.has(t.action) ? t.findings : "—"}</Td>
         </Tr>)}</Table>}
     </Card>
   </Stack>;

@@ -189,15 +189,19 @@ pub(super) async fn workspace(
             return Err(denied());
         }
         let f = Filters::parse(raw)?;
-        let mut tx = s.snapshot().await?;
-        let a = resources::workspace_access_snapshot(&mut tx, &u, ws).await?;
-        let scope = Scope {
-            user: u.user_id(),
-            workspace: Some(ws),
-            own: (!a.view_all_activity).then_some(u.user_id()),
-            admin: a.platform_writer,
-        };
-        let mut tx = s.reporting(tx).await?;
+        let (mut tx, scope) = s
+            .reporting_with(&u, |tx, u| {
+                Box::pin(async move {
+                    let a = resources::workspace_access_snapshot(tx, u, ws).await?;
+                    Ok::<_, ApiError>(Scope {
+                        user: u.user_id(),
+                        workspace: Some(ws),
+                        own: (!a.view_all_activity).then_some(u.user_id()),
+                        admin: a.platform_writer,
+                    })
+                })
+            })
+            .await?;
         let value = page(&mut tx, &scope, f).await?;
         tx.commit().await?;
         Ok(Json(value))
@@ -211,18 +215,23 @@ pub(super) async fn platform(
 ) -> ApiResult {
     reports::deadline(async {
         let f = Filters::parse(raw)?;
-        let mut tx = s.snapshot().await?;
-        let role = resources::platform_role_snapshot(&mut tx, u.user_id()).await?;
-        if !matches!(role.as_str(), "admin" | "auditor") {
-            return Err(denied());
-        }
-        let scope = Scope {
-            user: u.user_id(),
-            workspace: None,
-            own: None,
-            admin: role == "admin",
-        };
-        let mut tx = s.reporting(tx).await?;
+        let (mut tx, scope) = s
+            .reporting_with(&u, |tx, u| {
+                Box::pin(async move {
+                    resources::revalidate_admin_token_snapshot(tx, u).await?;
+                    let role = resources::platform_role_snapshot(tx, u.user_id()).await?;
+                    if !matches!(role.as_str(), "admin" | "auditor") {
+                        return Err(denied());
+                    }
+                    Ok::<_, ApiError>(Scope {
+                        user: u.user_id(),
+                        workspace: None,
+                        own: None,
+                        admin: role == "admin",
+                    })
+                })
+            })
+            .await?;
         let value = page(&mut tx, &scope, f).await?;
         tx.commit().await?;
         Ok(Json(value))

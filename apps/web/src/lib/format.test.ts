@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { detailTime, priceText, readinessText, tableTime, tokensText, utcDay, utcPeriod } from "./format";
+import { detailTime, priceText, readinessText, tableTime, tokensText, utcDateTime, utcDay, utcPeriod } from "./format";
 
 describe("shared formatters (review rules 3–6)", () => {
   const now = new Date("2026-10-08T12:00:00Z");
@@ -10,6 +10,9 @@ describe("shared formatters (review rules 3–6)", () => {
     expect(utcPeriod("2026-10-01", "2026-10-09")).toBe("Oct 1 – Oct 8, 2026 (UTC)");
     expect(utcPeriod("2025-12-20", "2026-01-05")).toBe("Dec 20, 2025 – Jan 4, 2026 (UTC)");
     expect(utcDay("2026-10-01")).toBe("Oct 1, 2026");
+    expect(utcDay("2099-01-01T00:00:00Z")).toBe("Jan 1, 2099");
+    expect(utcDay("2026-11-20T00:00:00Z")).toBe("Nov 20, 2026");
+    expect(utcDateTime("2026-10-14T08:00:00Z")).toBe("Oct 14, 2026, 8:00 AM UTC");
     expect(tableTime("nope")).toBe("nope");
   });
   it("writes tokens, prices and readiness one way; unknown is never zero", () => {

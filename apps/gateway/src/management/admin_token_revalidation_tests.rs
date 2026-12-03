@@ -559,6 +559,100 @@ async fn cross_admin_role_demotion_via_tokens_is_bounded_and_the_loser_is_refuse
     );
 }
 
+#[dbtest::test]
+async fn revoked_admin_token_fails_snapshot_handler_revalidation(pool: PgPool) {
+    let f = fixture(&pool).await;
+    let token_id = mint(&pool, f.admin.user_id, &["platform:read"]).await;
+    let principal = token_principal(token_id, f.admin.user_id, &["platform:read"]);
+
+    // While live, snapshot reads succeed even when installation and catalog locks are held.
+    let mut blocker = pool.begin().await.unwrap();
+    sqlx::query("SELECT pg_advisory_xact_lock(72419502)")
+        .execute(&mut *blocker)
+        .await
+        .unwrap();
+    sqlx::query("SELECT id FROM installation WHERE singleton FOR UPDATE")
+        .execute(&mut *blocker)
+        .await
+        .unwrap();
+
+    let (st, _) = tokio::time::timeout(
+        Duration::from_secs(5),
+        call_token(
+            &f.s,
+            &principal,
+            "GET",
+            "/api/v1/platform/audit",
+            Value::Null,
+        ),
+    )
+    .await
+    .expect("live admin token GET waited on held installation/catalog lock");
+    assert_eq!(st, StatusCode::OK);
+    let (st, _) = tokio::time::timeout(
+        Duration::from_secs(5),
+        call_token(
+            &f.s,
+            &principal,
+            "GET",
+            "/api/v1/platform/key-safety",
+            Value::Null,
+        ),
+    )
+    .await
+    .expect("live admin token key-safety GET waited on held lock");
+    assert_eq!(st, StatusCode::OK);
+    let (st, _) = tokio::time::timeout(
+        Duration::from_secs(5),
+        call_token(
+            &f.s,
+            &principal,
+            "GET",
+            &format!("/api/v1/workspaces/{}", f.team),
+            Value::Null,
+        ),
+    )
+    .await
+    .expect("live admin token workspace GET waited on held lock");
+    assert_eq!(st, StatusCode::OK);
+    blocker.rollback().await.unwrap();
+
+    // Revoke the token after preflight: snapshot helpers and migrated GETs must refuse it.
+    let mut revoke_tx = crate::db::begin(&pool).await.unwrap();
+    assert!(
+        admin_tokens::revoke_admin_token(&mut revoke_tx, token_id)
+            .await
+            .unwrap()
+    );
+    revoke_tx.commit().await.unwrap();
+
+    assert!(resources::platform_read_tx(&f.s, &principal).await.is_err());
+    assert!(
+        resources::workspace_snapshot_tx(&f.s, &principal, f.team)
+            .await
+            .is_err()
+    );
+    assert!(
+        resources::workspace_read_tx(&f.s, &principal, f.team)
+            .await
+            .is_err()
+    );
+    for path in [
+        "/api/v1/platform/audit".to_owned(),
+        "/api/v1/platform/holds".to_owned(),
+        "/api/v1/platform/key-safety".to_owned(),
+        format!("/api/v1/workspaces/{}", f.team),
+        format!("/api/v1/workspaces/{}/alerts/rules", f.team),
+    ] {
+        let (st, _) = call_token(&f.s, &principal, "GET", &path, Value::Null).await;
+        assert_eq!(
+            st,
+            StatusCode::FORBIDDEN,
+            "revoked admin token must fail snapshot handler revalidation on {path}"
+        );
+    }
+}
+
 async fn bearer_json(
     app: &Router,
     method: &str,

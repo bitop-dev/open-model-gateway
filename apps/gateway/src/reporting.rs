@@ -20,12 +20,14 @@
 //!
 //! **Reporting replica.** When `GATEWAY_REPORTING_DATABASE_URL` is set,
 //! reports, usage and logs (never `/me`, `/v1/models`, admission, settlement
-//! or any write) authorize on the primary first, in their own snapshot, then
-//! read the data from a snapshot on the reporting pool. Authorization is
-//! therefore as fresh as on the primary; the data is as old as the replica's
-//! replay position, at most `GATEWAY_REPORTING_MAX_LAG_SECONDS` behind (a
-//! replica further behind, unreachable or failing is skipped, and the read
-//! uses the primary snapshot it already authorized in).
+//! or any write) authorize on the primary first, in their own snapshot, release
+//! that primary connection, probe the reporting pool, and then re-authorize in
+//! the returned snapshot (replica or primary fallback) before reading data.
+//! Initial primary authorization rejects already-revoked callers even against a
+//! lagging replica, releasing the primary connection keeps slow/unreachable
+//! replicas from pinning primary pool slots, and re-authorizing in the data
+//! snapshot ensures neither a caught-up replica nor a fresh primary fallback
+//! can return post-revocation commits.
 use std::time::Duration;
 
 use sqlx::{PgPool, Postgres, Transaction};
@@ -71,20 +73,57 @@ impl Store {
         begin(&self.pool).await
     }
 
-    /// The transaction to read report/usage/log data in, after the caller
-    /// authorized in `authorized` (from [`Store::snapshot`]).
+    /// Authorize in a primary snapshot and return the transaction to read
+    /// report/usage/log data in alongside the authorization result.
     ///
-    /// Without a reporting pool this is `authorized` itself, so authorization
-    /// and data share one snapshot. With one, a fresh-enough replica snapshot
-    /// replaces it (the primary snapshot is released); on any replica error
-    /// or excessive lag the primary snapshot is returned instead.
-    pub async fn reporting(
+    /// Without a reporting pool, `authorize` runs once and the primary snapshot
+    /// itself is returned. With one, `authorize` runs in a primary snapshot
+    /// first (rejecting already-revoked callers immediately even if the replica
+    /// lags), that primary snapshot is committed before probing the reporting
+    /// pool so a slow or unreachable replica never pins a primary connection,
+    /// and `authorize` is re-run in the returned data snapshot (replica or
+    /// primary fallback) so no snapshot can read post-revocation data without
+    /// observing the revocation.
+    pub async fn reporting_with<C: Sync + ?Sized, T, E, F>(
+        &self,
+        ctx: &C,
+        mut authorize: F,
+    ) -> Result<(Transaction<'static, Postgres>, T), E>
+    where
+        E: From<sqlx::Error>,
+        F: for<'a> FnMut(
+            &'a mut Transaction<'static, Postgres>,
+            &'a C,
+        ) -> std::pin::Pin<
+            Box<dyn std::future::Future<Output = Result<T, E>> + Send + 'a>,
+        >,
+    {
+        let mut tx = self.snapshot().await?;
+        let auth = authorize(&mut tx, ctx).await?;
+        if self.reporting.is_none() {
+            return Ok((tx, auth));
+        }
+        let mut data_tx = self.reporting_tx(tx).await?;
+        let auth = authorize(&mut data_tx, ctx).await?;
+        Ok((data_tx, auth))
+    }
+
+    #[cfg(all(test, feature = "integration-tests"))]
+    pub(crate) async fn reporting(
+        &self,
+        authorized: Transaction<'static, Postgres>,
+    ) -> sqlx::Result<Transaction<'static, Postgres>> {
+        self.reporting_tx(authorized).await
+    }
+
+    async fn reporting_tx(
         &self,
         authorized: Transaction<'static, Postgres>,
     ) -> sqlx::Result<Transaction<'static, Postgres>> {
         let Some(pool) = &self.reporting else {
             return Ok(authorized);
         };
+        authorized.commit().await?;
         let replica = async {
             let mut tx = begin(pool).await?;
             let lag: f64 = sqlx::query_scalar(REPLAY_LAG).fetch_one(&mut *tx).await?;
@@ -92,16 +131,14 @@ impl Store {
         }
         .await;
         match replica {
-            Ok((tx, lag)) if fresh_enough(lag, self.reporting_max_lag) => {
-                authorized.commit().await?;
-                Ok(tx)
-            }
-            Ok((_, lag)) => {
+            Ok((tx, lag)) if fresh_enough(lag, self.reporting_max_lag) => Ok(tx),
+            Ok((tx, lag)) => {
+                drop(tx);
                 tracing::warn!(
                     lag_seconds = lag,
                     "reporting replica is behind; reading from the primary"
                 );
-                Ok(authorized)
+                self.snapshot().await
             }
             Err(error) => {
                 // No URL or credentials in the message: only the error kind.
@@ -109,7 +146,7 @@ impl Store {
                     error = error_kind(&error),
                     "reporting replica unavailable; reading from the primary"
                 );
-                Ok(authorized)
+                self.snapshot().await
             }
         }
     }

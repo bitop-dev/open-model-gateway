@@ -4,6 +4,9 @@ use super::*;
 use gateway_datetime_compat::UtcInstant;
 /// Expired-lease reservations reconciled per transaction.
 const RECONCILE_BATCH: i64 = 50;
+pub(crate) const RECONCILE_RESERVATIONS_SQL: &str = "UPDATE governance_reservations r SET state='unknown' FROM unnest($1::uuid[],$2::timestamptz[]) AS u(id,at) WHERE r.execution_id=u.id AND r.admitted_at=u.at AND r.admitted_at>=$3 AND r.admitted_at<=$4 AND r.state='pending' RETURNING r.execution_id";
+pub(crate) const RECONCILE_EXECUTIONS_SQL: &str = "UPDATE inference_executions e SET state='cancelled',error_code='lease_expired',finish_reason='cancelled',completed_at=clock_timestamp() FROM unnest($1::uuid[],$2::timestamptz[]) AS u(id,at) WHERE e.id=u.id AND e.started_at=u.at AND e.started_at>=$3 AND e.started_at<=$4 AND e.state='started'";
+pub(crate) const RECONCILE_LEDGER_SQL: &str = "INSERT INTO monetary_ledger(id,execution_id,kind,admitted_at) SELECT gen_random_uuid(),u.id,'unknown',u.at FROM unnest($1::uuid[],$2::timestamptz[]) AS u(id,at)";
 /// Marks up to `limit` expired pending reservations unknown (their holds are
 /// retained) and their executions cancelled. Work is claimed in batches of
 /// [`RECONCILE_BATCH`] with `FOR UPDATE SKIP LOCKED`, one transaction per
@@ -42,32 +45,60 @@ async fn reconcile_batch(store: &Store, batch: i64) -> Result<usize, InferenceEr
                 at: d.3,
             })
             .collect();
+        if due.is_empty() {
+            tx.commit().await.map_err(storage)?;
+            return Ok(0);
+        }
         lock_rows(&mut tx, &touches, None).await?;
-        let claimed: Vec<Uuid> = due.iter().map(|d| d.0).collect();
-        let ids: Vec<Uuid> = sqlx::query_scalar("UPDATE governance_reservations SET state='unknown' WHERE execution_id=ANY($1) AND state='pending' RETURNING execution_id")
+        let (claimed, admitted_ats): (Vec<Uuid>, Vec<UtcInstant>) =
+            due.iter().map(|d| (d.0, d.3)).unzip();
+        let Some((min_at, max_at)) =
+            admitted_ats
+                .iter()
+                .fold(None, |acc: Option<(UtcInstant, UtcInstant)>, &at| {
+                    Some(match acc {
+                        None => (at, at),
+                        Some((lo, hi)) => (lo.min(at), hi.max(at)),
+                    })
+                })
+        else {
+            tx.commit().await.map_err(storage)?;
+            return Ok(0);
+        };
+        let ids: Vec<Uuid> = sqlx::query_scalar(RECONCILE_RESERVATIONS_SQL)
             .bind(&claimed)
+            .bind(&admitted_ats)
+            .bind(min_at)
+            .bind(max_at)
             .fetch_all(&mut *tx)
             .await
             .map_err(storage)?;
         if ids.len() != claimed.len() {
             return Err(InferenceError::Storage);
         }
-        if !ids.is_empty() {
-            let changed=sqlx::query("UPDATE inference_executions SET state='cancelled',error_code='lease_expired',finish_reason='cancelled',completed_at=clock_timestamp() WHERE id=ANY($1) AND state='started'").bind(&ids).execute(&mut *tx).await.map_err(storage)?.rows_affected();
-            if changed != ids.len() as u64 {
-                return Err(InferenceError::Storage);
-            }
-            // The ledger row `ledger()` writes for an unknown outcome without
-            // usage: no amount, no observations.
-            sqlx::query("INSERT INTO monetary_ledger(id,execution_id,kind,admitted_at) SELECT gen_random_uuid(),r.execution_id,'unknown',r.admitted_at FROM governance_reservations r WHERE r.execution_id=ANY($1::uuid[])")
-                .bind(&ids)
-                .execute(&mut *tx)
-                .await
-                .map_err(storage)?;
-            for id in &ids {
-                // A crashed realtime session's open responses never reported usage.
-                realtime::expire_open_responses(&mut tx, *id).await?;
-            }
+        let changed = sqlx::query(RECONCILE_EXECUTIONS_SQL)
+            .bind(&claimed)
+            .bind(&admitted_ats)
+            .bind(min_at)
+            .bind(max_at)
+            .execute(&mut *tx)
+            .await
+            .map_err(storage)?
+            .rows_affected();
+        if changed != claimed.len() as u64 {
+            return Err(InferenceError::Storage);
+        }
+        // The ledger row `ledger()` writes for an unknown outcome without
+        // usage: no amount, no observations.
+        sqlx::query(RECONCILE_LEDGER_SQL)
+            .bind(&claimed)
+            .bind(&admitted_ats)
+            .execute(&mut *tx)
+            .await
+            .map_err(storage)?;
+        for id in &ids {
+            // A crashed realtime session's open responses never reported usage.
+            realtime::expire_open_responses(&mut tx, *id).await?;
         }
         tx.commit().await.map_err(storage)?;
         Ok(ids.len())
@@ -226,7 +257,7 @@ async fn resolve_usage_once(
         return Err(InferenceError::InvalidRequest);
     }
     if r.state == "settled" {
-        let same:bool=sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM monetary_ledger WHERE execution_id=$1 AND kind='reconciliation' AND input_tokens IS NOT DISTINCT FROM $2::bigint AND output_tokens IS NOT DISTINCT FROM $3::bigint AND billing_usage IS NOT DISTINCT FROM $4::jsonb AND evidence=$5 AND meter_usage IS NOT DISTINCT FROM $6::jsonb AND output_image_variant IS NOT DISTINCT FROM $7::text AND provider_cost_microusd IS NOT DISTINCT FROM $8::bigint)").bind(execution).bind(input).bind(output).bind(billing).bind(evidence).bind(m.meters).bind(m.variant).bind(m.provider_cost).fetch_one(&mut *tx).await.map_err(storage)?;
+        let same:bool=sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM monetary_ledger WHERE execution_id=$1 AND admitted_at=$9 AND kind='reconciliation' AND input_tokens IS NOT DISTINCT FROM $2::bigint AND output_tokens IS NOT DISTINCT FROM $3::bigint AND billing_usage IS NOT DISTINCT FROM $4::jsonb AND evidence=$5 AND meter_usage IS NOT DISTINCT FROM $6::jsonb AND output_image_variant IS NOT DISTINCT FROM $7::text AND provider_cost_microusd IS NOT DISTINCT FROM $8::bigint)").bind(execution).bind(input).bind(output).bind(billing).bind(evidence).bind(m.meters).bind(m.variant).bind(m.provider_cost).bind(r.admitted_at).fetch_one(&mut *tx).await.map_err(storage)?;
         // A replay names the count the reservation recorded, or none.
         let same_image = supplied_image.is_none_or(|n| r.input_image_tokens == Some(n));
         return if same && same_image {
@@ -235,12 +266,14 @@ async fn resolve_usage_once(
             Err(InferenceError::InvalidRequest)
         };
     }
-    let terminal: bool =
-        sqlx::query_scalar("SELECT state<>'started' FROM inference_executions WHERE id=$1")
-            .bind(execution)
-            .fetch_one(&mut *tx)
-            .await
-            .map_err(storage)?;
+    let terminal: bool = sqlx::query_scalar(
+        "SELECT state<>'started' FROM inference_executions WHERE id=$1 AND started_at=$2",
+    )
+    .bind(execution)
+    .bind(r.admitted_at)
+    .fetch_one(&mut *tx)
+    .await
+    .map_err(storage)?;
     let preserved_billing = if let Some(old) = &r.billing_usage {
         let old: BillingUsage =
             serde_json::from_value(old.clone()).map_err(|_| InferenceError::Storage)?;

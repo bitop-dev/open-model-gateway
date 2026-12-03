@@ -105,7 +105,7 @@ pub async fn roll_hour(
 ) -> Result<(u64, bool), sqlx::Error> {
     let mut tx = crate::db::begin_with_setup(
         &store.pool,
-        "SET TRANSACTION ISOLATION LEVEL REPEATABLE READ",
+        "SET TRANSACTION ISOLATION LEVEL REPEATABLE READ; SET LOCAL statement_timeout='30s'",
     )
     .await?;
     crate::leases::fence(&mut tx, fence).await?;

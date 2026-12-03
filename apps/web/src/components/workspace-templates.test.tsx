@@ -73,6 +73,7 @@ describe("Workspace templates (#84)", () => {
     serve({ [templatePath("t1")]: () => template([version({ version: 2, author: "me" }), version({ version: 1, state: "published", reviewed_by: "x", reviewed_at: "2026-11-02T00:00:00Z", published_at: "2026-11-02T00:00:00Z" })]) });
     const { user } = mount(<WorkspaceTemplateDetail session={admin} id="t1" />);
     await screen.findByText("Waiting for review");
+    expect(screen.getAllByText("Nov 1, 2026, 12:00 AM UTC").length).toBe(2);
     expect(screen.getByText("Published")).toBeTruthy();
     await user.click(screen.getByRole("button", { name: "Actions for Version 2" }));
     const approve = await screen.findByRole("menuitem", { name: /^Approve…/ });

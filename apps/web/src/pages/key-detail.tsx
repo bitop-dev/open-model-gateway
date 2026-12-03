@@ -27,7 +27,7 @@ import { canDisable, canEditKeyLimits, canEnable, canRevoke, canRotate, filterKe
 import { keyModelOptions, keyModelSummary } from "../lib/key-models";
 import { periodName } from "../lib/limits";
 import { countText } from "../lib/requests";
-import { longDate, shortDate } from "../lib/usage";
+import { chartLabeler, chartNumber, longDate, shortDate } from "../lib/usage";
 import { permissions, type DashboardSearch } from "../lib/permissions";
 import { Button, ErrorNotice, Stack, useAction, useApi, useChoices } from "../components/ui";
 import { ResourceLink, useDashboardNavigation } from "../components/navigation-link";
@@ -58,14 +58,19 @@ function totalsHint(t: KeyTotals) {
   const held = t.held_microusd !== "0" ? `${formatUsd(t.held_microusd)} on hold · ` : "";
   return `${held}${countText(t.requests)} request${t.requests === "1" ? "" : "s"}${t.unresolved_attempts !== "0" ? ` · ${countText(t.unresolved_attempts)} call${t.unresolved_attempts === "1" ? "" : "s"} with cost unknown` : ""}`;
 }
-/** Micro-USD as a Number only to size bars; labels format the exact integer string. */
-const microNumber = (value: string) => /^\d{1,15}$/.test(value) ? Number(value) : Number.NaN;
+const validMicro = (value: string) => /^\d+$/.test(value) ? value : null;
 
 export function KeyUsage({ workspace, keyId, part = "spending" }: { workspace: Scope["workspace"]; keyId: string; /** Spending totals and chart (Overview) or budget rings (Limits). */ part?: "spending" | "budgets" }) {
   const q = useApi<KeyStats>(`${wsPath(workspace.id)}/keys/${encodeURIComponent(keyId)}/stats`);
   if (q.isPending) return <p role="status">Loading usage…</p>;
   if (q.isError) return <ErrorNotice error={q.error} retry={() => void q.refetch()} />;
-  const stats = q.data, total = stats.daily.reduce((sum, d) => sum + BigInt(/^\d+$/.test(d.spend_microusd) ? d.spend_microusd : "0"), 0n);
+  const stats = q.data, total = stats.daily.reduce((sum, d) => sum + BigInt(validMicro(d.spend_microusd) ?? "0"), 0n);
+  const exactSpend = stats.daily.flatMap(d => {
+    const spend = validMicro(d.spend_microusd), held = validMicro(d.held_microusd);
+    const sum = spend && held ? (BigInt(spend) + BigInt(held)).toString() : spend ?? held;
+    return [spend, held, sum];
+  });
+  const formatSpend = chartLabeler("spend", exactSpend);
   if (part === "budgets") return <KeyBudgets stats={stats} />;
   return <Stack gap={6}>
     <StatTileGrid columns={3} label="Spending totals (UTC)">
@@ -74,8 +79,8 @@ export function KeyUsage({ workspace, keyId, part = "spending" }: { workspace: S
       <StatTile label="This month" value={<Money value={stats.totals.month.spend_microusd} />} hint={totalsHint(stats.totals.month)} />
     </StatTileGrid>
     <Card title="Spending, last 30 days" titleAs="h2" description="Per UTC day, including earlier versions of this key.">
-      <BarChart layout="stack" size="sm" data={stats.daily.map(d => ({ label: shortDate(d.date), values: { spend: microNumber(d.spend_microusd), held: microNumber(d.held_microusd) } }))} series={[{ key: "spend", label: "Spent" }, { key: "held", label: "On hold", tone: "warning" }]}
-        summary={`Spent ${formatUsd(total.toString())} over the last 30 days${stats.daily.length ? `, ${longDate(stats.daily[0]!.date)} to ${longDate(stats.daily.at(-1)!.date)} (UTC days)` : ""}.`} formatValue={v => Number.isFinite(v) ? formatUsd(String(Math.round(v))) : "Unknown"} dataTable={{ caption: "Spending per day", labelHeader: "UTC day" }} />
+      <BarChart layout="stack" size="sm" data={stats.daily.map(d => ({ label: shortDate(d.date), values: { spend: chartNumber("spend", validMicro(d.spend_microusd)), held: chartNumber("spend", validMicro(d.held_microusd)) } }))} series={[{ key: "spend", label: "Spent" }, { key: "held", label: "On hold", tone: "warning" }]}
+        summary={`Spent ${formatUsd(total.toString())} over the last 30 days${stats.daily.length ? `, ${longDate(stats.daily[0]!.date)} to ${longDate(stats.daily.at(-1)!.date)} (UTC days)` : ""}.`} formatValue={formatSpend} dataTable={{ caption: "Spending per day", labelHeader: "UTC day" }} />
     </Card>
   </Stack>;
 }

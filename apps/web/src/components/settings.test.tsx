@@ -111,6 +111,19 @@ describe("Admin › Settings", () => {
     expect(document.querySelector('input[type="password"]')).toBeNull();
     client.clear();
   });
+  it("saves email settings with a valid 5-digit SMTP port", async () => {
+    const user = userEvent.setup(), fetch = serve();
+    const { client } = await mount("/admin/settings/email");
+    await user.click(await screen.findByRole("switch", { name: /Send email/ }));
+    await user.type(screen.getByRole("textbox", { name: "Host" }), "smtp.example.com");
+    const port = screen.getByRole("textbox", { name: "Port" });
+    await user.clear(port);
+    await user.type(port, "25000");
+    await user.type(screen.getByRole("textbox", { name: "From address" }), "gateway@example.com");
+    await user.click(screen.getByRole("button", { name: "Save email settings" }));
+    await waitFor(() => expect(puts(fetch)).toEqual([["/api/v1/platform/settings/email", { host: "smtp.example.com", port: 25000, tls: "starttls", username: null, password_ref: null, from_address: "gateway@example.com", from_name: null }]]));
+    client.clear();
+  });
   it("sends a test email to the signed-in admin and reports the outcome", async () => {
     const user = userEvent.setup(), fetch = serve(admin, (path, init) => path.endsWith("/email/test") && init?.method === "POST" ? { ok: false, error: "authentication", recipient: admin.user.email } : path.endsWith("/settings/email") ? ready : undefined);
     const { client } = await mount("/admin/settings/email");
@@ -236,5 +249,11 @@ describe("settings validation", () => {
     expect(Object.keys(emailErrors({ ...draft, username: "relay" }))).toEqual(["password_ref"]);
     expect(Object.keys(emailErrors({ ...draft, username: "relay", password_ref: "hunter2" }))).toEqual(["password_ref"]);
     expect(Object.keys(emailErrors({ ...draft, host: "smtp.example.com:587", port: "0", from_address: "nope" })).sort()).toEqual(["from_address", "host", "port"]);
+    for (const validPort of ["1", "25", "465", "587", "10000", "25000", "65535"]) {
+      expect(emailErrors({ ...draft, port: validPort }), validPort).toEqual({});
+    }
+    for (const badPort of ["", "0", "0587", "00001", "65536", "99999", "100000", "+587", "-587", " 587", "587 ", "587.0", "587.5", "1e3", "abc"]) {
+      expect(emailErrors({ ...draft, port: badPort }).port, badPort).toBe("Enter a port from 1 to 65535.");
+    }
   });
 });

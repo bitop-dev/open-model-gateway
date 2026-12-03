@@ -51,7 +51,7 @@ mod setup;
 mod storage_usage;
 mod subject_export;
 #[cfg(all(test, feature = "integration-tests"))]
-mod tests;
+pub(crate) mod tests;
 mod usage;
 mod workspace_templates;
 
@@ -65,7 +65,7 @@ use crate::{
 /// transaction helpers use the user id for authority checks and the
 /// optional admin-token id for audit attribution. Route policy excludes
 /// admin tokens from browser-only handlers before extraction.
-pub(crate) trait Actor {
+pub(crate) trait Actor: Sync {
     fn user_id(&self) -> Uuid;
     fn token_id(&self) -> Option<Uuid> {
         None
@@ -148,6 +148,10 @@ struct Name {
 pub fn router(identity: IdentityState) -> Router<Store> {
     let sign_in = settings::SignIn(identity.clone());
     routes()
+        .route_layer(middleware::from_fn_with_state(
+            crate::http::read_deadline::ReadLimits::SMALL,
+            crate::http::read_deadline::enforce,
+        ))
         .route_layer(middleware::from_fn_with_state(
             identity.store().clone(),
             authorization::require_route_access,
@@ -414,10 +418,14 @@ async fn activity_tx(
     u: &BrowserPrincipal,
     ws: Uuid,
 ) -> Result<(Transaction<'static, Postgres>, resources::WorkspaceAccess), ApiError> {
-    let mut tx = s.snapshot().await?;
-    let a = resources::workspace_access_snapshot(&mut tx, u, ws).await?;
-    resources::detail_access(&a)?;
-    Ok((s.reporting(tx).await?, a))
+    s.reporting_with(u, |tx, u| {
+        Box::pin(async move {
+            let a = resources::workspace_access_snapshot(tx, u, ws).await?;
+            resources::detail_access(&a)?;
+            Ok(a)
+        })
+    })
+    .await
 }
 async fn executions(
     State(s): State<Store>,
@@ -447,7 +455,7 @@ async fn workspace_audit(
     Path(ws): Path<Uuid>,
     Query(p): Query<Page>,
 ) -> ApiResult {
-    let (mut tx, a) = resources::workspace_tx(&s, &u, ws).await?;
+    let (mut tx, a) = resources::workspace_snapshot_tx(&s, &u, ws).await?;
     resources::detail_access(&a)?;
     let (l, o) = p.bounds()?;
     // Names only where the caller could already see them: themselves, and for

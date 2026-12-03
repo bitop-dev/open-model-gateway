@@ -186,6 +186,15 @@ impl DetectorKind {
             Self::External => &[],
         }
     }
+    /// The default threshold (thousandths) of a scoring detector (`None` for
+    /// detectors without a built-in scoring default).
+    pub fn default_threshold(self) -> Option<Threshold> {
+        match self {
+            Self::Systemone => Some(super::systemone::DEFAULT_THRESHOLD),
+            Self::LlmJudge => Some(super::judge::DEFAULT_THRESHOLD),
+            Self::Pattern | Self::External => None,
+        }
+    }
 }
 
 /// What this release can enforce. The pattern detector, in every layer, for
@@ -456,7 +465,10 @@ pub fn tighten(base: &Rule, t: &Tightening) -> Rule {
     if let Some(o) = t.on_error {
         r.on_error = r.on_error.max(o);
     }
-    if let (Some(a), Some(b)) = (t.threshold, r.threshold) {
+    if let (Some(a), Some(b)) = (
+        t.threshold,
+        r.threshold.or_else(|| r.detector.kind.default_threshold()),
+    ) {
         r.threshold = Some(a.min(b));
     }
     if let Some(u) = t.uninspectable {

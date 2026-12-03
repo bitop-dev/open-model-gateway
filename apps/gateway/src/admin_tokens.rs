@@ -434,6 +434,24 @@ pub(crate) async fn token_row_live(
     Ok(live.unwrap_or(false))
 }
 
+/// Lock-free counterpart of [`token_row_live`] for `REPEATABLE READ READ ONLY`
+/// snapshots: verifies in the snapshot that the token is still unrevoked,
+/// unexpired, and owned by `owner_user_id`.
+pub(crate) async fn token_row_live_snapshot(
+    tx: &mut Transaction<'_, Postgres>,
+    token_id: Uuid,
+    owner_user_id: Uuid,
+) -> Result<bool, sqlx::Error> {
+    let live: Option<bool> = sqlx::query_scalar(
+        "SELECT owner_user_id=$2 AND revoked_at IS NULL AND expires_at>clock_timestamp() FROM admin_api_tokens WHERE id=$1",
+    )
+    .bind(token_id)
+    .bind(owner_user_id)
+    .fetch_optional(&mut **tx)
+    .await?;
+    Ok(live.unwrap_or(false))
+}
+
 impl Store {
     /// Live lookup-for-authorization. A malformed token is rejected by the
     /// strict parser with no database access at all. No positive

@@ -104,7 +104,7 @@ pub(super) async fn platform_members(
     Path(ws): Path<Uuid>,
     Query(p): Query<MemberQuery>,
 ) -> ApiResult {
-    let mut tx = resources::catalog_tx(&s, &u, false).await?;
+    let mut tx = resources::platform_read_tx(&s, &u).await?;
     // Read-only: platform readers may list members of a disabled Team/Project too.
     sqlx::query_scalar::<_, Uuid>(
         "SELECT id FROM workspaces WHERE id=$1 AND kind IN ('team','project')",
@@ -166,7 +166,7 @@ pub(super) async fn member_candidates(
     Path(ws): Path<Uuid>,
     Query(p): Query<CandidateQuery>,
 ) -> ApiResult {
-    let (mut tx, a) = resources::workspace_tx(&s, &u, ws).await?;
+    let (mut tx, a) = resources::workspace_snapshot_tx(&s, &u, ws).await?;
     if !shared(&a.kind) {
         return Err(invalid());
     }

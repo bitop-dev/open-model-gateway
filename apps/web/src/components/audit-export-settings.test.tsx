@@ -1,6 +1,15 @@
-import { describe, expect, it } from "vitest";
+// @vitest-environment jsdom
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { cleanup, render, screen, waitFor } from "@testing-library/react";
+import userEvent from "@testing-library/user-event";
+import { QueryClientProvider } from "@tanstack/react-query";
+import { abortRequests } from "../lib/api";
 import { AuditExportSettingsPage, exportErrors, type AuditExportStatus } from "../pages/settings/audit-export";
-import { admin, auditor, markup } from "../lib/test-fixtures";
+import { admin, auditor, markup, testClient } from "../lib/test-fixtures";
+import { toast } from "./ui/toast/toast";
+
+beforeEach(() => { document.cookie = "omg_csrf=test-csrf; Path=/"; });
+afterEach(() => { cleanup(); abortRequests(); vi.unstubAllGlobals(); vi.restoreAllMocks(); });
 
 const path = "/api/v1/platform/settings/audit-export";
 const status = (s: Partial<AuditExportStatus>): AuditExportStatus => ({
@@ -58,5 +67,51 @@ describe("Admin › Settings › Audit export (#106)", () => {
     expect(html).toContain("GATEWAY_AUDIT_SYSLOG_URL");
     expect(html).toContain("GATEWAY_AUDIT_OTLP_URL");
     expect(html).not.toContain("Send test delivery");
+  });
+  it("formats 64-bit integer counters exactly without Number() precision loss", () => {
+    const html = markup(<AuditExportSettingsPage session={admin} />, [[path, status({ delivered_total: "9007199254740993", next_seq: "18446744073709551615" })]]);
+    expect(html).toContain("9,007,199,254,740,993 events");
+    expect(html).toContain("18,446,744,073,709,551,615");
+  });
+  it("refreshes status after a test delivery and aborts cleanly on unmount without toasting", async () => {
+    let gets = 0;
+    const fetch = vi.fn().mockImplementation((url: string, init?: RequestInit) => {
+      if (init?.method === "POST" && url === `${path}/test`) return Promise.resolve(Response.json({ ok: true, error: null }));
+      gets += 1;
+      return Promise.resolve(Response.json(status({ delivered_total: String(1200 + gets) })));
+    });
+    vi.stubGlobal("fetch", fetch);
+    const successSpy = vi.spyOn(toast, "success");
+    const errorSpy = vi.spyOn(toast, "error");
+    const user = userEvent.setup();
+    render(<QueryClientProvider client={testClient()}><AuditExportSettingsPage session={admin} /></QueryClientProvider>);
+    await screen.findByText("1,201 events");
+    await user.click(screen.getByRole("button", { name: /Send test delivery/ }));
+    await waitFor(() => expect(gets).toBeGreaterThanOrEqual(2));
+    expect(await screen.findByText("1,202 events")).toBeTruthy();
+    expect(successSpy).toHaveBeenCalledTimes(1);
+    cleanup();
+    // Unmounting while a test delivery is in flight aborts it and skips post-unmount toasts.
+    successSpy.mockClear(); errorSpy.mockClear();
+    let testSignal: AbortSignal | undefined;
+    let resolveTest!: (r: Response) => void;
+    const slowFetch = vi.fn().mockImplementation((url: string, init?: RequestInit) => {
+      if (init?.method === "POST" && url === `${path}/test`) {
+        testSignal = init.signal ?? undefined;
+        return new Promise<Response>(resolve => { resolveTest = resolve; });
+      }
+      return Promise.resolve(Response.json(status({})));
+    });
+    vi.stubGlobal("fetch", slowFetch);
+    const { unmount } = render(<QueryClientProvider client={testClient()}><AuditExportSettingsPage session={admin} /></QueryClientProvider>);
+    await user.click(await screen.findByRole("button", { name: /Send test delivery/ }));
+    await waitFor(() => expect(testSignal).toBeDefined());
+    expect(testSignal?.aborted).toBe(false);
+    unmount();
+    expect(testSignal?.aborted).toBe(true);
+    resolveTest(Response.json({ ok: true, error: null }));
+    await Promise.resolve();
+    expect(successSpy).not.toHaveBeenCalled();
+    expect(errorSpy).not.toHaveBeenCalled();
   });
 });
