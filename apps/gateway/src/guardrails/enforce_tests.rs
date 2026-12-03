@@ -916,3 +916,30 @@ fn model_text_above_the_cap_is_measured_never_joined() {
     );
     assert_eq!(new_content(&empty, 64), None, "nothing to judge");
 }
+
+#[test]
+fn personal_data_after_a_failed_candidate_is_blocked() {
+    for (kind, body) in [
+        (
+            Kind::Card,
+            "Order 1234 5678 9012 3456. Ref 1234 4111 1111 1111 1111",
+        ),
+        (
+            Kind::Iban,
+            "AB12 3456 DE00 0000. ef12 DE89 3704 0044 0532 0130 00",
+        ),
+        (Kind::Ip, "aa:bb:cc fe80:2606:4700::1111"),
+    ] {
+        let mut r = rule(&[Category::PersonalData], &[], InputAction::Block);
+        r.protection = Protection::PersonalData;
+        r.detector.kinds = [kind].into_iter().collect();
+        let d = policy(vec![r]).decide(Workload::Generation, Some(&text(body)));
+        let refusal = d.refusal.unwrap_or_else(|| panic!("{kind:?} not blocked"));
+        assert_eq!(refusal.kind, RefusalKind::InputBlocked, "{kind:?}");
+        assert_eq!(refusal.category, Category::PersonalData, "{kind:?}");
+        assert_eq!(
+            (d.events[0].action, d.events[0].kind, d.events[0].count),
+            (Action::Blocked, Some(kind), 1)
+        );
+    }
+}
