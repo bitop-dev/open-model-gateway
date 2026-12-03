@@ -278,7 +278,7 @@ async fn workspace(
     Extension(u): Extension<ManagementPrincipal>,
     Path(ws): Path<Uuid>,
 ) -> ApiResult {
-    let (mut tx, a) = resources::workspace_tx(&s, &u, ws).await?;
+    let (mut tx, a) = resources::workspace_snapshot_tx(&s, &u, ws).await?;
     // Object visibility (0038) exists for shared workspaces only.
     let mut v: Value = sqlx::query_scalar(
         "SELECT jsonb_strip_nulls(jsonb_build_object('object_visibility',CASE WHEN w.kind IN ('team','project') THEN w.object_visibility END))||jsonb_build_object('id',w.id,'name',w.name,'kind',w.kind,'owner_user_id',w.owner_user_id,'cost_center_id',w.cost_center_id,'cost_center',CASE WHEN c.id IS NULL THEN NULL ELSE jsonb_build_object('id',c.id,'name',c.name,'code',c.code) END,'created_at',w.created_at,'role',CASE WHEN w.kind='personal' THEN 'owner' ELSE (SELECT role FROM effective_workspace_memberships WHERE workspace_id=w.id AND user_id=$2) END,'membership_source',CASE WHEN w.kind='personal' THEN 'manual' ELSE (SELECT CASE WHEN count(DISTINCT source)>1 THEN 'mixed' ELSE min(source) END FROM workspace_membership_grants WHERE workspace_id=w.id AND user_id=$2 AND revoked_at IS NULL) END) FROM workspaces w LEFT JOIN cost_centers c ON c.id=w.cost_center_id WHERE w.id=$1",
@@ -296,7 +296,7 @@ async fn platform_workspace(
     Extension(u): Extension<ManagementPrincipal>,
     Path(ws): Path<Uuid>,
 ) -> ApiResult {
-    let mut tx = resources::catalog_tx(&s, &u, false).await?;
+    let mut tx = resources::platform_read_tx(&s, &u).await?;
     let sql =
         format!("SELECT {SHARED_WORKSPACE_JSON} WHERE w.id=$1 AND w.kind IN ('team','project')");
     let v: Value = sqlx::query_scalar(&sql)
@@ -1057,7 +1057,7 @@ async fn mappings(
     Extension(u): Extension<ManagementPrincipal>,
     Query(p): Query<Page>,
 ) -> ApiResult {
-    let mut tx = resources::catalog_tx(&s, &u, false).await?;
+    let mut tx = resources::platform_read_tx(&s, &u).await?;
     let (l, o) = p.bounds()?;
     let data:Vec<Value>=sqlx::query_scalar("SELECT to_jsonb(m)||jsonb_build_object('workspace_name',w.name,'workspace_kind',w.kind) FROM oidc_group_mappings m LEFT JOIN workspaces w ON w.id=m.workspace_id ORDER BY m.issuer,m.group_value,m.id LIMIT $1 OFFSET $2").bind(l).bind(o).fetch_all(&mut *tx).await?;
     tx.commit().await?;
@@ -1195,7 +1195,7 @@ async fn cost_centers(
     Extension(u): Extension<ManagementPrincipal>,
     Query(p): Query<Page>,
 ) -> ApiResult {
-    let mut tx = resources::catalog_tx(&s, &u, false).await?;
+    let mut tx = resources::platform_read_tx(&s, &u).await?;
     let (l, o) = p.bounds()?;
     let data: Vec<Value> = sqlx::query_scalar(
         "SELECT to_jsonb(c) FROM cost_centers c ORDER BY name,id LIMIT $1 OFFSET $2",
@@ -1212,7 +1212,7 @@ async fn cost_center(
     Extension(u): Extension<ManagementPrincipal>,
     Path(id): Path<Uuid>,
 ) -> ApiResult {
-    let mut tx = resources::catalog_tx(&s, &u, false).await?;
+    let mut tx = resources::platform_read_tx(&s, &u).await?;
     let v: Value = sqlx::query_scalar("SELECT to_jsonb(c) FROM cost_centers c WHERE id=$1")
         .bind(id)
         .fetch_optional(&mut *tx)

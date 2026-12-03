@@ -128,7 +128,7 @@ async fn list(
     Query(q): Query<ListQuery>,
 ) -> ApiResult {
     let (active, limit, offset) = q.parse()?;
-    let (mut tx, a) = resources::workspace_tx(&s, &u, ws).await?;
+    let (mut tx, a) = resources::workspace_snapshot_tx(&s, &u, ws).await?;
     resources::detail_access(&a)?;
     let visible = visible_sql("$1", "$2", "k.issued_to_user_id");
     let mut rows: Vec<Value> = sqlx::query_scalar(&format!("SELECT {ROW} WHERE j.workspace_id=$1 AND j.kind='batch' AND {visible} AND ($3::boolean IS NULL OR (j.settled_at IS NULL)=$3) ORDER BY j.created_at DESC,j.id DESC LIMIT $4 OFFSET $5"))
@@ -154,7 +154,7 @@ async fn visible(
     id: &str,
 ) -> Result<(Value, Uuid), ApiError> {
     let job = parse_client_id(JobKind::Batch.prefix(), id).ok_or_else(missing)?;
-    let (mut tx, a) = resources::workspace_tx(s, u, ws).await?;
+    let (mut tx, a) = resources::workspace_snapshot_tx(s, u, ws).await?;
     resources::detail_access(&a)?;
     let row: Value = sqlx::query_scalar(&format!(
         "SELECT {ROW} WHERE j.id=$1 AND j.workspace_id=$2 AND j.kind='batch' AND {}",
@@ -270,8 +270,7 @@ async fn platform_list(
         offset: q.offset,
     }
     .parse()?;
-    let mut tx = resources::installation_tx(&s).await?;
-    resources::platform_read(&mut tx, &u).await?;
+    let mut tx = resources::platform_read_tx(&s, &u).await?;
     let mut rows: Vec<Value> = sqlx::query_scalar(&format!("SELECT {ROW} WHERE j.kind='batch' AND w.kind IN('team','project') AND ($1::boolean IS NULL OR (j.settled_at IS NULL)=$1) ORDER BY j.created_at DESC,j.id DESC LIMIT $2 OFFSET $3"))
         .bind(active).bind(limit + 1).bind(offset)
         .fetch_all(&mut *tx).await?;

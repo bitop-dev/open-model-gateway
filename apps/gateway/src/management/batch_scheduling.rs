@@ -57,7 +57,7 @@ async fn read(
     Extension(u): Extension<ManagementPrincipal>,
     Path(id): Path<Uuid>,
 ) -> ApiResult {
-    let mut tx = resources::catalog_tx(&s, &u, false).await?;
+    let mut tx = resources::platform_read_tx(&s, &u).await?;
     let provider = provider(&mut tx, id).await?;
     let settings = schedule::load_settings(&mut *tx, id).await?;
     let status = schedule::route_status(&mut *tx, id).await?;

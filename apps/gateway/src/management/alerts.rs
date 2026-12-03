@@ -390,12 +390,11 @@ async fn platform_tx<'a>(
     u: &impl Actor,
     write: bool,
 ) -> Result<Transaction<'a, Postgres>, ApiError> {
-    let mut tx = resources::installation_tx(s).await?;
-    if write {
-        resources::platform_write(&mut tx, u).await?;
-    } else {
-        resources::platform_read(&mut tx, u).await?;
+    if !write {
+        return resources::platform_read_tx(s, u).await;
     }
+    let mut tx = resources::installation_tx(s).await?;
+    resources::platform_write(&mut tx, u).await?;
     Ok(tx)
 }
 async fn platform_rules(
@@ -640,8 +639,8 @@ async fn platform_events(
     Extension(u): Extension<ManagementPrincipal>,
     Query(q): Query<EventQuery>,
 ) -> ApiResult {
-    let mut tx = resources::installation_tx(&s).await?;
-    let admin = resources::platform_read_role(&mut tx, &u).await? == "admin";
+    let (mut tx, role) = resources::platform_read_tx_role(&s, &u).await?;
+    let admin = role == "admin";
     let mut out = events(
         &mut tx,
         &q,

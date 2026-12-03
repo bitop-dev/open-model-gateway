@@ -48,6 +48,7 @@ disallowed-methods = [
   { path = "aws_config::load_from_env", reason = "use the gateway SDK transport built on crate::egress::client_builder (#571)" },
   { path = "sqlx::Pool::begin", reason = "use crate::db::begin (cancellation-safe)" },
   { path = "sqlx::Pool::begin_with", reason = "use crate::db::begin_with_setup (cancellation-safe)" },
+  { path = "sqlx::Transaction::begin", reason = "use crate::db::begin (cancellation-safe)" },
   { path = "reqwest::Client::new", reason = "build HTTP clients with crate::egress::client_builder (#509)" },
   { path = "reqwest::Client::builder", reason = "build HTTP clients with crate::egress::client_builder (#509)" },
   { path = "reqwest::ClientBuilder::new", reason = "build HTTP clients with crate::egress::client_builder (#509)" },

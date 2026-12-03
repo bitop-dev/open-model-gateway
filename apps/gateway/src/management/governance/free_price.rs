@@ -158,7 +158,7 @@ pub(super) async fn resolve(
     if u.token_id().is_some() {
         return Err(denied());
     }
-    let mut tx = crate::db::begin(&s.pool).await?;
+    let mut tx = crate::db::begin_with_setup(&s.pool, "SET LOCAL statement_timeout='30s'").await?;
     resources::catalog_lock(&mut tx, false).await?;
     resources::require_platform_admin(
         &resources::platform_role_snapshot(&mut tx, u.user_id()).await?,

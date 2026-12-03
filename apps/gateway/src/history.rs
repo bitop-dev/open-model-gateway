@@ -111,14 +111,18 @@ type ExecutionCounts = (
     Sample,
 );
 
+pub(crate) fn verify_setup(since: Option<UtcInstant>) -> &'static str {
+    if since.is_some() {
+        "SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY; SET LOCAL statement_timeout='60s'"
+    } else {
+        "SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY; SET LOCAL statement_timeout='300s'"
+    }
+}
+
 /// Verify history in one snapshot (`REPEATABLE READ`, read-only) from
 /// `since` (`None`: everything).
 pub async fn verify(pool: &PgPool, since: Option<UtcInstant>) -> Result<VerifyReport, sqlx::Error> {
-    let mut tx = crate::db::begin_with_setup(
-        pool,
-        "SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY",
-    )
-    .await?;
+    let mut tx = crate::db::begin_with_setup(pool, verify_setup(since)).await?;
     let report = verify_in(&mut tx, since).await?;
     tx.commit().await?;
     Ok(report)
