@@ -1150,3 +1150,472 @@ async fn what_an_elapsed_realtime_deadline_leaves_held(pool: PgPool) {
     );
     assert!(opened.1.is_some_and(|held| held > 0), "with a held amount");
 }
+
+#[dbtest::test]
+async fn reserve_window_excludes_gateway_batch_lines_and_counts_observed_excess(pool: PgPool) {
+    let f = fixture(pool.clone()).await;
+    let d = realtime_model(&f, Some(lines())).await;
+    // A second model/deployment for chat completions and gateway-run batch lines.
+    let chat_model = Uuid::new_v4();
+    let chat_dep_id = Uuid::new_v4();
+    let chat_price = Uuid::new_v4();
+    sqlx::query("INSERT INTO models(id,public_name,supported_protocols) VALUES($1,'company/chat',ARRAY['chat_completions'])")
+        .bind(chat_model)
+        .execute(&pool)
+        .await
+        .unwrap();
+    sqlx::query("INSERT INTO deployments(id,model_id,provider_connection_id,upstream_model,enabled) SELECT $1,$2,provider_connection_id,'mock-chat',true FROM deployments WHERE id=$3")
+        .bind(chat_dep_id)
+        .bind(chat_model)
+        .bind(f.deployment)
+        .execute(&pool)
+        .await
+        .unwrap();
+    sqlx::query(
+        "INSERT INTO workspace_model_grants(workspace_id,model_id,source) VALUES($1,$2,'direct')",
+    )
+    .bind(f.principal.workspace_id)
+    .bind(chat_model)
+    .execute(&pool)
+    .await
+    .unwrap();
+    sqlx::query("INSERT INTO deployment_prices(id,deployment_id,input_microusd_per_million,output_microusd_per_million,input_token_limit,output_token_limit,pricing_version) VALUES($1,$2,1000000,1000000,100,100,1)")
+        .bind(chat_price)
+        .bind(chat_dep_id)
+        .execute(&pool)
+        .await
+        .unwrap();
+    let chat_dep: Deployment = sqlx::query_as("SELECT d.id,p.provider,d.upstream_model,p.credential_ref,p.endpoint,p.region,m.supported_protocols FROM deployments d JOIN provider_connections p ON p.id=d.provider_connection_id JOIN models m ON m.id=d.model_id WHERE d.id=$1")
+        .bind(chat_dep_id)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+
+    // Pin clock so all admissions land in the same UTC minute.
+    let now = gateway_datetime_compat::UtcInstant::now();
+    f.store.pin_admission_clock(now).unwrap();
+
+    // TPM limit = 1500.
+    f.policy("workspace_local_policies", None, Some(1500), None, None)
+        .await;
+
+    // Admit a realtime session: initial admission window holds 356 tokens (256 text + 100 output).
+    let rt_start = ExecutionStart {
+        streamed: true,
+        ..f.start()
+    };
+    admit_workload_for_deployment(&f.store, &rt_start, &admission(100), 960, &d)
+        .await
+        .unwrap();
+
+    // Admit a gateway-run batch envelope (10 lines) and 8 batch lines
+    // (batch_job_id IS NOT NULL), each reserving 100+100=200 tokens (1600 total >
+    // 1500 TPM limit) in the same minute.
+    let input_file = Uuid::new_v4();
+    let work_file = Uuid::new_v4();
+    for fid in [input_file, work_file] {
+        sqlx::query("INSERT INTO stored_files(id,object_key,purpose,workspace_id,created_by_api_key_id,backend,encryption_key_id) VALUES($1,'batch_input/'||$2::text||'/'||$1::text,'batch_input',$2,$3,'memory','memory')")
+            .bind(fid)
+            .bind(f.principal.workspace_id)
+            .bind(f.principal.key_id)
+            .execute(&pool)
+            .await
+            .unwrap();
+    }
+    let env_start = ExecutionStart {
+        deployment_id: chat_dep_id,
+        model: "company/chat".into(),
+        ..f.start()
+    };
+    let mut outputs = std::collections::BTreeMap::new();
+    outputs.insert(100u32, 10u32);
+    let group = super::batch::LineGroup {
+        deployment: chat_dep.clone(),
+        model: "company/chat".into(),
+        protocol: ApiProtocol::ChatCompletions,
+        outputs,
+        price_id: None,
+    };
+    let job = crate::jobs::NewBatch {
+        id: Uuid::new_v4(),
+        workspace_id: f.principal.workspace_id,
+        api_key_id: f.principal.key_id,
+        user_id: f.principal.user_id,
+        deployment_id: chat_dep_id,
+        execution_id: env_start.id,
+        public_model: "company/chat",
+        provider: &env_start.provider,
+        poll_window: crate::jobs::BATCH_POLL_WINDOW,
+        endpoint: crate::jobs::types::BatchEndpoint::ChatCompletions,
+        mode: crate::jobs::BatchMode::Gateway,
+        input_file_id: input_file,
+        work_file_id: work_file,
+        retry_limit: 0,
+        requests: 10,
+        window_hours: 24,
+    };
+    let (_, job_row) = super::batch::admit_batch(&f.store, &env_start, &[group], &job)
+        .await
+        .unwrap()
+        .expect("committed");
+    let runner = Uuid::new_v4();
+    sqlx::query("UPDATE async_jobs SET runner_id=$2,runner_epoch=1,runner_lease_until=clock_timestamp()+interval '1 hour' WHERE id=$1")
+        .bind(job_row.id)
+        .bind(runner)
+        .execute(&pool)
+        .await
+        .unwrap();
+    let fence = crate::jobs::fence::BatchFence {
+        job: job_row.id,
+        runner,
+        epoch: 1,
+    };
+    // Admit 8 batch lines (8 * 200 = 1600 tokens > 1500 TPM limit!).
+    // Gateway-run batch lines must NOT count toward realtime TPM.
+    for _ in 0..8 {
+        let line_start = ExecutionStart {
+            deployment_id: chat_dep_id,
+            model: "company/chat".into(),
+            ..f.start()
+        };
+        let mut req = super::tests::db::request();
+        req.model = "company/chat".into();
+        req.max_output_tokens = Some(100);
+        super::batch::admit_line(
+            &f.store,
+            super::batch::LineContext {
+                envelope: env_start.id,
+                fence,
+            },
+            &line_start,
+            &WorkloadAdmission {
+                kind: WorkloadKind::Generation,
+                output: OutputReservation::Requested(Some(100)),
+                unit_ceilings: MeterUsage::default(),
+                image_input: false,
+            },
+            30,
+            &chat_dep,
+            None,
+            u32::MAX,
+            false,
+            Some(&req),
+        )
+        .await
+        .unwrap();
+    }
+
+    // Resizing the realtime window from 356 to 400 tokens (sized(300, 0) + 100 output)
+    // must SUCCEED: only 400 interactive tokens <= 1500 TPM (batch lines excluded).
+    realtime::reserve_window(
+        &f.store,
+        &f.principal,
+        rt_start.id,
+        "company/smart",
+        sized(300, 0),
+        Some(admitted()),
+    )
+    .await
+    .expect("gateway-run batch lines must not count against realtime TPM");
+
+    // Now admit an interactive chat request reserving 200 tokens (100 input + 100 output),
+    // and settle it with observed usage of 1000 input + 200 output = 1200 tokens
+    // (exceeding reserved_tokens=200; rate_reserved_tokens = 1200).
+    let chat_start = ExecutionStart {
+        deployment_id: chat_dep_id,
+        model: "company/chat".into(),
+        ..f.start()
+    };
+    let mut chat_req = super::tests::db::request();
+    chat_req.model = "company/chat".into();
+    chat_req.max_output_tokens = Some(100);
+    admit_for_deployment(&f.store, &chat_start, &chat_req, 30, &chat_dep)
+        .await
+        .unwrap();
+    finish(
+        &f.store,
+        &ExecutionFinish {
+            id: chat_start.id,
+            outcome: Outcome::Succeeded,
+            error: None,
+            usage: Usage {
+                input_tokens: Some(1000),
+                output_tokens: Some(200),
+                ..Usage::default()
+            },
+            elapsed_ms: 5,
+        },
+    )
+    .await
+    .unwrap();
+
+    // Interactive minute consumption is now 400 (realtime) + 1200 (chat observed) = 1600 > 1500.
+    // Resizing realtime from 400 to 500 (+100 -> 1700 > 1500) must be refused with Busy.
+    // (Summing raw reserved_tokens would see 500 + 200 = 700 <= 1500 and wrongly allow it.)
+    assert_eq!(
+        realtime::reserve_window(
+            &f.store,
+            &f.principal,
+            rt_start.id,
+            "company/smart",
+            sized(400, 0),
+            Some(sized(300, 0)),
+        )
+        .await,
+        Err(InferenceError::Busy),
+        "observed excess tokens (rate_reserved_tokens) must count against realtime TPM"
+    );
+}
+
+#[dbtest::test]
+async fn realtime_queries_use_rate_counters_and_prune_partitions(pool: PgPool) {
+    use super::partition_pruning_tests::executed_partitions;
+    use gateway_datetime_compat::{SignedDuration, UtcInstant};
+
+    sqlx::query("SELECT count(*) FROM omg_ensure_partitions(8, clock_timestamp())")
+        .execute(&pool)
+        .await
+        .unwrap();
+    let total_parts: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM pg_inherits h JOIN pg_class p ON p.oid=h.inhparent WHERE p.relnamespace='public'::regnamespace AND p.relname='governance_reservations'",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert!(total_parts >= 7);
+
+    let f = fixture(pool.clone()).await;
+    let d = realtime_model(&f, Some(lines())).await;
+
+    // 1. Retained-window rate check reads rate_minute_counters and touches 0 history partitions.
+    let now_min: UtcInstant =
+        sqlx::query_scalar("SELECT date_trunc('minute', clock_timestamp(), 'UTC')")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    let retained_plan: Value = sqlx::query_scalar(&format!(
+        "EXPLAIN (ANALYZE, FORMAT JSON) {}",
+        rates::MINUTE_TOKENS_RETAINED_SQL
+    ))
+    .bind(f.principal.workspace_id)
+    .bind(f.principal.key_id)
+    .bind(now_min)
+    .bind(rates::RETAINED_MINUTES)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert!(
+        executed_partitions(&retained_plan, "governance_reservations_p").is_empty()
+            && executed_partitions(&retained_plan, "inference_executions_p").is_empty(),
+        "retained minute check must not touch history partitions: {retained_plan}"
+    );
+
+    // 2. Aged session (> RETAINED_MINUTES old whose rate_minute_counters row was pruned):
+    // fallback scan prunes to 1 partition of each history table and still enforces TPM.
+    let old_ts: UtcInstant =
+        sqlx::query_scalar("SELECT date_trunc('minute', clock_timestamp(), 'UTC') - interval '20 minutes' + interval '5 seconds'")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    let old_min: UtcInstant = sqlx::query_scalar("SELECT date_trunc('minute', $1, 'UTC')")
+        .bind(old_ts)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    let old_store = Store::new(pool.clone());
+    old_store.pin_admission_clock(old_ts).unwrap();
+    f.policy("workspace_local_policies", None, Some(1_100), None, None)
+        .await;
+    let old_rt = ExecutionStart {
+        streamed: true,
+        ..f.start()
+    };
+    admit_workload_for_deployment(&old_store, &old_rt, &admission(100), 3_600, &d)
+        .await
+        .unwrap();
+    assert!(
+        rates::prune(&f.store, 1_000).await.unwrap() >= 1,
+        "old minute counter row must be pruned"
+    );
+    // Expanding to 1100 tokens fits; a second 1100-token window must still be refused with Busy.
+    realtime::reserve_window(
+        &f.store,
+        &f.principal,
+        old_rt.id,
+        "company/smart",
+        FULL,
+        Some(admitted()),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        realtime::reserve_window(
+            &f.store,
+            &f.principal,
+            old_rt.id,
+            "company/smart",
+            FULL,
+            None,
+        )
+        .await,
+        Err(InferenceError::Busy),
+        "aged session after counter prune must still enforce TPM via partition-pruned fallback"
+    );
+    let fallback_plan: Value = sqlx::query_scalar(&format!(
+        "EXPLAIN (ANALYZE, FORMAT JSON) {}",
+        rates::MINUTE_TOKENS_FALLBACK_SQL
+    ))
+    .bind(f.principal.workspace_id)
+    .bind(f.principal.key_id)
+    .bind(old_min)
+    .bind(old_min + SignedDuration::minutes(1))
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        executed_partitions(&fallback_plan, "governance_reservations_p").len(),
+        1,
+        "fallback scan must prune governance_reservations to 1 of {total_parts} partitions"
+    );
+    assert_eq!(
+        executed_partitions(&fallback_plan, "inference_executions_p").len(),
+        1,
+        "fallback scan must prune inference_executions to 1 of {total_parts} partitions"
+    );
+
+    // 3. Realtime UPDATEs across a month boundary each prune to 1 partition.
+    let boundary: UtcInstant = sqlx::query_scalar(
+        "SELECT omg_next_month(legacy_upper) FROM history_partitions WHERE parent='governance_reservations'",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    let month_a = boundary - SignedDuration::seconds(1);
+    let store_a = Store::new(pool.clone());
+    store_a.pin_admission_clock(month_a).unwrap();
+    f.policy("workspace_local_policies", None, None, None, None)
+        .await;
+    let rt_a = ExecutionStart {
+        streamed: true,
+        ..f.start()
+    };
+    admit_workload_for_deployment(&store_a, &rt_a, &admission(100), 960, &d)
+        .await
+        .unwrap();
+    {
+        let mut tx = pool.begin().await.unwrap();
+        let p_res: Value = sqlx::query_scalar(&format!(
+            "EXPLAIN (ANALYZE, FORMAT JSON) {}",
+            realtime::RESERVE_WINDOW_UPDATE_SQL
+        ))
+        .bind(rt_a.id)
+        .bind(100_i64)
+        .bind(10_i64)
+        .bind(false)
+        .bind(month_a)
+        .fetch_one(&mut *tx)
+        .await
+        .unwrap();
+        assert_eq!(
+            executed_partitions(&p_res, "governance_reservations_p").len(),
+            1
+        );
+        let p_settle: Value = sqlx::query_scalar(&format!(
+            "EXPLAIN (ANALYZE, FORMAT JSON) {}",
+            realtime::SETTLE_RESPONSE_UPDATE_SQL
+        ))
+        .bind(rt_a.id)
+        .bind(0_i64)
+        .bind(false)
+        .bind(month_a)
+        .fetch_one(&mut *tx)
+        .await
+        .unwrap();
+        assert_eq!(
+            executed_partitions(&p_settle, "governance_reservations_p").len(),
+            1
+        );
+        let meter_json = serde_json::to_value(MeterUsage {
+            output_images: Some(0),
+            input_characters: Some(0),
+            input_audio_seconds_ms: Some(0),
+            output_audio_seconds_ms: Some(0),
+            search_units: Some(0),
+            requests: Some(0),
+            ..MeterUsage::default()
+        })
+        .unwrap();
+        let p_fin_exec: Value = sqlx::query_scalar(&format!(
+            "EXPLAIN (ANALYZE, FORMAT JSON) {}",
+            realtime::FINISH_EXECUTION_UPDATE_SQL
+        ))
+        .bind(rt_a.id)
+        .bind("succeeded")
+        .bind(None::<&str>)
+        .bind(Some(0_i64))
+        .bind(Some(0_i64))
+        .bind(5_i64)
+        .bind(&meter_json)
+        .bind(None::<&str>)
+        .bind(None::<i64>)
+        .bind(None::<i64>)
+        .bind(month_a)
+        .fetch_one(&mut *tx)
+        .await
+        .unwrap();
+        assert_eq!(
+            executed_partitions(&p_fin_exec, "inference_executions_p").len(),
+            1
+        );
+        let p_fin_res: Value = sqlx::query_scalar(&format!(
+            "EXPLAIN (ANALYZE, FORMAT JSON) {}",
+            realtime::FINISH_RESERVATION_UPDATE_SQL
+        ))
+        .bind(rt_a.id)
+        .bind("settled")
+        .bind(Some(0_i64))
+        .bind(Some(0_i64))
+        .bind(Some(0_i64))
+        .bind(None::<Value>)
+        .bind(false)
+        .bind(None::<i64>)
+        .bind(false)
+        .bind(&meter_json)
+        .bind(month_a)
+        .fetch_one(&mut *tx)
+        .await
+        .unwrap();
+        assert_eq!(
+            executed_partitions(&p_fin_res, "governance_reservations_p").len(),
+            1
+        );
+        tx.rollback().await.unwrap();
+    }
+    realtime::reserve_window(
+        &f.store,
+        &f.principal,
+        rt_a.id,
+        "company/smart",
+        FULL,
+        Some(admitted()),
+    )
+    .await
+    .unwrap();
+    realtime::open_response(&f.store, rt_a.id, 1, FULL)
+        .await
+        .unwrap();
+    realtime::settle_response(
+        &f.store,
+        rt_a.id,
+        1,
+        Some(ResponseStatus::Completed),
+        Some(U),
+        FULL,
+    )
+    .await
+    .unwrap();
+    realtime::finish(&f.store, &finished(rt_a.id, false))
+        .await
+        .unwrap();
+    assert_eq!(amounts(&f, rt_a.id).await.0, "settled");
+}

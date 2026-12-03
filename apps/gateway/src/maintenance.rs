@@ -23,6 +23,8 @@ pub async fn compact_history(store: &Store, days: i32, limit: i64) -> Result<u64
         .await
         .map_err(|_| InferenceError::Storage)?
 }
+pub(crate) const COMPACT_UPDATE_SQL: &str = "UPDATE inference_executions e SET error_code=NULL,elapsed_ms=NULL,client_session_id=NULL,client_app=NULL,details_redacted_at=clock_timestamp() FROM unnest($1::uuid[],$2::timestamptz[]) AS old(id,started_at) WHERE e.id=old.id AND e.started_at=old.started_at AND e.started_at>=$3 AND e.started_at<=$4";
+
 /// [`compact_history`] in a transaction fenced to a `compaction` lease term
 /// (`None`: the explicit operator command).
 pub async fn compact_history_fenced(
@@ -36,9 +38,43 @@ pub async fn compact_history_fenced(
     }
     let mut tx = crate::db::begin(&store.pool).await?;
     crate::leases::fence(&mut tx, fence).await?;
-    // Held executions keep their details (#75).
-    let changed=sqlx::query(&"WITH old AS (SELECT e.id FROM inference_executions e JOIN governance_reservations r ON r.execution_id=e.id WHERE e.completed_at < now()-make_interval(days=>$1) AND e.details_redacted_at IS NULL AND r.state='settled' AND NOT {} ORDER BY e.completed_at,e.id LIMIT $2 FOR UPDATE OF e SKIP LOCKED) UPDATE inference_executions e SET error_code=NULL,elapsed_ms=NULL,client_session_id=NULL,client_app=NULL,details_redacted_at=clock_timestamp() FROM old WHERE e.id=old.id".replace("{}", &crate::legal_holds::execution_held("e")))
-        .bind(days).bind(limit).execute(&mut *tx).await?.rows_affected();
+    // Held executions keep their details (#75). Join on the reservation's
+    // partition key (admitted_at = started_at), then prune the UPDATE to the
+    // claimed rows' started_at span.
+    let old: Vec<(uuid::Uuid, gateway_datetime_compat::UtcInstant)> = sqlx::query_as(
+        &"SELECT e.id,e.started_at FROM inference_executions e JOIN governance_reservations r ON r.execution_id=e.id AND r.admitted_at=e.started_at WHERE e.completed_at < now()-make_interval(days=>$1) AND e.details_redacted_at IS NULL AND r.state='settled' AND NOT {} ORDER BY e.completed_at,e.id LIMIT $2 FOR UPDATE OF e SKIP LOCKED"
+            .replace("{}", &crate::legal_holds::execution_held("e")),
+    )
+    .bind(days)
+    .bind(limit)
+    .fetch_all(&mut *tx)
+    .await?;
+    let Some((min_at, max_at)) = old.iter().fold(
+        None,
+        |acc: Option<(
+            gateway_datetime_compat::UtcInstant,
+            gateway_datetime_compat::UtcInstant,
+        )>,
+         &(_, at)| {
+            Some(match acc {
+                None => (at, at),
+                Some((lo, hi)) => (lo.min(at), hi.max(at)),
+            })
+        },
+    ) else {
+        tx.commit().await?;
+        return Ok(Ok(0));
+    };
+    let (ids, started_ats): (Vec<uuid::Uuid>, Vec<gateway_datetime_compat::UtcInstant>) =
+        old.into_iter().unzip();
+    let changed = sqlx::query(COMPACT_UPDATE_SQL)
+        .bind(&ids)
+        .bind(&started_ats)
+        .bind(min_at)
+        .bind(max_at)
+        .execute(&mut *tx)
+        .await?
+        .rows_affected();
     tx.commit().await?;
     Ok(Ok(changed))
 }
