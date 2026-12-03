@@ -65,7 +65,15 @@ export const MAX_PERIOD_DAYS = 93;
 export type UsagePeriod = { preset: UsageRange; start_date: string; /** Exclusive (API). */ end_date: string; /** Inclusive (UI). */ last_date: string; days: number; /** Ends today: today's numbers are still growing. */ partial: boolean };
 
 const isoDay = (d: Date) => d.toISOString().slice(0, 10);
-export function addDays(iso: string, n: number): string { const d = new Date(`${iso}T00:00:00Z`); d.setUTCDate(d.getUTCDate() + n); return isoDay(d); }
+export function addDays(iso: string, n: number): string {
+  if (dateError(iso) || !Number.isInteger(n)) throw new Error("Enter real dates (YYYY-MM-DD).");
+  const d = new Date(`${iso}T00:00:00Z`);
+  d.setUTCDate(d.getUTCDate() + n);
+  if (!Number.isFinite(d.getTime())) throw new Error("Enter real dates (YYYY-MM-DD).");
+  const next = isoDay(d);
+  if (dateError(next)) throw new Error("Enter real dates (YYYY-MM-DD).");
+  return next;
+}
 export const daysBetween = (start: string, end: string) => Math.round((Date.parse(`${end}T00:00:00Z`) - Date.parse(`${start}T00:00:00Z`)) / 86400000);
 
 /** Why a custom inclusive range can't be used, or undefined. */
@@ -83,6 +91,7 @@ export function usagePeriod(search: Pick<DashboardSearch, "range" | "start_date"
   const make = (preset: UsageRange, start_date: string, end_date: string): UsagePeriod => ({ preset, start_date, end_date, last_date: addDays(end_date, -1), days: daysBetween(start_date, end_date), partial: end_date === tomorrow });
   const custom = search.range === "custom" || (search.range === undefined && !!search.start_date && !!search.end_date);
   if (custom && search.start_date && search.end_date) {
+    if (dateError(search.start_date) || dateError(search.end_date)) throw new Error("Enter real dates (YYYY-MM-DD).");
     const error = customRangeError(search.start_date, addDays(search.end_date, -1), now);
     if (error) throw new Error(error);
     return make("custom", search.start_date, search.end_date);
@@ -101,8 +110,8 @@ export function periodToSearch(preset: UsageRange, custom?: { start: string; las
 const monthDay = new Intl.DateTimeFormat("en-US", { month: "short", day: "numeric", timeZone: "UTC" });
 const fullDay = new Intl.DateTimeFormat("en-US", { month: "short", day: "numeric", year: "numeric", timeZone: "UTC" });
 const utc = (iso: string) => new Date(`${iso}T00:00:00Z`);
-export const shortDate = (iso: string) => monthDay.format(utc(iso));
-export const longDate = (iso: string) => fullDay.format(utc(iso));
+export const shortDate = (iso: string) => { const d = utc(iso); return !dateError(iso) && Number.isFinite(d.getTime()) ? monthDay.format(d) : iso; };
+export const longDate = (iso: string) => { const d = utc(iso); return !dateError(iso) && Number.isFinite(d.getTime()) ? fullDay.format(d) : iso; };
 const boundaryTime = new Intl.DateTimeFormat("en-US", { hour: "2-digit", minute: "2-digit", hourCycle: "h23", timeZone: "UTC" });
 /**
  * A budget or period boundary, always in UTC (the one convention for windows): "Nov 1, 2026, 00:00 UTC".

@@ -12,7 +12,7 @@
  * (streams), generation time, tokens per second, cached/reasoning tokens and
  * the optional client session id / app name. Unknown stays null, never zero.
  */
-import type { DashboardSearch, RangePreset } from "./permissions";
+import { isRealUtcDate, type DashboardSearch, type RangePreset } from "./permissions";
 import { formatUsd } from "./governance";
 import type { DataPolicy } from "../components/templates/data-policy-badge";
 import type { TimelineStatus } from "../components/templates/timeline";
@@ -227,6 +227,7 @@ export const rangeLabels: Record<Exclude<RangePreset, "custom">, string> = { tod
 /** Why custom dates can't be used: the server accepts 1 to 93 UTC days ending no later than tomorrow. */
 export function customRangeError(start?: string, end?: string, now = Date.now()): string | undefined {
   if (!start || !end) return "Choose both dates.";
+  if (!isRealUtcDate(start) || !isRealUtcDate(end)) return "Choose valid dates.";
   const a = Date.parse(`${start}T00:00:00Z`), b = Date.parse(`${end}T00:00:00Z`), days = (b - a) / DAY;
   if (!Number.isFinite(a) || !Number.isFinite(b)) return "Choose valid dates.";
   if (days < 1) return "The end date must be on or after the start date.";
