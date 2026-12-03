@@ -124,13 +124,13 @@ chart-rendered YAML or an init container script. See docs/kubernetes.md
 - name: {{ $prefix }}_USERNAME
   valueFrom:
     secretKeyRef:
-      name: {{ $role.existingSecret }}
-      key: {{ $role.usernameKey | default "username" }}
+      name: {{ $role.existingSecret | quote }}
+      key: {{ $role.usernameKey | default "username" | quote }}
 - name: {{ $prefix }}_PASSWORD
   valueFrom:
     secretKeyRef:
-      name: {{ $role.existingSecret }}
-      key: {{ $role.passwordKey | default "password" }}
+      name: {{ $role.existingSecret | quote }}
+      key: {{ $role.passwordKey | default "password" | quote }}
 {{- end -}}
 
 {{/* postgres:// URL built from $(PREFIX_USERNAME)/$(PREFIX_PASSWORD) + a static host/db. */}}
@@ -161,8 +161,8 @@ key).
 - name: DATABASE_URL
   valueFrom:
     secretKeyRef:
-      name: {{ required "secrets.database.runtime.existingSecret is required when cnpg.cluster.enabled is false" .Values.secrets.database.runtime.existingSecret }}
-      key: {{ .Values.secrets.database.runtime.urlKey }}
+      name: {{ required "secrets.database.runtime.existingSecret is required when cnpg.cluster.enabled is false" .Values.secrets.database.runtime.existingSecret | quote }}
+      key: {{ .Values.secrets.database.runtime.urlKey | quote }}
 {{- end -}}
 {{- end -}}
 
@@ -179,8 +179,8 @@ session connection (never through the transaction-mode Pooler).
 - name: GATEWAY_LISTEN_DATABASE_URL
   valueFrom:
     secretKeyRef:
-      name: {{ required "secrets.database.listen.existingSecret is required when cnpg.cluster.enabled is false" .Values.secrets.database.listen.existingSecret }}
-      key: {{ .Values.secrets.database.listen.urlKey }}
+      name: {{ required "secrets.database.listen.existingSecret is required when cnpg.cluster.enabled is false" .Values.secrets.database.listen.existingSecret | quote }}
+      key: {{ .Values.secrets.database.listen.urlKey | quote }}
 {{- end -}}
 {{- end -}}
 
@@ -198,8 +198,8 @@ service, or an external existingSecret key).
 - name: GATEWAY_REPORTING_DATABASE_URL
   valueFrom:
     secretKeyRef:
-      name: {{ required "secrets.database.reporting.existingSecret is required when secrets.database.reporting.enabled is true and cnpg.cluster.enabled is false" .Values.secrets.database.reporting.existingSecret }}
-      key: {{ .Values.secrets.database.reporting.urlKey }}
+      name: {{ required "secrets.database.reporting.existingSecret is required when secrets.database.reporting.enabled is true and cnpg.cluster.enabled is false" .Values.secrets.database.reporting.existingSecret | quote }}
+      key: {{ .Values.secrets.database.reporting.urlKey | quote }}
 {{- end -}}
 {{- end -}}
 {{- end -}}
@@ -218,7 +218,7 @@ existingSecret key). Never the runtime role, never the Pooler.
 - name: DATABASE_URL
   valueFrom:
     secretKeyRef:
-      name: {{ required "secrets.migrator.existingSecret is required (a separate migrator credential; never the runtime role)" .Values.secrets.migrator.existingSecret }}
-      key: {{ .Values.secrets.migrator.urlKey }}
+      name: {{ required "secrets.migrator.existingSecret is required (a separate migrator credential; never the runtime role)" .Values.secrets.migrator.existingSecret | quote }}
+      key: {{ .Values.secrets.migrator.urlKey | quote }}
 {{- end -}}
 {{- end -}}

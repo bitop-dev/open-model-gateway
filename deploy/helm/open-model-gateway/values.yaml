@@ -260,8 +260,8 @@ networkPolicy:
     # Only address families that list at least one exception are emitted (so
     # IPv4-only exclusions never leave IPv6 ::/0 open), and mandatory
     # non-routable/metadata exclusions (169.254.0.0/16, 127.0.0.0/8, 0.0.0.0/8
-    # for IPv4; fe80::/10, ::1/128, ::ffff:0:0/96, fd00:ec2::/32 for IPv6) are
-    # always merged. Not allowed together with httpsCidrs.
+    # for IPv4; fe80::/10, ::1/128, ::/128, ::ffff:0:0/96, 64:ff9b::/96,
+    # fd00:ec2::/32 for IPv6) are always merged. Not allowed together with httpsCidrs.
     httpsExceptCidrs: []
     # Further rules, for example SMTP to your relay:
     #   - to: [{ ipBlock: { cidr: 203.0.113.25/32 } }]

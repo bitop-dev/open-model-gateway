@@ -299,8 +299,8 @@ Two layers decide where gateway pods may connect, and they should agree:
       # ... or: customize 443 exclusions per address family (only families with
       # listed exclusions are emitted, so IPv4-only exclusions keep IPv6 closed;
       # mandatory non-routable/metadata exclusions such as 169.254.0.0/16,
-      # 127.0.0.0/8, 0.0.0.0/8, fe80::/10, ::1/128, ::ffff:0:0/96 and
-      # fd00:ec2::/32 are always merged). Not allowed together with httpsCidrs.
+      # 127.0.0.0/8, 0.0.0.0/8, fe80::/10, ::1/128, ::/128, ::ffff:0:0/96,
+      # 64:ff9b::/96 and fd00:ec2::/32 are always merged). Not allowed together with httpsCidrs.
       httpsExceptCidrs: ["10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "100.64.0.0/10", "fc00::/7"]
       # SMTP isn't opened by default (587/465/25): add your relay.
       extraEgress:

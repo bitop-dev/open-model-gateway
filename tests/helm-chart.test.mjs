@@ -89,7 +89,7 @@ test("loadtest profile lets loadgen reach the gateway and the gateway reach the 
   const rendered = helmTemplate(["--namespace", "omg-loadtest", "-f", join(chart, "ci/loadtest-values.yaml"), "--set", "loadtest.loadgen.enabled=true"]);
   const [job] = docsOfKind(rendered, "Job").filter((doc) => /component: loadtest-loadgen/.test(doc));
   assert.match(job, /name: LOADGEN_VERIFY_DATABASE_URL\s+value: "postgres:\/\/\$\(OMG_DB_VERIFY_USERNAME\):\$\(OMG_DB_VERIFY_PASSWORD\)@omg-test[\w-]*-rw:5432\//);
-  assert.match(job, /secretKeyRef:\s+name: gateway-runtime-role/);
+  assert.match(job, /secretKeyRef:\s+name: "gateway-runtime-role"/);
   assert.doesNotMatch(job, /password=|:[^$\s]+@/i, "no literal credentials");
   const policies = docsOfKind(rendered, "NetworkPolicy");
   const ingress = policies.find((d) => /name: omg-test[\w-]*-ingress/.test(d));
@@ -328,8 +328,8 @@ test("CNPG backups in plugin mode render an ObjectStore, Cluster plugins block a
   assert.match(store, /retentionPolicy: "14d"/);
   assert.match(store, /destinationPath: s3:\/\/omg-backups\/omg/);
   assert.match(store, /endpointURL: http:\/\/rustfs-svc\.object-storage\.svc\.cluster\.local:9000/);
-  assert.match(store, /accessKeyId:\s+name: omg-backup-s3\s+key: ACCESS_KEY_ID/);
-  assert.match(store, /secretAccessKey:\s+name: omg-backup-s3\s+key: ACCESS_SECRET_KEY/);
+  assert.match(store, /accessKeyId:\s+name: "omg-backup-s3"\s+key: "ACCESS_KEY_ID"/);
+  assert.match(store, /secretAccessKey:\s+name: "omg-backup-s3"\s+key: "ACCESS_SECRET_KEY"/);
   assert.match(store, /wal:\s+compression: gzip\s+maxParallel: 2/);
   assert.match(store, /data:\s+compression: gzip\s+jobs: 2/);
   assert.match(store, /instanceSidecarConfiguration:\s+resources:/);
@@ -637,14 +637,14 @@ test("HTTPS egress restricts 443 with ipBlock by default, narrows per family, an
   );
   assert.match(
     publicOnly,
-    /cidr: "::\/0"\n\s+except:\n\s+- "fc00::\/7"\n\s+- "fe80::\/10"\n\s+- "::1\/128"\n\s+- "::ffff:0:0\/96"\n\s+- "fd00:ec2::\/32"/,
+    /cidr: "::\/0"\n\s+except:\n\s+- "fc00::\/7"\n\s+- "fe80::\/10"\n\s+- "::1\/128"\n\s+- "::\/128"\n\s+- "::ffff:0:0\/96"\n\s+- "64:ff9b::\/96"\n\s+- "fd00:ec2::\/32"/,
   );
   // IPv4-only exceptions must not open IPv6 ::/0; IPv6-only must not open IPv4 0.0.0.0/0.
   const ipv4Only = egress(["--set-json", 'networkPolicy.egress.httpsExceptCidrs=["10.0.0.0/8","192.168.0.0/16"]']);
   assert.match(ipv4Only, /cidr: "0\.0\.0\.0\/0"\n\s+except:\n\s+- "10\.0\.0\.0\/8"\n\s+- "192\.168\.0\.0\/16"\n\s+- "169\.254\.0\.0\/16"\n\s+- "127\.0\.0\.0\/8"\n\s+- "0\.0\.0\.0\/8"/);
   assert.doesNotMatch(ipv4Only, /cidr: "::\/0"|cidr: "2000::\/3"/);
   const ipv6Only = egress(["--set-json", 'networkPolicy.egress.httpsExceptCidrs=["fc00::/7"]']);
-  assert.match(ipv6Only, /cidr: "::\/0"\n\s+except:\n\s+- "fc00::\/7"\n\s+- "fe80::\/10"\n\s+- "::1\/128"\n\s+- "::ffff:0:0\/96"\n\s+- "fd00:ec2::\/32"/);
+  assert.match(ipv6Only, /cidr: "::\/0"\n\s+except:\n\s+- "fc00::\/7"\n\s+- "fe80::\/10"\n\s+- "::1\/128"\n\s+- "::\/128"\n\s+- "::ffff:0:0\/96"\n\s+- "64:ff9b::\/96"\n\s+- "fd00:ec2::\/32"/);
   assert.doesNotMatch(ipv6Only, /cidr: "0\.0\.0\.0\/0"/);
   // Duplicate mandatory exclusions in user input are deduplicated cleanly.
   const deduped = egress(["--set-json", 'networkPolicy.egress.httpsExceptCidrs=["169.254.0.0/16","10.0.0.0/8"]']);
@@ -735,8 +735,8 @@ test("the Spark test platform's values render the database and migrate Job it re
   assert.match(cluster, /^  imageName: ghcr\.io\/cloudnative-pg\/postgresql:17\.\d+@sha256:[0-9a-f]{64}$/m);
   assert.match(cluster, /^      database: "gateway_enterprise_demo"$/m);
   assert.match(cluster, /storageClass: local-path/);
-  assert.match(cluster, /^        name: omg-migrator-role$/m);
-  assert.match(cluster, /^          name: omg-runtime-role$/m);
+  assert.match(cluster, /^        name: "omg-migrator-role"$/m);
+  assert.match(cluster, /^          name: "omg-runtime-role"$/m);
   assert.match(cluster, /^    limits:\n      cpu: "?1"?\n      memory: 1Gi$/m, "one CPU limit, not the chart's two");
   assert.match(cluster, /minSyncReplicas: 0\n  maxSyncReplicas: 0/);
   assert.equal(docsOfKind(rendered, "Pooler").length, 0);
@@ -746,7 +746,7 @@ test("the Spark test platform's values render the database and migrate Job it re
   assert.match(job, /^  name: omg-migrate-1$/m);
   assert.match(job, new RegExp(`image: ghcr\\.io/bitop-dev/open-model-gateway@sha256:${"a".repeat(64)}`));
   assert.deepEqual([...job.matchAll(/^\s+args: (\[.*\])$/gm)].map(m => m[1]), ['["wait-for-database"]', '["migrate"]', '["grants", "apply"]'], "wait, migrate, then the runtime grants");
-  assert.match(job, /name: OMG_DB_MIGRATOR_USERNAME[\s\S]*name: omg-migrator-role/);
+  assert.match(job, /name: OMG_DB_MIGRATOR_USERNAME[\s\S]*name: "omg-migrator-role"/);
 });
 
 // AGENTS.md: "Never run migrations or bootstrap automatically in `serve`/the container entrypoint" (#591).
@@ -1166,7 +1166,7 @@ test("secrets.fileStore wires GATEWAY_FILE_ENCRYPTION_KEYS_ENV to a variable nam
     assert.match(deployment, /- name: GATEWAY_FILE_ENCRYPTION_KEYS_ENV\n\s+value: "GATEWAY_FILE_ENCRYPTION_KEYS"/, profile);
     assert.match(
       deployment,
-      /- name: GATEWAY_FILE_ENCRYPTION_KEYS\n\s+valueFrom:\n\s+secretKeyRef:\n\s+name: "gateway-filestore-keys"\n\s+key: "GATEWAY_FILE_ENCRYPTION_KEYS"/,
+      /- name: "GATEWAY_FILE_ENCRYPTION_KEYS"\n\s+valueFrom:\n\s+secretKeyRef:\n\s+name: "gateway-filestore-keys"\n\s+key: "GATEWAY_FILE_ENCRYPTION_KEYS"/,
       profile,
     );
   }
@@ -1181,8 +1181,14 @@ test("secrets.fileStore wires GATEWAY_FILE_ENCRYPTION_KEYS_ENV to a variable nam
   assert.match(custom, /- name: GATEWAY_FILE_ENCRYPTION_KEYS_ENV\n\s+value: "GATEWAY_FILE_KEYS"/);
   assert.match(
     custom,
-    /- name: GATEWAY_FILE_KEYS\n\s+valueFrom:\n\s+secretKeyRef:\n\s+name: "gateway-filestore-keys"\n\s+key: "MASTER_KEYS"/,
+    /- name: "GATEWAY_FILE_KEYS"\n\s+valueFrom:\n\s+secretKeyRef:\n\s+name: "gateway-filestore-keys"\n\s+key: "MASTER_KEYS"/,
   );
+  // Quoting env var names prevents YAML 1.2 boolean/null coercion (e.g. TRUE / NULL).
+  const [yamlKeyword] = docsOfKind(
+    helmTemplate([...profiles.cnpg, "--set-string", "secrets.fileStore.encryptionKeysEnvVar=TRUE"]),
+    "Deployment",
+  );
+  assert.match(yamlKeyword, /- name: "TRUE"\n\s+valueFrom:\n\s+secretKeyRef:/);
   for (const colliding of [
     "GATEWAY_FILE_ENCRYPTION_KEYS_ENV",
     "DATABASE_URL",
@@ -1426,18 +1432,38 @@ test("values.schema.json validates barmanObjectStore, rejects typos, and blocks 
     ],
     /PROVIDER_CREDS.*extraEnvFrom|secret/i,
   );
-  // Defense in depth: even with --skip-schema-validation, gateway.env allowlist bypasses are rejected by configmap.yaml.
-  const bypass = spawnSync(
-    "helm",
-    [
-      "template", "omg-test", chart, ...profiles.cnpg, "--skip-schema-validation",
-      "--set", "gateway.env.GATEWAY_SECRET_ENV_ALLOWLIST=PROVIDER_CREDS",
-      "--set", "gateway.env.PROVIDER_CREDS=literal-secret",
-    ],
-    { encoding: "utf8", timeout: 30_000 },
-  );
-  assert.notEqual(bypass.status, 0);
-  assert.match(bypass.stderr, /PROVIDER_CREDS|GATEWAY_SECRET_ENV_ALLOWLIST/);
+  // Defense in depth: even with --skip-schema-validation, gateway.env allowlist bypasses
+  // (including comma-delimited or whitespace-padded entries in secretEnvAllowlist/smtpSecretEnvAllowlist)
+  // are rejected by configmap.yaml, and schema rejects invalid allowlist entries up front.
+  for (const badAllowlist of [
+    'gateway.secretEnvAllowlist=["A,B"]',
+    'gateway.secretEnvAllowlist=[" A "]',
+    'gateway.smtpSecretEnvAllowlist=["X, Y"]',
+  ]) {
+    assertHelmRefuses([...profiles.cnpg, "--set-json", badAllowlist], /values don't meet the specifications/i);
+  }
+  for (const args of [
+    ["--set", "gateway.env.GATEWAY_SECRET_ENV_ALLOWLIST=PROVIDER_CREDS", "--set", "gateway.env.PROVIDER_CREDS=literal-secret"],
+    ["--set-json", 'gateway.secretEnvAllowlist=["A, PROVIDER_CREDS"]', "--set", "gateway.env.PROVIDER_CREDS=literal-secret"],
+    ["--set-json", 'gateway.smtpSecretEnvAllowlist=[" SMTP_CREDS "]', "--set", "gateway.env.SMTP_CREDS=literal-secret"],
+  ]) {
+    const bypass = spawnSync(
+      "helm",
+      ["template", "omg-test", chart, ...profiles.cnpg, "--skip-schema-validation", ...args],
+      { encoding: "utf8", timeout: 30_000 },
+    );
+    assert.notEqual(bypass.status, 0, args.join(" "));
+    assert.match(bypass.stderr, /PROVIDER_CREDS|SMTP_CREDS|GATEWAY_SECRET_ENV_ALLOWLIST/);
+  }
+
+  // External-db secretKeyRef names and keys are YAML-quoted in both Deployment and migrate Job.
+  const extRendered = helmTemplate([...profiles["external-db"], "--set", "migrations.run=true"]);
+  const [extDep] = docsOfKind(extRendered, "Deployment");
+  assert.match(extDep, /name: "gateway-runtime-db"\n\s+key: "DATABASE_URL"/);
+  assert.match(extDep, /name: "gateway-runtime-db"\n\s+key: "GATEWAY_LISTEN_DATABASE_URL"/);
+  assert.match(extDep, /name: "gateway-reporting-db"\n\s+key: "GATEWAY_REPORTING_DATABASE_URL"/);
+  const [extJob] = docsOfKind(extRendered, "Job");
+  assert.match(extJob, /name: "gateway-migrator-db"\n\s+key: "DATABASE_URL"/);
 });
 
 test("/tmp uses Memory-backed emptyDir and mounted secret volumes set decimal defaultMode 288 (0440) with fsGroup (#971)", () => {

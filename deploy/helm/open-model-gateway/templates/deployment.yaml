@@ -158,7 +158,7 @@ spec:
             # holding the key ring; the keys themselves come from secretKeyRef.
             - name: GATEWAY_FILE_ENCRYPTION_KEYS_ENV
               value: {{ $fileKeysVar | quote }}
-            - name: {{ $fileKeysVar }}
+            - name: {{ $fileKeysVar | quote }}
               valueFrom:
                 secretKeyRef:
                   name: {{ $fileKeysSecret | quote }}

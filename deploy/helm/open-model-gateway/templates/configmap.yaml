@@ -33,7 +33,12 @@ and no secret pointer target or allowlisted variable may be defined here. */}}
 {{- fail (printf "gateway.env must not define %s (configured as secrets.fileStore.encryptionKeysEnvVar): file-store encryption keys must come from secrets.fileStore.existingSecret, never the ConfigMap" $fileKeysVar) }}
 {{- end }}
 {{- end }}
-{{- $allowlisted := concat (.Values.gateway.secretEnvAllowlist | default list) (.Values.gateway.smtpSecretEnvAllowlist | default list) -}}
+{{- $allowlisted := list -}}
+{{- range $raw := concat (.Values.gateway.secretEnvAllowlist | default list) (.Values.gateway.smtpSecretEnvAllowlist | default list) }}
+{{- range (splitList "," (toString $raw)) }}
+{{- if trim . }}{{- $allowlisted = append $allowlisted (trim .) }}{{- end }}
+{{- end }}
+{{- end }}
 {{- range $allowlistKey := list "GATEWAY_SECRET_ENV_ALLOWLIST" "GATEWAY_SMTP_SECRET_ENV_ALLOWLIST" "GATEWAY_ALERT_WEBHOOK_SECRET_ENV_ALLOWLIST" }}
 {{- with (index $envMap $allowlistKey) }}
 {{- range (splitList "," (toString .)) }}

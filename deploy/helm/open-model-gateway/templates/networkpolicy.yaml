@@ -151,7 +151,7 @@ spec:
         # IPv4-only exclusions never leave IPv6 ::/0 wide open (and vice versa),
         # and always merge mandatory non-routable/metadata exclusions.
         {{- $mandatoryV4 := list "169.254.0.0/16" "127.0.0.0/8" "0.0.0.0/8" }}
-        {{- $mandatoryV6 := list "fe80::/10" "::1/128" "::ffff:0:0/96" "fd00:ec2::/32" }}
+        {{- $mandatoryV6 := list "fe80::/10" "::1/128" "::/128" "::ffff:0:0/96" "64:ff9b::/96" "fd00:ec2::/32" }}
         {{- range (list "0.0.0.0/0" "::/0") }}
         {{- $all := . }}
         {{- $isV6 := contains ":" $all }}
