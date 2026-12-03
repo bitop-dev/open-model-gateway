@@ -474,24 +474,25 @@ async fn abandon_row(db: &Store, id: Uuid) {
 /// object is gone. On delete failure, `deleted_at` stays NULL with
 /// `delete_attempts` and `last_delete_error` recorded so the sweeper retries.
 async fn abandon_staged(db: &Store, store: &dyn FileStore, key: &ObjectKey) {
-    let _ = sqlx::query("UPDATE stored_files SET expires_at=least(expires_at,clock_timestamp()),last_delete_attempt_at=clock_timestamp(),filename=NULL,content_type=NULL WHERE id=$1 AND deleted_at IS NULL AND committed_at IS NULL")
-        .bind(key.id())
-        .execute(&db.pool)
-        .await;
+    let claimed = sqlx::query("UPDATE stored_files SET expires_at=least(expires_at,clock_timestamp()),last_delete_attempt_at=clock_timestamp(),filename=NULL,content_type=NULL WHERE id=$1 AND deleted_at IS NULL AND committed_at IS NULL")
+        .bind(key.id()).execute(&db.pool).await;
+    match claimed {
+        Ok(r) if r.rows_affected() == 1 => {}
+        Ok(_) => return,
+        Err(e) => return crate::management::log_storage_error(&e),
+    }
     match store.delete(key).await {
         Ok(()) => abandon_row(db, key.id()).await,
         Err(e) => {
             let _ = sqlx::query("UPDATE stored_files SET expires_at=least(expires_at,clock_timestamp()),filename=NULL,content_type=NULL,delete_attempts=delete_attempts+1,last_delete_attempt_at=clock_timestamp(),last_delete_error=$2 WHERE id=$1 AND deleted_at IS NULL AND committed_at IS NULL")
-                .bind(key.id())
-                .bind(e.code())
-                .execute(&db.pool)
-                .await;
+                .bind(key.id()).bind(e.code()).execute(&db.pool).await;
         }
     }
 }
 
 /// A written, uncommitted file ([`FileStorage::stage`]). Dropping it unfinished
-/// deletes the object and marks the row deleted.
+/// expires its row, deletes the object, and marks the row deleted once the
+/// object is gone (or leaves it for the sweeper if delete fails).
 pub(crate) struct StagedFile {
     key: ObjectKey,
     workspace_id: Option<Uuid>,
@@ -721,7 +722,7 @@ impl FileStorage {
             .transpose()?
             .flatten();
         let expires_after_ms = expiry_millis(expires_after)?;
-        let committed = sqlx::query("UPDATE stored_files SET size_bytes=$2,sha256=$3,committed_at=clock_timestamp(),api_purpose=coalesce(api_purpose,$4),expires_at=least(expires_at,created_at+make_interval(secs => $5::bigint/1000.0)) WHERE id=$1 AND committed_at IS NULL AND deleted_at IS NULL AND last_delete_attempt_at IS NULL")
+        let committed = sqlx::query("UPDATE stored_files SET size_bytes=$2,sha256=$3,committed_at=clock_timestamp(),api_purpose=coalesce(api_purpose,$4),expires_at=least(expires_at,created_at+make_interval(secs => $5::bigint/1000.0)) WHERE id=$1 AND committed_at IS NULL AND deleted_at IS NULL AND last_delete_attempt_at IS NULL AND created_at > clock_timestamp()-interval '1 day' AND coalesce(least(expires_at,created_at+make_interval(secs => $5::bigint/1000.0)),'infinity') > clock_timestamp()")
             .bind(staged.key.id())
             .bind(i64::try_from(staged.size).map_err(|_| FileError::Invalid)?)
             .bind(staged.sha256.as_slice())

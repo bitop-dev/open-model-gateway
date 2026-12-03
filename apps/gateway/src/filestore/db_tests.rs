@@ -845,6 +845,8 @@ async fn pending_upload_drop_delete_failure_leaves_row_sweep_eligible_even_when_
     // Dropping the staged handle triggers PendingUpload::drop while deletes fail.
     fail_deletes.store(true, Ordering::SeqCst);
     let notified = delete_done.notified();
+    tokio::pin!(notified);
+    notified.as_mut().enable();
     drop(staged);
     tokio::time::timeout(std::time::Duration::from_secs(5), notified)
         .await
@@ -976,4 +978,166 @@ async fn commit_failure_delete_failure_leaves_row_sweep_eligible(pool: PgPool) {
     let report = sweep_once(&db, &rt, 100).await.unwrap();
     assert_eq!((report.claimed, report.deleted, report.failed), (1, 1, 0));
     assert_eq!(store.head(&key).await.unwrap(), None);
+}
+
+#[dbtest::test]
+async fn abandon_staged_does_not_delete_committed_object(pool: PgPool) {
+    let f = fixture(pool.clone()).await;
+    sqlx::query("UPDATE installation_settings SET file_user_files_enabled=true")
+        .execute(&pool)
+        .await
+        .unwrap();
+    let (rt, _, _, _) = faulty_runtime();
+    let db = Store::new(pool.clone());
+    let files = FileStorage::new(db, rt.clone());
+    let store = rt.store().unwrap();
+
+    let staged = files
+        .stage(NewFile::new(Purpose::UserFile, Some(f.ws)), body(b"hello"))
+        .await
+        .unwrap();
+    let (id, object_key): (Uuid, String) =
+        sqlx::query_as("SELECT id,object_key FROM stored_files WHERE workspace_id=$1")
+            .bind(f.ws)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    let key = ObjectKey::parse(&object_key).unwrap();
+    assert!(store.head(&key).await.unwrap().is_some());
+
+    // Simulate PostgreSQL having already committed the row when a drop or
+    // commit fallback triggers abandon_staged.
+    sqlx::query(
+        "UPDATE stored_files SET committed_at=clock_timestamp(),size_bytes=5,sha256=$2 WHERE id=$1",
+    )
+    .bind(id)
+    .bind([0u8; 32].as_slice())
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    files.discard(staged).await;
+
+    assert!(
+        store.head(&key).await.unwrap().is_some(),
+        "abandon_staged must not delete the object of a committed row"
+    );
+    let row: (bool, bool, i32) = sqlx::query_as(
+        "SELECT committed_at IS NOT NULL, deleted_at IS NULL, delete_attempts FROM stored_files WHERE id=$1",
+    )
+    .bind(id)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(row, (true, true, 0));
+}
+
+#[dbtest::test]
+async fn expired_uncommitted_row_cannot_reserve_or_commit(pool: PgPool) {
+    let f = fixture(pool.clone()).await;
+    sqlx::query("UPDATE installation_settings SET file_user_files_enabled=true")
+        .execute(&pool)
+        .await
+        .unwrap();
+    let (rt, _, _, _) = faulty_runtime();
+    let db = Store::new(pool.clone());
+    let files = FileStorage::new(db, rt.clone());
+    let store = rt.store().unwrap();
+
+    // 1. An uncommitted row whose expires_at passed cannot grow its quota
+    // reservation during streaming.
+    let pool_for_stream = pool.clone();
+    let ws = f.ws;
+    let expiring_body: ByteStream = Box::pin(futures::stream::once(async move {
+        sqlx::query(
+            "UPDATE stored_files SET expires_at=now()-interval '1 second' WHERE workspace_id=$1 AND committed_at IS NULL",
+        )
+        .bind(ws)
+        .execute(&pool_for_stream)
+        .await
+        .unwrap();
+        Ok(Bytes::from_static(b"late chunk"))
+    }));
+    let err = files
+        .stage(NewFile::new(Purpose::UserFile, Some(f.ws)), expiring_body)
+        .await
+        .err()
+        .expect("expired pending upload must fail quota reservation");
+    assert_eq!(err, FileError::Database);
+
+    // 2. A staged row whose expires_at passed before commit() cannot commit
+    // (and is abandoned instead of leaving a committed expired row).
+    let staged_expired = files
+        .stage(NewFile::new(Purpose::UserFile, Some(f.ws)), body(b"abc"))
+        .await
+        .unwrap();
+    let (id_exp, key_exp): (Uuid, String) = sqlx::query_as(
+        "SELECT id,object_key FROM stored_files WHERE workspace_id=$1 AND deleted_at IS NULL ORDER BY created_at DESC LIMIT 1",
+    )
+    .bind(f.ws)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    sqlx::query("UPDATE stored_files SET expires_at=now()-interval '1 second' WHERE id=$1")
+        .bind(id_exp)
+        .execute(&pool)
+        .await
+        .unwrap();
+    assert_eq!(
+        files.commit(staged_expired, None, None).await.unwrap_err(),
+        FileError::Database
+    );
+    let committed_exp: bool =
+        sqlx::query_scalar("SELECT committed_at IS NOT NULL FROM stored_files WHERE id=$1")
+            .bind(id_exp)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert!(!committed_exp, "expired row must never be committed");
+    assert_eq!(
+        store
+            .head(&ObjectKey::parse(&key_exp).unwrap())
+            .await
+            .unwrap(),
+        None
+    );
+
+    // 3. A staged row older than the 1-day uncommitted cutoff cannot commit.
+    let staged_old = files
+        .stage(NewFile::new(Purpose::UserFile, Some(f.ws)), body(b"def"))
+        .await
+        .unwrap();
+    let (id_old, key_old): (Uuid, String) = sqlx::query_as(
+        "SELECT id,object_key FROM stored_files WHERE workspace_id=$1 AND deleted_at IS NULL ORDER BY created_at DESC LIMIT 1",
+    )
+    .bind(f.ws)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    sqlx::query("UPDATE stored_files SET created_at=now()-interval '25 hours' WHERE id=$1")
+        .bind(id_old)
+        .execute(&pool)
+        .await
+        .unwrap();
+    assert_eq!(
+        files.commit(staged_old, None, None).await.unwrap_err(),
+        FileError::Database
+    );
+    let committed_old: bool =
+        sqlx::query_scalar("SELECT committed_at IS NOT NULL FROM stored_files WHERE id=$1")
+            .bind(id_old)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert!(
+        !committed_old,
+        "stale >1 day uncommitted row must never be committed"
+    );
+    assert_eq!(
+        store
+            .head(&ObjectKey::parse(&key_old).unwrap())
+            .await
+            .unwrap(),
+        None
+    );
 }
