@@ -159,12 +159,16 @@ DO $$ DECLARE r record; t text; BEGIN
   IF has_column_privilege('gateway_runtime','public.alert_events',t,'UPDATE') THEN RAISE EXCEPTION 'mutable alert incident: %',t; END IF;
  END LOOP;
  IF has_column_privilege('gateway_runtime','public.alert_deliveries','event_id','UPDATE') OR has_column_privilege('gateway_runtime','public.alert_deliveries','transition','UPDATE') OR has_column_privilege('gateway_runtime','public.alert_deliveries','bucket_id','UPDATE') THEN RAISE EXCEPTION 'mutable alert delivery identity'; END IF;
- FOREACH t IN ARRAY ARRAY['workload_kind','cost_center_id','cost_center_name','cost_center_code','workspace_id','api_key_id','deployment_id','public_model','provider','upstream_model','root_request_id','attempt_number','streamed','guardrail_parent_request_id'] LOOP
+ FOREACH t IN ARRAY ARRAY['id','started_at','workload_kind','cost_center_id','cost_center_name','cost_center_code','workspace_id','api_key_id','deployment_id','public_model','provider','upstream_model','root_request_id','attempt_number','streamed','guardrail_parent_request_id'] LOOP
   IF has_column_privilege('gateway_runtime','public.inference_executions',t,'UPDATE') THEN RAISE EXCEPTION 'mutable admission attribution: %',t; END IF;
  END LOOP;
+ IF has_table_privilege('gateway_runtime','public.inference_executions','DELETE,TRUNCATE') THEN
+  RAISE EXCEPTION 'inference_executions removable by runtime';
+ END IF;
  -- Route health and half-open probe state (0001/0093): runtime maintains
  -- circuit and probe columns, never deletes, truncates or re-keys a row.
- IF NOT has_table_privilege('gateway_runtime','public.deployment_health','SELECT,INSERT')
+ IF NOT has_table_privilege('gateway_runtime','public.deployment_health','SELECT')
+  OR NOT has_table_privilege('gateway_runtime','public.deployment_health','INSERT')
   OR has_table_privilege('gateway_runtime','public.deployment_health','DELETE,TRUNCATE')
   OR has_column_privilege('gateway_runtime','public.deployment_health','deployment_id','UPDATE') THEN
   RAISE EXCEPTION 'deployment_health table or key ACL misconfigured';
@@ -613,9 +617,9 @@ BEGIN
  -- Route health and half-open probe slot (0093): runtime maintains circuit
  -- and probe columns, subject to the paired holder/until and non-negative checks,
  -- and cannot re-key or remove rows.
- INSERT INTO deployment_health(deployment_id,consecutive_failures,open_until,last_observed_at)
-  VALUES(d,1,now()+interval '1 minute',now())
-  ON CONFLICT(deployment_id) DO UPDATE SET consecutive_failures=EXCLUDED.consecutive_failures,open_until=EXCLUDED.open_until,last_observed_at=EXCLUDED.last_observed_at;
+ INSERT INTO deployment_health(deployment_id,consecutive_failures,open_until,last_observed_at,reopen_count)
+  VALUES(d,1,now()+interval '1 minute',now(),0)
+  ON CONFLICT(deployment_id) DO UPDATE SET consecutive_failures=EXCLUDED.consecutive_failures,open_until=EXCLUDED.open_until,last_observed_at=EXCLUDED.last_observed_at,reopen_count=EXCLUDED.reopen_count;
  UPDATE deployment_health SET probe_holder=gen_random_uuid(),probe_until=now()+interval '1 minute',probe_epoch=probe_epoch+1,reopen_count=reopen_count+1 WHERE deployment_id=d;
  BEGIN UPDATE deployment_health SET probe_holder=gen_random_uuid(),probe_until=NULL WHERE deployment_id=d; RAISE EXCEPTION 'partial route probe slot allowed'; EXCEPTION WHEN check_violation THEN NULL; END;
  BEGIN UPDATE deployment_health SET probe_holder=NULL,probe_until=now()+interval '1 minute' WHERE deployment_id=d; RAISE EXCEPTION 'orphan route probe expiry allowed'; EXCEPTION WHEN check_violation THEN NULL; END;

@@ -38,63 +38,82 @@ async fn controlled_lock_stall_recovers_on_runtime_http_path(pool: PgPool) {
 
 /// Re-applying `grants apply` on an upgraded database must revoke legacy
 /// column-level UPDATE privileges on immutable `inference_executions` snapshot
-/// columns while preserving `deployment_health` route-probe column grants.
+/// columns (both on the partitioned parent and on existing child partitions)
+/// while preserving `deployment_health` route-probe column grants.
 async fn check_immutable_execution_snapshot_revocation(
     pool: &PgPool,
     store: &open_model_gateway::store::Store,
 ) {
+    let relations = [
+        "public.inference_executions",
+        "public.inference_executions_p_legacy",
+    ];
     sqlx::query(
         "GRANT UPDATE(public_model,provider) ON public.inference_executions TO gateway_runtime",
     )
     .execute(pool)
     .await
     .unwrap();
-    for column in ["public_model", "provider"] {
-        let granted: bool = sqlx::query_scalar(
-            "SELECT has_column_privilege('gateway_runtime','public.inference_executions',$1,'UPDATE')",
-        )
-        .bind(column)
-        .fetch_one(pool)
-        .await
-        .unwrap();
-        assert!(
-            granted,
-            "fixture must grant legacy UPDATE({column}) before grants apply"
-        );
+    sqlx::query(
+        "GRANT SELECT, UPDATE(public_model,provider) ON public.inference_executions_p_legacy TO gateway_runtime",
+    )
+    .execute(pool)
+    .await
+    .unwrap();
+    for relation in relations {
+        for column in ["public_model", "provider"] {
+            let granted: bool =
+                sqlx::query_scalar("SELECT has_column_privilege('gateway_runtime',$1,$2,'UPDATE')")
+                    .bind(relation)
+                    .bind(column)
+                    .fetch_one(pool)
+                    .await
+                    .unwrap();
+            assert!(
+                granted,
+                "fixture must grant legacy UPDATE({column}) on {relation} before grants apply"
+            );
+        }
     }
+    assert!(
+        store.verify_runtime_grants().await.is_err(),
+        "grants verify must reject legacy UPDATE(public_model, provider) grants before repair"
+    );
 
     store.apply_runtime_grants().await.unwrap();
 
-    for column in ["public_model", "provider"] {
-        let granted: bool = sqlx::query_scalar(
-            "SELECT has_column_privilege('gateway_runtime','public.inference_executions',$1,'UPDATE')",
-        )
-        .bind(column)
-        .fetch_one(pool)
-        .await
-        .unwrap();
-        assert!(
-            !granted,
-            "grants apply must revoke UPDATE({column}) on public.inference_executions"
-        );
+    for relation in relations {
+        for column in ["public_model", "provider"] {
+            let granted: bool =
+                sqlx::query_scalar("SELECT has_column_privilege('gateway_runtime',$1,$2,'UPDATE')")
+                    .bind(relation)
+                    .bind(column)
+                    .fetch_one(pool)
+                    .await
+                    .unwrap();
+            assert!(
+                !granted,
+                "grants apply must revoke UPDATE({column}) on {relation}"
+            );
 
-        let mut tx = pool.begin().await.unwrap();
-        sqlx::query("SET LOCAL ROLE gateway_runtime")
+            let mut tx = pool.begin().await.unwrap();
+            sqlx::query("SET LOCAL ROLE gateway_runtime")
+                .execute(&mut *tx)
+                .await
+                .unwrap();
+            let err = sqlx::query(&format!(
+                "UPDATE {relation} SET {column}='rewrite' WHERE false"
+            ))
             .execute(&mut *tx)
             .await
-            .unwrap();
-        let err = sqlx::query(&format!(
-            "UPDATE public.inference_executions SET {column}='rewrite' WHERE false"
-        ))
-        .execute(&mut *tx)
-        .await
-        .expect_err("runtime must not update immutable execution snapshot columns");
-        assert_eq!(
-            err.as_database_error().and_then(|e| e.code()).as_deref(),
-            Some("42501"),
-            "runtime UPDATE({column}) on inference_executions must fail with insufficient_privilege"
-        );
-        tx.rollback().await.unwrap();
+            .expect_err("runtime must not update immutable execution snapshot columns");
+            assert_eq!(
+                err.as_database_error().and_then(|e| e.code()).as_deref(),
+                Some("42501"),
+                "runtime UPDATE({column}) on {relation} must fail with insufficient_privilege"
+            );
+            tx.rollback().await.unwrap();
+        }
     }
 
     for column in ["probe_holder", "probe_until", "probe_epoch", "reopen_count"] {
@@ -193,6 +212,7 @@ async fn enterprise_runtime_allowlist_and_rollback_probes(pool: PgPool) {
     // This used to fail before grants: 0066's tables were missing from preflight.
     store.migrate_enterprise().await.unwrap();
     store.preflight_enterprise().await.unwrap();
+    store.apply_runtime_grants().await.unwrap();
     // Simulate an upgraded database that previously granted UPDATE on immutable
     // admission snapshot columns, then confirm `grants apply` revokes them.
     check_immutable_execution_snapshot_revocation(&pool, &store).await;
