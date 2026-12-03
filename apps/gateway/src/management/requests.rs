@@ -8,10 +8,23 @@ use super::*;
 use gateway_datetime_compat::{CalendarDate, UtcInstant};
 
 pub(super) fn strict_date(s: &str) -> Result<CalendarDate, ApiError> {
-    if s.len() != 10 {
+    let b = s.as_bytes();
+    if b.len() != 10
+        || b[4] != b'-'
+        || b[7] != b'-'
+        || !b[0..4]
+            .iter()
+            .chain(&b[5..7])
+            .chain(&b[8..10])
+            .all(u8::is_ascii_digit)
+    {
         return Err(invalid());
     }
-    gateway_datetime_compat::http::parse_date_filter(s).map_err(|_| invalid())
+    let date = gateway_datetime_compat::http::parse_date_filter(s).map_err(|_| invalid())?;
+    if !(1..=9999).contains(&date.year()) {
+        return Err(invalid());
+    }
+    Ok(date)
 }
 pub(super) fn midnight(d: CalendarDate) -> UtcInstant {
     d.midnight().expect("midnight")

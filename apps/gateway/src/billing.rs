@@ -528,16 +528,34 @@ pub fn value_v2(
     charge(0, input_rate)?;
     charge(output.unwrap_or(0), output_rate)?;
     usage.validate()?;
-    if !usage.is_complete() || output.is_none() {
+    if !usage.is_complete() {
         return Ok(None);
     }
+    let (
+        Some(uncached),
+        Some(cache_read),
+        Some(cache_write_default),
+        Some(cache_write_5m),
+        Some(cache_write_1h),
+        Some(output),
+    ) = (
+        usage.uncached_input_tokens,
+        usage.cache_read_input_tokens,
+        usage.cache_write_default_input_tokens,
+        usage.cache_write_5m_input_tokens,
+        usage.cache_write_1h_input_tokens,
+        output,
+    )
+    else {
+        return Ok(None);
+    };
     let parts = [
-        usage.uncached_input_tokens.unwrap(),
-        usage.cache_read_input_tokens.unwrap(),
-        usage.cache_write_default_input_tokens.unwrap(),
-        usage.cache_write_5m_input_tokens.unwrap(),
-        usage.cache_write_1h_input_tokens.unwrap(),
-        output.unwrap(),
+        uncached,
+        cache_read,
+        cache_write_default,
+        cache_write_5m,
+        cache_write_1h,
+        output,
     ];
     let prices = [
         CacheRate::Priced {

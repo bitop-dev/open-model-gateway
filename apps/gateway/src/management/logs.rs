@@ -144,12 +144,12 @@ impl LogQuery {
             .map(strict_date)
             .transpose()?
             .unwrap_or(tomorrow);
-        let start = self
-            .start_date
-            .as_deref()
-            .map(strict_date)
-            .transpose()?
-            .unwrap_or(end - TimeDelta::days(30));
+        let start = match self.start_date.as_deref() {
+            Some(start) => strict_date(start)?,
+            None => end
+                .checked_sub_signed(TimeDelta::days(30))
+                .ok_or_else(invalid)?,
+        };
         if !(1..=93).contains(&(end - start).whole_days()) || end > tomorrow {
             return Err(invalid());
         }
