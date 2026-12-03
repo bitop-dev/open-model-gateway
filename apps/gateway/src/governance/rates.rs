@@ -90,6 +90,82 @@ pub(super) async fn read_limits(
     read_state(tx, workspace, lineage, at, policies, false).await
 }
 
+/// Maintained minute-counter lookup for a realtime window reservation whose
+/// admission minute is still within the unprunable retained window.
+pub(crate) const MINUTE_TOKENS_RETAINED_SQL: &str = r#"SELECT $3::timestamptz>=date_trunc('minute',clock_timestamp(),'UTC')-make_interval(mins=>$4),
+ CASE WHEN s.kind='key' THEN $2::uuid END,coalesce(m.unreserved,0),coalesce(m.tokens,0)::text
+ FROM (VALUES('workspace',$1::uuid,1),('key',$2::uuid,2)) s(kind,id,i)
+ LEFT JOIN rate_minute_counters m ON m.minute_start=$3 AND m.scope_kind=s.kind AND m.scope_id=s.id
+ ORDER BY s.i"#;
+
+/// Partition-pruned single-minute fallback for long-lived realtime sessions
+/// whose admission minute aged past [`RETAINED_MINUTES`] and may have been
+/// pruned from `rate_minute_counters`.
+pub(crate) const MINUTE_TOKENS_FALLBACK_SQL: &str = r#"WITH res AS (
+ SELECT k.governance_key_id AS lineage,(r.reserved_tokens IS NULL)::int AS unreserved,
+  rate_reserved_tokens(r.reserved_tokens,r.input_tokens,r.output_tokens,r.billing_usage) AS tokens
+ FROM governance_reservations r
+ JOIN inference_executions e ON e.id=r.execution_id AND e.started_at=r.admitted_at
+ JOIN api_keys k ON k.id=r.api_key_id AND k.workspace_id=r.workspace_id
+ WHERE r.admitted_at>=$3 AND r.admitted_at<$4 AND r.minute_start=$3 AND r.workspace_id=$1
+  AND e.started_at>=$3 AND e.started_at<$4
+  AND NOT (e.workload_kind IN('videos','batches') OR e.batch_job_id IS NOT NULL)
+),
+unres_exec AS (
+ SELECT k.governance_key_id AS lineage
+ FROM inference_executions e
+ JOIN api_keys k ON k.id=e.api_key_id AND k.workspace_id=e.workspace_id
+ WHERE e.started_at>=$3 AND e.started_at<$4 AND e.workspace_id=$1
+  AND NOT EXISTS(SELECT 1 FROM governance_reservations r WHERE r.execution_id=e.id AND r.admitted_at=e.started_at AND r.admitted_at>=$3 AND r.admitted_at<$4)
+)
+SELECT CASE WHEN s.kind='key' THEN $2::uuid END,
+ (SELECT count(*) FILTER(WHERE r.unreserved>0) FROM res r WHERE s.kind='workspace' OR r.lineage=s.id)
+  +(SELECT count(*) FROM unres_exec u WHERE s.kind='workspace' OR u.lineage=s.id),
+ (SELECT coalesce(sum(r.tokens),0) FROM res r WHERE s.kind='workspace' OR r.lineage=s.id)::text
+FROM (VALUES('workspace',$1::uuid,1),('key',$2::uuid,2)) s(kind,id,i)
+ORDER BY s.i"#;
+
+/// Interactive token consumption `(unreserved, tokens)` of the workspace
+/// (`None`) and key lineage (`Some`) in `minute_start`. Reads
+/// `rate_minute_counters` whenever `minute_start` is within the unprunable
+/// retained window (`rate_minute_counters_guard` guarantees those rows were
+/// never pruned); falls back to a partition-pruned scan of that single minute
+/// for older sessions.
+pub(super) async fn read_minute_tokens(
+    tx: &mut Transaction<'_, Postgres>,
+    workspace: Uuid,
+    lineage: Uuid,
+    minute_start: UtcInstant,
+) -> Result<Vec<(Option<Uuid>, (i64, i128))>, sqlx::Error> {
+    let decode = |e: std::num::ParseIntError| sqlx::Error::Decode(Box::new(e));
+    let rows: Vec<(bool, Option<Uuid>, i64, String)> = sqlx::query_as(MINUTE_TOKENS_RETAINED_SQL)
+        .bind(workspace)
+        .bind(lineage)
+        .bind(minute_start)
+        .bind(RETAINED_MINUTES)
+        .fetch_all(&mut **tx)
+        .await?;
+    if rows.first().is_some_and(|r| r.0) {
+        return rows
+            .into_iter()
+            .map(|(_, key, unreserved, tokens)| {
+                Ok((key, (unreserved, tokens.parse().map_err(decode)?)))
+            })
+            .collect();
+    }
+    let minute_end = minute_start + gateway_datetime_compat::SignedDuration::minutes(1);
+    let rows: Vec<(Option<Uuid>, i64, String)> = sqlx::query_as(MINUTE_TOKENS_FALLBACK_SQL)
+        .bind(workspace)
+        .bind(lineage)
+        .bind(minute_start)
+        .bind(minute_end)
+        .fetch_all(&mut **tx)
+        .await?;
+    rows.into_iter()
+        .map(|(key, unreserved, tokens)| Ok((key, (unreserved, tokens.parse().map_err(decode)?))))
+        .collect()
+}
+
 /// The workspace and key-lineage counters at `at` (whether or not a policy
 /// applies), read by the same statement as admission.
 #[cfg(all(test, feature = "integration-tests"))]
