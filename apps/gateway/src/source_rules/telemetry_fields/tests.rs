@@ -350,6 +350,30 @@ fn resource_and_constant_labels_are_pinned() {
         ),
         (
             "otlp.rs",
+            r#"pub(crate) fn string_attribute(k: &str, v: &str) -> Value { json!({"key": k, "value": {"stringValue": v}}) }"#,
+            "pub(crate) fn",
+            "#[cfg(unix)] pub(crate) fn",
+        ),
+        (
+            "otlp.rs",
+            r#"pub(crate) fn string_attribute(k: &str, v: &str) -> Value { json!({"key": k, "value": {"stringValue": v}}) }"#,
+            "(k: &str, v: &str)",
+            "(v: &str, k: &str)",
+        ),
+        (
+            "otlp.rs",
+            r#"pub(crate) fn r#string_attribute(k: &str, v: &str) -> Value { json!({"key": k, "value": {"stringValue": v}}) }"#,
+            "stringValue",
+            "otherValue",
+        ),
+        (
+            "otlp.rs",
+            r#"pub(crate) fn audit_resource_attributes(id: Uuid) -> Value { json!([string_attribute("service.name", SERVICE_NAME)]) }"#,
+            "(id: Uuid)",
+            "(id: Uuid, SERVICE_NAME: &str)",
+        ),
+        (
+            "otlp.rs",
             r#"pub(crate) fn int_attribute(k: &str, v: i64) -> Value { json!({"key": k, "value": {"intValue": v.to_string()}}) }"#,
             "intValue",
             "otherValue",
