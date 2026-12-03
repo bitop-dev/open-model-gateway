@@ -247,13 +247,6 @@ fn boundary(text: &str, mut i: usize) -> usize {
     }
     i
 }
-/// The char boundary at or after `i`.
-fn boundary_up(text: &str, mut i: usize) -> usize {
-    while i < text.len() && !text.is_char_boundary(i) {
-        i += 1;
-    }
-    i
-}
 
 impl PatternDetector {
     /// `None` when a custom pattern no longer compiles within a local
@@ -333,7 +326,7 @@ impl PatternDetector {
                             break;
                         }
                         let back = boundary(text, end - OVERLAP.min(end - pos));
-                        pos = boundary_up(text, back.max(pos + 1));
+                        pos = super::boundary_up(text, back.max(pos + 1));
                         continue;
                     };
                     // A match within `OVERLAP` of a cut window may be a
@@ -353,7 +346,7 @@ impl PatternDetector {
                     let Some(m) = found_here else {
                         // Nothing starts at or after `pos` once the text goes
                         // on: the cut made that match.
-                        pos = boundary_up(text, cut.start() + 1);
+                        pos = super::boundary_up(text, cut.start() + 1);
                         continue;
                     };
                     if !m.is_empty() {
@@ -370,7 +363,7 @@ impl PatternDetector {
                     pos = if m.end() > pos {
                         m.end()
                     } else {
-                        boundary_up(text, pos + 1)
+                        super::boundary_up(text, pos + 1)
                     };
                 }
             }

@@ -6,8 +6,7 @@
 //! cookies or bearer credentials; 403 for unsafe browser Origin/CSRF; 429 for
 //! per-IP, replica and authenticated-token throttles; 503 for auth storage (#439).
 //! management::authorization => 403 token-policy/scope/IP/role refusal, 404
-//! workspace/key hiding, 503 authorization/audit storage, and 501 for an
-//! otherwise-admitted Scope route not in TOKEN_READY_ROUTES.
+//! workspace/key hiding, and 503 authorization/audit storage.
 //! Logout is NOT mounted behind these management layers: it calls
 //! verify_session/verify_csrf itself (401/403, storage 503, no bearer throttle).
 use anyhow::{Context, Result, ensure};
@@ -43,7 +42,7 @@ pub(super) fn apply(document: &mut Value) -> Result<()> {
     }
     schemas.insert("ManagementAuthThrottle".into(),json!({"type":"object","required":["error"],"additionalProperties":false,"properties":{"error":{"const":"Too many sign-in attempts; try again shortly"}}}));
     document["x-omg-middleware-contracts"] = json!({
-        "management":{"authentication":"exclusive credential family; duplicate/mixed-header refusal and live session/token checks (401); unsafe browser Origin/CSRF (403); bearer per-IP/replica/per-token throttles before policy (429); authentication storage (503, #439)","authorization":"live role, token policy/scope/IP and workspace/key boundary; storage/audit refusal (503); readiness (501 only if Scope is not token-ready)","body_limit":"413 text/plain before handler extraction; upload routers use their own caps"},
+        "management":{"authentication":"exclusive credential family; duplicate/mixed-header refusal and live session/token checks (401); unsafe browser Origin/CSRF (403); bearer per-IP/replica/per-token throttles before policy (429); authentication storage (503, #439)","authorization":"live role, token policy/scope/IP and workspace/key boundary; storage/audit refusal (503)","body_limit":"413 text/plain before handler extraction; upload routers use their own caps"},
         "logout":{"authentication":"own session/Origin/CSRF verification (401/403; storage 503); not management bearer middleware, no bearer throttle","body_limit":"413 text/plain before handler extraction"},
         "public":{"authentication":"anonymous handler; its own identity-flow statuses remain fragment-owned","body_limit":"413 text/plain before handler extraction"}
     });
@@ -95,17 +94,6 @@ pub(super) fn apply(document: &mut Value) -> Result<()> {
                 if access.starts_with("Workspace") {
                     additions.push((
                         404,
-                        json!({"$ref":"#/components/schemas/ErrorEnvelope"}),
-                        false,
-                    ));
-                }
-                if op["x-omg-token-policy"] == "Scope"
-                    && !crate::management::authorization::TOKEN_READY_ROUTES
-                        .iter()
-                        .any(|(m, p)| *m == method.to_ascii_uppercase() && *p == path)
-                {
-                    additions.push((
-                        501,
                         json!({"$ref":"#/components/schemas/ErrorEnvelope"}),
                         false,
                     ));

@@ -337,6 +337,42 @@ fn resource_and_constant_labels_are_pinned() {
             "host.name",
         ),
         (
+            "otlp.rs",
+            r#"pub(crate) fn audit_resource_attributes(v: &str) -> Value { json!([string_attribute("service.name", v)]) }"#,
+            "service.name",
+            "host.name",
+        ),
+        (
+            "otlp.rs",
+            r#"pub(crate) fn string_attribute(k: &str, v: &str) -> Value { json!({"key": k, "value": {"stringValue": v}}) }"#,
+            "stringValue",
+            "otherValue",
+        ),
+        (
+            "otlp.rs",
+            r#"pub(crate) fn int_attribute(k: &str, v: i64) -> Value { json!({"key": k, "value": {"intValue": v.to_string()}}) }"#,
+            "intValue",
+            "otherValue",
+        ),
+        (
+            "otlp.rs",
+            r#"pub(crate) const SERVICE_NAME: &str = "open-model-gateway";"#,
+            "open-model-gateway",
+            "spoofed-service",
+        ),
+        (
+            "otlp.rs",
+            r#"pub(crate) const SERVICE_NAME: &str = "open-model-gateway";"#,
+            "pub(crate) const",
+            "#[cfg(unix)] pub(crate) const",
+        ),
+        (
+            "otlp.rs",
+            r#"pub(crate) const r#SERVICE_NAME: &str = "open-model-gateway";"#,
+            "open-model-gateway",
+            "spoofed-service",
+        ),
+        (
             "telemetry.rs",
             r#"impl Exporter { fn body(&self) -> Vec<u8> { to_vec(&json!({"resource":{"attributes":[{"key":"service.name"}]}})) } }"#,
             "service.name",

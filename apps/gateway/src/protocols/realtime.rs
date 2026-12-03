@@ -96,21 +96,13 @@ fn subprotocols(headers: &HeaderMap) -> Option<Vec<String>> {
 
 /// Exactly one inference key: a Bearer header or the key subprotocol.
 pub(crate) fn credential(headers: &HeaderMap) -> Option<String> {
-    let authorization: Vec<_> = headers.get_all(header::AUTHORIZATION).iter().collect();
-    if authorization.len() > 1 || headers.contains_key("x-api-key") {
+    let mut authorization = headers.get_all(header::AUTHORIZATION).iter();
+    let first = authorization.next();
+    if authorization.next().is_some() || headers.contains_key("x-api-key") {
         return None;
     }
-    let bearer = match authorization.first() {
-        Some(value) => {
-            let (scheme, token) = value.to_str().ok()?.split_once(' ')?;
-            if !scheme.eq_ignore_ascii_case("bearer")
-                || token.is_empty()
-                || token.bytes().any(|b| b.is_ascii_whitespace())
-            {
-                return None;
-            }
-            Some(token.to_owned())
-        }
+    let bearer = match first {
+        Some(value) => Some(crate::auth::parse_bearer(value)?.to_owned()),
         None => None,
     };
     let protocols = subprotocols(headers)?;

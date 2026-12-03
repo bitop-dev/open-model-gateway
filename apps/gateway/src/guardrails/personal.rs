@@ -384,7 +384,7 @@ fn scan(input: &Inspection<'_>, kind: Kind, budget: &Budget, every: bool) -> (Fi
                 }
             }
             let Some(span) = span else {
-                pos = boundary_up(text, m.end().max(m.start() + 1));
+                pos = super::boundary_up(text, m.end().max(m.start() + 1));
                 continue;
             };
             pos = span.end.max(m.start() + 1);
@@ -411,13 +411,6 @@ fn scan(input: &Inspection<'_>, kind: Kind, budget: &Budget, every: bool) -> (Fi
     (Findings(found), Scan::Done)
 }
 
-/// The char boundary at or after `i`.
-fn boundary_up(text: &str, mut i: usize) -> usize {
-    while i < text.len() && !text.is_char_boundary(i) {
-        i += 1;
-    }
-    i
-}
 /// No retry inside a failed candidate.
 fn after(_: &str, _: &Range<usize>) -> Vec<usize> {
     Vec::new()

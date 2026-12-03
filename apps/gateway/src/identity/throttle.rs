@@ -233,26 +233,51 @@ struct Bucket {
     updated: Instant,
 }
 
-#[derive(Default)]
-struct Table {
-    buckets: HashMap<Key, Bucket>,
+impl Bucket {
+    fn new(burst: f64, now: Instant) -> Self {
+        Self {
+            tokens: burst,
+            updated: now,
+        }
+    }
+
+    fn take(&mut self, now: Instant, per_second: f64, burst: f64) -> Result<(), Duration> {
+        let elapsed = now.saturating_duration_since(self.updated).as_secs_f64();
+        self.tokens = (self.tokens + elapsed * per_second).min(burst);
+        self.updated = now;
+        if self.tokens >= 1.0 {
+            self.tokens -= 1.0;
+            Ok(())
+        } else {
+            // Whole seconds for `Retry-After`; the epsilon absorbs float noise.
+            let wait = (1.0 - self.tokens) / per_second;
+            Err(Duration::from_secs_f64((wait - 1e-9).ceil().max(1.0)))
+        }
+    }
+}
+
+struct Table<K> {
+    buckets: HashMap<K, Bucket>,
     swept: Option<Instant>,
 }
 
-/// A token bucket per client address: `per_minute` requests a minute, with a
-/// burst of the same size.
-pub(crate) struct Limiter {
-    table: Mutex<Table>,
+impl<K> Default for Table<K> {
+    fn default() -> Self {
+        Self {
+            buckets: HashMap::new(),
+            swept: None,
+        }
+    }
+}
+
+struct KeyedLimiter<K> {
+    table: Mutex<Table<K>>,
     per_second: f64,
     burst: f64,
     capacity: usize,
 }
 
-impl Limiter {
-    pub(crate) fn new(per_minute: u32) -> Self {
-        Self::with_capacity(per_minute, MAX_BUCKETS)
-    }
-
+impl<K: Eq + std::hash::Hash> KeyedLimiter<K> {
     fn with_capacity(per_minute: u32, capacity: usize) -> Self {
         Self {
             table: Mutex::default(),
@@ -262,12 +287,10 @@ impl Limiter {
         }
     }
 
-    /// Take one token for this client, or say how long until one is free.
-    pub(crate) fn check(&self, ip: Option<IpAddr>, now: Instant) -> Result<(), Duration> {
+    fn check(&self, mut key: K, overflow: K, now: Instant) -> Result<(), Duration> {
         let mut table = self.table.lock().unwrap_or_else(|e| e.into_inner());
-        let mut key = key(ip);
         if !table.buckets.contains_key(&key) && table.buckets.len() >= self.capacity {
-            // Forget clients whose bucket has refilled (they are owed nothing),
+            // Forget entries whose bucket has refilled (they are owed nothing),
             // at most once per SWEEP_EVERY.
             if table
                 .swept
@@ -280,24 +303,14 @@ impl Limiter {
                 });
             }
             if table.buckets.len() >= self.capacity {
-                key = Key::Overflow;
+                key = overflow;
             }
         }
-        let bucket = table.buckets.entry(key).or_insert(Bucket {
-            tokens: self.burst,
-            updated: now,
-        });
-        let elapsed = now.saturating_duration_since(bucket.updated).as_secs_f64();
-        bucket.tokens = (bucket.tokens + elapsed * self.per_second).min(self.burst);
-        bucket.updated = now;
-        if bucket.tokens >= 1.0 {
-            bucket.tokens -= 1.0;
-            Ok(())
-        } else {
-            // Whole seconds for `Retry-After`; the epsilon absorbs float noise.
-            let wait = (1.0 - bucket.tokens) / self.per_second;
-            Err(Duration::from_secs_f64((wait - 1e-9).ceil().max(1.0)))
-        }
+        let bucket = table
+            .buckets
+            .entry(key)
+            .or_insert_with(|| Bucket::new(self.burst, now));
+        bucket.take(now, self.per_second, self.burst)
     }
 
     #[cfg(test)]
@@ -306,14 +319,37 @@ impl Limiter {
     }
 }
 
+/// A token bucket per client address: `per_minute` requests a minute, with a
+/// burst of the same size.
+pub(crate) struct Limiter(KeyedLimiter<Key>);
+
+impl Limiter {
+    pub(crate) fn new(per_minute: u32) -> Self {
+        Self::with_capacity(per_minute, MAX_BUCKETS)
+    }
+
+    fn with_capacity(per_minute: u32, capacity: usize) -> Self {
+        Self(KeyedLimiter::with_capacity(per_minute, capacity))
+    }
+
+    /// Take one token for this client, or say how long until one is free.
+    pub(crate) fn check(&self, ip: Option<IpAddr>, now: Instant) -> Result<(), Duration> {
+        self.0.check(key(ip), Key::Overflow, now)
+    }
+
+    #[cfg(test)]
+    fn tracked(&self) -> usize {
+        self.0.tracked()
+    }
+}
+
 /// A bucket keyed by an admin-token id, or one shared overflow bucket once
-/// the table is full: bounded-memory per-token admission
-/// limiting, with the same capped/sweep/overflow design as [`Limiter`]
-/// above, reused rather than duplicated as a second map-keyed-by-address
-/// type. Checked only *after* a token has already authenticated (the key
-/// here is never an attacker-chosen value pre-authentication: nothing
-/// before that point allocates an entry for an arbitrary unauthenticated
-/// token id), and before the attempt is started or dispatched.
+/// the table is full: bounded-memory per-token admission limiting, sharing the
+/// capped/sweep/overflow table with [`Limiter`]. Checked only *after* a token
+/// has already authenticated (the key here is never an attacker-chosen value
+/// pre-authentication: nothing before that point allocates an entry for an
+/// arbitrary unauthenticated token id), and before the attempt is started or
+/// dispatched.
 #[derive(Clone, Copy, Debug, Hash, PartialEq, Eq)]
 enum TokenKey {
     Token(Uuid),
@@ -322,18 +358,7 @@ enum TokenKey {
     Overflow,
 }
 
-#[derive(Default)]
-struct TokenTable {
-    buckets: HashMap<TokenKey, Bucket>,
-    swept: Option<Instant>,
-}
-
-pub(crate) struct TokenLimiter {
-    table: Mutex<TokenTable>,
-    per_second: f64,
-    burst: f64,
-    capacity: usize,
-}
+pub(crate) struct TokenLimiter(KeyedLimiter<TokenKey>);
 
 impl TokenLimiter {
     pub(crate) fn new(per_minute: u32) -> Self {
@@ -341,53 +366,19 @@ impl TokenLimiter {
     }
 
     fn with_capacity(per_minute: u32, capacity: usize) -> Self {
-        Self {
-            table: Mutex::default(),
-            per_second: f64::from(per_minute) / 60.0,
-            burst: f64::from(per_minute),
-            capacity,
-        }
+        Self(KeyedLimiter::with_capacity(per_minute, capacity))
     }
 
     /// Take one token for this admin-token id, or say how long until one is
     /// free. Identical sweep-then-overflow semantics to [`Limiter::check`].
     pub(crate) fn check(&self, token_id: Uuid, now: Instant) -> Result<(), Duration> {
-        let mut table = self.table.lock().unwrap_or_else(|e| e.into_inner());
-        let mut key = TokenKey::Token(token_id);
-        if !table.buckets.contains_key(&key) && table.buckets.len() >= self.capacity {
-            if table
-                .swept
-                .is_none_or(|at| now.saturating_duration_since(at) >= SWEEP_EVERY)
-            {
-                table.swept = Some(now);
-                let (rate, burst) = (self.per_second, self.burst);
-                table.buckets.retain(|_, b| {
-                    b.tokens + now.saturating_duration_since(b.updated).as_secs_f64() * rate < burst
-                });
-            }
-            if table.buckets.len() >= self.capacity {
-                key = TokenKey::Overflow;
-            }
-        }
-        let bucket = table.buckets.entry(key).or_insert(Bucket {
-            tokens: self.burst,
-            updated: now,
-        });
-        let elapsed = now.saturating_duration_since(bucket.updated).as_secs_f64();
-        bucket.tokens = (bucket.tokens + elapsed * self.per_second).min(self.burst);
-        bucket.updated = now;
-        if bucket.tokens >= 1.0 {
-            bucket.tokens -= 1.0;
-            Ok(())
-        } else {
-            let wait = (1.0 - bucket.tokens) / self.per_second;
-            Err(Duration::from_secs_f64((wait - 1e-9).ceil().max(1.0)))
-        }
+        self.0
+            .check(TokenKey::Token(token_id), TokenKey::Overflow, now)
     }
 
     #[cfg(test)]
     fn tracked(&self) -> usize {
-        self.table.lock().unwrap().buckets.len()
+        self.0.tracked()
     }
 }
 
@@ -407,27 +398,17 @@ pub(crate) struct ReplicaLimiter {
 impl ReplicaLimiter {
     pub(crate) fn new(per_minute: u32) -> Self {
         Self {
-            bucket: Mutex::new(Bucket {
-                tokens: f64::from(per_minute),
-                updated: Instant::now(),
-            }),
+            bucket: Mutex::new(Bucket::new(f64::from(per_minute), Instant::now())),
             per_second: f64::from(per_minute) / 60.0,
             burst: f64::from(per_minute),
         }
     }
 
     pub(crate) fn check(&self, now: Instant) -> Result<(), Duration> {
-        let mut bucket = self.bucket.lock().unwrap_or_else(|e| e.into_inner());
-        let elapsed = now.saturating_duration_since(bucket.updated).as_secs_f64();
-        bucket.tokens = (bucket.tokens + elapsed * self.per_second).min(self.burst);
-        bucket.updated = now;
-        if bucket.tokens >= 1.0 {
-            bucket.tokens -= 1.0;
-            Ok(())
-        } else {
-            let wait = (1.0 - bucket.tokens) / self.per_second;
-            Err(Duration::from_secs_f64((wait - 1e-9).ceil().max(1.0)))
-        }
+        self.bucket
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take(now, self.per_second, self.burst)
     }
 }
 

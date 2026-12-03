@@ -645,6 +645,12 @@ impl<'ast> Visit<'ast> for Finder<'_> {
         } else if label_set {
             self.record("label set", item);
         }
+        if self.path == "otlp.rs"
+            && let syn::Item::Const(c) = item
+            && name(&c.ident) == "SERVICE_NAME"
+        {
+            self.record("service name", c);
+        }
         visit::visit_item(self, item);
     }
 
@@ -691,7 +697,13 @@ impl<'ast> Visit<'ast> for Finder<'_> {
             ) | (
                 "metrics.rs",
                 "bounded" | "denial_scope" | "admission_outcome"
-            ) | ("otlp.rs", "resource_attributes")
+            ) | (
+                "otlp.rs",
+                "resource_attributes"
+                    | "audit_resource_attributes"
+                    | "string_attribute"
+                    | "int_attribute"
+            )
                 | ("metrics_export.rs", "impl Encoder::envelope")
                 | ("ops_log.rs", "impl Exporter::body")
                 | (

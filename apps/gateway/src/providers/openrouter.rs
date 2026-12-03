@@ -36,8 +36,8 @@ use super::{
 };
 use crate::inference::{error::InferenceError, evidence, types::*};
 
+use super::framing::{BODY_LIMIT, bearer_header, body_bytes};
 pub const BASE: &str = "https://openrouter.ai/api/v1";
-const BODY_LIMIT: usize = 4 * 1024 * 1024;
 
 type Result<T> = std::result::Result<T, InferenceError>;
 
@@ -254,10 +254,7 @@ impl OpenRouterAdapter {
             return Err(InferenceError::Configuration);
         }
         let secret = self.resolver.resolve(&target.credential_ref)?;
-        let mut auth = HeaderValue::from_str(&format!("Bearer {}", secret.expose()))
-            .map_err(|_| InferenceError::Configuration)?;
-        auth.set_sensitive(true);
-        Ok(auth)
+        bearer_header(&secret)
     }
     /// The server-configured attribution headers.
     fn attributed(&self, mut builder: reqwest::RequestBuilder) -> reqwest::RequestBuilder {
@@ -314,12 +311,7 @@ impl OpenRouterAdapter {
 }
 
 fn transport(error: reqwest::Error) -> InferenceError {
-    crate::egress::UpstreamClient::Openrouter.lost_before_response(&error);
-    if error.is_timeout() {
-        InferenceError::Timeout
-    } else {
-        InferenceError::UpstreamUnavailable
-    }
+    super::framing::send_error(crate::egress::UpstreamClient::Openrouter)(error)
 }
 
 /// Status (or embedded `error.code`) to a sanitized error kind.
@@ -399,22 +391,7 @@ fn stream_embedded_error(value: &Value, messages: bool) -> Result<()> {
 }
 
 async fn read(response: reqwest::Response) -> Result<Vec<u8>> {
-    read_limit(response, BODY_LIMIT).await
-}
-async fn read_limit(response: reqwest::Response, limit: usize) -> Result<Vec<u8>> {
-    if response.content_length().is_some_and(|n| n > limit as u64) {
-        return Err(InferenceError::InvalidUpstream);
-    }
-    let mut bytes = Vec::new();
-    let mut stream = response.bytes_stream();
-    while let Some(chunk) = stream.next().await {
-        let chunk = chunk.map_err(transport)?;
-        if chunk.len() > limit.saturating_sub(bytes.len()) {
-            return Err(InferenceError::InvalidUpstream);
-        }
-        bytes.extend_from_slice(&chunk);
-    }
-    Ok(bytes)
+    body_bytes(response, BODY_LIMIT).await
 }
 
 #[derive(Deserialize)]
@@ -594,7 +571,7 @@ impl ProviderAdapter for OpenRouterAdapter {
             ))
         } else {
             ProviderOutput::Complete(Box::new(decode_chat(
-                &read_limit(response, request.response_limit()).await?,
+                &body_bytes(response, request.response_limit()).await?,
                 request.messages_options.is_some(),
             )?))
         };

@@ -54,19 +54,12 @@ pub fn boundary(content_type: &str) -> Option<String> {
     })
 }
 
-fn find(hay: &[u8], needle: &[u8]) -> Option<usize> {
-    if needle.is_empty() || hay.len() < needle.len() {
-        return None;
-    }
-    hay.windows(needle.len()).position(|w| w == needle)
-}
-
 /// Incremental reader over a request body stream.
 pub struct FormReader<S> {
     body: S,
     buf: Vec<u8>,
     /// `\r\n--boundary`
-    delimiter: Vec<u8>,
+    delimiter: memchr::memmem::Finder<'static>,
     eof: bool,
     part_done: bool,
     finished: bool,
@@ -80,10 +73,11 @@ where
     S: Stream<Item = Result<Bytes, E>> + Unpin + Send + 'static,
 {
     pub fn new(body: S, boundary: &str, max_bytes: u64) -> Self {
+        let delimiter = format!("\r\n--{boundary}");
         Self {
             body,
             buf: Vec::new(),
-            delimiter: format!("\r\n--{boundary}").into_bytes(),
+            delimiter: memchr::memmem::Finder::new(delimiter.as_bytes()).into_owned(),
             eof: false,
             part_done: true,
             finished: false,
@@ -124,7 +118,7 @@ where
             return Err(BAD);
         }
         if !self.started {
-            let first = self.delimiter[2..].to_vec();
+            let first = self.delimiter.needle()[2..].to_vec();
             while self.buf.len() < first.len() {
                 if !self.fill().await? {
                     return Err(BAD);
@@ -160,7 +154,7 @@ where
         }
         self.buf.drain(..2);
         let end = loop {
-            if let Some(end) = find(&self.buf, b"\r\n\r\n") {
+            if let Some(end) = memchr::memmem::find(&self.buf, b"\r\n\r\n") {
                 break end;
             }
             if self.buf.len() > MAX_HEADER_BYTES || !self.fill().await? {
@@ -183,14 +177,14 @@ where
             return Ok(None);
         }
         loop {
-            if let Some(pos) = find(&self.buf, &self.delimiter) {
+            if let Some(pos) = self.delimiter.find(&self.buf) {
                 let data: Vec<u8> = self.buf.drain(..pos).collect();
-                self.buf.drain(..self.delimiter.len());
+                self.buf.drain(..self.delimiter.needle().len());
                 self.part_done = true;
                 return Ok((!data.is_empty()).then(|| Bytes::from(data)));
             }
             // Keep a possible partial delimiter at the tail.
-            let keep = self.delimiter.len() - 1;
+            let keep = self.delimiter.needle().len() - 1;
             if self.buf.len() > keep {
                 let n = self.buf.len() - keep;
                 let data: Vec<u8> = self.buf.drain(..n).collect();
