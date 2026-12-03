@@ -777,6 +777,55 @@ class ObjectStoreTests(unittest.TestCase):
                 self.client.list("backups", "gw/")
         self.assertIn("continuation token is larger", str(raised.exception))
 
+        # Per-key byte cap and cumulative retained key-byte cap prevent multi-page OOM.
+        oversized_key = "k" * (backup.MAX_LIST_KEY_BYTES + 1)
+        oversized_key_xml = (
+            f'<?xml version="1.0"?><ListBucketResult><IsTruncated>false</IsTruncated>'
+            f'<Contents><Key>{oversized_key}</Key><Size>1</Size></Contents></ListBucketResult>'
+        ).encode()
+        with mock.patch.object(self.client, "_send", return_value=(fake_conn, fake_resp)), \
+             mock.patch.object(self.client, "_read", side_effect=lambda _r, _op, sink: sink(oversized_key_xml)):
+            with self.assertRaises(backup.BackupError) as raised:
+                self.client.list("backups", "gw/")
+        self.assertIn("key larger than expected", str(raised.exception))
+
+        pages = iter([
+            (
+                b'<?xml version="1.0"?><ListBucketResult><IsTruncated>true</IsTruncated>'
+                b'<Contents><Key>gw/1234567890</Key><Size>1</Size></Contents>'
+                b'<NextContinuationToken>p2</NextContinuationToken></ListBucketResult>'
+            ),
+            (
+                b'<?xml version="1.0"?><ListBucketResult><IsTruncated>false</IsTruncated>'
+                b'<Contents><Key>gw/1234567890</Key><Size>1</Size></Contents></ListBucketResult>'
+            ),
+        ])
+        with mock.patch.object(self.client, "_send", return_value=(fake_conn, fake_resp)), \
+             mock.patch.object(self.client, "_read", side_effect=lambda _r, _op, sink: sink(next(pages))):
+            with self.assertRaises(backup.BackupError) as raised:
+                self.client.list("backups", "gw/", key_bytes_limit=20)
+        self.assertIn("too many objects", str(raised.exception))
+
+        # Missing/empty <Key> and negative, underscore, signed, or non-ASCII <Size> are refused.
+        for bad_entry in (
+            b"<Contents><Size>1</Size></Contents>",
+            b"<Contents><Key></Key><Size>1</Size></Contents>",
+            b"<Contents><Key>gw/a</Key><Size>-42</Size></Contents>",
+            b"<Contents><Key>gw/a</Key><Size>1_000</Size></Contents>",
+            b"<Contents><Key>gw/a</Key><Size>+1</Size></Contents>",
+            "<Contents><Key>gw/a</Key><Size>\u0661\u0662\u0663</Size></Contents>".encode("utf-8"),
+        ):
+            bad_xml = (
+                b'<?xml version="1.0"?><ListBucketResult><IsTruncated>false</IsTruncated>'
+                + bad_entry
+                + b"</ListBucketResult>"
+            )
+            with mock.patch.object(self.client, "_send", return_value=(fake_conn, fake_resp)), \
+                 mock.patch.object(self.client, "_read", side_effect=lambda _r, _op, sink: sink(bad_xml)):
+                with self.assertRaises(backup.BackupError) as raised:
+                    self.client.list("backups", "gw/")
+            self.assertIn("unreadable response", str(raised.exception))
+
 
 @unittest.skipUnless(os.environ.get("BACKUP_TEST_DATABASE_URL"), "set BACKUP_TEST_DATABASE_URL to a disposable loopback server")
 class DisposableDatabaseTests(unittest.TestCase):

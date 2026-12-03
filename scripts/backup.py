@@ -72,7 +72,10 @@ MAX_SINGLE_PUT = 5 * 1024 ** 3
 MAX_MANIFEST_BYTES = 1 << 20
 MAX_LIST_PAGE_BYTES = 8 << 20
 MAX_LIST_OBJECTS = 100_000
+MAX_LIST_KEY_BYTES = 1024
+MAX_LIST_KEY_TOTAL_BYTES = 16 << 20
 MAX_CONTINUATION_TOKEN_BYTES = 4096
+DECIMAL_UINT = re.compile(r"[0-9]+")
 
 
 def _parse_s3_xml(raw):
@@ -857,11 +860,12 @@ class S3:
         finally:
             connection.close()
 
-    def list(self, bucket, prefix, page_limit=None, object_limit=None):
+    def list(self, bucket, prefix, page_limit=None, object_limit=None, key_bytes_limit=None):
         """Objects directly under prefix: [{key, size}] (ListObjectsV2, delimiter '/')."""
         limit = MAX_LIST_PAGE_BYTES if page_limit is None else page_limit
         max_objects = MAX_LIST_OBJECTS if object_limit is None else object_limit
-        objects, token, seen_tokens = [], None, set()
+        max_key_bytes = MAX_LIST_KEY_TOTAL_BYTES if key_bytes_limit is None else key_bytes_limit
+        objects, token, seen_tokens, retained_key_bytes = [], None, set(), 0
         for _ in range(10000):
             query = {"list-type": "2", "prefix": prefix, "delimiter": "/"}
             if token:
@@ -883,7 +887,19 @@ class S3:
                 for item in root.findall("{*}Contents"):
                     if len(objects) >= max_objects:
                         raise BackupError("S3 list returned too many objects")
-                    objects.append({"key": item.findtext("{*}Key"), "size": int(item.findtext("{*}Size"))})
+                    key = item.findtext("{*}Key")
+                    size_text = item.findtext("{*}Size")
+                    if not isinstance(key, str) or not key:
+                        raise BackupError("S3 list returned an unreadable response")
+                    key_bytes = len(key.encode("utf-8"))
+                    if key_bytes > MAX_LIST_KEY_BYTES:
+                        raise BackupError("S3 list returned a key larger than expected")
+                    if retained_key_bytes + key_bytes > max_key_bytes:
+                        raise BackupError("S3 list returned too many objects")
+                    if not isinstance(size_text, str) or not DECIMAL_UINT.fullmatch(size_text):
+                        raise BackupError("S3 list returned an unreadable response")
+                    retained_key_bytes += key_bytes
+                    objects.append({"key": key, "size": int(size_text)})
                 truncated = (root.findtext("{*}IsTruncated") or "").strip().lower() == "true"
                 token = root.findtext("{*}NextContinuationToken")
             except BackupError:
@@ -894,11 +910,13 @@ class S3:
                 return objects
             if not token:
                 raise BackupError("S3 list is truncated without a continuation token")
-            if len(token.encode("utf-8")) > MAX_CONTINUATION_TOKEN_BYTES:
+            token_bytes = token.encode("utf-8")
+            if len(token_bytes) > MAX_CONTINUATION_TOKEN_BYTES:
                 raise BackupError("S3 list continuation token is larger than expected")
-            if token in seen_tokens:
+            token_digest = hashlib.sha256(token_bytes).digest()
+            if token_digest in seen_tokens:
                 raise BackupError("S3 list repeated a continuation token")
-            seen_tokens.add(token)
+            seen_tokens.add(token_digest)
         raise BackupError("S3 list returned too many pages")
 
 
