@@ -15,6 +15,9 @@ CONTROL = Path(__file__).resolve().parent
 spec = importlib.util.spec_from_file_location("oci_layout", CONTROL / "oci-layout.py")
 layout = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(layout)
+tags_spec = importlib.util.spec_from_file_location("publication_tags", CONTROL / "publication-tags.py")
+publication_tags = importlib.util.module_from_spec(tags_spec)
+tags_spec.loader.exec_module(publication_tags)
 
 
 def read(path):
@@ -42,7 +45,9 @@ def document(path, expected):
     return raw, value
 
 
-def verify(metadata, amd64, digest_amd64, arm64, digest_arm64, published, candidate):
+def verify(metadata, amd64, digest_amd64, arm64, digest_arm64, published, candidate,
+           annotations=None, ref=None, sha=None, repository=None):
+    expected_annotations = publication_tags.validate_annotations(annotations, ref, sha, repository)
     meta = layout._json(read(metadata))
     layout._require(type(meta) is dict and "containerimage.descriptor" in meta,
                     "missing native creation descriptor")
@@ -51,6 +56,9 @@ def verify(metadata, amd64, digest_amd64, arm64, digest_arm64, published, candid
     raw, index = document(published, candidate)
     layout._require(descriptor["digest"] == candidate and descriptor["size"] == len(raw),
                     "creation descriptor mismatch")
+    published_annotations = index.get("annotations")
+    layout._require(type(published_annotations) is dict and published_annotations == expected_annotations,
+                    "published index annotations do not match validated expectations")
     approved = []
     for path, expected, arch in ((amd64, digest_amd64, "amd64"),
                                  (arm64, digest_arm64, "arm64")):
@@ -72,8 +80,14 @@ def verify(metadata, amd64, digest_amd64, arm64, digest_arm64, published, candid
 def main():
     try:
         layout._require(len(sys.argv) == 8, "expected metadata and three file/digest pairs")
-        verify(*sys.argv[1:])
-    except (ValueError, OSError):
+        verify(
+            *sys.argv[1:],
+            annotations=os.environ["ANNOTATIONS"],
+            ref=os.environ["GITHUB_REF"],
+            sha=os.environ["GITHUB_SHA"],
+            repository=os.environ["GITHUB_REPOSITORY"],
+        )
+    except (KeyError, ValueError, OSError):
         print("oci-index: validation failed", file=sys.stderr)
         return 1
     return 0

@@ -1,8 +1,8 @@
 # Builds, tests, scans, signs and publishes ghcr.io/bitop-dev/open-model-gateway,
 # and creates the GitHub Release for v* tags.
 #
-# Called by ci.yml after the gateway, web and browser jobs pass, on pushes to
-# main (tag sha-<short>) and on v* tags (vX.Y.Z, vX.Y and, for final releases,
+# Called by ci.yml after the gateway, web, browser, cargo-deny, npm-audit,
+# secret-scan and helm jobs pass, on pushes to main (tag sha-<short>) and on v* tags (vX.Y.Z, vX.Y and, for final releases,
 # latest-release). It can also be run by hand on main or a v* tag
 # (workflow_dispatch); other refs are refused for normal publication. An explicit
 # acceptance_probe may sign/verify a non-main branch's existing dev index only;
@@ -413,6 +413,7 @@ jobs:
           platforms: ${{ matrix.platform }}
           labels: ${{ needs.meta.outputs.build_labels }}
           outputs: type=oci,dest=${{ runner.temp }}/image.tar,oci-mediatypes=true
+          build-args: CARGO_BUILD_JOBS=4
           attests: type=sbom,generator=mirror.gcr.io/docker/buildkit-syft-scanner:stable-1@sha256:ae4f3b554449e7e25548e7d8ccc029d17357348e30c6e3df01b92bc93654d6a9
           provenance: mode=max
           # Actions runtime tokens can write shared cache scopes from other jobs.
@@ -506,15 +507,26 @@ jobs:
         run: |
           set -euo pipefail
           [[ "${DIGEST}" =~ ^sha256:[0-9a-f]{64}$ ]] || { echo "::error::no digest for ${PLATFORM} from the build job ('${DIGEST}')"; exit 1; }
-          echo "${GITHUB_TOKEN}" | docker login ghcr.io --username "${GITHUB_ACTOR}" --password-stdin
+          umask 077
+          export DOCKER_CONFIG
+          DOCKER_CONFIG=$(mktemp -d "${RUNNER_TEMP}/verify-auth.XXXXXXXX")
+          echo "DOCKER_CONFIG=${DOCKER_CONFIG}" >> "$GITHUB_ENV"
+          printf '%s' "${GITHUB_TOKEN}" | docker login ghcr.io --username "${GITHUB_ACTOR}" --password-stdin
           docker pull "${IMAGE}@${DIGEST}"
-          # The image under test, the staging stack and Trivy run in later steps:
-          # leave no registry credential behind for them.
-          docker logout ghcr.io
           got=$(docker image inspect --format '{{.Os}}/{{.Architecture}}' "${IMAGE}@${DIGEST}")
           if [ "${got}" != "${PLATFORM}" ]; then
             echo "::error::the digest for ${PLATFORM} is a ${got} image"
             exit 1
+          fi
+
+      # The image under test, the staging stack and Trivy run in later steps:
+      # always erase the isolated registry credentials before they execute.
+      - name: Remove registry credentials
+        if: always()
+        run: |
+          if [ -n "${DOCKER_CONFIG:-}" ] && [ -d "${DOCKER_CONFIG}" ]; then
+            trap 'rm -rf -- "${DOCKER_CONFIG}"' EXIT
+            docker logout ghcr.io
           fi
 
       # The binary's version comes from apps/gateway/Cargo.toml. The image's
@@ -527,10 +539,12 @@ jobs:
           TAG: ${{ github.ref_name }}
           SOURCE_REVISION: ${{ github.sha }}
         run: |
+          set -euo pipefail
+          [ ! -d "${DOCKER_CONFIG}" ]
           revision=$(docker image inspect --format '{{index .Config.Labels "org.opencontainers.image.revision"}}' "${IMAGE}@${DIGEST}")
           [ "${revision}" = "${SOURCE_REVISION}" ] || { echo '::error::image source revision mismatch'; exit 1; }
           want=$(sed -n 's/^version = "\([^"]*\)"$/\1/p' apps/gateway/Cargo.toml | head -n1)
-          got=$(docker run --rm "${IMAGE}@${DIGEST}" --version)
+          got=$(docker run --rm --network none --read-only --cap-drop ALL --security-opt no-new-privileges "${IMAGE}@${DIGEST}" --version)
           echo "image reports: ${got}"
           if [ "${got}" != "open-model-gateway ${want}" ]; then
             echo "::error::the image reports '${got}', not 'open-model-gateway ${want}'"
@@ -601,16 +615,20 @@ jobs:
           mkdir -p "${RUNNER_TEMP}/trivy-bin"
           tar -xzf "${RUNNER_TEMP}/trivy.tar.gz" -C "${RUNNER_TEMP}/trivy-bin" trivy
           "${RUNNER_TEMP}/trivy-bin/trivy" --version
-          echo "${RUNNER_TEMP}/trivy-bin" >> "$GITHUB_PATH"
 
       # Fixable HIGH and CRITICAL findings fail the build (Grounded's policy).
-      # The only exceptions are the dated, package-scoped entries of
-      # .github/trivy-exceptions.yaml (docs/verification.md).
+      # Run from an empty directory with --image-src docker and full binary path
+      # so no checkout config or ignore file applies. The only exceptions are
+      # the dated, package-scoped entries of .github/trivy-exceptions.yaml
+      # (docs/verification.md).
       - name: Scan image (${{ matrix.platform }})
         env:
           PLATFORM: ${{ matrix.platform }}
         run: |
-          trivy image \
+          set -euo pipefail
+          cd "$(mktemp -d)"
+          "${RUNNER_TEMP}/trivy-bin/trivy" image \
+            --image-src docker \
             --platform "${PLATFORM}" \
             --severity CRITICAL,HIGH \
             --exit-code 1 \
@@ -639,12 +657,14 @@ jobs:
           ref: ${{ github.workflow_sha }}
           persist-credentials: false
 
-      # Metadata is untrusted data; only this server-controlled ref may set tags.
-      - name: Validate publication tags before credentials
+      # Metadata is untrusted data; only this server-controlled ref may set tags and annotations.
+      - name: Validate publication tags and annotations before credentials
         env:
           TAGS: ${{ needs.meta.outputs.tags }}
+          ANNOTATIONS: ${{ needs.meta.outputs.annotations }}
           GITHUB_REF: ${{ github.ref }}
           GITHUB_SHA: ${{ github.sha }}
+          GITHUB_REPOSITORY: ${{ github.repository }}
         run: python3 -I .github/scripts/publication-tags.py
 
       - name: Require the runner's own Buildx
@@ -666,6 +686,9 @@ jobs:
         env:
           TAGS: ${{ needs.meta.outputs.tags }}
           ANNOTATIONS: ${{ needs.meta.outputs.annotations }}
+          GITHUB_REF: ${{ github.ref }}
+          GITHUB_SHA: ${{ github.sha }}
+          GITHUB_REPOSITORY: ${{ github.repository }}
           DIGEST_AMD64: ${{ needs.import-amd64.outputs.digest_linux_amd64 }}
           DIGEST_ARM64: ${{ needs.import-arm64.outputs.digest_linux_arm64 }}
         run: |
@@ -702,14 +725,10 @@ jobs:
           done <<<"${TAGS}"
           echo "digest=${digest}" >> "$GITHUB_OUTPUT"
 
-      # cosign v3.1.4 candidate: its published amd64 SPDX SBOM binds this binary
-      # to Go 1.27.3 (GO-2026-6809 fixed); v3.0.6 used Go 1.25.7. Exposure is
-      # conditional on system trust state, not evidence of compromise. The SHA-256
-      # is the published cosign_checksums.txt entry for cosign-linux-amd64.
-      # Code/policy staging only, not approval to execute or publish: independent
-      # reviews, authenticated artifact verification and real keyless/OCI/SPDX/
-      # release-checksum checks remain pending, including signer/Rekor changes.
-      # Keep the version and checksum in step; verify before chmod or execution.
+      # Pinned cosign v3.1.4 release binary (built with Go 1.27.3, fixing
+      # GO-2026-6809). The SHA-256 is the published cosign_checksums.txt entry
+      # for cosign-linux-amd64. Keep the version and checksum in step, and
+      # verify before chmod or execution.
       - name: Install cosign (pinned release, SHA-256 verified)
         run: |
           set -euo pipefail

@@ -69,6 +69,7 @@ EMPTY_SHA256 = hashlib.sha256(b"").hexdigest()
 # Single-request PUT limit of S3; multipart upload is not implemented.
 MAX_SINGLE_PUT = 5 * 1024 ** 3
 MAX_MANIFEST_BYTES = 1 << 20
+MAX_LIST_PAGE_BYTES = 8 << 20
 
 
 class BackupError(Exception):
@@ -342,8 +343,7 @@ def encrypted_dump(pg, archive, recipients):
     for recipient in recipients:
         command += ["-r", recipient]
     digest, size = hashlib.sha256(), 0
-    with archive.open("xb") as output:
-        archive.chmod(0o600)
+    with exclusive_file(archive) as output:
         try:
             age = subprocess.Popen(command, stdin=subprocess.PIPE, stdout=output, stderr=subprocess.DEVNULL)
         except FileNotFoundError:
@@ -420,8 +420,7 @@ def backup(pg, out_dir, now=None, recipients=None):
         if recipients:
             plain_sha, plain_bytes = encrypted_dump(pg, dump, recipients)
         else:
-            with dump.open("xb") as output:
-                dump.chmod(0o600)
+            with exclusive_file(dump) as output:
                 pg.dump(output)
         # The archive must describe the same lineage (no concurrent migrate).
         if read_lineage(pg)["migrations"] != lineage["migrations"]:
@@ -452,8 +451,7 @@ def backup(pg, out_dir, now=None, recipients=None):
             **details,
             **lineage,
         }
-        with manifest_path.open("x") as handle:
-            manifest_path.chmod(0o600)
+        with exclusive_file(manifest_path, "w") as handle:
             handle.write(json.dumps(manifest, indent=2, sort_keys=True) + "\n")
     except BaseException:
         dump.unlink(missing_ok=True)
@@ -839,17 +837,24 @@ class S3:
         finally:
             connection.close()
 
-    def list(self, bucket, prefix):
+    def list(self, bucket, prefix, page_limit=None):
         """Objects directly under prefix: [{key, size}] (ListObjectsV2, delimiter '/')."""
+        limit = MAX_LIST_PAGE_BYTES if page_limit is None else page_limit
         objects, token = [], None
         for _ in range(10000):
             query = {"list-type": "2", "prefix": prefix, "delimiter": "/"}
             if token:
                 query["continuation-token"] = token
             data = bytearray()
+
+            def sink(block):
+                data.extend(block)
+                if len(data) > limit:
+                    raise BackupError("S3 list response is larger than expected")
+
             connection, response = self._send("GET", bucket, "", "list", query=query)
             try:
-                self._read(response, "list", data.extend)
+                self._read(response, "list", sink)
             finally:
                 connection.close()
             try:
@@ -924,13 +929,18 @@ def upload(client, manifest_path, bucket, prefix, allow_plaintext=False):
     return name
 
 
-def exclusive_file(path):
+def exclusive_file(path, mode="wb"):
     try:
         fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
     except FileExistsError:
         raise BackupError(f"{path.name} already exists in the output directory; refusing to overwrite") from None
-    os.fchmod(fd, 0o600)
-    return os.fdopen(fd, "wb")
+    try:
+        os.fchmod(fd, 0o600)
+        kwargs = {"encoding": "utf-8"} if "b" not in mode else {}
+        return os.fdopen(fd, mode, **kwargs)
+    except BaseException:
+        os.close(fd)
+        raise
 
 
 def download(client, bucket, prefix, name, out_dir):

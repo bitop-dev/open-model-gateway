@@ -230,6 +230,31 @@ class UnitTests(unittest.TestCase):
             self.assertIn("not found", result.stderr)
             self.assertEqual([p for p in Path(folder).iterdir() if p.suffix == ".dump"], [])
 
+    def test_backup_creates_files_atomically_with_0600_mode(self):
+        with tempfile.TemporaryDirectory() as folder:
+            out = Path(folder) / "out"
+            opens = []
+            real_open = os.open
+
+            def spy_open(path, flags, mode=0o777, *args, **kwargs):
+                if Path(path).parent == out:
+                    opens.append((Path(path), flags, mode))
+                return real_open(path, flags, mode, *args, **kwargs)
+
+            old_umask = os.umask(0)
+            try:
+                with mock.patch("os.open", side_effect=spy_open), \
+                     mock.patch.object(Path, "chmod", side_effect=AssertionError("chmod after open leaks a TOCTOU window")):
+                    manifest_path = backup.backup(FakePostgres(), out)
+            finally:
+                os.umask(old_umask)
+            manifest = json.loads(manifest_path.read_text())
+            dump = out / manifest["file"]
+            expected_flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL
+            self.assertEqual([(p, f, m) for p, f, m in opens], [(dump, expected_flags, 0o600), (manifest_path, expected_flags, 0o600)])
+            self.assertEqual(stat.S_IMODE(dump.stat().st_mode), 0o600)
+            self.assertEqual(stat.S_IMODE(manifest_path.stat().st_mode), 0o600)
+
 
 def age_identity(folder, name="identity.txt"):
     """A fresh age identity file and its public key. age is required, never skipped."""
@@ -385,6 +410,29 @@ class EncryptedBackupTests(unittest.TestCase):
             backup.backup(FakePostgres(payload=b"PGDMP" + b"x" * (2 << 20)), self.out, recipients=[bogus])
         self.assertIn("age could not encrypt", str(raised.exception))
         self.assertEqual(list(self.out.iterdir()), [])
+
+    def test_encrypted_backup_creates_files_atomically_with_0600_mode(self):
+        opens = []
+        real_open = os.open
+
+        def spy_open(path, flags, mode=0o777, *args, **kwargs):
+            if Path(path).parent == self.out:
+                opens.append((Path(path), flags, mode))
+            return real_open(path, flags, mode, *args, **kwargs)
+
+        old_umask = os.umask(0)
+        try:
+            with mock.patch("os.open", side_effect=spy_open), \
+                 mock.patch.object(Path, "chmod", side_effect=AssertionError("chmod after open leaks a TOCTOU window")):
+                manifest_path = backup.backup(FakePostgres(payload=b"PGDMP encrypted payload"), self.out, recipients=[self.recipient])
+        finally:
+            os.umask(old_umask)
+        manifest = json.loads(manifest_path.read_text())
+        archive = self.out / manifest["file"]
+        expected_flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL
+        self.assertEqual([(p, f, m) for p, f, m in opens], [(archive, expected_flags, 0o600), (manifest_path, expected_flags, 0o600)])
+        self.assertEqual(stat.S_IMODE(archive.stat().st_mode), 0o600)
+        self.assertEqual(stat.S_IMODE(manifest_path.stat().st_mode), 0o600)
 
 
 class FakeS3:
@@ -673,6 +721,15 @@ class ObjectStoreTests(unittest.TestCase):
             output = result.stdout + result.stderr
             for secret in (FakeS3.ACCESS, FakeS3.SECRET, "session-token-never-printed", self.s3.endpoint):
                 self.assertNotIn(secret, output)
+
+    def test_list_rejects_oversized_xml_response(self):
+        manifest_path = self.encrypted()
+        backup.upload(self.client, manifest_path, "backups", "gw/")
+        self.assertEqual(len(self.client.list("backups", "gw/")), 2)
+        with mock.patch.object(backup, "MAX_LIST_PAGE_BYTES", 64):
+            with self.assertRaises(backup.BackupError) as raised:
+                self.client.list("backups", "gw/")
+        self.assertIn("larger than expected", str(raised.exception))
 
 
 @unittest.skipUnless(os.environ.get("BACKUP_TEST_DATABASE_URL"), "set BACKUP_TEST_DATABASE_URL to a disposable loopback server")
