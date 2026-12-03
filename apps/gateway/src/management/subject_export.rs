@@ -47,22 +47,55 @@ pub(super) fn routes() -> Router<Store> {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Range {
-    from: Option<CalendarDate>,
-    to: Option<CalendarDate>,
+    from: Option<String>,
+    to: Option<String>,
+}
+
+fn bad_range() -> ApiError {
+    ApiError(
+        StatusCode::BAD_REQUEST,
+        "Choose a range of up to 93 days, ending today or earlier",
+    )
 }
 
 /// `[from, to]` inclusive UTC days, at most 93; default the last 30.
-fn range(q: &Range) -> Result<(CalendarDate, CalendarDate), ApiError> {
+fn resolve_range(
+    from: Option<CalendarDate>,
+    to: Option<CalendarDate>,
+) -> Result<(CalendarDate, CalendarDate), ApiError> {
     let today = UtcInstant::now().date_naive();
-    let to = q.to.unwrap_or(today);
-    let from = q.from.unwrap_or(to - Days::days(DEFAULT_DAYS - 1));
+    let to = to.unwrap_or(today);
+    let from = match from {
+        Some(from) => from,
+        None => to
+            .checked_sub_signed(Days::days(DEFAULT_DAYS - 1))
+            .ok_or_else(bad_range)?,
+    };
+    let next = to.checked_add_signed(Days::days(1)).ok_or_else(bad_range)?;
     if from > to || (to - from).whole_days() + 1 > MAX_DAYS || to > today {
-        return Err(ApiError(
-            StatusCode::BAD_REQUEST,
-            "Choose a range of up to 93 days, ending today or earlier",
-        ));
+        return Err(bad_range());
+    }
+    if !(1..=9999).contains(&from.year())
+        || !(1..=9999).contains(&next.year())
+        || from.midnight().is_err()
+        || next.midnight().is_err()
+    {
+        return Err(bad_range());
     }
     Ok((from, to))
+}
+
+fn range(q: &Range) -> Result<(CalendarDate, CalendarDate), ApiError> {
+    let from = q
+        .from
+        .as_deref()
+        .map(super::requests::strict_date)
+        .transpose()?;
+    let to =
+        q.to.as_deref()
+            .map(super::requests::strict_date)
+            .transpose()?;
+    resolve_range(from, to)
 }
 
 /// Rate-limit and audit an export (its own transaction, before reading).
@@ -182,8 +215,11 @@ async fn export_mine(
         .await?
         .ok_or_else(missing)?;
     let (start, end) = (
-        from.midnight().expect("midnight"),
-        (to + Days::days(1)).midnight().expect("midnight"),
+        from.midnight().map_err(|_| bad_range())?,
+        to.checked_add_signed(Days::days(1))
+            .ok_or_else(bad_range)?
+            .midnight()
+            .map_err(|_| bad_range())?,
     );
     let access_requests = capped(&mut tx, "SELECT id,workspace_id,workspace_name_at_request,model_id,model_name_at_request,target_kind,requested_role,status,reason,created_at,expires_at,decided_by,decided_at FROM access_requests WHERE requester=$1 ORDER BY created_at,id", LIST_CAP, |q|q.bind(me)).await?;
     let roles = capped(&mut tx, ROLES, LIST_CAP, |q| q.bind(me)).await?;
@@ -289,7 +325,7 @@ mod tests {
     #[test]
     fn ranges_are_bounded_and_end_today_or_earlier() {
         let today = UtcInstant::now().date_naive();
-        let q = |from: Option<CalendarDate>, to: Option<CalendarDate>| range(&Range { from, to });
+        let q = |from: Option<CalendarDate>, to: Option<CalendarDate>| resolve_range(from, to);
         assert_eq!(q(None, None).unwrap(), (today - Days::days(29), today));
         assert!(
             q(Some(today - Days::days(92)), Some(today)).is_ok(),
@@ -304,5 +340,36 @@ mod tests {
             "backwards"
         );
         assert!(q(None, Some(today + Days::days(1))).is_err(), "future");
+        let min = CalendarDate::new(CalendarDate::MIN_YEAR, 1, 1).unwrap();
+        let max = CalendarDate::new(CalendarDate::MAX_YEAR, 12, 31).unwrap();
+        assert!(q(None, Some(min)).is_err(), "min date underflow");
+        assert!(
+            q(Some(min), Some(min)).is_err(),
+            "explicit out-of-range min date is rejected without panicking"
+        );
+        assert!(q(None, Some(max)).is_err(), "max date overflow");
+        assert!(
+            q(Some(max), Some(max)).is_err(),
+            "explicit max date overflow"
+        );
+        for (from, to) in [
+            (None, Some("-262143-01-01")),
+            (Some("-262143-01-01"), Some("-262143-01-01")),
+            (None, Some("-5000-1-01")),
+            (Some("-99999-1-1"), Some("-99999-1-1")),
+            (None, Some("-4713-12-1")),
+            (None, Some("0000-01-01")),
+            (None, Some(" 2024-1-01")),
+            (None, Some("+262142-12-31")),
+            (None, Some("9999-12-31")),
+            (Some("2024-02-30"), None),
+        ] {
+            let err = range(&Range {
+                from: from.map(str::to_owned),
+                to: to.map(str::to_owned),
+            })
+            .unwrap_err();
+            assert_eq!(err.0, StatusCode::BAD_REQUEST, "{from:?}..{to:?}");
+        }
     }
 }

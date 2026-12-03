@@ -147,7 +147,12 @@ impl Runner {
     /// many were started.
     pub async fn tick(&self) -> JobResult<usize> {
         self.observe_queue().await;
-        let room = MAX_ACTIVE.saturating_sub(self.active.lock().expect("runner set").len());
+        let room = MAX_ACTIVE.saturating_sub(
+            self.active
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .len(),
+        );
         if room == 0 {
             return Ok(0);
         }
@@ -156,7 +161,7 @@ impl Runner {
         let running: Vec<Uuid> = self
             .active
             .lock()
-            .expect("runner set")
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
             .iter()
             .copied()
             .collect();
@@ -170,7 +175,12 @@ impl Runner {
         .await?;
         let started = claimed.len();
         for (job, fence) in claimed {
-            if !self.active.lock().expect("runner set").insert(job.id) {
+            if !self
+                .active
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .insert(job.id)
+            {
                 continue;
             }
             let runner = self.clone();
@@ -179,7 +189,11 @@ impl Runner {
                 if runner.run(job, fence).await.is_err() {
                     tracing::warn!(job_id = %id, "gateway-run batch interrupted; it resumes after its lease");
                 }
-                runner.active.lock().expect("runner set").remove(&id);
+                runner
+                    .active
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .remove(&id);
             });
         }
         Ok(started)

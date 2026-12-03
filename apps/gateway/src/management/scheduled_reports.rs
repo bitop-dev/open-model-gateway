@@ -390,19 +390,23 @@ async fn update(
     let cadence = b
         .cadence
         .as_deref()
-        .unwrap_or_else(|| old["cadence"].as_str().unwrap());
+        .or_else(|| old["cadence"].as_str())
+        .ok_or_else(invalid)?;
     let timezone = b
         .timezone
         .as_deref()
-        .unwrap_or_else(|| old["timezone"].as_str().unwrap());
+        .or_else(|| old["timezone"].as_str())
+        .ok_or_else(invalid)?;
     let time = b
         .delivery_time
         .as_deref()
-        .unwrap_or_else(|| old["delivery_time"].as_str().unwrap());
+        .or_else(|| old["delivery_time"].as_str())
+        .ok_or_else(invalid)?;
     let state = b
         .state
         .as_deref()
-        .unwrap_or_else(|| old["state"].as_str().unwrap());
+        .or_else(|| old["state"].as_str())
+        .ok_or_else(invalid)?;
     let old_users: Vec<Uuid> =
         serde_json::from_value(old["recipient_user_ids"].clone()).map_err(|_| invalid())?;
     let recipients_set = b.recipient_user_ids.is_some();
