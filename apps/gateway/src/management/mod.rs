@@ -463,3 +463,25 @@ async fn workspace_audit(
     tx.commit().await?;
     Ok(Json(json!({"data":data})))
 }
+
+/// Exclusive catalog write transaction targeting one or more users: acquires
+/// the exclusive catalog and installation locks, checks live admin role
+/// without an early User-scope lock, merges the targets' authority scopes
+/// (personal workspaces, users, key lineages) with any admin token's owner
+/// scope in one canonical `governance::locks::exclusive` call, and finishes
+/// token revalidation. Holding the exclusive catalog lock also serializes
+/// against shared-catalog handlers such as admin-token create/revoke so user
+/// row locks and token row locks never form an AB-BA cycle.
+pub(super) async fn catalog_user_write_tx<'a>(
+    s: &'a Store,
+    u: &impl Actor,
+    users: &[Uuid],
+) -> Result<Transaction<'a, Postgres>, ApiError> {
+    let mut tx = crate::db::begin(&s.pool).await?;
+    resources::catalog_lock(&mut tx, true).await?;
+    resources::installation_lock(&mut tx).await?;
+    resources::platform_write_role_only(&mut tx, u.user_id()).await?;
+    crate::lifecycle::lock_users_with(&mut tx, users, resources::owner_scope(u)).await?;
+    resources::revalidate_admin_token_locked(&mut tx, u).await?;
+    Ok(tx)
+}
