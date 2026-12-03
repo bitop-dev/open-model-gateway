@@ -107,11 +107,12 @@ fn api_purpose(
 pub(crate) const QUOTA_SQL: &str = "SELECT least(CASE WHEN o.workspace_id IS NOT NULL THEN o.storage_bytes ELSE t.storage_bytes END,l.storage_bytes) FROM workspaces w LEFT JOIN workspace_platform_policy_overrides o ON o.workspace_id=w.id LEFT JOIN workspace_type_policies t ON t.kind=w.kind LEFT JOIN workspace_local_policies l ON l.workspace_id=w.id WHERE w.id=$1";
 
 /// Bytes counted against workspace `$1`'s quota, excluding file `$2`: live
-/// (committed, unexpired, undeleted) sizes plus reservations of uploads in
-/// progress (pending rows younger than the sweeper's one-day cutoff).
+/// (committed, unexpired, undeleted) sizes plus reservations of active uploads
+/// in progress (unexpired pending rows younger than the sweeper's one-day
+/// cutoff).
 fn used_sql() -> String {
     format!(
-        "SELECT coalesce(sum(CASE WHEN f.committed_at IS NOT NULL THEN f.size_bytes ELSE f.reserved_bytes END),0)::bigint FROM stored_files f CROSS JOIN installation_settings s WHERE s.singleton AND f.workspace_id=$1 AND f.deleted_at IS NULL AND f.id IS DISTINCT FROM $2 AND CASE WHEN f.committed_at IS NULL THEN f.created_at > now()-interval '1 day' ELSE coalesce({},'infinity') > now() END",
+        "SELECT coalesce(sum(CASE WHEN f.committed_at IS NOT NULL THEN f.size_bytes ELSE f.reserved_bytes END),0)::bigint FROM stored_files f CROSS JOIN installation_settings s WHERE s.singleton AND f.workspace_id=$1 AND f.deleted_at IS NULL AND f.id IS DISTINCT FROM $2 AND CASE WHEN f.committed_at IS NULL THEN f.created_at > now()-interval '1 day' AND coalesce(f.expires_at,'infinity') > now() ELSE coalesce({},'infinity') > now() END",
         expiry_sql()
     )
 }
@@ -119,7 +120,7 @@ fn used_sql() -> String {
 /// [`used_sql`] for every workspace: `(workspace_id, bytes)`.
 pub(crate) fn used_by_workspace_sql() -> String {
     format!(
-        "SELECT f.workspace_id,sum(CASE WHEN f.committed_at IS NOT NULL THEN f.size_bytes ELSE f.reserved_bytes END)::bigint AS bytes FROM stored_files f CROSS JOIN installation_settings s WHERE s.singleton AND f.workspace_id IS NOT NULL AND f.deleted_at IS NULL AND CASE WHEN f.committed_at IS NULL THEN f.created_at > now()-interval '1 day' ELSE coalesce({},'infinity') > now() END GROUP BY f.workspace_id",
+        "SELECT f.workspace_id,sum(CASE WHEN f.committed_at IS NOT NULL THEN f.size_bytes ELSE f.reserved_bytes END)::bigint AS bytes FROM stored_files f CROSS JOIN installation_settings s WHERE s.singleton AND f.workspace_id IS NOT NULL AND f.deleted_at IS NULL AND CASE WHEN f.committed_at IS NULL THEN f.created_at > now()-interval '1 day' AND coalesce(f.expires_at,'infinity') > now() ELSE coalesce({},'infinity') > now() END GROUP BY f.workspace_id",
         expiry_sql()
     )
 }
@@ -437,8 +438,9 @@ impl Row {
 }
 
 /// Cleans up an upload whose future was dropped (client disconnect, deadline):
-/// deletes any object (idempotent) and marks the pending row deleted, which
-/// also releases its quota reservation.
+/// expires the pending row (releasing its quota reservation), deletes any
+/// object (idempotent), and marks the row deleted once the object is gone (or
+/// records the failure so the sweeper retries).
 struct PendingUpload {
     db: Store,
     store: Arc<dyn FileStore>,
@@ -453,8 +455,7 @@ impl Drop for PendingUpload {
         let (db, store, key) = (self.db.clone(), self.store.clone(), self.key.clone());
         if let Ok(runtime) = tokio::runtime::Handle::try_current() {
             runtime.spawn(async move {
-                let _ = store.delete(&key).await;
-                abandon_row(&db, key.id()).await;
+                abandon_staged(&db, store.as_ref(), &key).await;
             });
         }
     }
@@ -466,6 +467,27 @@ async fn abandon_row(db: &Store, id: Uuid) {
         .bind(id)
         .execute(&db.pool)
         .await;
+}
+
+/// Expires a pending row (releasing its quota reservation and clearing client
+/// metadata), deletes its object, and marks the row deleted only once the
+/// object is gone. On delete failure, `deleted_at` stays NULL with
+/// `delete_attempts` and `last_delete_error` recorded so the sweeper retries.
+async fn abandon_staged(db: &Store, store: &dyn FileStore, key: &ObjectKey) {
+    let _ = sqlx::query("UPDATE stored_files SET expires_at=least(expires_at,clock_timestamp()),last_delete_attempt_at=clock_timestamp(),filename=NULL,content_type=NULL WHERE id=$1 AND deleted_at IS NULL AND committed_at IS NULL")
+        .bind(key.id())
+        .execute(&db.pool)
+        .await;
+    match store.delete(key).await {
+        Ok(()) => abandon_row(db, key.id()).await,
+        Err(e) => {
+            let _ = sqlx::query("UPDATE stored_files SET expires_at=least(expires_at,clock_timestamp()),filename=NULL,content_type=NULL,delete_attempts=delete_attempts+1,last_delete_attempt_at=clock_timestamp(),last_delete_error=$2 WHERE id=$1 AND deleted_at IS NULL AND committed_at IS NULL")
+                .bind(key.id())
+                .bind(e.code())
+                .execute(&db.pool)
+                .await;
+        }
+    }
 }
 
 /// A written, uncommitted file ([`FileStorage::stage`]). Dropping it unfinished
@@ -699,7 +721,7 @@ impl FileStorage {
             .transpose()?
             .flatten();
         let expires_after_ms = expiry_millis(expires_after)?;
-        let committed = sqlx::query("UPDATE stored_files SET size_bytes=$2,sha256=$3,committed_at=clock_timestamp(),api_purpose=coalesce(api_purpose,$4),expires_at=least(expires_at,created_at+make_interval(secs => $5::bigint/1000.0)) WHERE id=$1 AND committed_at IS NULL AND deleted_at IS NULL")
+        let committed = sqlx::query("UPDATE stored_files SET size_bytes=$2,sha256=$3,committed_at=clock_timestamp(),api_purpose=coalesce(api_purpose,$4),expires_at=least(expires_at,created_at+make_interval(secs => $5::bigint/1000.0)) WHERE id=$1 AND committed_at IS NULL AND deleted_at IS NULL AND last_delete_attempt_at IS NULL")
             .bind(staged.key.id())
             .bind(i64::try_from(staged.size).map_err(|_| FileError::Invalid)?)
             .bind(staged.sha256.as_slice())
@@ -712,10 +734,7 @@ impl FileStorage {
             Ok(r) if r.rows_affected() == 1 => {}
             _ => {
                 // Swept or unreachable meanwhile: never leave an untracked object.
-                if let Some(store) = self.runtime.store() {
-                    let _ = store.delete(&staged.key).await;
-                }
-                self.abandon(staged.key.id()).await;
+                abandon_staged(&self.db, staged.guard.store.as_ref(), &staged.key).await;
                 return Err(FileError::Database);
             }
         }
@@ -724,14 +743,12 @@ impl FileStorage {
             .ok_or(FileError::Database)
     }
 
-    /// Deletes a staged file's object and marks its row deleted (releasing its
-    /// quota reservation).
+    /// Expires a staged file's pending row (releasing its quota reservation),
+    /// deletes its object, and marks the row deleted once the object is gone
+    /// (or records the failure so the sweeper retries).
     pub(crate) async fn discard(&self, mut staged: StagedFile) {
         staged.guard.armed = false;
-        if let Some(store) = self.runtime.store() {
-            let _ = store.delete(&staged.key).await;
-        }
-        self.abandon(staged.key.id()).await;
+        abandon_staged(&self.db, staged.guard.store.as_ref(), &staged.key).await;
     }
 
     /// Moves a staged file to another store purpose: streams the decrypted
