@@ -75,8 +75,9 @@ pub(crate) use proof::SharedEligibilityCommitted;
 /// starves authentication, routing and settlement of connections (the load
 /// test saw 503s and unsettled streams at 200 concurrent requests on a
 /// 10-connection pool). Admissions of different scopes run in parallel, so
-/// up to half the pool may admit and three tenths settle; the rest stays
-/// free for authentication and routing.
+/// up to two fifths of the pool may admit and three tenths settle; at least
+/// three tenths stays free for authentication, routing, management reads,
+/// readiness checks and background loops.
 /// Other callers wait here without a connection. Settlements never queue
 /// behind admissions in-process, so holds are released promptly.
 pub struct LockGates {
@@ -87,9 +88,10 @@ pub struct LockGates {
 impl LockGates {
     pub(crate) fn for_pool(max_connections: u32) -> Self {
         let pool = max_connections as usize;
-        // In a 1,000/s single-replica load test with a quarter of the pool,
-        // settlements queued in process (2 permits of 10).
-        let (admission, settlement) = (pool / 2, pool * 3 / 10);
+        // Reserve at least 30% of the pool for auth, routing, UI, health checks,
+        // and background loops while keeping settlement permits >= 30% so
+        // settlements do not queue in process under load.
+        let (admission, settlement) = (pool * 2 / 5, pool * 3 / 10);
         Self {
             admission: gate::FairGate::new(admission.max(1)),
             settlement: tokio::sync::Semaphore::new(settlement.max(1)),
@@ -280,11 +282,13 @@ mod settlement;
 pub mod totals;
 /// Video admission: the route's options and video rate (#52).
 mod video;
-pub(crate) use admission::generation_bound;
 use admission::{EnvelopeTransfer, LimitMode, enforce_limits, reservation_bounds};
 pub use admission::{
     admit, admit_embeddings_for_deployment, admit_for_deployment, admit_generation,
     admit_video_for_deployment, admit_workload_for_deployment,
+};
+pub(crate) use admission::{
+    admit_video_for_deployment_at, admit_workload_for_deployment_at, generation_bound,
 };
 pub(crate) use policy::BUDGETS;
 pub use policy::BudgetPeriod;
@@ -379,7 +383,13 @@ async fn admit_unobserved(
     generation_request: Option<&ChatRequest>,
     video: Option<&VideoCheck>,
     timer: &mut crate::metrics::PhaseTimer,
-) -> Result<crate::inference::repository::GenerationAdmission, InferenceError> {
+) -> Result<
+    (
+        crate::inference::repository::GenerationAdmission,
+        UtcInstant,
+    ),
+    InferenceError,
+> {
     if !(1..=86_400).contains(&lease_seconds) {
         return Err(InferenceError::Configuration);
     }
@@ -618,7 +628,7 @@ async fn admit_unobserved(
     if !job {
         pressure::record(now, workspace, lineage, lock_wait);
     }
-    Ok(admission)
+    Ok((admission, now))
 }
 #[cfg(all(test, feature = "integration-tests"))]
 mod accounting_failure_tests;
@@ -655,6 +665,8 @@ mod image_tests;
 mod lock_stall_tests;
 #[cfg(all(test, feature = "integration-tests"))]
 mod locks_tests;
+#[cfg(all(test, feature = "integration-tests"))]
+mod partition_pruning_tests;
 #[cfg(test)]
 mod period_tests;
 #[cfg(all(test, feature = "integration-tests"))]

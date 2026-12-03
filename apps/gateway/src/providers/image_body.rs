@@ -277,6 +277,26 @@ pub(crate) fn json_body_base64(
     splice(value, request, |inline| inline.base64())
 }
 
+struct CountingWriter(usize);
+
+impl std::io::Write for CountingWriter {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.0 = self.0.saturating_add(buf.len());
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+/// Exact compact JSON byte length of `value` without allocating an output buffer.
+pub(crate) fn json_byte_len(value: &Value) -> Result<usize, InferenceError> {
+    let mut counter = CountingWriter(0);
+    serde_json::to_writer(&mut counter, value).map_err(|_| InferenceError::InvalidRequest)?;
+    Ok(counter.0)
+}
+
 fn splice(
     value: &Value,
     request: &ChatRequest,
@@ -284,12 +304,12 @@ fn splice(
 ) -> Result<Vec<u8>, InferenceError> {
     let json = serde_json::to_vec(value).map_err(|_| InferenceError::InvalidRequest)?;
     let images: Vec<Inline<'_>> = inline(request).collect();
+    if images.is_empty() {
+        return Ok(json);
+    }
     let nonce = NONCE.as_bytes();
     if occurrences(&json, nonce) != images.len() {
         return Err(InferenceError::InvalidField("image"));
-    }
-    if images.is_empty() {
-        return Ok(json);
     }
     let extra: usize = images.iter().map(|i| part(*i).len()).sum();
     let mut out = Vec::with_capacity(json.len() + extra);
@@ -546,5 +566,19 @@ mod tests {
         assert_eq!(check_documents(&r, &limits(20, 1, 30)), refused);
         assert_eq!(check_documents(&r, &limits(20, 2, 29)), refused);
         assert_eq!(check_documents(&request(vec![]), &limits(0, 0, 0)), Ok(()));
+    }
+
+    #[test]
+    fn json_byte_len_matches_serialized_bytes() {
+        for value in [
+            json!({}),
+            json!({"model": "claude", "messages": [{"role": "user", "content": "caf\u{e9} \"quoted\" \n"}]}),
+            json!([1, 2, 3, true, null, {"nested": {"a": []}}]),
+        ] {
+            assert_eq!(
+                json_byte_len(&value).unwrap(),
+                serde_json::to_vec(&value).unwrap().len()
+            );
+        }
     }
 }

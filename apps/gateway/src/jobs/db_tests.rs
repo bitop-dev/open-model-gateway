@@ -1114,6 +1114,7 @@ async fn a_video_record_transaction_that_cannot_begin_is_a_storage_failure(pool:
             &f.store,
             Uuid::new_v4(),
             UtcInstant::now(),
+            UtcInstant::now(),
             async |_| Ok(()),
         ),
     )
@@ -1155,16 +1156,31 @@ async fn a_video_record_lock_timeout_is_a_storage_failure(pool: PgPool) {
         .await
         .unwrap();
     let store = Store::new(limited);
+    let admitted_at: UtcInstant =
+        sqlx::query_scalar("SELECT admitted_at FROM governance_reservations WHERE execution_id=$1")
+            .bind(start.id)
+            .fetch_one(&f.store.pool)
+            .await
+            .unwrap();
     let mut blocker = crate::db::begin(&f.store.pool).await.unwrap();
-    sqlx::query("SELECT 1 FROM governance_reservations WHERE execution_id=$1 FOR UPDATE")
-        .bind(start.id)
-        .execute(&mut *blocker)
-        .await
-        .unwrap();
+    sqlx::query(
+        "SELECT 1 FROM governance_reservations WHERE execution_id=$1 AND admitted_at=$2 FOR UPDATE",
+    )
+    .bind(start.id)
+    .bind(admitted_at)
+    .execute(&mut *blocker)
+    .await
+    .unwrap();
     let handle = crate::db::diagnostics::Handle::new();
     let result = crate::db::diagnostics::scope(
         handle.clone(),
-        crate::governance::jobs::accept_job(&store, start.id, UtcInstant::now(), async |_| Ok(())),
+        crate::governance::jobs::accept_job(
+            &store,
+            start.id,
+            admitted_at,
+            UtcInstant::now(),
+            async |_| Ok(()),
+        ),
     )
     .await;
     blocker.rollback().await.unwrap();
@@ -2359,7 +2375,7 @@ async fn concurrent_settlements_never_exhaust_the_pool(pool: PgPool) {
     .await
     .unwrap()
     .unwrap();
-    j.store.pool = sqlx::postgres::PgPoolOptions::new()
+    j.store.inner_mut().pool = sqlx::postgres::PgPoolOptions::new()
         .max_connections(2)
         .acquire_timeout(crate::config::ACQUIRE_TIMEOUT)
         .connect_with((*f.store.pool.connect_options()).clone())

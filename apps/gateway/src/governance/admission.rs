@@ -81,6 +81,7 @@ pub async fn admit_generation(
         None,
     )
     .await
+    .map(|(a, _)| a)
 }
 /// Only priced omissions need a server default. Explicit invalid values are
 /// client errors; an unusable server default is a configuration error.
@@ -150,6 +151,20 @@ pub async fn admit_video_for_deployment(
     deployment: &Deployment,
     check: &super::VideoCheck,
 ) -> Result<(), InferenceError> {
+    admit_video_for_deployment_at(store, record, admission, lease_seconds, deployment, check)
+        .await
+        .map(|_| ())
+}
+/// [`admit_video_for_deployment`], returning the reservation's `admitted_at`
+/// partition key so the follow-up job record prunes to its month partition.
+pub(crate) async fn admit_video_for_deployment_at(
+    store: &Store,
+    record: &ExecutionStart,
+    admission: &WorkloadAdmission,
+    lease_seconds: i64,
+    deployment: &Deployment,
+    check: &super::VideoCheck,
+) -> Result<UtcInstant, InferenceError> {
     if admission.kind != WorkloadKind::Videos {
         return Err(InferenceError::Configuration);
     }
@@ -165,7 +180,7 @@ pub async fn admit_video_for_deployment(
         Some(check),
     )
     .await
-    .map(|_| ())
+    .map(|(_, at)| at)
 }
 /// Generic non-generation admission: the deployment must still declare a
 /// protocol of this workload, and v3 holds include meter bounds.
@@ -176,6 +191,19 @@ pub async fn admit_workload_for_deployment(
     lease_seconds: i64,
     deployment: &Deployment,
 ) -> Result<(), InferenceError> {
+    admit_workload_for_deployment_at(store, record, admission, lease_seconds, deployment)
+        .await
+        .map(|_| ())
+}
+/// [`admit_workload_for_deployment`], returning the reservation's `admitted_at`
+/// partition key.
+pub(crate) async fn admit_workload_for_deployment_at(
+    store: &Store,
+    record: &ExecutionStart,
+    admission: &WorkloadAdmission,
+    lease_seconds: i64,
+    deployment: &Deployment,
+) -> Result<UtcInstant, InferenceError> {
     if admission.kind == WorkloadKind::Generation {
         return Err(InferenceError::Configuration);
     }
@@ -191,7 +219,7 @@ pub async fn admit_workload_for_deployment(
         None,
     )
     .await
-    .map(|_| ())
+    .map(|(_, at)| at)
 }
 #[allow(clippy::too_many_arguments)]
 async fn admit_checked(
@@ -204,7 +232,13 @@ async fn admit_checked(
     forwards_cache_controls: bool,
     generation_request: Option<&ChatRequest>,
     video: Option<&super::VideoCheck>,
-) -> Result<crate::inference::repository::GenerationAdmission, InferenceError> {
+) -> Result<
+    (
+        crate::inference::repository::GenerationAdmission,
+        UtcInstant,
+    ),
+    InferenceError,
+> {
     let mut timer = crate::metrics::PhaseTimer::start();
     let result = locks::retry_deadlocks!(
         "admission",

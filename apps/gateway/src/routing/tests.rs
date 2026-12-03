@@ -646,7 +646,7 @@ mod database {
         // Two replicas: each has its own caches (and claims); only the row
         // lock skip protects the second one.
         let mut other = f.store.clone();
-        other.caches = std::sync::Arc::new(crate::cache::Caches::new());
+        other.inner_mut().caches = std::sync::Arc::new(crate::cache::Caches::new());
         // A result that queued behind the held row could finish only after
         // the rollback below: every result finishing first, however slow
         // the machine, shows that none queued. The bound only stops a test

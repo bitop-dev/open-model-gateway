@@ -26,6 +26,7 @@ spec:
         app.kubernetes.io/component: migrate
     spec:
       restartPolicy: Never
+      serviceAccountName: {{ .Values.migrations.serviceAccountName | default (include "omg.serviceAccountName" .) | quote }}
       automountServiceAccountToken: false
       securityContext:
         runAsNonRoot: true
@@ -34,6 +35,18 @@ spec:
         fsGroup: 10001
         seccompProfile:
           type: RuntimeDefault
+      {{- with .Values.image.pullSecrets }}
+      imagePullSecrets:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with (.Values.migrations.nodeSelector | default .Values.gateway.nodeSelector) }}
+      nodeSelector:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with (.Values.migrations.tolerations | default .Values.gateway.tolerations) }}
+      tolerations:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
       # AGENTS.md: a separate migrator Secret, mounted only here (and a
       # future cronjob-partitions), never in the gateway Deployment. The
       # migrator connects directly (never through the transaction-mode

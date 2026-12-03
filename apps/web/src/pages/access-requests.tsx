@@ -11,6 +11,7 @@
  */
 import { UserPlus, Inbox } from "lucide-react";
 import { api, type Session, type Workspace } from "../lib/api";
+import { utcDateTime } from "../lib/format";
 import { accessRequestStatusLabels, accessRequestStatusTone, accessRequestTargetsPath, isModelRequest, myAccessRequestsPath, newIdempotencyKey, platformAccessRequestDecisionPath, platformAccessRequestsPath, reasonError, requestSubject, withdrawAccessRequestPath, workspaceAccessRequestDecisionPath, workspaceAccessRequestsPath, type AccessRequest, type AccessRequestTarget } from "../lib/access-requests";
 import { permissions } from "../lib/permissions";
 import { Heading, Id, Stack, useAction, useChoices } from "../components/ui";
@@ -61,7 +62,7 @@ function MyRequests() {
     { id: "target", header: "Workspace", accessor: r => r.workspace_name_at_request, rowHeader: true, hideable: false, cell: r => <CellText primary={r.workspace_name_at_request} secondary={<ReasonCell reason={r.reason} />} /> },
     { id: "request", header: "Request", accessor: requestSubject, cell: r => requestSubject(r) },
     { id: "status", header: "Status", accessor: r => r.status, cell: r => <StatusCell status={r.status} /> },
-    { id: "created", header: "Submitted", accessor: r => r.created_at, cell: r => <span className={s.secondary}>{new Date(r.created_at).toLocaleString()}</span> },
+    { id: "created", header: "Submitted", accessor: r => r.created_at, muted: true, cell: r => <span className={s.nowrap}>{utcDateTime(r.created_at)}</span> },
   ];
   return <DirectoryTable<AccessRequest> path={myAccessRequestsPath} label="My requests" storageKey="my-access-requests" columns={columns} rowKey={r => r.id} rowLabel={r => r.workspace_name_at_request}
     rowActions={r => [{ label: "Withdraw…", danger: true, hidden: r.status !== "pending", onSelect: () => withdraw(r) }]}
@@ -114,7 +115,7 @@ export function WorkspaceAccessRequestQueue({ session, workspace }: { session: S
     { id: "request", header: "Request", accessor: requestSubject, cell: r => requestSubject(r) },
     { id: "reason", header: "Reason", accessor: r => r.reason ?? "", cell: r => <ReasonCell reason={r.reason} /> },
     { id: "status", header: "Status", accessor: r => r.status, cell: r => <StatusCell status={r.status} /> },
-    { id: "created", header: "Submitted", accessor: r => r.created_at, cell: r => <span className={s.secondary}>{new Date(r.created_at).toLocaleString()}</span> },
+    { id: "created", header: "Submitted", accessor: r => r.created_at, muted: true, cell: r => <span className={s.nowrap}>{utcDateTime(r.created_at)}</span> },
   ];
   const choices = useChoices<AccessRequest>(workspaceAccessRequestsPath(workspace.id));
   const pending = (choices.data ?? []).filter(r => r.status === "pending");
@@ -141,7 +142,7 @@ export function PlatformAccessRequestsPage({ session }: { session: Session }) {
     { id: "reason", header: "Reason", accessor: r => r.reason ?? "", cell: r => <ReasonCell reason={r.reason} /> },
     { id: "workspace", header: "Workspace", accessor: r => r.workspace_id, cell: r => <Id value={r.workspace_id} /> },
     { id: "status", header: "Status", accessor: r => r.status, cell: r => <StatusCell status={r.status} /> },
-    { id: "created", header: "Submitted", accessor: r => r.created_at, cell: r => <span className={s.secondary}>{new Date(r.created_at).toLocaleString()}</span> },
+    { id: "created", header: "Submitted", accessor: r => r.created_at, muted: true, cell: r => <span className={s.nowrap}>{utcDateTime(r.created_at)}</span> },
   ];
   return <Stack gap={6} className={s.page}>
     <Heading title="Access requests" description="Requests across every Team and Project. Model requests are decided by the workspace's own owners and admins, so they are shown here without actions." />

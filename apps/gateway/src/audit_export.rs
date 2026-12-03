@@ -1093,13 +1093,11 @@ pub async fn send_test(store: &Store, exporter: &Exporter) -> Result<(), &'stati
     }
 }
 
+mod backlog;
+
 /// Status for Admin › Settings › Audit export. Never the URL or secret.
 pub async fn status(store: &Store) -> Result<Value, sqlx::Error> {
-    let mut v: Value = sqlx::query_scalar("SELECT jsonb_build_object('enabled',s.enabled,'enabled_at',s.enabled_at,'destination_host',s.destination_host,'queued',(SELECT count(*) FROM audit_export_queue),'oldest_queued_at',(SELECT min(enqueued_at) FROM audit_export_queue),'last_success_at',s.last_success_at,'last_error',s.last_error,'last_error_at',s.last_error_at,'retrying',s.attempts>0,'next_attempt_at',CASE WHEN s.attempts>0 THEN s.next_attempt_at END,'delivered_total',s.delivered_total::text,'next_seq',s.next_seq::text,'last_heartbeat_at',s.last_heartbeat_at) FROM audit_export_state s")
-        .fetch_one(&store.pool)
-        .await?;
-    v["schema"] = json!(SCHEMA);
-    Ok(v)
+    backlog::status_with_cap(store, backlog::SCAN_CAP, SCHEMA).await
 }
 
 /// The `start` delivery-failure/recovery log for one run's [`Outcome`]:
@@ -1167,14 +1165,21 @@ pub fn start(store: Store, exporter: std::sync::Arc<Exporter>) -> tokio::task::J
         let mut tick = tokio::time::interval(Duration::from_secs(2));
         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         let otlp_failing = Cell::new(false);
+        let mut backlog_tick = 0u64;
         loop {
             tick.tick().await;
-            // The backlog gauges come from the delivering replica only.
+            // The backlog gauges come from the delivering replica only,
+            // amortized across ticks (immediate on lease acquisition).
             if store
                 .leases()
                 .is_none_or(|leases| leases.held(crate::leases::Lease::AuditExport).is_some())
             {
-                record_backlog(&store).await;
+                if backlog_tick == 0 {
+                    record_backlog(&store).await;
+                }
+                backlog_tick = (backlog_tick + 1) % backlog::POLL_TICKS;
+            } else {
+                backlog_tick = 0;
             }
             for _ in 0..20 {
                 let fence = match store.leases() {
@@ -1216,9 +1221,8 @@ pub fn start(store: Store, exporter: std::sync::Arc<Exporter>) -> tokio::task::J
 }
 
 async fn record_backlog(store: &Store) {
-    if let Ok((queued, oldest)) = sqlx::query_as::<_, (i64, Option<f64>)>("SELECT count(*),extract(epoch FROM now()-min(enqueued_at))::float8 FROM audit_export_queue")
-        .fetch_one(&store.pool)
-        .await
+    if let Ok((queued, oldest)) =
+        backlog::query_backlog(store, backlog::SCAN_CAP, backlog::STATEMENT_TIMEOUT_MS).await
     {
         crate::metrics::METRICS.audit_export_backlog(queued, oldest.unwrap_or(0.0));
     }

@@ -484,7 +484,7 @@ pub(crate) fn flatten(event: ChatEvent) -> Vec<Ev> {
             out
         }
         ChatEvent::Finish(r) => vec![Ev::Finish(r)],
-        ChatEvent::Usage(u) => vec![Ev::Usage(u)],
+        ChatEvent::Usage(u) => vec![Ev::Usage(*u)],
         ChatEvent::Done => vec![Ev::Done],
     }
 }

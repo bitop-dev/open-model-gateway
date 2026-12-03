@@ -267,7 +267,7 @@ pub(super) async fn workspace_key_safety(
     if q.workspace_id.is_some() {
         return Err(invalid());
     }
-    let (mut tx, a) = resources::workspace_tx(&s, &u, ws).await?;
+    let (mut tx, a) = resources::workspace_snapshot_tx(&s, &u, ws).await?;
     resources::detail_access(&a)?;
     let (rows, t) = load(
         &mut tx,
@@ -305,8 +305,7 @@ pub(super) async fn platform_key_safety(
     if q.key_id.is_some() {
         return Err(invalid());
     }
-    let mut tx = resources::installation_tx(&s).await?;
-    resources::platform_read(&mut tx, &u).await?;
+    let mut tx = resources::platform_read_tx(&s, &u).await?;
     if let Some(ws) = q.workspace_id {
         // Only a live Team/Project can be filtered on; personal workspaces are never itemized.
         sqlx::query_scalar::<_, Uuid>(

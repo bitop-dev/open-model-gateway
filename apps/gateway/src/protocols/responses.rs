@@ -715,7 +715,7 @@ impl Accumulator {
                     .push_str(&text);
             }
             ChatEvent::Finish(reason) if self.reason.is_none() => self.reason = Some(reason),
-            ChatEvent::Usage(usage) => self.usage = usage,
+            ChatEvent::Usage(usage) => self.usage = *usage,
             ChatEvent::Done if self.reason.is_some() => return Ok(true),
             _ => return Err(InferenceError::InvalidUpstream),
         }

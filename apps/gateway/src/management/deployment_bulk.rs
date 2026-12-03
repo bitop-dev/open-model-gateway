@@ -395,15 +395,19 @@ pub(super) async fn create(
         }
         return Ok(Json(report(&s, existing.id, true).await?));
     };
-    for (position, (id, _)) in targets.iter().enumerate() {
-        sqlx::query("INSERT INTO configuration_bulk_items(operation_id,position,deployment_id,expected_revision) VALUES($1,$2,$3,$4)")
-            .bind(operation)
-            .bind(position as i16)
-            .bind(id)
-            .bind(targets[position].1)
-            .execute(&mut *tx)
-            .await?;
-    }
+    let positions: Vec<i16> = (0..targets.len()).map(|p| p as i16).collect();
+    let deployment_ids: Vec<Uuid> = targets.iter().map(|(id, _)| *id).collect();
+    let revisions: Vec<i64> = targets.iter().map(|(_, rev)| *rev).collect();
+    sqlx::query(
+        "INSERT INTO configuration_bulk_items(operation_id,position,deployment_id,expected_revision) \
+         SELECT $1,p,d,r FROM unnest($2::smallint[],$3::uuid[],$4::bigint[]) AS t(p,d,r)",
+    )
+    .bind(operation)
+    .bind(&positions)
+    .bind(&deployment_ids)
+    .bind(&revisions)
+    .execute(&mut *tx)
+    .await?;
     tx.commit().await?;
     // Sequential, independent targets. Dropping this request stops the
     // unstarted ones (they become unattempted once the lease lapses);

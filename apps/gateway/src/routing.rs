@@ -143,12 +143,12 @@ pub async fn plan(
     request_id: Uuid,
 ) -> Result<RoutePlan, InferenceError> {
     let inputs = RouteInputs::load(store, principal, model, candidates).await?;
-    order_candidates(
-        &inputs.policy,
-        inputs.rows,
-        weighted_order_seed(principal, model, request_id),
-        false,
-    )
+    let seed = if inputs.policy.strategy == "weighted" && inputs.rows.len() > 1 {
+        weighted_order_seed(principal, model, request_id)
+    } else {
+        [0; 32]
+    };
+    order_candidates(&inputs.policy, inputs.rows, seed, false)
 }
 
 /// [`plan`] for a caller whose attempts record health (`record_result`): a
@@ -163,12 +163,12 @@ pub async fn plan_probing(
     request_id: Uuid,
 ) -> Result<RoutePlan, InferenceError> {
     let inputs = RouteInputs::load(store, principal, model, candidates).await?;
-    order_candidates(
-        &inputs.policy,
-        inputs.rows,
-        weighted_order_seed(principal, model, request_id),
-        true,
-    )
+    let seed = if inputs.policy.strategy == "weighted" && inputs.rows.len() > 1 {
+        weighted_order_seed(principal, model, request_id)
+    } else {
+        [0; 32]
+    };
+    order_candidates(&inputs.policy, inputs.rows, seed, true)
 }
 
 /// Reuse the read-only inputs within a batch scan. Dispatch loads its own
@@ -185,11 +185,8 @@ impl RouteInputs {
         model: &str,
         candidates: &[Deployment],
     ) -> Result<Self, InferenceError> {
-        if candidates.len() > MAX_CANDIDATES {
-            return Err(InferenceError::Configuration);
-        }
+        validate_unique_ids(candidates.iter().map(|d| d.id))?;
         let ids: Vec<_> = candidates.iter().map(|d| d.id).collect();
-        validate_ids(&ids)?;
         let (policy, rows) = if store.caches.enabled() {
             cached_inputs(store, principal, model, &ids).await?
         } else {
@@ -541,14 +538,39 @@ pub async fn route_state(store: &Store, deployment: Uuid) -> Result<RouteState, 
     })
 }
 
-fn validate_ids(ids: &[Uuid]) -> Result<(), InferenceError> {
-    if ids.len() > MAX_CANDIDATES || ids.iter().collect::<HashSet<_>>().len() != ids.len() {
+fn validate_unique_ids(ids: impl ExactSizeIterator<Item = Uuid>) -> Result<(), InferenceError> {
+    let len = ids.len();
+    if len > MAX_CANDIDATES {
         return Err(InferenceError::Configuration);
     }
-    if ids.is_empty() {
+    if len == 0 {
         return Err(InferenceError::ModelUnavailable);
     }
+    if len == 1 {
+        return Ok(());
+    }
+    if len <= 8 {
+        let mut seen = [Uuid::nil(); 8];
+        for (count, id) in ids.enumerate() {
+            if seen[..count].contains(&id) {
+                return Err(InferenceError::Configuration);
+            }
+            seen[count] = id;
+        }
+        return Ok(());
+    }
+    let mut seen = HashSet::with_capacity(len);
+    for id in ids {
+        if !seen.insert(id) {
+            return Err(InferenceError::Configuration);
+        }
+    }
     Ok(())
+}
+
+#[cfg(test)]
+fn validate_ids(ids: &[Uuid]) -> Result<(), InferenceError> {
+    validate_unique_ids(ids.iter().copied())
 }
 
 fn eligible_candidates(
@@ -557,12 +579,7 @@ fn eligible_candidates(
     probing: bool,
 ) -> Result<Vec<Candidate>, InferenceError> {
     policy.validate()?;
-    validate_ids(
-        &candidates
-            .iter()
-            .map(|c| c.deployment_id)
-            .collect::<Vec<_>>(),
-    )?;
+    validate_unique_ids(candidates.iter().map(|c| c.deployment_id))?;
     // Validate even disabled candidates: invalid operator configuration must not be hidden.
     if candidates
         .iter()
@@ -636,7 +653,9 @@ fn eligible_candidates(
     if candidates.is_empty() {
         return Err(InferenceError::ModelUnavailable);
     }
-    candidates.sort_by_key(|c| c.priority);
+    if candidates.len() > 1 {
+        candidates.sort_by_key(|c| c.priority);
+    }
     Ok(candidates)
 }
 
@@ -645,6 +664,9 @@ fn weighted_index(candidates: &[Candidate], rng: &mut StdRng) -> Result<usize, I
         .iter()
         .take_while(|c| c.priority == candidates[0].priority)
         .count();
+    if tier <= 1 {
+        return Ok(0);
+    }
     let weights = WeightedIndex::new(candidates[..tier].iter().map(|c| c.weight as u32))
         .map_err(|_| InferenceError::Configuration)?;
     Ok(weights.sample(rng))
@@ -652,20 +674,21 @@ fn weighted_index(candidates: &[Candidate], rng: &mut StdRng) -> Result<usize, I
 
 fn order_candidates(
     policy: &RoutingPolicy,
-    candidates: Vec<Candidate>,
+    mut candidates: Vec<Candidate>,
     seed: [u8; 32],
     probing: bool,
 ) -> Result<RoutePlan, InferenceError> {
-    let mut candidates = eligible_candidates(policy, candidates, probing)?;
-    let mut ordered = Vec::with_capacity(candidates.len());
-    if policy.strategy == "weighted" {
+    candidates = eligible_candidates(policy, candidates, probing)?;
+    let mut ordered = if policy.strategy == "weighted" && candidates.len() > 1 {
+        let mut out = Vec::with_capacity(candidates.len());
         let mut rng = StdRng::from_seed(seed);
         while !candidates.is_empty() {
-            ordered.push(candidates.remove(weighted_index(&candidates, &mut rng)?));
+            out.push(candidates.remove(weighted_index(&candidates, &mut rng)?));
         }
+        out
     } else {
-        ordered = candidates;
-    }
+        candidates
+    };
     let first = ordered.first().ok_or(InferenceError::ModelUnavailable)?;
     // Residency is an explicit safety boundary, never inferred from a region/provider.
     let residency = first.residency.clone();

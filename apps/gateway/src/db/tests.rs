@@ -519,3 +519,64 @@ async fn diagnostics_survive_caller_abort_and_detached_setup_rolls_back(pool: Pg
     assert_eq!(setup.sqlx_error, None);
     assert_eq!(setup.sqlstate, None);
 }
+
+#[sqlx::test(migrations = false)]
+async fn dropped_begin_while_queued_leaves_pool_without_acquiring_or_rolling_back(pool: PgPool) {
+    use diagnostics::{Handle, Outcome, Stage, scope};
+
+    let target = PgPoolOptions::new()
+        .max_connections(1)
+        .acquire_timeout(Duration::from_secs(5))
+        .connect_with((*pool.connect_options()).clone())
+        .await
+        .unwrap();
+    // Hold the sole pool connection so callers queue in pool acquisition.
+    let holder = target.acquire().await.unwrap();
+
+    let handle = Handle::new();
+    let caller_handle = handle.clone();
+    let caller_pool = target.clone();
+    let caller = tokio::spawn(async move { scope(caller_handle, begin(&caller_pool)).await });
+
+    // Wait until the caller has entered pool acquisition.
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            if handle.snapshot().pending > 0 {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("caller never entered pool acquisition");
+
+    // Abort the caller while it is still queued waiting for a connection.
+    caller.abort();
+    let cancelled = tokio::time::timeout(Duration::from_secs(5), caller)
+        .await
+        .expect("caller did not acknowledge abort")
+        .unwrap_err();
+    assert!(cancelled.is_cancelled());
+
+    // While the sole connection is still held, the aborted caller must already
+    // have left the pool queue with no detached task waiting to BEGIN+ROLLBACK.
+    let while_held = handle.snapshot();
+    assert_diagnostic_capture_available(&while_held);
+    assert_eq!(
+        while_held.pending, 0,
+        "aborted caller must not leave a detached task queued on pool acquire"
+    );
+    let event = diagnostic_event(&while_held, Stage::PoolAcquireAndBegin);
+    assert_eq!(event.outcome, Outcome::Cancelled);
+
+    drop(holder);
+    // Re-acquiring succeeds immediately with no stale transaction left behind.
+    let mut next = begin(&target).await.unwrap();
+    let ok: i32 = sqlx::query_scalar("SELECT 1")
+        .fetch_one(&mut *next)
+        .await
+        .unwrap();
+    assert_eq!(ok, 1);
+    next.commit().await.unwrap();
+    target.close().await;
+}

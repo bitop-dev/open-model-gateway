@@ -58,15 +58,18 @@ pub(super) async fn workspace_authority(
     u: &impl Actor,
     ws: Uuid,
 ) -> Result<String, ApiError> {
-    resources::platform_role_snapshot(tx, u.user_id()).await?;
-    let (kind, owner): (String, Option<Uuid>) = sqlx::query_as(
-        "SELECT kind,owner_user_id FROM workspaces WHERE id=$1 AND disabled_at IS NULL AND (kind<>'personal' OR owner_user_id=$2)",
-    ).bind(ws).bind(u.user_id()).fetch_optional(&mut **tx).await?.ok_or_else(missing)?;
+    let (kind, owner, admin): (Option<String>, Option<Uuid>, bool) = sqlx::query_as(
+        "SELECT w.kind,w.owner_user_id,EXISTS(SELECT FROM effective_workspace_memberships m WHERE m.workspace_id=w.id AND m.user_id=p.user_id AND m.role IN ('owner','admin')) FROM effective_platform_roles p LEFT JOIN workspaces w ON w.id=$2 AND w.disabled_at IS NULL AND (w.kind<>'personal' OR w.owner_user_id=p.user_id) WHERE p.user_id=$1",
+    )
+    .bind(u.user_id())
+    .bind(ws)
+    .fetch_optional(&mut **tx)
+    .await?
+    .ok_or_else(denied)?;
+    let kind = kind.ok_or_else(missing)?;
     if kind == "personal" && owner == Some(u.user_id()) {
         return Ok(kind);
     }
-    let admin: bool = sqlx::query_scalar("SELECT EXISTS(SELECT FROM effective_workspace_memberships WHERE workspace_id=$1 AND user_id=$2 AND role IN ('owner','admin'))")
-        .bind(ws).bind(u.user_id()).fetch_one(&mut **tx).await?;
     if !shared(&kind) || !admin {
         return Err(denied());
     }

@@ -254,6 +254,18 @@ async fn reserve_window_once(
     };
     // Tokens-per-minute: the session's whole reservation counts in its
     // admission minute, so a session can never reserve more than the limit.
+    // Reads the locked `rate_minute_counters` row (with a partition-pruned
+    // single-minute fallback if the session outlived the retained window).
+    let minute_tokens =
+        if grows && tokens.is_some() && policies.iter().any(|p| p.tokens_per_minute.is_some()) {
+            Some(
+                rates::read_minute_tokens(&mut tx, s.workspace_id, lineage, s.minute_start)
+                    .await
+                    .map_err(storage)?,
+            )
+        } else {
+            None
+        };
     for p in policies.iter().filter(|_| grows) {
         let Some(limit) = p.tokens_per_minute else {
             continue;
@@ -269,10 +281,12 @@ async fn reserve_window_once(
             ));
             continue;
         }
-        // Async jobs are exempt from per-minute limits (0018) and never count here.
-        let fits: bool = sqlx::query_scalar("SELECT count(*) FILTER(WHERE reserved_tokens IS NULL)=0 AND coalesce(sum(reserved_tokens),0)+$4::bigint<=$5 FROM governance_reservations r WHERE minute_start=$3 AND NOT EXISTS(SELECT 1 FROM inference_executions e WHERE e.id=r.execution_id AND e.workload_kind IN('videos','batches')) AND workspace_id=$1 AND ($2::uuid IS NULL OR api_key_id IN(SELECT id FROM api_keys WHERE workspace_id=$1 AND governance_key_id=$2))")
-            .bind(s.workspace_id).bind(p.api_key_id).bind(s.minute_start).bind(tokens).bind(limit)
-            .fetch_one(&mut *tx).await.map_err(storage)?;
+        let (unreserved, used_tokens) = minute_tokens
+            .as_ref()
+            .and_then(|rows| rows.iter().find(|(k, _)| *k == p.api_key_id))
+            .ok_or(InferenceError::Storage)?
+            .1;
+        let fits = unreserved == 0 && used_tokens + i128::from(tokens) <= i128::from(limit);
         if !fits {
             deny((0, InferenceError::Busy));
         }
@@ -306,9 +320,16 @@ async fn reserve_window_once(
     if let Some((_, error)) = denial {
         return Err(error);
     }
-    let changed = sqlx::query("UPDATE governance_reservations SET held_microusd=held_microusd+$2,reserved_tokens=reserved_tokens+$3,unbounded_cost=unbounded_cost OR $4 WHERE execution_id=$1 AND state='pending'")
-        .bind(id).bind(hold.unwrap_or(0)).bind(tokens.map_or(0, |(_, d)| d)).bind(hold.is_none())
-        .execute(&mut *tx).await.map_err(storage)?.rows_affected();
+    let changed = sqlx::query(RESERVE_WINDOW_UPDATE_SQL)
+        .bind(id)
+        .bind(hold.unwrap_or(0))
+        .bind(tokens.map_or(0, |(_, d)| d))
+        .bind(hold.is_none())
+        .bind(s.admitted_at)
+        .execute(&mut *tx)
+        .await
+        .map_err(storage)?
+        .rows_affected();
     if changed != 1 {
         return Err(InferenceError::Storage);
     }
@@ -498,9 +519,15 @@ async fn settle_response_once(
         .bind(count(|u| u.output_text_tokens)).bind(count(|u| u.output_audio_tokens))
         .bind(components.map(|c| c.to_value()))
         .execute(&mut *tx).await.map_err(storage)?;
-    let changed = sqlx::query("UPDATE governance_reservations SET held_microusd=held_microusd+$2,unbounded_cost=unbounded_cost OR $3 WHERE execution_id=$1 AND state='pending'")
-        .bind(id).bind(delta.unwrap_or(0)).bind(violated || held.is_none())
-        .execute(&mut *tx).await.map_err(storage)?.rows_affected();
+    let changed = sqlx::query(SETTLE_RESPONSE_UPDATE_SQL)
+        .bind(id)
+        .bind(delta.unwrap_or(0))
+        .bind(violated || held.is_none())
+        .bind(s.admitted_at)
+        .execute(&mut *tx)
+        .await
+        .map_err(storage)?
+        .rows_affected();
     if changed != 1 {
         return Err(InferenceError::Storage);
     }
@@ -577,6 +604,40 @@ async fn finish_unobserved(
     let _queued = gate(&store.lock_gates.settlement).await;
     locks::retry_deadlocks!("settlement", finish_once(store, record).await)
 }
+async fn close_open_responses(
+    tx: &mut Tx<'_>,
+    s: &Session,
+    record: &RealtimeFinish,
+) -> Result<(), InferenceError> {
+    // A forwarded request that never resolved may be running upstream: its
+    // window is retained as an unknown response, unless that request already
+    // has a response row. Each open inserts the session's next sequence, and
+    // the session records the sequence only once it sees the insert succeed,
+    // so a pending row above `recorded_sequence` was opened by a write whose
+    // result the session never saw (cancelled or past its deadline as it
+    // committed). `RealtimeSession::reserve_window` arms no request while
+    // another is unresolved or a response is open, so such a row is this
+    // request's own response: its window is already retained and is not added
+    // again. A pending row at or below `recorded_sequence` is a response the
+    // session saw open; it never stands in for this request's window.
+    if record.unopened_request {
+        let hold = match pinned(tx, s).await? {
+            Some(p) => p.realtime_window(record.window)?,
+            None => None,
+        };
+        sqlx::query("INSERT INTO realtime_responses(execution_id,sequence,state,window_hold_microusd,unbounded_cost,completed_at) SELECT $1,coalesce(max(sequence),0)+1,'unknown',$2,$3,clock_timestamp() FROM realtime_responses WHERE execution_id=$1 HAVING NOT coalesce(bool_or(state='pending' AND sequence>$4),false)")
+            .bind(record.id).bind(hold).bind(hold.is_none()).bind(record.recorded_sequence)
+            .execute(&mut **tx).await.map_err(storage)?;
+    }
+    // Responses still open at the end never reported usage.
+    sqlx::query("UPDATE realtime_responses SET state='unknown',completed_at=clock_timestamp() WHERE execution_id=$1 AND state='pending'")
+        .bind(record.id)
+        .execute(&mut **tx)
+        .await
+        .map_err(storage)?;
+    Ok(())
+}
+
 async fn finish_once(store: &Store, record: &RealtimeFinish) -> Result<Finished, InferenceError> {
     let telemetry = record.telemetry.for_outcome(record.outcome);
     let ms = |v: Option<u64>| v.map(|n| n.min(i64::MAX as u64) as i64);
@@ -592,29 +653,7 @@ async fn finish_once(store: &Store, record: &RealtimeFinish) -> Result<Finished,
     }
     // The ledger row is written directly: its components are the per-key sum
     // of the settled responses' (validated) components.
-    // A forwarded request that never resolved may be running upstream: its
-    // window is retained as an unknown response, unless that request already
-    // has a response row. Each open inserts the session's next sequence, and
-    // the session records the sequence only once it sees the insert succeed,
-    // so a pending row above `recorded_sequence` was opened by a write whose
-    // result the session never saw (cancelled or past its deadline as it
-    // committed). `RealtimeSession::reserve_window` arms no request while
-    // another is unresolved or a response is open, so such a row is this
-    // request's own response: its window is already retained and is not added
-    // again. A pending row at or below `recorded_sequence` is a response the
-    // session saw open; it never stands in for this request's window.
-    if record.unopened_request {
-        let hold = match pinned(&mut tx, &s).await? {
-            Some(p) => p.realtime_window(record.window)?,
-            None => None,
-        };
-        sqlx::query("INSERT INTO realtime_responses(execution_id,sequence,state,window_hold_microusd,unbounded_cost,completed_at) SELECT $1,coalesce(max(sequence),0)+1,'unknown',$2,$3,clock_timestamp() FROM realtime_responses WHERE execution_id=$1 HAVING NOT coalesce(bool_or(state='pending' AND sequence>$4),false)")
-            .bind(record.id).bind(hold).bind(hold.is_none()).bind(record.recorded_sequence)
-            .execute(&mut *tx).await.map_err(storage)?;
-    }
-    // Responses still open at the end never reported usage.
-    sqlx::query("UPDATE realtime_responses SET state='unknown',completed_at=clock_timestamp() WHERE execution_id=$1 AND state='pending'")
-        .bind(record.id).execute(&mut *tx).await.map_err(storage)?;
+    close_open_responses(&mut tx, &s, record).await?;
     let t = totals(&mut tx, record.id).await?;
     let all_settled = t.responses == t.settled;
     let actual = all_settled.then_some(t.actual);
@@ -640,20 +679,40 @@ async fn finish_once(store: &Store, record: &RealtimeFinish) -> Result<Finished,
     };
     let meter_json = serde_json::to_value(meters).map_err(|_| InferenceError::Storage)?;
     lock_rows(&mut tx, &[r.touch()], None).await?;
-    let changed = sqlx::query("UPDATE inference_executions SET state=$2,error_code=$3,input_tokens=$4,output_tokens=$5,billing_usage=NULL,elapsed_ms=$6,completed_at=clock_timestamp(),meter_usage=$7,finish_reason=$8,time_to_first_token_ms=$9,generation_ms=$10 WHERE id=$1 AND state='started'")
-        .bind(record.id).bind(record.outcome.as_str()).bind(record.error.map(|e| e.code()))
-        .bind(input).bind(output).bind(record.elapsed_ms.min(i64::MAX as u64) as i64).bind(&meter_json)
-        .bind(telemetry.finish_reason.map(|f| f.as_str())).bind(ms(telemetry.time_to_first_token_ms)).bind(ms(telemetry.generation_ms))
-        .execute(&mut *tx).await.map_err(storage)?.rows_affected();
+    let changed = sqlx::query(FINISH_EXECUTION_UPDATE_SQL)
+        .bind(record.id)
+        .bind(record.outcome.as_str())
+        .bind(record.error.map(|e| e.code()))
+        .bind(input)
+        .bind(output)
+        .bind(record.elapsed_ms.min(i64::MAX as u64) as i64)
+        .bind(&meter_json)
+        .bind(telemetry.finish_reason.map(|f| f.as_str()))
+        .bind(ms(telemetry.time_to_first_token_ms))
+        .bind(ms(telemetry.generation_ms))
+        .bind(r.admitted_at)
+        .execute(&mut *tx)
+        .await
+        .map_err(storage)?
+        .rows_affected();
     if changed != 1 {
         return Err(InferenceError::Storage);
     }
-    sqlx::query("UPDATE governance_reservations SET state=$2,actual_microusd=$3,input_tokens=$4,output_tokens=$5,billing_usage=NULL,cost_components=$6,held_microusd=CASE WHEN $7 THEN $8 ELSE held_microusd END,unbounded_cost=unbounded_cost OR $9,meter_usage=$10 WHERE execution_id=$1")
-        .bind(record.id).bind(if all_settled { "settled" } else { "unknown" }).bind(actual)
-        .bind(input).bind(output).bind(&components)
-        .bind(!all_settled).bind(held).bind(t.unbounded || (!all_settled && held.is_none()))
+    sqlx::query(FINISH_RESERVATION_UPDATE_SQL)
+        .bind(record.id)
+        .bind(if all_settled { "settled" } else { "unknown" })
+        .bind(actual)
+        .bind(input)
+        .bind(output)
+        .bind(&components)
+        .bind(!all_settled)
+        .bind(held)
+        .bind(t.unbounded || (!all_settled && held.is_none()))
         .bind(&meter_json)
-        .execute(&mut *tx).await.map_err(storage)?;
+        .bind(r.admitted_at)
+        .execute(&mut *tx)
+        .await
+        .map_err(storage)?;
     // An unknown entry's amount is the floor the pinned price proves (the
     // settled responses' actuals plus the unknown ones' known floors), as in
     // request settlement; it is never spend, the hold is. Without a pinned
@@ -664,15 +723,27 @@ async fn finish_once(store: &Store, record: &RealtimeFinish) -> Result<Finished,
         s.price_id.and(t.actual.checked_add(t.known_floor))
     };
     // admitted_at (0030): the ledger is partitioned with its reservation.
-    sqlx::query("INSERT INTO monetary_ledger(id,execution_id,kind,amount_microusd,input_tokens,output_tokens,billing_usage,cost_components,evidence,meter_usage,admitted_at) SELECT $1,$2,$3,$4,$5,$6,NULL,$7,NULL,$8,r.admitted_at FROM governance_reservations r WHERE r.execution_id=$2")
-        .bind(Uuid::now_v7()).bind(record.id)
+    sqlx::query("INSERT INTO monetary_ledger(id,execution_id,kind,amount_microusd,input_tokens,output_tokens,billing_usage,cost_components,evidence,meter_usage,admitted_at) VALUES($1,$2,$3,$4,$5,$6,NULL,$7,NULL,$8,$9)")
+        .bind(Uuid::now_v7())
+        .bind(record.id)
         .bind(if all_settled { "settlement" } else { "unknown" })
         .bind(amount)
-        .bind(input).bind(output).bind(&components).bind(&meter_json)
-        .execute(&mut *tx).await.map_err(storage)?;
+        .bind(input)
+        .bind(output)
+        .bind(&components)
+        .bind(&meter_json)
+        .bind(r.admitted_at)
+        .execute(&mut *tx)
+        .await
+        .map_err(storage)?;
     tx.commit().await.map_err(storage)?;
     Ok((r.provider, r.public_model, all_settled, input, output))
 }
+
+pub(crate) const RESERVE_WINDOW_UPDATE_SQL: &str = "UPDATE governance_reservations SET held_microusd=held_microusd+$2,reserved_tokens=reserved_tokens+$3,unbounded_cost=unbounded_cost OR $4 WHERE execution_id=$1 AND admitted_at=$5 AND state='pending'";
+pub(crate) const SETTLE_RESPONSE_UPDATE_SQL: &str = "UPDATE governance_reservations SET held_microusd=held_microusd+$2,unbounded_cost=unbounded_cost OR $3 WHERE execution_id=$1 AND admitted_at=$4 AND state='pending'";
+pub(crate) const FINISH_EXECUTION_UPDATE_SQL: &str = "UPDATE inference_executions SET state=$2,error_code=$3,input_tokens=$4,output_tokens=$5,billing_usage=NULL,elapsed_ms=$6,completed_at=clock_timestamp(),meter_usage=$7,finish_reason=$8,time_to_first_token_ms=$9,generation_ms=$10 WHERE id=$1 AND started_at=$11 AND state='started'";
+pub(crate) const FINISH_RESERVATION_UPDATE_SQL: &str = "UPDATE governance_reservations SET state=$2,actual_microusd=$3,input_tokens=$4,output_tokens=$5,billing_usage=NULL,cost_components=$6,held_microusd=CASE WHEN $7 THEN $8 ELSE held_microusd END,unbounded_cost=unbounded_cost OR $9,meter_usage=$10 WHERE execution_id=$1 AND admitted_at=$11";
 
 /// Lease expiry (`reconcile_expired`): responses still open when a session's
 /// process died never reported usage; their windows stay held as unknown.

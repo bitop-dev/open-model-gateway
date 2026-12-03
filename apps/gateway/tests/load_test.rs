@@ -97,19 +97,19 @@ impl ProviderAdapter for MockUpstream {
                     yield Ok(ChatEvent::Delta { text: Some(word.into()), tool_calls: vec![] });
                 }
                 yield Ok(ChatEvent::Finish(FinishReason::Stop));
-                yield Ok(ChatEvent::Usage(usage));
+                yield Ok(ChatEvent::Usage(Box::new(usage)));
                 yield Ok(ChatEvent::Done);
             })))
         } else {
             tokio::time::sleep(self.delay).await;
-            Ok(ProviderOutput::Complete(ChatResponse {
+            Ok(ProviderOutput::Complete(Box::new(ChatResponse {
                 messages_content: None,
                 reasoning: None,
                 content: Some("Load test ok".into()),
                 tool_calls: vec![],
                 finish_reason: FinishReason::Stop,
                 usage,
-            }))
+            })))
         }
     }
 }

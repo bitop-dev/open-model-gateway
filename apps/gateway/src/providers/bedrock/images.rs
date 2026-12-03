@@ -40,15 +40,10 @@ pub(super) const DOCUMENTS: DocumentLimits = DocumentLimits {
     request_bytes: usize::MAX,
 };
 
-/// Text, image and document blocks of content with parts, in order. With `decode`
-/// false (validation only) an image's bytes are left empty.
-pub(super) fn blocks(
-    parts: &[Part],
-    decode: bool,
-) -> Result<Vec<aws::ContentBlock>, InferenceError> {
+/// Text, image and document blocks of content with parts, in order.
+pub(super) fn blocks(parts: &[Part]) -> Result<Vec<aws::ContentBlock>, InferenceError> {
     each(
         parts,
-        decode,
         aws::ContentBlock::Text,
         aws::ContentBlock::Image,
         Some(aws::ContentBlock::Document),
@@ -59,21 +54,54 @@ pub(super) fn blocks(
 /// in a tool result, as Messages does).
 pub(super) fn tool_result_blocks(
     parts: &[Part],
-    decode: bool,
 ) -> Result<Vec<aws::ToolResultContentBlock>, InferenceError> {
     // Documents come only in user content (`protocols::file_input`).
     each(
         parts,
-        decode,
         aws::ToolResultContentBlock::Text,
         aws::ToolResultContentBlock::Image,
         None,
     )
 }
 
+/// Validates message parts without decoding images/documents or building SDK
+/// blocks. Returns `true` when at least one non-blank block would be emitted.
+pub(super) fn validate_parts(parts: &[Part]) -> Result<bool, InferenceError> {
+    validate_each(parts, true)
+}
+
+/// Validates tool-result parts without decoding images or building SDK blocks.
+pub(super) fn validate_tool_result_parts(parts: &[Part]) -> Result<(), InferenceError> {
+    validate_each(parts, false).map(|_| ())
+}
+
+fn validate_each(parts: &[Part], allow_documents: bool) -> Result<bool, InferenceError> {
+    let documents = parts.iter().any(|p| matches!(p, Part::Document(_)));
+    if documents
+        && !parts
+            .iter()
+            .any(|p| matches!(p, Part::Text(t) if !t.trim().is_empty()))
+    {
+        return Err(InferenceError::InvalidField("document"));
+    }
+    let mut emitted = false;
+    for part in parts {
+        match part {
+            Part::Text(t) if t.trim().is_empty() => {}
+            Part::Text(_) | Part::Image(_) => emitted = true,
+            Part::Document(_) => {
+                if !allow_documents {
+                    return Err(InferenceError::InvalidField("document"));
+                }
+                emitted = true;
+            }
+        }
+    }
+    Ok(emitted)
+}
+
 fn each<B>(
     parts: &[Part],
-    decode: bool,
     text: fn(String) -> B,
     image_block: fn(aws::ImageBlock) -> B,
     document_block: Option<fn(aws::DocumentBlock) -> B>,
@@ -97,13 +125,9 @@ fn each<B>(
             Part::Text(t) if t.trim().is_empty() => {}
             Part::Text(t) => blocks.push(text(t.clone())),
             Part::Image(image) => {
-                let bytes = if decode {
-                    base64::engine::general_purpose::STANDARD
-                        .decode(image.base64())
-                        .map_err(|_| refuse())?
-                } else {
-                    Vec::new()
-                };
+                let bytes = base64::engine::general_purpose::STANDARD
+                    .decode(image.base64())
+                    .map_err(|_| refuse())?;
                 let block = aws::ImageBlock::builder()
                     .format(format(image.media_type()))
                     .source(aws::ImageSource::Bytes(Blob::new(bytes)))
@@ -114,13 +138,9 @@ fn each<B>(
             Part::Document(document) => {
                 let refuse = || InferenceError::InvalidField("document");
                 let wrap = document_block.ok_or_else(refuse)?;
-                let bytes = if decode {
-                    base64::engine::general_purpose::STANDARD
-                        .decode(document.base64())
-                        .map_err(|_| refuse())?
-                } else {
-                    Vec::new()
-                };
+                let bytes = base64::engine::general_purpose::STANDARD
+                    .decode(document.base64())
+                    .map_err(|_| refuse())?;
                 // The gateway's name (`document-1`, …): Converse allows
                 // letters, digits, single spaces, hyphens, parentheses and
                 // square brackets.

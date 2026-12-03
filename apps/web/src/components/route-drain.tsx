@@ -3,7 +3,7 @@ import { detailTime } from "../lib/format";
 import { DRAIN_REASON_MAX, drainEndDefault, drainRequestUntil, drainView, type ConnectionDrain, type DeploymentDrain, type Drain } from "../lib/governance";
 import { Button, ErrorNotice, useAction, useApi } from "./ui";
 import { DescriptionList } from "./ui/description-list/description-list";
-import { Inline } from "./ui/layout/layout";
+import { Inline, Stack } from "./ui/layout/layout";
 
 const platformPath = "/api/v1/platform";
 export const deploymentDrainPath = (id: string) => `${platformPath}/deployments/${encodeURIComponent(id)}/drain`;
@@ -33,7 +33,9 @@ function DrainActions({ path, name, drain, asOf, noun }: { path: string; name: s
       return api(path, { method: "PUT", body: { reason: values.reason, until: drainRequestUntil(values.end ?? "none", values.hours ?? "", drain, now) }, signal });
     },
   });
-  const end = () => ask({ title: `End drain · ${name}`, description: `The ${noun} takes new requests again at once.`, submitLabel: "End drain", successNotice: "Drain ended.", run: (_, signal) => api(path, { method: "DELETE", signal }) });
+  const end = () => ask(active
+    ? { title: `End drain · ${name}`, description: `The ${noun} takes new requests again at once.`, submitLabel: "End drain", successNotice: "Drain ended.", run: (_, signal) => api(path, { method: "DELETE", signal }) }
+    : { title: `Clear ended drain · ${name}`, description: `Removes this ended drain record. The ${noun} already takes new requests.`, submitLabel: "Clear ended drain", successNotice: "Ended drain cleared.", run: (_, signal) => api(path, { method: "DELETE", signal }) });
   return <Inline gap={2}><Button size="sm" variant="secondary" onClick={edit}>{active ? "Change drain…" : `Drain ${noun}…`}</Button>{drain && <Button size="sm" variant="secondary" onClick={end}>{active ? "End drain" : "Clear ended drain"}</Button>}</Inline>;
 }
 
@@ -43,12 +45,12 @@ export function RouteDrain({ id, name, writable }: { id: string; name: string; w
   if (q.isPending) return <p role="status">Loading drain…</p>;
   if (q.isError) return <ErrorNotice error={q.error} retry={() => void q.refetch()} />;
   const { drain, connection } = q.data, viaConnection = connection.drain?.state === "active";
-  return <>
+  return <Stack gap={4}>
     <DrainFacts drain={drain} />
     {viaConnection && <><p>Drained through its connection {connection.name}: no route on it takes new requests.</p><DrainFacts drain={connection.drain} prefix="Connection " /></>}
     <p>{q.data.drained ? "This route takes no new requests now." : "This route takes requests (subject to its health above)."} As of {detailTime(q.data.as_of)}.</p>
     {writable && <DrainActions path={deploymentDrainPath(id)} name={name} drain={drain} asOf={q.data.as_of} noun="route" />}
-  </>;
+  </Stack>;
 }
 
 /** A connection's drain and the routes it takes out while active (#49). */
@@ -57,9 +59,9 @@ export function ConnectionDrainPanel({ id, name, writable }: { id: string; name:
   if (q.isPending) return <p role="status">Loading drain…</p>;
   if (q.isError) return <ErrorNotice error={q.error} retry={() => void q.refetch()} />;
   const { drain, routes } = q.data, count = `${routes} enabled route${routes === 1 ? "" : "s"}`;
-  return <>
+  return <Stack gap={4}>
     <DrainFacts drain={drain} />
     <p>{drain?.state === "active" ? `Takes out ${count} on this connection.` : `Draining it would take out ${count} on this connection.`} As of {detailTime(q.data.as_of)}.</p>
     {writable && <DrainActions path={connectionDrainPath(id)} name={name} drain={drain} asOf={q.data.as_of} noun="connection" />}
-  </>;
+  </Stack>;
 }

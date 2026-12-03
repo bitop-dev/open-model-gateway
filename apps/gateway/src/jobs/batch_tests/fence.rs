@@ -385,7 +385,7 @@ async fn a_planning_failure_after_a_takeover_delays_the_line_one_replan(pool: Pg
         .await
         .unwrap();
     let mut jobs = w.jobs.clone();
-    jobs.store.pool = replacement_pool.clone();
+    jobs.store.inner_mut().pool = replacement_pool.clone();
     let owner = start_replacement(&w, &job, jobs);
     // The replacement runner's planning read, waiting for the lock: cancel it.
     // It is the replacement pool's statement that the holder of the only lock

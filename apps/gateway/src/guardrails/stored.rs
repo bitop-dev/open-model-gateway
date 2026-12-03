@@ -34,6 +34,12 @@ struct RuleRow {
     detector_scope: Option<String>,
     rubric: Option<String>,
 }
+#[derive(sqlx::FromRow)]
+struct BatchedRuleRow {
+    rule_set_id: Uuid,
+    #[sqlx(flatten)]
+    rule: RuleRow,
+}
 const RULE_COLUMNS: &str = "id,tightens_rule_id,name,protection,detector_kind,detector_ref,categories,input_action,redact_scope,output_mode,(threshold*1000)::int AS threshold,on_error,timeout_ms,workloads,uninspectable,patterns,kinds,rubric,detector_scope";
 
 fn names<T: Copy + Ord>(
@@ -245,7 +251,7 @@ pub async fn workspace_heads(
     Ok(heads)
 }
 
-/// The layers of `heads`, with their rules (one statement per set; within
+/// The layers of `heads`, with their rules (one batched query; within
 /// the snapshot [`workspace_layers`] holds).
 async fn layers_of(
     conn: &mut PgConnection,
@@ -254,29 +260,43 @@ async fn layers_of(
     if heads.is_empty() {
         return Ok(Ok((None, None)));
     }
-    let mut sets: Vec<RuleSet> = Vec::with_capacity(heads.len());
+    let mut parsed_heads = Vec::with_capacity(heads.len());
+    let mut set_ids = Vec::with_capacity(heads.len());
     for (id, layer, revision, local_only) in heads {
         let Some(layer) = Layer::parse(&layer) else {
             return Ok(Err(Unreadable));
         };
-        let rows: Vec<RuleRow> = sqlx::query_as(&format!(
-            "SELECT {RULE_COLUMNS} FROM guardrail_rules WHERE rule_set_id=$1 ORDER BY position"
-        ))
-        .bind(id)
-        .fetch_all(&mut *conn)
-        .await?;
-        let rules = match rows.into_iter().map(decode).collect::<Result<_, _>>() {
-            Ok(rules) => rules,
+        set_ids.push(id);
+        parsed_heads.push((id, layer, revision, local_only));
+    }
+    let rows: Vec<BatchedRuleRow> = sqlx::query_as(&format!(
+        "SELECT rule_set_id,{RULE_COLUMNS} FROM guardrail_rules WHERE rule_set_id=ANY($1) ORDER BY rule_set_id,position"
+    ))
+    .bind(&set_ids)
+    .fetch_all(&mut *conn)
+    .await?;
+    let mut rules_by_set: std::collections::HashMap<Uuid, Vec<StoredRule>> =
+        std::collections::HashMap::with_capacity(parsed_heads.len());
+    for row in rows {
+        let decoded = match decode(row.rule) {
+            Ok(r) => r,
             Err(e) => return Ok(Err(e)),
         };
-        sets.push(RuleSet {
+        rules_by_set
+            .entry(row.rule_set_id)
+            .or_default()
+            .push(decoded);
+    }
+    let mut sets: Vec<RuleSet> = parsed_heads
+        .into_iter()
+        .map(|(id, layer, revision, local_only)| RuleSet {
             id,
             layer,
             revision,
             local_only,
-            rules,
-        });
-    }
+            rules: rules_by_set.remove(&id).unwrap_or_default(),
+        })
+        .collect();
     let take = |sets: &mut Vec<RuleSet>, layer: Layer| {
         sets.iter()
             .position(|s| s.layer == layer)

@@ -98,21 +98,21 @@ impl ProviderAdapter for MockAdapter {
                 }
                 drop_guard.complete = true;
                 yield Ok(ChatEvent::Finish(FinishReason::Stop));
-                yield Ok(ChatEvent::Usage(usage));
+                yield Ok(ChatEvent::Usage(Box::new(usage)));
                 yield Ok(ChatEvent::Done);
             })))
         } else {
             if initial {
                 self.completions.acquire().await.unwrap().forget();
             }
-            Ok(ProviderOutput::Complete(ChatResponse {
+            Ok(ProviderOutput::Complete(Box::new(ChatResponse {
                 messages_content: None,
                 reasoning: None,
                 content: Some("controlled fixture".into()),
                 tool_calls: vec![],
                 finish_reason: FinishReason::Stop,
                 usage,
-            }))
+            })))
         }
     }
 }

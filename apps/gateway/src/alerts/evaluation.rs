@@ -275,31 +275,27 @@ async fn provider_conditions(
         return Ok(vec![]);
     };
     let since = now - TimeDelta::minutes(i64::from(window));
-    let connections: Vec<Uuid> = sqlx::query_scalar("SELECT id FROM provider_connections WHERE enabled AND ($1::uuid IS NULL OR id=$1) ORDER BY id LIMIT 500")
-        .bind(rule.provider_connection_id)
-        .fetch_all(&mut **tx)
-        .await?;
+    // Successes and upstream failures only: request-specific rejections and cancellations neither count nor reset.
+    let rows: Vec<(Uuid, i64, i64, Vec<String>)> = sqlx::query_as(
+        "WITH conn AS (SELECT id FROM provider_connections WHERE enabled AND ($1::uuid IS NULL OR id=$1) ORDER BY id LIMIT 500), \
+         relevant AS (SELECT d.provider_connection_id AS conn_id,e.state,e.completed_at,e.started_at,e.id FROM inference_executions e JOIN deployments d ON d.id=e.deployment_id JOIN conn c ON c.id=d.provider_connection_id WHERE e.started_at>=$2 AND e.started_at<$3 AND (e.state='succeeded' OR (e.state='failed' AND e.error_code=ANY($4)))), \
+         counts AS (SELECT conn_id,count(*) AS finished,count(*) FILTER(WHERE state='failed') AS failed FROM relevant GROUP BY conn_id), \
+         latest AS (SELECT conn_id,array_agg(state ORDER BY rn) AS states FROM (SELECT conn_id,state,row_number() OVER (PARTITION BY conn_id ORDER BY completed_at DESC NULLS LAST,started_at DESC,id) AS rn FROM relevant WHERE $5::bigint IS NOT NULL) ranked WHERE rn<=$5 GROUP BY conn_id) \
+         SELECT c.id,coalesce(ct.finished,0)::bigint,coalesce(ct.failed,0)::bigint,coalesce(l.states,'{}'::text[]) \
+         FROM conn c LEFT JOIN counts ct ON ct.conn_id=c.id LEFT JOIN latest l ON l.conn_id=c.id \
+         ORDER BY c.id",
+    )
+    .bind(rule.provider_connection_id)
+    .bind(since)
+    .bind(now)
+    .bind(&UPSTREAM_FAILURES[..])
+    .bind(rule.consecutive_failures.map(i64::from))
+    .fetch_all(&mut **tx)
+    .await?;
     let mut out = Vec::new();
-    for connection in connections {
-        // Successes and upstream failures only: request-specific rejections and cancellations neither count nor reset.
-        let relevant = "e.started_at>=$2 AND e.started_at<$3 AND (e.state='succeeded' OR (e.state='failed' AND e.error_code=ANY($4)))";
-        let (finished, failed): (i64, i64) = sqlx::query_as(&format!("SELECT count(*),count(*) FILTER(WHERE e.state='failed') FROM inference_executions e JOIN deployments d ON d.id=e.deployment_id WHERE d.provider_connection_id=$1 AND {relevant}"))
-            .bind(connection)
-            .bind(since)
-            .bind(now)
-            .bind(&UPSTREAM_FAILURES[..])
-            .fetch_one(&mut **tx)
-            .await?;
+    for (connection, finished, failed, latest) in rows {
         let mut consecutive = 0i64;
         if let Some(n) = rule.consecutive_failures {
-            let latest: Vec<String> = sqlx::query_scalar(&format!("SELECT e.state FROM inference_executions e JOIN deployments d ON d.id=e.deployment_id WHERE d.provider_connection_id=$1 AND {relevant} ORDER BY e.completed_at DESC NULLS LAST,e.started_at DESC,e.id LIMIT $5"))
-                .bind(connection)
-                .bind(since)
-                .bind(now)
-                .bind(&UPSTREAM_FAILURES[..])
-                .bind(i64::from(n))
-                .fetch_all(&mut **tx)
-                .await?;
             consecutive = latest.iter().take_while(|s| *s == "failed").count() as i64;
             if consecutive < i64::from(n) {
                 consecutive = 0;

@@ -260,7 +260,7 @@ async fn access(
 ) -> ApiResult {
     // Platform readers may inspect a disabled Team/Project read-only; keys stay member-only.
     let (mut tx, a) = match key {
-        Some(_) => resources::workspace_tx(&s, &u, ws).await?,
+        Some(_) => resources::workspace_snapshot_tx(&s, &u, ws).await?,
         None => resources::workspace_read_tx(&s, &u, ws).await?,
     };
     let lineage = match key {

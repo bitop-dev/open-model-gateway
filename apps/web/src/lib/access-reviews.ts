@@ -10,6 +10,7 @@
  * docs/management-api.md#access-reviews-90.
  */
 import { platformPath } from "./api";
+import { utcDay } from "./format";
 
 export type ReviewSubject = "workspace_memberships" | "platform_roles" | "workspace_keys";
 export type ReviewDecision = "keep" | "flag_idp" | "remove";
@@ -74,8 +75,7 @@ export function keyHolderText(i: ReviewItem): string | undefined {
 }
 /** A key's expiry and last use: what a reviewer weighs. */
 export function keyUseText(i: ReviewItem): string {
-  const day = (v: string) => new Date(v).toLocaleDateString();
-  return `${i.expires_at ? `Expires ${day(i.expires_at)}` : "No expiry"} · ${i.last_used_at ? `Last used ${day(i.last_used_at)}` : "No recorded use"}`;
+  return `${i.expires_at ? `Expires ${utcDay(i.expires_at)}` : "No expiry"} · ${i.last_used_at ? `Last used ${utcDay(i.last_used_at)}` : "No recorded use"}`;
 }
 export function accessText(i: ReviewItem): string {
   if (isKey(i)) return `Key in ${i.workspace_name ?? "a workspace"}`;

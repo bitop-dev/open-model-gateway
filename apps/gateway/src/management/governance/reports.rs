@@ -376,18 +376,25 @@ async fn platform_report_tx(
     s: &Store,
     u: &impl Actor,
 ) -> Result<Transaction<'static, Postgres>, ApiError> {
-    let mut tx = s.snapshot().await?;
-    resources::platform_read_snapshot(&mut tx, u.user_id()).await?;
-    Ok(s.reporting(tx).await?)
+    let (tx, ()) = s
+        .reporting_with(u, |tx, u| {
+            Box::pin(async move {
+                resources::revalidate_admin_token_snapshot(tx, u).await?;
+                resources::platform_read_snapshot(tx, u.user_id()).await
+            })
+        })
+        .await?;
+    Ok(tx)
 }
 async fn workspace_report_tx(
     s: &Store,
     u: &impl Actor,
     ws: Uuid,
 ) -> Result<(Transaction<'static, Postgres>, resources::WorkspaceAccess), ApiError> {
-    let mut tx = s.snapshot().await?;
-    let access = resources::workspace_access_snapshot(&mut tx, u, ws).await?;
-    Ok((s.reporting(tx).await?, access))
+    s.reporting_with(u, |tx, u| {
+        Box::pin(resources::workspace_access_snapshot(tx, u, ws))
+    })
+    .await
 }
 pub(super) async fn deadline<T>(
     future: impl std::future::Future<Output = Result<T, ApiError>>,

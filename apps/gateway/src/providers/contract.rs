@@ -284,7 +284,7 @@ pub async fn assert_text_chat_contract(
             }
             ChatEvent::Usage(observed) => {
                 assert!(usage.is_none(), "duplicate Usage");
-                usage = Some(observed);
+                usage = Some(*observed);
             }
             ChatEvent::Done => {
                 assert!(finished, "Done without Finish");

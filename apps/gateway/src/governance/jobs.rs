@@ -19,9 +19,12 @@ use gateway_datetime_compat::UtcInstant;
 /// touches no totals or counter row (the triggers see a zero delta), and an
 /// admission that already treated the lease as expired linearizes before the
 /// extension.
+pub(crate) const ACCEPT_JOB_LEASE_SQL: &str = "UPDATE governance_reservations SET lease_expires_at=greatest(lease_expires_at,$2) WHERE execution_id=$1 AND admitted_at=$3 AND state='pending'";
+
 pub(crate) async fn accept_job<T>(
     store: &Store,
     execution: Uuid,
+    admitted_at: UtcInstant,
     until: UtcInstant,
     insert: impl AsyncFnOnce(&mut sqlx::PgConnection) -> Result<T, InferenceError>,
 ) -> Result<T, InferenceError> {
@@ -29,9 +32,10 @@ pub(crate) async fn accept_job<T>(
     let mut tx = crate::db::begin(&store.pool)
         .await
         .map_err(record_storage)?;
-    let extended = sqlx::query("UPDATE governance_reservations SET lease_expires_at=greatest(lease_expires_at,$2) WHERE execution_id=$1 AND state='pending'")
+    let extended = sqlx::query(ACCEPT_JOB_LEASE_SQL)
         .bind(execution)
         .bind(until)
+        .bind(admitted_at)
         .execute(&mut *tx)
         .await
         .map_err(record_storage)?

@@ -506,9 +506,9 @@ impl Jobs {
             route_residency: None,
             guardrail_parent: None,
         };
-        match video {
+        let admitted_at = match video {
             Some(check) => {
-                crate::governance::admit_video_for_deployment(
+                crate::governance::admit_video_for_deployment_at(
                     &self.store,
                     &start,
                     admission,
@@ -519,7 +519,7 @@ impl Jobs {
                 .await?
             }
             None => {
-                crate::governance::admit_workload_for_deployment(
+                crate::governance::admit_workload_for_deployment_at(
                     &self.store,
                     &start,
                     admission,
@@ -528,10 +528,11 @@ impl Jobs {
                 )
                 .await?
             }
-        }
+        };
         Ok(Attempt {
             store: self.store.clone(),
             id: execution,
+            admitted_at,
             started: std::time::Instant::now(),
             done: false,
         })
@@ -646,6 +647,7 @@ pub(crate) fn unit_ceilings(requests: u64, video_ms: u64) -> MeterUsage {
 pub(crate) struct Attempt {
     store: Store,
     id: Uuid,
+    pub(crate) admitted_at: UtcInstant,
     started: std::time::Instant,
     done: bool,
 }

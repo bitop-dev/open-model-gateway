@@ -403,6 +403,10 @@ async fn commit_batch(tx: Tx<'_>) -> Result<(), sqlx::Error> {
     Ok(())
 }
 
+pub(crate) const ENVELOPE_TRANSFER_UPDATE_SQL: &str = "UPDATE governance_reservations SET held_microusd=held_microusd-$2 WHERE execution_id=$1 AND admitted_at=$3 AND state='pending' AND held_microusd>=$2";
+pub(crate) const CLOSE_RESERVATION_UPDATE_SQL: &str = "UPDATE governance_reservations SET state='settled',actual_microusd=0,input_tokens=0,output_tokens=0 WHERE execution_id=$1 AND admitted_at=$2 AND state='pending'";
+pub(crate) const CLOSE_EXECUTION_UPDATE_SQL: &str = "UPDATE inference_executions SET state=$3,input_tokens=0,output_tokens=0,elapsed_ms=$2,completed_at=clock_timestamp(),finish_reason=CASE $3 WHEN 'cancelled' THEN 'cancelled' WHEN 'failed' THEN 'error' ELSE 'stop' END,error_code=CASE $3 WHEN 'failed' THEN 'submission_expired' ELSE error_code END WHERE id=$1 AND started_at=$4 AND state='started' AND workload_kind='batches'";
+
 /// The gateway-run batch a line attempt belongs to, as the runner that holds
 /// its claim.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -613,9 +617,10 @@ async fn admit_line_unobserved(
     )
     .await?;
     if transfer > 0 {
-        sqlx::query("UPDATE governance_reservations SET held_microusd=held_microusd-$2 WHERE execution_id=$1 AND state='pending' AND held_microusd>=$2")
+        sqlx::query(ENVELOPE_TRANSFER_UPDATE_SQL)
             .bind(batch.envelope)
             .bind(transfer)
+            .bind(envelope_at)
             .execute(&mut *tx)
             .await
             .map_err(storage)?;
@@ -703,21 +708,23 @@ async fn close_batch_once(
         .fetch_optional(&mut *tx)
         .await
         .map_err(storage)?;
-    let admitted = row.map(|r| r.2);
-    if let Some((workspace, api_key, at)) = row {
-        lock_rows(
-            &mut tx,
-            &[locks::Touch {
-                workspace,
-                api_key,
-                at,
-            }],
-            None,
-        )
-        .await?;
-    }
-    let changed = sqlx::query("UPDATE governance_reservations SET state='settled',actual_microusd=0,input_tokens=0,output_tokens=0 WHERE execution_id=$1 AND state='pending'")
+    let Some((workspace, api_key, admitted)) = row else {
+        tx.commit().await.map_err(storage)?;
+        return Ok(Closed::NotPending);
+    };
+    lock_rows(
+        &mut tx,
+        &[locks::Touch {
+            workspace,
+            api_key,
+            at: admitted,
+        }],
+        None,
+    )
+    .await?;
+    let changed = sqlx::query(CLOSE_RESERVATION_UPDATE_SQL)
         .bind(envelope)
+        .bind(admitted)
         .execute(&mut *tx)
         .await
         .map_err(storage)?
@@ -726,10 +733,11 @@ async fn close_batch_once(
         tx.commit().await.map_err(storage)?;
         return Ok(Closed::NotPending);
     }
-    let changed = sqlx::query("UPDATE inference_executions SET state=$3,input_tokens=0,output_tokens=0,elapsed_ms=$2,completed_at=clock_timestamp(),finish_reason=CASE $3 WHEN 'cancelled' THEN 'cancelled' WHEN 'failed' THEN 'error' ELSE 'stop' END,error_code=CASE $3 WHEN 'failed' THEN 'submission_expired' ELSE error_code END WHERE id=$1 AND state='started' AND workload_kind='batches'")
+    let changed = sqlx::query(CLOSE_EXECUTION_UPDATE_SQL)
         .bind(envelope)
         .bind(elapsed_ms.min(i64::MAX as u64) as i64)
         .bind(end.state())
+        .bind(admitted)
         .execute(&mut *tx)
         .await
         .map_err(storage)?
@@ -740,7 +748,7 @@ async fn close_batch_once(
     ledger(
         &mut tx,
         envelope,
-        admitted,
+        Some(admitted),
         "settlement",
         Some(0),
         Usage {
