@@ -91,6 +91,52 @@ impl Meter {
     /// every other workload cannot produce video, so the meter is not in
     /// [`Meter::ALL`] and prices without a video line keep working.
     pub const VIDEO: [Meter; 1] = [Meter::OutputVideoSecondsMs];
+    /// Every billable meter: base meters ([`Self::ALL`]) plus workload-specific
+    /// meters ([`Self::AUDIO_TOKENS`], [`Self::VIDEO`], [`Self::IMAGE_TOKENS`]).
+    pub const EVERY: [Meter; 17] = [
+        Meter::InputTokens,
+        Meter::OutputTokens,
+        Meter::CacheReadTokens,
+        Meter::CacheWriteTokens,
+        Meter::CacheWrite5mTokens,
+        Meter::CacheWrite1hTokens,
+        Meter::OutputImages,
+        Meter::InputCharacters,
+        Meter::InputAudioSecondsMs,
+        Meter::OutputAudioSecondsMs,
+        Meter::SearchUnits,
+        Meter::Requests,
+        Meter::InputAudioTokens,
+        Meter::CacheReadAudioTokens,
+        Meter::OutputAudioTokens,
+        Meter::OutputVideoSecondsMs,
+        Meter::InputImageTokens,
+    ];
+    /// Whether every price must state this meter (`true` for [`Self::ALL`]) or
+    /// only workloads that use it do (`false` for audio tokens, video seconds
+    /// and image input tokens). Exhaustive so new [`Meter`] variants must be
+    /// classified here and added to [`Self::EVERY`].
+    pub const fn is_base(self) -> bool {
+        match self {
+            Self::InputTokens
+            | Self::OutputTokens
+            | Self::CacheReadTokens
+            | Self::CacheWriteTokens
+            | Self::CacheWrite5mTokens
+            | Self::CacheWrite1hTokens
+            | Self::OutputImages
+            | Self::InputCharacters
+            | Self::InputAudioSecondsMs
+            | Self::OutputAudioSecondsMs
+            | Self::SearchUnits
+            | Self::Requests => true,
+            Self::InputAudioTokens
+            | Self::CacheReadAudioTokens
+            | Self::OutputAudioTokens
+            | Self::OutputVideoSecondsMs
+            | Self::InputImageTokens => false,
+        }
+    }
     /// Meters that may carry a `variant` (closed tier set per price).
     pub fn has_variants(self) -> bool {
         matches!(self, Self::OutputImages | Self::OutputVideoSecondsMs)

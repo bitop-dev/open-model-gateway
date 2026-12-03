@@ -308,6 +308,18 @@ pub(super) fn reservation_bounds(
         (None, None)
     })
 }
+/// Hold transferred out of a gateway-run batch's envelope reservation into
+/// this line's reservation in the same transaction.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct EnvelopeTransfer {
+    /// Amount deducted from the envelope's pending hold (`0..=held`).
+    pub amount: i64,
+    /// Admission instant of the envelope reservation (the bucket its deduction
+    /// lands in).
+    pub envelope_at: UtcInstant,
+    /// Key lineage of the envelope reservation.
+    pub envelope_lineage: Uuid,
+}
 /// Which limits an admission is subject to.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum LimitMode {
@@ -316,9 +328,38 @@ pub(super) enum LimitMode {
     /// Async jobs (video, batch): "jobs at once" and "requests at once" only.
     Job,
     /// A gateway-run batch line (0021): its batch already holds the job slot
-    /// and ceiling, so only budgets apply (to the part of the hold its batch
-    /// does not cover).
-    BatchLine,
+    /// and ceiling, so only budgets apply. The envelope's hold transfer offsets
+    /// a budget only when the envelope and the line land in the same scope and
+    /// UTC period bucket; across a period boundary the line's full hold lands
+    /// in the new period's bucket.
+    BatchLine(EnvelopeTransfer),
+}
+/// Net hold added to `budget`'s current UTC bucket at `now`. A gateway-run
+/// batch line transfers hold out of its envelope in the same transaction; that
+/// deduction only lowers this bucket when both reservations share the same
+/// consumption scope and UTC period bucket (always true for `lifetime`, never
+/// across a day/week/month boundary).
+fn budget_delta(
+    mode: LimitMode,
+    budget: &Budget,
+    lineage: Uuid,
+    now: UtcInstant,
+    new_hold: i128,
+) -> i128 {
+    let credit = match mode {
+        LimitMode::BatchLine(transfer) if transfer.amount > 0 => {
+            let same_scope = budget.api_key_id.is_none() || transfer.envelope_lineage == lineage;
+            let same_bucket = BudgetPeriod::parse(&budget.period)
+                .is_some_and(|p| p.bucket_start(transfer.envelope_at) == p.bucket_start(now));
+            if same_scope && same_bucket {
+                i128::from(transfer.amount).min(new_hold)
+            } else {
+                0
+            }
+        }
+        _ => 0,
+    };
+    new_hold - credit
 }
 /// Evaluate every applicable policy layer and budget of the workspace and key
 /// lineage (no installation layer) under the installation lock and return the most actionable denial: budget/accounting (narrowest
@@ -341,9 +382,15 @@ pub(super) async fn enforce_limits(
         policies,
         budgets,
         counters,
-    } = rates::read_limits(tx, workspace, lineage, now, mode != LimitMode::BatchLine)
-        .await
-        .map_err(storage)?;
+    } = rates::read_limits(
+        tx,
+        workspace,
+        lineage,
+        now,
+        !matches!(mode, LimitMode::BatchLine(_)),
+    )
+    .await
+    .map_err(storage)?;
     if policies
         .iter()
         .any(|p| p.tokens_per_minute.is_some() && tokens.is_none() && !job)
@@ -425,9 +472,10 @@ pub(super) async fn enforce_limits(
     let new_hold = i128::from(held.unwrap_or(0));
     for (b, c) in budgets.iter() {
         let scope = LimitScope::of(b.api_key_id);
+        let delta = budget_delta(mode, b, lineage, now, new_hold);
         if c.unresolved {
             deny((rank(scope), InferenceError::UnresolvedUsage(scope)));
-        } else if c.used_microusd + new_hold > i128::from(b.amount_microusd) {
+        } else if c.used_microusd + delta > i128::from(b.amount_microusd) {
             deny((rank(scope), InferenceError::BudgetExceeded(scope)));
         }
     }

@@ -479,9 +479,15 @@ async fn free_rejection(
     {
         return Ok(false);
     }
-    Ok(pinned_v3_lines(tx, r)
-        .await?
-        .is_some_and(|l| l.all_free_or_not_applicable()))
+    Ok(pinned_v3_lines(tx, r).await?.is_some_and(|l| {
+        let has_meter = |m| l.0.iter().any(|line| line.meter == m);
+        l.all_free_or_not_applicable()
+            && (r.workload_kind != WorkloadKind::Videos.as_str()
+                || has_meter(billing::v3::Meter::OutputVideoSecondsMs))
+            && (!r.image_edit || has_meter(billing::v3::Meter::InputImageTokens))
+            && (r.workload_kind != WorkloadKind::Realtime.as_str()
+                || billing::v3::Meter::AUDIO_TOKENS.into_iter().all(has_meter))
+    }))
 }
 /// A failed attempt settles at a known zero on any price, priced or not, when
 /// the engine proved that its adapter call built no upstream request
