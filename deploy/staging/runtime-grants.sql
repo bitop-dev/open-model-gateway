@@ -518,11 +518,13 @@ GRANT EXECUTE ON FUNCTION public.omg_scope_key(uuid),public.omg_type_key(text),
 -- updatable) and versions only move forward (trigger).
 GRANT SELECT,UPDATE(version,changed_at) ON public.config_versions TO gateway_runtime;
 GRANT EXECUTE ON FUNCTION public.omg_config_bump(text) TO gateway_runtime;
--- Work leases (0029): replicas take, renew, fence and release the seeded
--- singleton-job leases through these helpers. FOR SHARE fencing and report
--- management's calendar check need an UPDATE column. The bundle pin is
--- migration-owned. Lease names are seeded and never created, renamed or
--- removed at runtime; epochs only move forward (trigger).
+-- Work leases (0029, 0108): replicas take, renew, fence and release the seeded
+-- singleton-job leases through these helpers. FOR KEY SHARE fencing (mutually
+-- exclusive with term takeovers via work_leases_term_key, compatible with
+-- same-term expires_at renewals) and report management's FOR SHARE calendar
+-- check need an UPDATE column. The bundle pin is migration-owned. Lease names
+-- are seeded and never created, renamed or removed at runtime; epochs only
+-- move forward (trigger).
 GRANT SELECT,UPDATE(holder,epoch,acquired_at,expires_at,last_completed_at,last_completed_epoch)
  ON public.work_leases TO gateway_runtime;
 GRANT EXECUTE ON FUNCTION public.omg_lease_acquire(text,uuid,integer),

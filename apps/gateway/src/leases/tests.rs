@@ -74,9 +74,9 @@ async fn a_renewal_in_flight_when_renewing_stops_never_outlives_the_release(pool
     let renewal = leases
         .clone()
         .start(pool.clone(), Duration::from_secs(3600));
-    until("the first renewal is held at the server", || {
+    until("at least one renewal is held at the server", || {
         let pool = pool.clone();
-        async move { acquires_running(&pool, true).await == 1 }
+        async move { acquires_running(&pool, true).await >= 1 }
     })
     .await;
     renewal.stop().await;
@@ -551,4 +551,298 @@ async fn an_excluded_lease_goes_to_a_replica_that_can_do_the_work(pool: PgPool) 
         Lease::ALL.len(),
         "every lease still has exactly one holder"
     );
+}
+
+/// Same-term lease renewal must never block on the holder's own in-flight
+/// `omg_lease_fence` transactions (both READ COMMITTED and REPEATABLE READ).
+#[dbtest::test]
+#[allow(clippy::disallowed_methods)] // Explicit tx isolation for fence lock tests.
+async fn a_long_fenced_job_does_not_block_its_holders_lease_renewal(pool: PgPool) {
+    let leases = Leases::with_ttl(Duration::from_secs(10));
+    assert_eq!(leases.renew_once(&pool).await, Lease::ALL.len());
+    let alerts_fence = leases.held(Lease::Alerts).unwrap();
+    let rollups_fence = leases.held(Lease::Rollups).unwrap();
+    let before: Vec<(String, i64, gateway_datetime_compat::UtcInstant)> =
+        sqlx::query_as("SELECT name,epoch,expires_at FROM work_leases ORDER BY name")
+            .fetch_all(&pool)
+            .await
+            .unwrap();
+
+    // Hold both a READ COMMITTED fence (alerts) and a REPEATABLE READ fence
+    // (rollups, matching `rollups::roll_hour`) open across a renewal pass.
+    let mut alerts_tx = pool.begin().await.unwrap();
+    alerts_fence.check(&mut alerts_tx).await.unwrap();
+    let mut rollups_tx = pool
+        .begin_with("BEGIN ISOLATION LEVEL REPEATABLE READ")
+        .await
+        .unwrap();
+    rollups_fence.check(&mut rollups_tx).await.unwrap();
+
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    let started = Instant::now();
+    let held = leases.renew_once(&pool).await;
+    let elapsed = started.elapsed();
+
+    assert_eq!(held, Lease::ALL.len(), "all leases must renew");
+    assert!(
+        elapsed < Duration::from_secs(2),
+        "same-term renewal blocked on own fence: {elapsed:?}"
+    );
+    let after: Vec<(String, i64, gateway_datetime_compat::UtcInstant)> =
+        sqlx::query_as("SELECT name,epoch,expires_at FROM work_leases ORDER BY name")
+            .fetch_all(&pool)
+            .await
+            .unwrap();
+    for (was, is) in before.iter().zip(&after) {
+        assert_eq!(was.0, is.0);
+        assert_eq!(
+            was.1, is.1,
+            "same-term renewal must keep epoch for {}",
+            is.0
+        );
+        assert!(
+            is.2 > was.2,
+            "same-term renewal must extend expires_at for {} ({} <= {})",
+            is.0,
+            is.2,
+            was.2
+        );
+    }
+
+    alerts_tx.commit().await.unwrap();
+    rollups_tx.commit().await.unwrap();
+}
+
+/// A single lease blocked on takeover after expiry must not stall the
+/// remaining leases in `Lease::ALL`, and its lock wait must terminate cleanly
+/// within PostgreSQL's `lock_timeout` rather than hitting the 5s client timeout.
+#[dbtest::test]
+#[allow(clippy::disallowed_methods)] // Dedicated tx held open across concurrent renewal.
+async fn a_blocked_lease_takeover_does_not_stall_other_leases_and_bounds_lock_wait(pool: PgPool) {
+    let replicas = holders(2);
+    let store1 = replica(&pool).await;
+    assert_eq!(replicas[0].renew_once(&pool).await, Lease::ALL.len());
+    // `Alerts` is first in `Lease::ALL`: a serial loop would stall all 10
+    // following leases behind it.
+    let alerts_fence = replicas[0].held(Lease::Alerts).unwrap();
+    let mut job = pool.begin().await.unwrap();
+    alerts_fence.check(&mut job).await.unwrap();
+
+    let max_expires: gateway_datetime_compat::UtcInstant =
+        sqlx::query_scalar("SELECT max(expires_at) FROM work_leases")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    wait_db_until(&pool, max_expires).await;
+
+    let other = replicas[1].clone();
+    let pool1 = store1.pool.clone();
+    let started = Instant::now();
+    let takeover = tokio::spawn(async move { other.renew_once(&pool1).await });
+
+    // While `Alerts` is still blocked on `job`, every other lease must already
+    // be acquired by replica 1 without waiting for `Alerts`'s lock_timeout.
+    until(
+        "the other 10 leases are acquired while alerts is blocked",
+        || {
+            let pool = pool.clone();
+            let holder = replicas[1].holder();
+            async move {
+                let count: i64 = sqlx::query_scalar(
+                    "SELECT count(*) FROM work_leases WHERE name<>'alerts' AND holder=$1",
+                )
+                .bind(holder)
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+                count == (Lease::ALL.len() - 1) as i64
+            }
+        },
+    )
+    .await;
+    assert!(
+        started.elapsed() < Duration::from_millis(1500),
+        "other leases stalled behind blocked alerts lease: {:?}",
+        started.elapsed()
+    );
+
+    // Let `renew_once` finish while `job` stays open: `Alerts` must terminate
+    // via SQL `lock_timeout` (< 5s client timeout) without taking over.
+    let held = takeover.await.unwrap();
+    let total = started.elapsed();
+    assert_eq!(held, Lease::ALL.len() - 1);
+    assert!(
+        total < Duration::from_secs(4),
+        "blocked takeover waited past SQL lock_timeout: {total:?}"
+    );
+    let (holder, epoch): (Option<Uuid>, i64) =
+        sqlx::query_as("SELECT holder,epoch FROM work_leases WHERE name='alerts'")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(
+        (holder, epoch),
+        (Some(alerts_fence.holder), alerts_fence.epoch)
+    );
+
+    // Once the old job commits, replica 1 takes over `Alerts` cleanly and the
+    // stale fence is refused.
+    job.commit().await.unwrap();
+    assert_eq!(replicas[1].renew_once(&store1.pool).await, Lease::ALL.len());
+    assert_eq!(
+        replicas[1].held(Lease::Alerts).unwrap().epoch,
+        alerts_fence.epoch + 1
+    );
+    let mut late = pool.begin().await.unwrap();
+    let err = alerts_fence.check(&mut late).await.unwrap_err();
+    assert!(is_fenced(&err), "{err:?}");
+}
+
+/// Strict fencing safety holds for REPEATABLE READ jobs, graceful release
+/// during an in-flight job, direct SQL term updates, and report calendar cutover.
+#[dbtest::test]
+#[allow(clippy::disallowed_methods)] // Explicit transactions for lock ordering checks.
+async fn strict_fencing_blocks_takeover_release_and_calendar_cutover_until_commit(pool: PgPool) {
+    let replicas = holders(2);
+    assert_eq!(replicas[0].renew_once(&pool).await, Lease::ALL.len());
+
+    // 1. Graceful release while a REPEATABLE READ job is in-flight expires the
+    //    term immediately (no self-block) yet takeover still waits for commit.
+    let rollups_fence = replicas[0].held(Lease::Rollups).unwrap();
+    let mut rr_job = pool
+        .begin_with("BEGIN ISOLATION LEVEL REPEATABLE READ")
+        .await
+        .unwrap();
+    rollups_fence.check(&mut rr_job).await.unwrap();
+
+    let released: bool = sqlx::query_scalar("SELECT omg_lease_release('rollups',$1,$2)")
+        .bind(rollups_fence.holder)
+        .bind(rollups_fence.epoch)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert!(released);
+
+    // Direct SQL term takeover (even bypassing omg_lease_acquire) must block.
+    let mut direct = pool.begin().await.unwrap();
+    sqlx::query("SET LOCAL lock_timeout='150ms'")
+        .execute(&mut *direct)
+        .await
+        .unwrap();
+    let direct_err = sqlx::query(
+        "UPDATE work_leases SET epoch=epoch+1,holder=$1,expires_at=clock_timestamp()+interval '30s' WHERE name='rollups'",
+    )
+    .bind(replicas[1].holder())
+    .execute(&mut *direct)
+    .await
+    .unwrap_err();
+    assert_eq!(
+        direct_err.as_database_error().unwrap().code().as_deref(),
+        Some("55P03"),
+        "direct SQL term update bypassed in-flight fence: {direct_err:?}"
+    );
+    direct.rollback().await.unwrap();
+
+    // `omg_lease_acquire` takeover must also wait for `rr_job`.
+    let mut takeover_tx = pool.begin().await.unwrap();
+    sqlx::query("SET LOCAL lock_timeout='150ms'")
+        .execute(&mut *takeover_tx)
+        .await
+        .unwrap();
+    let acquire_err = sqlx::query("SELECT omg_lease_acquire('rollups',$1,30)")
+        .bind(replicas[1].holder())
+        .execute(&mut *takeover_tx)
+        .await
+        .unwrap_err();
+    assert_eq!(
+        acquire_err.as_database_error().unwrap().code().as_deref(),
+        Some("55P03"),
+        "takeover bypassed in-flight REPEATABLE READ fence: {acquire_err:?}"
+    );
+    takeover_tx.rollback().await.unwrap();
+
+    rr_job.commit().await.unwrap();
+
+    // After commit, replica 1 takes over and a stale REPEATABLE READ fence fails.
+    let new_epoch: Option<i64> = sqlx::query_scalar("SELECT omg_lease_acquire('rollups',$1,30)")
+        .bind(replicas[1].holder())
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(new_epoch, Some(rollups_fence.epoch + 1));
+    let mut stale_rr = pool
+        .begin_with("BEGIN ISOLATION LEVEL REPEATABLE READ")
+        .await
+        .unwrap();
+    let err = rollups_fence.check(&mut stale_rr).await.unwrap_err();
+    assert!(is_fenced(&err), "{err:?}");
+    stale_rr.rollback().await.unwrap();
+
+    // 2. A report calendar-pin cutover (`UPDATE work_leases SET report_tzdb=...`)
+    //    must wait for an in-flight `report_scheduler` fence.
+    let report_fence = replicas[0].held(Lease::ReportScheduler).unwrap();
+    let mut report_job = pool.begin().await.unwrap();
+    report_fence.check(&mut report_job).await.unwrap();
+    let mut cutover = pool.begin().await.unwrap();
+    sqlx::query("SET LOCAL lock_timeout='150ms'")
+        .execute(&mut *cutover)
+        .await
+        .unwrap();
+    let cutover_err = sqlx::query(
+        "UPDATE work_leases SET report_tzdb='2026g',expires_at='-infinity' WHERE name='report_scheduler'",
+    )
+    .execute(&mut *cutover)
+    .await
+    .unwrap_err();
+    assert_eq!(
+        cutover_err.as_database_error().unwrap().code().as_deref(),
+        Some("55P03"),
+        "calendar cutover bypassed in-flight report_scheduler fence: {cutover_err:?}"
+    );
+    cutover.rollback().await.unwrap();
+    report_job.commit().await.unwrap();
+}
+
+/// Upgrading an existing database across migration 0108 installs
+/// `work_leases_term_key`, preserves live lease state, and decouples
+/// same-term renewal from in-flight fences.
+#[sqlx::test(migrations = false)]
+#[allow(clippy::disallowed_methods)] // Dedicated tx held open across renewal after upgrade.
+async fn work_lease_0108_upgrade_preserves_state_and_enables_nonblocking_renewal(pool: PgPool) {
+    let all = &crate::store::MIGRATOR;
+    sqlx::migrate::Migrator {
+        migrations: std::borrow::Cow::Owned(
+            all.iter().filter(|m| m.version < 108).cloned().collect(),
+        ),
+        ignore_missing: false,
+        locking: true,
+        no_tx: false,
+    }
+    .run(&pool)
+    .await
+    .unwrap();
+
+    let leases = Leases::with_ttl(Duration::from_secs(30));
+    assert_eq!(leases.renew_once(&pool).await, Lease::ALL.len());
+    let before = leases.held(Lease::Rollups).unwrap();
+
+    let store = Store::new(pool.clone());
+    assert!(!store.is_ready().await);
+    store.migrate_enterprise().await.unwrap();
+    assert!(store.is_ready().await);
+
+    let has_term_key: bool = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT FROM pg_constraint WHERE conrelid='public.work_leases'::regclass AND conname='work_leases_term_key' AND contype='u' AND convalidated)",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert!(has_term_key);
+
+    // Existing term is preserved and can now renew while fenced.
+    let mut job = pool.begin().await.unwrap();
+    before.check(&mut job).await.unwrap();
+    assert_eq!(leases.renew_once(&pool).await, Lease::ALL.len());
+    assert_eq!(leases.held(Lease::Rollups).unwrap().epoch, before.epoch);
+    job.commit().await.unwrap();
 }
