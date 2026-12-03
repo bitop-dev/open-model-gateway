@@ -86,6 +86,45 @@ fn duration_wav_counts_every_pcm_byte() {
     }
 }
 
+fn ape_block(version: u32, size: u32, items: u32, flags: u32, reserved: [u8; 8]) -> Vec<u8> {
+    let mut b = b"APETAGEX".to_vec();
+    b.extend_from_slice(&version.to_le_bytes());
+    b.extend_from_slice(&size.to_le_bytes());
+    b.extend_from_slice(&items.to_le_bytes());
+    b.extend_from_slice(&flags.to_le_bytes());
+    b.extend_from_slice(&reserved);
+    assert_eq!(b.len(), 32);
+    b
+}
+fn ape_item(flags: u32, key: &[u8], value: &[u8]) -> Vec<u8> {
+    let mut b = Vec::new();
+    b.extend_from_slice(&(value.len() as u32).to_le_bytes());
+    b.extend_from_slice(&flags.to_le_bytes());
+    b.extend_from_slice(key);
+    b.push(0);
+    b.extend_from_slice(value);
+    b
+}
+fn ape_tag(version: u32, has_header: bool, read_only: bool, entries: &[Vec<u8>]) -> Vec<u8> {
+    let items: Vec<u8> = entries.concat();
+    let size = (items.len() + 32) as u32;
+    let count = entries.len() as u32;
+    let footer_flags = if has_header { 0x8000_0000 } else { 0 } | u32::from(read_only);
+    let mut out = Vec::new();
+    if has_header {
+        out.extend_from_slice(&ape_block(
+            version,
+            size,
+            count,
+            footer_flags | 0x2000_0000,
+            [0; 8],
+        ));
+    }
+    out.extend_from_slice(&items);
+    out.extend_from_slice(&ape_block(version, size, count, footer_flags, [0; 8]));
+    out
+}
+
 #[test]
 fn duration_mp3_walks_all_frames() {
     // 38 frames × 1152 / 44100 = 0.99265 s → 993 ms.
@@ -108,6 +147,335 @@ fn duration_mp3_walks_all_frames() {
         Some(53)
     );
     assert_eq!(duration::measure(AudioFormat::Mp3, b"ID3"), None);
+}
+
+#[test]
+fn duration_mp3_accepts_valid_ape_tags() {
+    let entries = [
+        ape_item(0, b"Title", b"Quarterly Call"),
+        ape_item(1, b"Artist", b"Example"),
+        ape_item(4, b"WebLink", b"https://example.invalid/audio"),
+    ];
+    // APEv2 without header.
+    let mut no_header = mp3(38);
+    no_header.extend_from_slice(&ape_tag(2000, false, false, &entries));
+    assert_eq!(duration::measure(AudioFormat::Mp3, &no_header), Some(993));
+    // APEv2 with matching header and read-only tag flag.
+    let mut with_header = mp3(38);
+    with_header.extend_from_slice(&ape_tag(2000, true, true, &entries));
+    assert_eq!(duration::measure(AudioFormat::Mp3, &with_header), Some(993));
+    // APEv2 with ID3v2 prefix, zero padding, and trailing ID3v1 tag.
+    let mut combined = b"ID3\x04\0\0\0\0\0\x05hello".to_vec();
+    combined.extend_from_slice(&mp3(38));
+    combined.extend_from_slice(&[0; 5]);
+    combined.extend_from_slice(&ape_tag(2000, true, false, &entries));
+    let mut v1 = b"TAG".to_vec();
+    v1.resize(128, b' ');
+    combined.extend_from_slice(&v1);
+    assert_eq!(duration::measure(AudioFormat::Mp3, &combined), Some(993));
+    // Empty APEv2 tags (both without and with header).
+    for has_header in [false, true] {
+        let mut empty = mp3(38);
+        empty.extend_from_slice(&ape_tag(2000, has_header, false, &[]));
+        assert_eq!(duration::measure(AudioFormat::Mp3, &empty), Some(993));
+    }
+    // Valid APEv1 tag (no header, zero flags).
+    let mut ape_v1 = mp3(38);
+    ape_v1.extend_from_slice(&ape_tag(
+        1000,
+        false,
+        false,
+        &[ape_item(0, b"Title", b"Legacy")],
+    ));
+    assert_eq!(duration::measure(AudioFormat::Mp3, &ape_v1), Some(993));
+}
+
+#[test]
+fn duration_mp3_rejects_forged_and_malformed_ape_tags() {
+    let valid_entry = ape_item(0, b"Title", b"ok");
+    // Forged footer attempting to hide 162 frames behind an unvalidated size.
+    let hidden_bytes = (162 * 417 + 32) as u32;
+    let mut forged = mp3(200);
+    forged.extend_from_slice(&ape_block(2000, hidden_bytes, 0, 0, [0; 8]));
+    assert_eq!(duration::measure(AudioFormat::Mp3, &forged), None);
+    let forged_req = transcription(forged, AudioFormat::Mp3);
+    assert_eq!(forged_req.duration_ms, None);
+    assert_eq!(
+        forged_req.admission().unit_ceilings.input_audio_seconds_ms,
+        None
+    );
+
+    // Forged footer with non-zero item count over raw MP3 frames.
+    let mut forged_items = mp3(200);
+    forged_items.extend_from_slice(&ape_block(2000, hidden_bytes, 1, 0, [0; 8]));
+    assert_eq!(duration::measure(AudioFormat::Mp3, &forged_items), None);
+
+    // Structurally valid APEv2 tag smuggling genuine MPEG audio frames inside a
+    // binary item (or non-UTF-8 text item) must return None so stream-sync
+    // decoders cannot decode hidden audio beyond the measured hold.
+    let hidden_audio = mp3(100);
+    for flags in [0u32, 2u32] {
+        let mut smuggled = mp3(38);
+        smuggled.extend_from_slice(&ape_tag(
+            2000,
+            true,
+            false,
+            &[ape_item(flags, b"Cover Art (Front)", &hidden_audio)],
+        ));
+        assert_eq!(
+            duration::measure(AudioFormat::Mp3, &smuggled),
+            None,
+            "smuggled MPEG frames inside APE item (flags={flags}) must be rejected"
+        );
+    }
+    // Any binary APE item (even without MPEG sync bytes) is rejected.
+    let mut binary_item = mp3(38);
+    binary_item.extend_from_slice(&ape_tag(
+        2000,
+        false,
+        false,
+        &[ape_item(2, b"Cover Art (Front)", b"cover.jpg\0\x89PNG\r\n")],
+    ));
+    assert_eq!(duration::measure(AudioFormat::Mp3, &binary_item), None);
+    // An APE tag exceeding the 64 KiB cap (even pure ASCII text) is rejected.
+    let big_text = vec![b'a'; 65 * 1024];
+    let mut oversized_ape = mp3(38);
+    oversized_ape.extend_from_slice(&ape_tag(
+        2000,
+        false,
+        false,
+        &[ape_item(0, b"Comment", &big_text)],
+    ));
+    assert_eq!(duration::measure(AudioFormat::Mp3, &oversized_ape), None);
+    // An APE tag whose numeric length field encodes an MPEG sync pattern (0xFF 0xE0)
+    // is rejected so stream-sync decoders cannot resync on tag metadata bytes.
+    let sync_len_text = vec![b'a'; 57_599]; // 0x0000E0FF LE -> bytes FF E0 00 00
+    let mut sync_in_len = mp3(38);
+    sync_in_len.extend_from_slice(&ape_tag(
+        2000,
+        false,
+        false,
+        &[ape_item(0, b"Comment", &sync_len_text)],
+    ));
+    assert_eq!(duration::measure(AudioFormat::Mp3, &sync_in_len), None);
+
+    // ID3v2 parser differentials vs FFmpeg: 0xFF version/revision and non-v2.4
+    // footer flags must not skip hidden MPEG frames.
+    let hidden = mp3(100);
+    let synchsafe = |n: usize| -> [u8; 4] {
+        [
+            ((n >> 21) & 0x7F) as u8,
+            ((n >> 14) & 0x7F) as u8,
+            ((n >> 7) & 0x7F) as u8,
+            (n & 0x7F) as u8,
+        ]
+    };
+    let mut bad_id3_ver = b"ID3\xff\x00\x00".to_vec();
+    bad_id3_ver.extend_from_slice(&synchsafe(hidden.len()));
+    bad_id3_ver.extend_from_slice(&hidden);
+    bad_id3_ver.extend_from_slice(&mp3(38));
+    assert_eq!(duration::measure(AudioFormat::Mp3, &bad_id3_ver), None);
+
+    let mut bad_id3_v3_footer = b"ID3\x03\x00\x10\x00\x00\x00\x00".to_vec();
+    bad_id3_v3_footer.extend_from_slice(&[b'x'; 10]);
+    bad_id3_v3_footer.extend_from_slice(b"ID3\x04\x00\x00");
+    bad_id3_v3_footer.extend_from_slice(&synchsafe(hidden.len()));
+    bad_id3_v3_footer.extend_from_slice(&hidden);
+    bad_id3_v3_footer.extend_from_slice(&mp3(38));
+    assert_eq!(
+        duration::measure(AudioFormat::Mp3, &bad_id3_v3_footer),
+        None
+    );
+
+    // ID3v2.4 leading tag with footer + malformed extended header (0x50),
+    // v2.4 extended header (0x40), v2.2 compression (0x40), and reserved bits
+    // must fail closed to unknown duration.
+    let mut bad_id3_v4_ext_footer = b"ID3\x04\x00\x50\x00\x00\x00\x04\x00\x00\x00\x00".to_vec();
+    bad_id3_v4_ext_footer.extend_from_slice(b"3DI\x04\x00\x50\x00\x00\x00\x04");
+    bad_id3_v4_ext_footer.extend_from_slice(b"ID3\x04\x00\x00");
+    bad_id3_v4_ext_footer.extend_from_slice(&synchsafe(hidden.len()));
+    bad_id3_v4_ext_footer.extend_from_slice(&hidden);
+    bad_id3_v4_ext_footer.extend_from_slice(&mp3(38));
+    assert_eq!(
+        duration::measure(AudioFormat::Mp3, &bad_id3_v4_ext_footer),
+        None
+    );
+
+    for bad_header in [
+        *b"ID3\x04\x00\x40\x00\x00\x00\x00",
+        *b"ID3\x04\x00\x10\x00\x00\x00\x00",
+        *b"ID3\x04\x00\x01\x00\x00\x00\x00",
+        *b"ID3\x03\x00\x40\x00\x00\x00\x00",
+        *b"ID3\x02\x00\x40\x00\x00\x00\x00",
+        *b"ID3\x02\x00\x20\x00\x00\x00\x00",
+    ] {
+        let mut payload = bad_header.to_vec();
+        payload.extend_from_slice(&mp3(38));
+        assert_eq!(duration::measure(AudioFormat::Mp3, &payload), None);
+    }
+
+    // Trailing ID3v1 TAG containing MPEG sync bytes must fail closed.
+    let mut id3v1_with_sync = mp3(38);
+    let mut dirty_tag = [0u8; 128];
+    dirty_tag[..3].copy_from_slice(b"TAG");
+    dirty_tag[3..7].copy_from_slice(&[0xFF, 0xFB, 0x90, 0x00]);
+    id3v1_with_sync.extend_from_slice(&dirty_tag);
+    assert_eq!(duration::measure(AudioFormat::Mp3, &id3v1_with_sync), None);
+
+    // Bad version values.
+    for version in [0, 999, 1001, 1999, 2001, 3000, u32::MAX] {
+        let mut bad = mp3(38);
+        bad.extend_from_slice(&ape_block(version, 32, 0, 0, [0; 8]));
+        assert_eq!(
+            duration::measure(AudioFormat::Mp3, &bad),
+            None,
+            "version {version}"
+        );
+    }
+
+    // Invalid footer flags: IS_HEADER (bit 29), NO_FOOTER (bit 30), reserved bits,
+    // item-type bits on footer, or non-zero flags on APEv1.
+    for (version, flags) in [
+        (2000, 0x2000_0000),
+        (2000, 0xA000_0000),
+        (2000, 0x4000_0000),
+        (2000, 0x0000_0002),
+        (2000, 0x0000_0006),
+        (2000, 0x0000_0008),
+        (2000, 0x1000_0000),
+        (1000, 0x0000_0001),
+        (1000, 0x8000_0000),
+    ] {
+        let mut bad = mp3(38);
+        bad.extend_from_slice(&ape_block(version, 32, 0, flags, [0; 8]));
+        assert_eq!(
+            duration::measure(AudioFormat::Mp3, &bad),
+            None,
+            "version {version} flags {flags:#x}"
+        );
+    }
+
+    // Non-zero reserved footer bytes.
+    let mut bad_reserved = mp3(38);
+    bad_reserved.extend_from_slice(&ape_block(2000, 32, 0, 0, [0, 0, 0, 0, 0, 0, 0, 1]));
+    assert_eq!(duration::measure(AudioFormat::Mp3, &bad_reserved), None);
+
+    // Size smaller than footer (32) or exceeding the audio stream.
+    for size in [0, 1, 31, (mp3(38).len() + 33) as u32, u32::MAX] {
+        let mut bad = mp3(38);
+        bad.extend_from_slice(&ape_block(2000, size, 0, 0, [0; 8]));
+        assert_eq!(
+            duration::measure(AudioFormat::Mp3, &bad),
+            None,
+            "size {size}"
+        );
+    }
+
+    // Item count above the decoder cap (65_536) is rejected even with valid entries.
+    let tiny_item = ape_item(0, b"AB", b"");
+    let mut excess_items = mp3(38);
+    let excess_count = 65_537u32;
+    for _ in 0..excess_count {
+        excess_items.extend_from_slice(&tiny_item);
+    }
+    excess_items.extend_from_slice(&ape_block(
+        2000,
+        excess_count * tiny_item.len() as u32 + 32,
+        excess_count,
+        0,
+        [0; 8],
+    ));
+    assert_eq!(duration::measure(AudioFormat::Mp3, &excess_items), None);
+
+    // Header bit (31) set without a matching header preamble.
+    let mut missing_header = mp3(38);
+    missing_header.extend_from_slice(&valid_entry);
+    missing_header.extend_from_slice(&ape_block(
+        2000,
+        (valid_entry.len() + 32) as u32,
+        1,
+        0x8000_0000,
+        [0; 8],
+    ));
+    assert_eq!(duration::measure(AudioFormat::Mp3, &missing_header), None);
+
+    // Mismatched header fields when header bit is set.
+    let base_size = (valid_entry.len() + 32) as u32;
+    let footer = ape_block(2000, base_size, 1, 0x8000_0000, [0; 8]);
+    for bad_header in [
+        ape_block(1000, base_size, 1, 0xA000_0000, [0; 8]),
+        ape_block(2000, base_size + 1, 1, 0xA000_0000, [0; 8]),
+        ape_block(2000, base_size, 2, 0xA000_0000, [0; 8]),
+        ape_block(2000, base_size, 1, 0x8000_0000, [0; 8]),
+        ape_block(2000, base_size, 1, 0xA000_0001, [0; 8]),
+        ape_block(2000, base_size, 1, 0xA000_0000, [1, 0, 0, 0, 0, 0, 0, 0]),
+    ] {
+        let mut bad = mp3(38);
+        bad.extend_from_slice(&bad_header);
+        bad.extend_from_slice(&valid_entry);
+        bad.extend_from_slice(&footer);
+        assert_eq!(duration::measure(AudioFormat::Mp3, &bad), None);
+    }
+
+    // Corrupted item tables: slack bytes, excess item count, truncated value,
+    // invalid item flags, missing NUL, bad key lengths, non-ASCII/control keys,
+    // and spec-forbidden keys.
+    let mut trailing_slack = mp3(38);
+    trailing_slack.extend_from_slice(&valid_entry);
+    trailing_slack.push(0);
+    trailing_slack.extend_from_slice(&ape_block(2000, base_size + 1, 1, 0, [0; 8]));
+    assert_eq!(duration::measure(AudioFormat::Mp3, &trailing_slack), None);
+
+    let mut too_many_items = mp3(38);
+    too_many_items.extend_from_slice(&valid_entry);
+    too_many_items.extend_from_slice(&ape_block(2000, base_size, 2, 0, [0; 8]));
+    assert_eq!(duration::measure(AudioFormat::Mp3, &too_many_items), None);
+
+    let mut truncated_val = valid_entry.clone();
+    truncated_val[..4].copy_from_slice(&99u32.to_le_bytes());
+    let mut bad_val_len = mp3(38);
+    bad_val_len.extend_from_slice(&truncated_val);
+    bad_val_len.extend_from_slice(&ape_block(2000, base_size, 1, 0, [0; 8]));
+    assert_eq!(duration::measure(AudioFormat::Mp3, &bad_val_len), None);
+
+    let mut missing_nul = Vec::new();
+    missing_nul.extend_from_slice(&0u32.to_le_bytes());
+    missing_nul.extend_from_slice(&0u32.to_le_bytes());
+    missing_nul.extend_from_slice(b"NoTerminator");
+    let mut bad_nul = mp3(38);
+    bad_nul.extend_from_slice(&missing_nul);
+    bad_nul.extend_from_slice(&ape_block(
+        2000,
+        (missing_nul.len() + 32) as u32,
+        1,
+        0,
+        [0; 8],
+    ));
+    assert_eq!(duration::measure(AudioFormat::Mp3, &bad_nul), None);
+
+    let long_key = vec![b'A'; 256];
+    let bad_items: Vec<(u32, Vec<u8>)> = vec![
+        (2000, ape_item(0x0000_0006, b"Title", b"v")),
+        (2000, ape_item(0x0000_0008, b"Title", b"v")),
+        (2000, ape_item(0x8000_0000, b"Title", b"v")),
+        (1000, ape_item(0x0000_0001, b"Title", b"v")),
+        (2000, ape_item(0, b"", b"v")),
+        (2000, ape_item(0, b"A", b"v")),
+        (2000, ape_item(0, &long_key, b"v")),
+        (2000, ape_item(0, b"Bad\x1FKey", b"v")),
+        (2000, ape_item(0, b"Bad\x7FKey", b"v")),
+        (2000, ape_item(0, b"Bad\x80Key", b"v")),
+        (2000, ape_item(0, b"ID3", b"v")),
+        (2000, ape_item(0, b"TAG", b"v")),
+        (2000, ape_item(0, b"OggS", b"v")),
+        (2000, ape_item(0, b"MP+", b"v")),
+    ];
+    for (version, entry) in bad_items {
+        let mut bad = mp3(38);
+        bad.extend_from_slice(&entry);
+        bad.extend_from_slice(&ape_block(version, (entry.len() + 32) as u32, 1, 0, [0; 8]));
+        assert_eq!(duration::measure(AudioFormat::Mp3, &bad), None);
+    }
 }
 
 #[test]

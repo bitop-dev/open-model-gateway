@@ -43,6 +43,7 @@ import threading
 from datetime import datetime, timezone
 from urllib.parse import parse_qs, quote, unquote, urlsplit
 import xml.etree.ElementTree as ElementTree
+from xml.parsers import expat
 
 MANIFEST_FORMAT = "omg-backup-v1"
 SCHEMA_FAMILY = "enterprise_v1"
@@ -69,6 +70,30 @@ EMPTY_SHA256 = hashlib.sha256(b"").hexdigest()
 # Single-request PUT limit of S3; multipart upload is not implemented.
 MAX_SINGLE_PUT = 5 * 1024 ** 3
 MAX_MANIFEST_BYTES = 1 << 20
+MAX_LIST_PAGE_BYTES = 8 << 20
+MAX_LIST_OBJECTS = 100_000
+MAX_LIST_KEY_BYTES = 1024
+MAX_LIST_KEY_TOTAL_BYTES = 16 << 20
+MAX_CONTINUATION_TOKEN_BYTES = 4096
+DECIMAL_UINT = re.compile(r"[0-9]{1,20}")
+MAX_LIST_OBJECT_SIZE = (1 << 63) - 1
+
+
+def _parse_s3_xml(raw):
+    """Parse S3 XML without allowing DTD or entity declarations."""
+    def _forbid(*_args):
+        raise BackupError("S3 list returned an unreadable response")
+
+    guard = expat.ParserCreate()
+    guard.StartDoctypeDeclHandler = _forbid
+    guard.EntityDeclHandler = _forbid
+    guard.UnparsedEntityDeclHandler = _forbid
+    guard.ExternalEntityRefHandler = _forbid
+    try:
+        guard.Parse(raw, True)
+    except expat.ExpatError:
+        raise BackupError("S3 list returned an unreadable response") from None
+    return ElementTree.fromstring(raw)
 
 
 class BackupError(Exception):
@@ -342,8 +367,7 @@ def encrypted_dump(pg, archive, recipients):
     for recipient in recipients:
         command += ["-r", recipient]
     digest, size = hashlib.sha256(), 0
-    with archive.open("xb") as output:
-        archive.chmod(0o600)
+    with exclusive_file(archive) as output:
         try:
             age = subprocess.Popen(command, stdin=subprocess.PIPE, stdout=output, stderr=subprocess.DEVNULL)
         except FileNotFoundError:
@@ -420,8 +444,7 @@ def backup(pg, out_dir, now=None, recipients=None):
         if recipients:
             plain_sha, plain_bytes = encrypted_dump(pg, dump, recipients)
         else:
-            with dump.open("xb") as output:
-                dump.chmod(0o600)
+            with exclusive_file(dump) as output:
                 pg.dump(output)
         # The archive must describe the same lineage (no concurrent migrate).
         if read_lineage(pg)["migrations"] != lineage["migrations"]:
@@ -452,8 +475,7 @@ def backup(pg, out_dir, now=None, recipients=None):
             **details,
             **lineage,
         }
-        with manifest_path.open("x") as handle:
-            manifest_path.chmod(0o600)
+        with exclusive_file(manifest_path, "w") as handle:
             handle.write(json.dumps(manifest, indent=2, sort_keys=True) + "\n")
     except BaseException:
         dump.unlink(missing_ok=True)
@@ -839,31 +861,66 @@ class S3:
         finally:
             connection.close()
 
-    def list(self, bucket, prefix):
+    def list(self, bucket, prefix, page_limit=None, object_limit=None, key_bytes_limit=None):
         """Objects directly under prefix: [{key, size}] (ListObjectsV2, delimiter '/')."""
-        objects, token = [], None
+        limit = MAX_LIST_PAGE_BYTES if page_limit is None else page_limit
+        max_objects = MAX_LIST_OBJECTS if object_limit is None else object_limit
+        max_key_bytes = MAX_LIST_KEY_TOTAL_BYTES if key_bytes_limit is None else key_bytes_limit
+        objects, token, seen_tokens, retained_key_bytes = [], None, set(), 0
         for _ in range(10000):
             query = {"list-type": "2", "prefix": prefix, "delimiter": "/"}
             if token:
                 query["continuation-token"] = token
             data = bytearray()
+
+            def sink(block):
+                if len(data) + len(block) > limit:
+                    raise BackupError("S3 list response is larger than expected")
+                data.extend(block)
+
             connection, response = self._send("GET", bucket, "", "list", query=query)
             try:
-                self._read(response, "list", data.extend)
+                self._read(response, "list", sink)
             finally:
                 connection.close()
             try:
-                root = ElementTree.fromstring(bytes(data))
+                root = _parse_s3_xml(bytes(data))
                 for item in root.findall("{*}Contents"):
-                    objects.append({"key": item.findtext("{*}Key"), "size": int(item.findtext("{*}Size"))})
+                    if len(objects) >= max_objects:
+                        raise BackupError("S3 list returned too many objects")
+                    key = item.findtext("{*}Key")
+                    size_text = item.findtext("{*}Size")
+                    if not isinstance(key, str) or not key:
+                        raise BackupError("S3 list returned an unreadable response")
+                    key_bytes = len(key.encode("utf-8"))
+                    if key_bytes > MAX_LIST_KEY_BYTES:
+                        raise BackupError("S3 list returned a key larger than expected")
+                    if retained_key_bytes + key_bytes > max_key_bytes:
+                        raise BackupError("S3 list returned too many objects")
+                    if not isinstance(size_text, str) or not DECIMAL_UINT.fullmatch(size_text):
+                        raise BackupError("S3 list returned an unreadable response")
+                    size = int(size_text)
+                    if size > MAX_LIST_OBJECT_SIZE:
+                        raise BackupError("S3 list returned an unreadable response")
+                    retained_key_bytes += key_bytes
+                    objects.append({"key": key, "size": size})
                 truncated = (root.findtext("{*}IsTruncated") or "").strip().lower() == "true"
                 token = root.findtext("{*}NextContinuationToken")
+            except BackupError:
+                raise
             except (ElementTree.ParseError, TypeError, ValueError):
                 raise BackupError("S3 list returned an unreadable response") from None
             if not truncated:
                 return objects
             if not token:
                 raise BackupError("S3 list is truncated without a continuation token")
+            token_bytes = token.encode("utf-8")
+            if len(token_bytes) > MAX_CONTINUATION_TOKEN_BYTES:
+                raise BackupError("S3 list continuation token is larger than expected")
+            token_digest = hashlib.sha256(token_bytes).digest()
+            if token_digest in seen_tokens:
+                raise BackupError("S3 list repeated a continuation token")
+            seen_tokens.add(token_digest)
         raise BackupError("S3 list returned too many pages")
 
 
@@ -924,13 +981,18 @@ def upload(client, manifest_path, bucket, prefix, allow_plaintext=False):
     return name
 
 
-def exclusive_file(path):
+def exclusive_file(path, mode="wb"):
     try:
         fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
     except FileExistsError:
         raise BackupError(f"{path.name} already exists in the output directory; refusing to overwrite") from None
-    os.fchmod(fd, 0o600)
-    return os.fdopen(fd, "wb")
+    try:
+        os.fchmod(fd, 0o600)
+        kwargs = {"encoding": "utf-8"} if "b" not in mode else {}
+        return os.fdopen(fd, mode, **kwargs)
+    except BaseException:
+        os.close(fd)
+        raise
 
 
 def download(client, bucket, prefix, name, out_dir):

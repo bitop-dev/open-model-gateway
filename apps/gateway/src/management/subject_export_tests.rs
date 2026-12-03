@@ -224,3 +224,29 @@ async fn a_burst_of_exports_stays_within_the_limit(pool: PgPool) {
             .unwrap();
     assert!(audited <= 3, "{audited}");
 }
+
+#[dbtest::test]
+async fn extreme_dates_return_bad_request_without_panicking(pool: PgPool) {
+    let f = fixture(&pool).await;
+    for path in [
+        "/api/v1/me/export?to=-262143-01-01",
+        "/api/v1/me/export?from=-262143-01-01&to=-262143-01-01",
+        "/api/v1/me/export?to=-5000-1-01",
+        "/api/v1/me/export?from=-99999-1-1&to=-99999-1-1",
+        "/api/v1/me/export?to=-4713-12-1",
+        "/api/v1/me/export?to=0000-01-01",
+        "/api/v1/me/export?to=%202024-1-01",
+        "/api/v1/me/export?to=%2B262142-12-31",
+        "/api/v1/me/export?to=9999-12-31",
+    ] {
+        let (status, _, _) = download(&f.s, &f.owner, path).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{path}");
+    }
+    // Platform user export ignores query parameters (OpenAPI contract) and never panics.
+    let platform = format!(
+        "/api/v1/platform/users/{}/export?from=-262143-01-01&to=-262143-01-01",
+        f.owner.user_id
+    );
+    let (status, _, _) = download(&f.s, &f.auditor, &platform).await;
+    assert_eq!(status, StatusCode::OK, "platform export");
+}

@@ -1,5 +1,6 @@
 """Final-index data contracts only: no registry, Docker, layers or signing proof."""
 import copy
+from datetime import datetime, timezone
 import importlib.util
 import json
 import os
@@ -13,6 +14,21 @@ from unittest import mock
 from oci_layout_test import fixture, blob_path, digest, encoded, duplicate_json, INDEX, REF, KIND
 
 SCRIPT = Path(__file__).resolve().parents[1] / ".github/scripts/oci-index.py"
+PUB_REPO = "bitop-dev/open-model-gateway"
+PUB_SHA = "71e8cf24ac4378e5827a5106b2e46cc4a24abc64"
+PUB_REF = "refs/tags/v0.9.0"
+PUB_DESCRIPTION = "Unicode é 🦀"
+PUB_ANNOTATIONS = {
+    "org.opencontainers.image.created": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.054Z"),
+    "org.opencontainers.image.description": PUB_DESCRIPTION,
+    "org.opencontainers.image.licenses": "MIT",
+    "org.opencontainers.image.revision": PUB_SHA,
+    "org.opencontainers.image.source": f"https://github.com/{PUB_REPO}",
+    "org.opencontainers.image.title": "open-model-gateway",
+    "org.opencontainers.image.url": f"https://github.com/{PUB_REPO}",
+    "org.opencontainers.image.version": "v0.9.0",
+}
+PUB_ANNOTATIONS_TEXT = "\n".join(f"index:{k}={v}" for k, v in PUB_ANNOTATIONS.items())
 
 
 class OciIndexTests(unittest.TestCase):
@@ -32,7 +48,7 @@ class OciIndexTests(unittest.TestCase):
             path.write_bytes(graph["files"][blob_path(graph["root"])])
         self.value = dict(schemaVersion=2, mediaType=INDEX,
                           manifests=copy.deepcopy([c for g in self.parents for c in g["index"]["manifests"]]),
-                          annotations={"org.opencontainers.image.title": "Unicode é 🦀"})
+                          annotations=dict(PUB_ANNOTATIONS))
         self.publish()
 
     def publish(self, raw=None):
@@ -46,16 +62,19 @@ class OciIndexTests(unittest.TestCase):
         return [str(self.meta), str(self.amd), self.parents[0]["root"]["digest"],
                 str(self.arm), self.parents[1]["root"]["digest"], str(self.index), self.root]
 
-    def verify(self, args=None):
+    def verify(self, args=None, annotations=PUB_ANNOTATIONS_TEXT, ref=PUB_REF, sha=PUB_SHA,
+               repository=PUB_REPO, description=PUB_DESCRIPTION):
         # There is no authority to open layers, execute tools or contact services.
         with mock.patch("socket.socket", side_effect=AssertionError("network")), \
              mock.patch("subprocess.Popen", side_effect=AssertionError("process")), \
              mock.patch("tarfile.TarFile.extractall", side_effect=AssertionError("extraction")):
-            self.api.verify(*(self.args() if args is None else args))
+            self.api.verify(*(self.args() if args is None else args),
+                            annotations=annotations, ref=ref, sha=sha,
+                            repository=repository, description=description)
 
-    def refused(self, args=None):
+    def refused(self, args=None, **kwargs):
         with self.assertRaises((ValueError, OSError)):
-            self.verify(args)
+            self.verify(args, **kwargs)
 
     def test_exact_union_succeeds_without_layer_reads(self):
         self.verify()
@@ -250,11 +269,58 @@ class OciIndexTests(unittest.TestCase):
                     args[position] = str(bad / Path(args[position]).name) if kind == "symlink-parent" else str(bad)
                     self.refused(args)
 
+    def test_published_annotations_must_match_validated_expectations(self):
+        # Missing annotations object
+        del self.value["annotations"]
+        self.publish()
+        self.refused()
+        # Extra annotation in published index
+        self.reset()
+        self.value["annotations"]["org.opencontainers.image.vendor"] = "evil"
+        self.publish()
+        self.refused()
+        # Mutated annotation value in published index
+        self.reset()
+        self.value["annotations"]["org.opencontainers.image.source"] = "https://github.com/evil/repo"
+        self.publish()
+        self.refused()
+        # Missing required annotation from published index
+        self.reset()
+        del self.value["annotations"]["org.opencontainers.image.licenses"]
+        self.publish()
+        self.refused()
+        # Untrusted or mismatched ANNOTATIONS input even if index matched it
+        self.reset()
+        bad_annotations = PUB_ANNOTATIONS_TEXT + "\nindex:org.opencontainers.image.vendor=evil"
+        self.value["annotations"]["org.opencontainers.image.vendor"] = "evil"
+        self.publish()
+        self.refused(annotations=bad_annotations)
+        # Wrong repository, ref, or forged description
+        self.reset()
+        self.refused(repository="evil/repo")
+        self.refused(ref="refs/heads/main")
+        self.refused(description="Different repository description")
+
     def test_cli_is_silent_on_success_and_refuses_invalid_data_without_output(self):
-        result = subprocess.run([sys.executable, "-I", str(SCRIPT), *self.args()], capture_output=True, timeout=5)
+        env = dict(
+            ANNOTATIONS=PUB_ANNOTATIONS_TEXT,
+            GITHUB_REF=PUB_REF,
+            GITHUB_SHA=PUB_SHA,
+            GITHUB_REPOSITORY=PUB_REPO,
+            GITHUB_REPOSITORY_DESCRIPTION=PUB_DESCRIPTION,
+        )
+        result = subprocess.run([sys.executable, "-I", str(SCRIPT), *self.args()], env=env, capture_output=True, timeout=5)
         self.assertEqual((result.returncode, result.stdout, result.stderr), (0, b"", b""))
+        # Missing required env fails closed silently to stderr
+        for key in ("ANNOTATIONS", "GITHUB_REF", "GITHUB_SHA", "GITHUB_REPOSITORY"):
+            missing = dict(env)
+            del missing[key]
+            result = subprocess.run([sys.executable, "-I", str(SCRIPT), *self.args()], env=missing, capture_output=True, timeout=5)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertEqual(result.stdout, b"")
+            self.assertEqual(result.stderr, b"oci-index: validation failed\n")
         self.meta.write_bytes(b"{}")
-        result = subprocess.run([sys.executable, "-I", str(SCRIPT), *self.args()], capture_output=True, timeout=5)
+        result = subprocess.run([sys.executable, "-I", str(SCRIPT), *self.args()], env=env, capture_output=True, timeout=5)
         self.assertNotEqual(result.returncode, 0)
         self.assertEqual(result.stdout, b"")
         self.assertEqual(result.stderr, b"oci-index: validation failed\n")

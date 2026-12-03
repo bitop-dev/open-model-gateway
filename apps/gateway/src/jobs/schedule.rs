@@ -524,7 +524,11 @@ impl Scheduler {
     }
 
     async fn settings(&self, deployment: Uuid) -> Result<Arc<Compiled>, sqlx::Error> {
-        if let Some((at, s)) = self.settings.lock().expect("settings").get(&deployment)
+        if let Some((at, s)) = self
+            .settings
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(&deployment)
             && at.elapsed() < self.timings.settings
         {
             return Ok(s.clone());
@@ -538,7 +542,7 @@ impl Scheduler {
         });
         self.settings
             .lock()
-            .expect("settings")
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
             .insert(deployment, (Instant::now(), compiled.clone()));
         Ok(compiled)
     }
@@ -546,7 +550,11 @@ impl Scheduler {
     /// Live (non-batch) requests to the route in flight: started executions
     /// whose reservation lease is still running (all processes).
     async fn live_in_flight(&self, deployment: Uuid) -> Result<i64, sqlx::Error> {
-        if let Some((at, n)) = self.live.lock().expect("live").get(&deployment)
+        if let Some((at, n)) = self
+            .live
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(&deployment)
             && at.elapsed() < self.timings.live
         {
             return Ok(*n);
@@ -557,14 +565,17 @@ impl Scheduler {
             .await.map_err(job_storage)?;
         self.live
             .lock()
-            .expect("live")
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
             .insert(deployment, (Instant::now(), n));
         Ok(n)
     }
 
     async fn reading(&self, gate: &MetricsGate) -> (Instant, Result<Reading, &'static str>) {
         let slot = {
-            let mut metrics = self.metrics.lock().expect("metrics");
+            let mut metrics = self
+                .metrics
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
             // A slot no caller holds (beyond this map) and with no fresh
             // reading is dropped: its URL or credential changed, or its fetch
             // was cancelled. One a caller holds is kept, so concurrent
@@ -654,7 +665,10 @@ impl Scheduler {
         reading: Option<Result<Reading, &'static str>>,
     ) {
         {
-            let mut signals = self.signals.lock().expect("signals");
+            let mut signals = self
+                .signals
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
             let previous = signals.get(&deployment).copied();
             if let Some((at, p)) = previous
                 && p == pause
