@@ -131,6 +131,9 @@ pub(super) async fn measured(parts: Parts, body: Body, limit: usize) -> Measured
     let body = http_body_util::Limited::new(body, limit);
     let bytes = match http_body_util::BodyExt::collect(body).await {
         Ok(collected) => collected.to_bytes(),
+        Err(error) if crate::inference::image_buffer::is_body_deadline(&*error) => {
+            return Measured::Refused(super::read_deadline::timeout_response(parts.uri.path()));
+        }
         // Past the route's byte limit: the 413 the handler's extractor
         // would answer.
         Err(error) if over_limit(&*error) => {

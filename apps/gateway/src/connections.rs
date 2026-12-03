@@ -164,69 +164,399 @@ enum Phase {
     Upgraded,
 }
 
+/// HTTP/1.1 wire-framing tracker for one connection, so bytes of a next
+/// request already buffered in hyper before the current response finishes
+/// start the next request in [`Phase::Head`] instead of [`Phase::Idle`].
+#[derive(Debug)]
+struct Wire {
+    state: WireState,
+    /// Requests whose wire framing (head and body) has arrived in full.
+    received: u64,
+}
+
+#[derive(Debug)]
+enum WireState {
+    Head(HeadScan),
+    FixedBody(u64),
+    ChunkSize {
+        size: u64,
+        has_digits: bool,
+        in_ext: bool,
+        cr: bool,
+    },
+    ChunkData(u64),
+    ChunkDataCrlf {
+        cr: bool,
+    },
+    Trailers {
+        line_empty: bool,
+        cr: bool,
+    },
+    /// Unrecognised framing; treated conservatively as a partial next head.
+    Desync,
+}
+
+#[derive(Debug)]
+struct HeadScan {
+    line: [u8; 128],
+    len: usize,
+    overflow: bool,
+    cr: bool,
+    seen_request_line: bool,
+    content_length: Option<u64>,
+    chunked: bool,
+    has_bytes: bool,
+}
+
+enum LineOutcome {
+    Continue,
+    Body(WireState),
+    Complete,
+    Desync,
+}
+
+impl HeadScan {
+    fn new() -> Self {
+        Self {
+            line: [0; 128],
+            len: 0,
+            overflow: false,
+            cr: false,
+            seen_request_line: false,
+            content_length: None,
+            chunked: false,
+            has_bytes: false,
+        }
+    }
+
+    fn push_byte(&mut self, byte: u8) {
+        if self.len < self.line.len() {
+            self.line[self.len] = byte;
+            self.len += 1;
+        } else {
+            self.overflow = true;
+        }
+    }
+
+    fn finish_line(&mut self) -> LineOutcome {
+        let (len, overflow) = (self.len, self.overflow);
+        self.len = 0;
+        self.overflow = false;
+        self.cr = false;
+        if !self.seen_request_line {
+            if len > 0 || overflow {
+                self.seen_request_line = true;
+            }
+            return LineOutcome::Continue;
+        }
+        if len == 0 && !overflow {
+            if self.chunked {
+                return LineOutcome::Body(WireState::ChunkSize {
+                    size: 0,
+                    has_digits: false,
+                    in_ext: false,
+                    cr: false,
+                });
+            }
+            return match self.content_length {
+                Some(n) if n > 0 => LineOutcome::Body(WireState::FixedBody(n)),
+                _ => LineOutcome::Complete,
+            };
+        }
+        let line = &self.line[..len];
+        if line
+            .get(..18)
+            .is_some_and(|p| p.eq_ignore_ascii_case(b"transfer-encoding:"))
+        {
+            self.chunked = true;
+        } else if line
+            .get(..15)
+            .is_some_and(|p| p.eq_ignore_ascii_case(b"content-length:"))
+        {
+            if overflow {
+                return LineOutcome::Desync;
+            }
+            let Ok(value) = std::str::from_utf8(&line[15..]) else {
+                return LineOutcome::Desync;
+            };
+            let Ok(n) = value.trim().parse::<u64>() else {
+                return LineOutcome::Desync;
+            };
+            if self.content_length.is_some_and(|prev| prev != n) {
+                return LineOutcome::Desync;
+            }
+            self.content_length = Some(n);
+        }
+        LineOutcome::Continue
+    }
+}
+
+fn hex_digit(byte: u8) -> Option<u8> {
+    match byte {
+        b'0'..=b'9' => Some(byte - b'0'),
+        b'a'..=b'f' => Some(byte - b'a' + 10),
+        b'A'..=b'F' => Some(byte - b'A' + 10),
+        _ => None,
+    }
+}
+
+impl Wire {
+    fn new() -> Self {
+        Self {
+            state: WireState::Head(HeadScan::new()),
+            received: 0,
+        }
+    }
+
+    fn at_boundary(&self) -> bool {
+        matches!(self.state, WireState::Head(ref head) if !head.has_bytes)
+    }
+
+    fn advance(&mut self, mut bytes: &[u8]) {
+        while !bytes.is_empty() {
+            match &mut self.state {
+                WireState::Desync => return,
+                WireState::FixedBody(remaining) => {
+                    let take = (*remaining).min(bytes.len() as u64) as usize;
+                    *remaining -= take as u64;
+                    bytes = &bytes[take..];
+                    if *remaining == 0 {
+                        self.received = self.received.saturating_add(1);
+                        self.state = WireState::Head(HeadScan::new());
+                    }
+                }
+                WireState::ChunkData(remaining) => {
+                    let take = (*remaining).min(bytes.len() as u64) as usize;
+                    *remaining -= take as u64;
+                    bytes = &bytes[take..];
+                    if *remaining == 0 {
+                        self.state = WireState::ChunkDataCrlf { cr: false };
+                    }
+                }
+                _ => {
+                    let byte = bytes[0];
+                    bytes = &bytes[1..];
+                    self.step_byte(byte);
+                }
+            }
+        }
+    }
+
+    fn step_byte(&mut self, byte: u8) {
+        match &mut self.state {
+            WireState::Head(_) => self.step_head(byte),
+            WireState::ChunkSize { .. } => self.step_chunk_size(byte),
+            WireState::ChunkDataCrlf { cr } => {
+                if byte == b'\n' && *cr {
+                    self.state = WireState::ChunkSize {
+                        size: 0,
+                        has_digits: false,
+                        in_ext: false,
+                        cr: false,
+                    };
+                } else if !*cr && byte == b'\r' {
+                    *cr = true;
+                } else {
+                    self.state = WireState::Desync;
+                }
+            }
+            WireState::Trailers { .. } => self.step_trailers(byte),
+            WireState::FixedBody(_) | WireState::ChunkData(_) | WireState::Desync => {}
+        }
+    }
+
+    fn step_head(&mut self, byte: u8) {
+        let WireState::Head(head) = &mut self.state else {
+            return;
+        };
+        head.has_bytes = true;
+        if byte == b'\n' && head.cr {
+            match head.finish_line() {
+                LineOutcome::Continue => {}
+                LineOutcome::Body(next) => self.state = next,
+                LineOutcome::Complete => {
+                    self.received = self.received.saturating_add(1);
+                    self.state = WireState::Head(HeadScan::new());
+                }
+                LineOutcome::Desync => self.state = WireState::Desync,
+            }
+            return;
+        }
+        if head.cr {
+            head.push_byte(b'\r');
+            head.cr = false;
+        }
+        if byte == b'\r' {
+            head.cr = true;
+        } else {
+            head.push_byte(byte);
+        }
+    }
+
+    fn step_chunk_size(&mut self, byte: u8) {
+        let WireState::ChunkSize {
+            size,
+            has_digits,
+            in_ext,
+            cr,
+        } = &mut self.state
+        else {
+            return;
+        };
+        if byte == b'\n' && *cr {
+            self.state = if !*has_digits {
+                WireState::Desync
+            } else if *size == 0 {
+                WireState::Trailers {
+                    line_empty: true,
+                    cr: false,
+                }
+            } else {
+                WireState::ChunkData(*size)
+            };
+        } else if *cr {
+            self.state = WireState::Desync;
+        } else if byte == b'\r' {
+            *cr = true;
+        } else if *in_ext {
+        } else if matches!(byte, b';' | b' ' | b'\t') {
+            *in_ext = true;
+        } else if let Some(digit) = hex_digit(byte) {
+            match size
+                .checked_mul(16)
+                .and_then(|n| n.checked_add(u64::from(digit)))
+            {
+                Some(next) => {
+                    *size = next;
+                    *has_digits = true;
+                }
+                None => self.state = WireState::Desync,
+            }
+        } else {
+            self.state = WireState::Desync;
+        }
+    }
+
+    fn step_trailers(&mut self, byte: u8) {
+        let WireState::Trailers { line_empty, cr } = &mut self.state else {
+            return;
+        };
+        if byte == b'\n' && *cr {
+            if *line_empty {
+                self.received = self.received.saturating_add(1);
+                self.state = WireState::Head(HeadScan::new());
+            } else {
+                *line_empty = true;
+                *cr = false;
+            }
+        } else if *cr {
+            *cr = false;
+            *line_empty = false;
+        } else if byte == b'\r' {
+            *cr = true;
+        } else {
+            *line_empty = false;
+        }
+    }
+}
+
+#[derive(Debug)]
+struct ConnState {
+    phase: Phase,
+    wire: Wire,
+    ended: u64,
+}
+
 /// One connection's phase, shared by its I/O ([`Bounded`]) and the requests
 /// on it ([`track`]).
 #[derive(Debug)]
 pub struct Conn {
-    phase: Mutex<Phase>,
+    state: Mutex<ConnState>,
     bounds: Bounds,
 }
 
 impl Conn {
     fn new(bounds: Bounds) -> Self {
         Self {
-            phase: Mutex::new(Phase::Head(Instant::now())),
+            state: Mutex::new(ConnState {
+                phase: Phase::Head(Instant::now()),
+                wire: Wire::new(),
+                ended: 0,
+            }),
             bounds,
         }
     }
 
-    fn with<T>(&self, f: impl FnOnce(&mut Phase) -> T) -> T {
+    fn with<T>(&self, f: impl FnOnce(&mut ConnState) -> T) -> T {
         f(&mut self
-            .phase
+            .state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner))
     }
 
-    /// A request head is complete: no timer runs until its response ends.
+    /// A request head is complete: no connection-level head/idle timer runs
+    /// while in flight (request bodies are bounded by `http::read_deadline`).
     fn begin(&self) {
-        self.with(|phase| {
-            *phase = match *phase {
+        self.with(|state| {
+            state.phase = match state.phase {
                 Phase::Busy(n) => Phase::Busy(n + 1),
                 Phase::Upgraded => Phase::Upgraded,
                 Phase::Head(_) | Phase::Idle(_) => Phase::Busy(1),
-            }
+            };
         });
     }
 
     /// A response ended (its body done, or the request abandoned).
     fn end(&self) {
-        self.with(|phase| {
-            if let Phase::Busy(n) = *phase {
-                *phase = if n > 1 {
-                    Phase::Busy(n - 1)
+        self.with(|state| {
+            if let Phase::Busy(n) = state.phase {
+                state.ended = state.ended.saturating_add(1);
+                if n > 1 {
+                    state.phase = Phase::Busy(n - 1);
+                    return;
+                }
+                let now = Instant::now();
+                if state.wire.received < state.ended {
+                    // The request ended without its declared body arriving on
+                    // the wire (early refusal or rejected Expect: 100-continue):
+                    // hyper either closes the connection or begins fresh at the
+                    // next request boundary.
+                    state.wire = Wire::new();
+                    state.wire.received = state.ended;
+                    state.phase = Phase::Idle(now);
+                } else if state.wire.received > state.ended || !state.wire.at_boundary() {
+                    // Bytes of a later request were already buffered in hyper
+                    // before this response finished; bound that head by
+                    // `header_read`, not `idle`.
+                    state.phase = Phase::Head(now);
                 } else {
-                    Phase::Idle(Instant::now())
-                };
+                    state.phase = Phase::Idle(now);
+                }
             }
         });
     }
 
     fn upgrade(&self) {
-        self.with(|phase| *phase = Phase::Upgraded);
+        self.with(|state| state.phase = Phase::Upgraded);
     }
 
-    /// Bytes arrived: an idle connection is now reading a request head.
-    fn read(&self) {
-        self.with(|phase| {
-            if let Phase::Idle(_) = *phase {
-                *phase = Phase::Head(Instant::now());
+    /// Bytes arrived: an idle connection is now reading a request head, and
+    /// the wire-framing tracker advances over the delivered bytes.
+    fn read(&self, bytes: &[u8]) {
+        self.with(|state| {
+            if matches!(state.phase, Phase::Upgraded) {
+                return;
             }
+            if let Phase::Idle(_) = state.phase {
+                state.phase = Phase::Head(Instant::now());
+            }
+            state.wire.advance(bytes);
         });
     }
 
     /// When the connection is closed unless something happens first.
     fn deadline(&self) -> Option<Instant> {
-        self.with(|phase| match *phase {
+        self.with(|state| match state.phase {
             Phase::Head(since) => Some(since + self.bounds.header_read),
             Phase::Idle(since) => Some(since + self.bounds.idle),
             Phase::Busy(_) | Phase::Upgraded => None,
@@ -328,13 +658,14 @@ impl AsyncRead for Bounded {
         let before = buf.filled().len();
         match Pin::new(&mut this.io).poll_read(cx, buf) {
             Poll::Ready(Ok(())) if buf.filled().len() > before => {
-                if this.opens_http2(&buf.filled()[before..]) {
+                let received = &buf.filled()[before..];
+                if this.opens_http2(received) {
                     // HTTP/1 only: end it before HTTP/2 sees its preface.
                     buf.set_filled(before);
                     this.expired = true;
                     return Poll::Ready(Ok(()));
                 }
-                this.conn.read();
+                this.conn.read(received);
                 Poll::Ready(Ok(()))
             }
             Poll::Ready(result) => Poll::Ready(result),
