@@ -634,3 +634,69 @@ fn a_stored_redact_rule_on_another_workload_blocks_what_it_finds_there() {
     assert_eq!(actions(&d), vec![(Action::Redacted, 1)]);
     assert_eq!(texts(&req), vec!["write to [REDACTED:EMAIL_1]"]);
 }
+
+#[test]
+fn personal_data_after_a_failed_candidate_is_redacted() {
+    for (kind, input, expected) in [
+        (
+            Kind::Card,
+            "Order 1234 5678 9012 3456. Ref 1234 4111 1111 1111 1111",
+            "Order 1234 5678 9012 3456. Ref 1234 [REDACTED:CARD_1]",
+        ),
+        (
+            Kind::Iban,
+            "AB12 3456 DE00 0000. ef12 DE89 3704 0044 0532 0130 00",
+            "AB12 3456 DE00 0000. ef12 [REDACTED:IBAN_1]",
+        ),
+        (
+            Kind::Ip,
+            "aa:bb:cc fe80:2606:4700::1111",
+            "aa:bb:cc fe80:[REDACTED:IP_1]",
+        ),
+        (
+            Kind::Phone,
+            "+2026-11-27 415-555-2671",
+            "+2026-11-27 [REDACTED:PHONE_1]",
+        ),
+        (
+            Kind::Phone,
+            "+2026-11-27 (415) 555-2671",
+            "+2026-11-27 [REDACTED:PHONE_1]",
+        ),
+        (Kind::Phone, "+12  415-555-2671", "+12  [REDACTED:PHONE_1]"),
+        (
+            Kind::Phone,
+            "+9999999999999999 415-555-2671",
+            "+9999999999999999 [REDACTED:PHONE_1]",
+        ),
+        (
+            Kind::Phone,
+            "+12  0044 20 7946 0958",
+            "+12  [REDACTED:PHONE_1]",
+        ),
+        (
+            Kind::Card,
+            "4000 0000 0000 6 1 1 1 1 1",
+            "[REDACTED:CARD_1] 1 1 1 1 1",
+        ),
+        (
+            Kind::Card,
+            "5000 0000 0000 09 1 1 1 1 1",
+            "[REDACTED:CARD_1] 1 1 1 1 1",
+        ),
+        (Kind::Email, "x@alice.test@acme.com", "x@[REDACTED:EMAIL_1]"),
+        (Kind::Email, "x@alice.log@acme.com", "x@[REDACTED:EMAIL_1]"),
+    ] {
+        let p = policy(vec![rule(
+            &[Category::PersonalData],
+            &[kind],
+            InputAction::Redact,
+            RedactScope::UserText,
+        )]);
+        let mut req = request(vec![said(Role::User, input)]);
+        let d = run(&p, &mut req);
+        assert!(d.refusal.is_none(), "{kind:?}");
+        assert_eq!(actions(&d), vec![(Action::Redacted, 1)], "{kind:?}");
+        assert_eq!(texts(&req), vec![expected], "{kind:?}");
+    }
+}

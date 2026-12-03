@@ -86,7 +86,7 @@ pub const KINDS: &[KindDef] = &[
         valid: email,
         shorter: email_trimmed,
         trimmed_start: true,
-        resume: after,
+        resume: past_at,
     },
     KindDef {
         kind: Kind::Phone,
@@ -98,7 +98,7 @@ pub const KINDS: &[KindDef] = &[
         valid: phone,
         shorter: prefixes_at_separators,
         trimmed_start: false,
-        resume: after,
+        resume: later_phones,
     },
     KindDef {
         kind: Kind::Card,
@@ -352,17 +352,26 @@ fn scan(input: &Inspection<'_>, kind: Kind, budget: &Budget, every: bool) -> (Fi
             // a date or an order number, an IBAN after another token, an
             // IP address after a label): each of its later parts is tried
             // once, with no further retry, so a candidate costs at most one
-            // more search per part (at most eight).
+            // more search per part (at most eight). Only matches starting
+            // inside `m` belong to this candidate; stopping once a search
+            // jumps past `m.end()` leaves later candidates for the outer loop
+            // to test with their own retry parts and avoids rescanning gaps.
             let mut span = None;
             if !failed.contains(&m.start()) {
                 span = accepted(text, m.range(), d, re);
                 if span.is_none() {
                     failed.insert(m.start());
                     for p in (d.resume)(text, &m.range()) {
-                        if p <= m.start() || !text.is_char_boundary(p) {
+                        if p <= m.start() || p >= m.end() || !text.is_char_boundary(p) {
                             continue;
                         }
+                        if budget.check().is_err() {
+                            return (Findings(found), Scan::Spent);
+                        }
                         let Some(c) = re.find_at(text, p) else { break };
+                        if c.start() >= m.end() {
+                            break;
+                        }
                         if failed.contains(&c.start()) {
                             continue;
                         }
@@ -450,6 +459,54 @@ fn later_tokens(text: &str, span: &Range<usize>) -> Vec<usize> {
         .take(8)
         .collect()
 }
+/// Inside a failed email candidate: past its `@` (a failed `x@domain`
+/// candidate whose domain is the local part of a following address, such as
+/// `x@alice.test@acme.com` or `x@alice.log@acme.com`).
+fn past_at(text: &str, span: &Range<usize>) -> Vec<usize> {
+    text[span.clone()]
+        .find('@')
+        .map(|i| span.start + i + 1)
+        .into_iter()
+        .collect()
+}
+/// Whether `b` at `at` begins a North American area code (`NNN-`, `NNN.`,
+/// or `(NNN)`).
+fn na_area_at(b: &[u8], at: usize) -> bool {
+    b.get(at..at + 4).is_some_and(|t| {
+        (b'2'..=b'9').contains(&t[0])
+            && t[1].is_ascii_digit()
+            && t[2].is_ascii_digit()
+            && b"-.".contains(&t[3])
+    }) || b.get(at..at + 5).is_some_and(|t| {
+        t[0] == b'('
+            && (b'2'..=b'9').contains(&t[1])
+            && t[2].is_ascii_digit()
+            && t[3].is_ascii_digit()
+            && t[4] == b')'
+    })
+}
+/// Inside a failed phone candidate: each later position after a non-joining
+/// character (` `, `(`, `)`) where a standalone `00`-prefixed or North
+/// American number can start (after a diff date `+2026-11-27`, a malformed
+/// `+12  …` prefix, or an overlong `+999…` run). Bounded by the 26-byte
+/// maximum candidate length (at most eight positions).
+fn later_phones(text: &str, span: &Range<usize>) -> Vec<usize> {
+    let b = text.as_bytes();
+    (span.start + 1..span.end)
+        .filter(|&p| {
+            b" ()".contains(&b[p - 1])
+                && (b
+                    .get(p..p + 3)
+                    .is_some_and(|t| t[0] == b'0' && t[1] == b'0' && (b'1'..=b'9').contains(&t[2]))
+                    || na_area_at(b, p)
+                    || (b
+                        .get(p..p + 2)
+                        .is_some_and(|t| t[0] == b'1' && b"-.".contains(&t[1]))
+                        && na_area_at(b, p + 2)))
+        })
+        .take(8)
+        .collect()
+}
 /// Inside a failed IP candidate: past its first colon (a label glued to an
 /// IPv6 address, `ip:2606:4700::1111`).
 fn past_colon(text: &str, span: &Range<usize>) -> Vec<usize> {
@@ -484,20 +541,31 @@ fn groups(text: &str, span: &Range<usize>) -> Vec<Range<usize>> {
     out
 }
 /// The candidate's leading whole groups that hold 13 to 19 digits, longest
-/// first (a card followed by an expiry or a security code). A card that
-/// starts at a later group is found by the retry there (`later_groups`).
-/// A card has at most five groups, so a candidate of more than eight (a
-/// list of short numbers) has none worth trying: the work per candidate
-/// stays small whatever the text.
+/// first (a card followed by an expiry, a security code, or trailing short
+/// tokens). A card that starts at a later group is found by the retry there
+/// (`later_groups`). Every valid card is either one ungrouped 13..=19-digit
+/// run or up to five groups beginning with a four-digit group, so checking
+/// only that leading shape bounds the work per candidate without dropping
+/// grouped cards followed by many short tokens.
 fn group_runs(text: &str, span: &Range<usize>) -> Vec<Range<usize>> {
     let g = groups(text, span);
     // Every network's numbers start with 2 to 6.
-    if g.len() > 8 || !(b'2'..=b'6').contains(&text.as_bytes()[span.start]) {
+    if g.is_empty() || !(b'2'..=b'6').contains(&text.as_bytes()[span.start]) {
+        return Vec::new();
+    }
+    if g[0].len() >= 13 {
+        return (g.len() > 1)
+            .then_some(span.start..g[0].end)
+            .into_iter()
+            .collect();
+    }
+    if g[0].len() != 4 {
         return Vec::new();
     }
     let mut digits = 0;
     let mut runs: Vec<Range<usize>> = g
         .iter()
+        .take(5)
         .filter_map(|r| {
             digits += r.len();
             (13..=19).contains(&digits).then_some(span.start..r.end)

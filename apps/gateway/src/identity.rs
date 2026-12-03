@@ -86,11 +86,11 @@ pub struct IdentityState {
     /// Read `GATEWAY_TRUSTED_PROXIES` independently of OIDC configuration
     /// so admin-token requests can resolve the client address without OIDC.
     trusted_proxies: throttle::TrustedProxies,
-    /// Bounded per-replica rate limiting of admin-token authentication
-    /// attempts (malformed credentials, unknown/expired/revoked tokens):
-    /// these are never individually audited, only aggregated and
-    /// rate-limited, so a flood of garbage bearer tokens cannot grow the
-    /// audit log or the key-lookup load without bound.
+    /// Bounded per-replica rate limiting of syntactically well-formed
+    /// admin-token authentication attempts (valid or unknown/expired/revoked
+    /// tokens): pre-authentication failures are never individually audited,
+    /// only aggregated and rate-limited, so a flood cannot grow the audit log
+    /// or the key-lookup load without bound.
     admin_token_limiter: Arc<throttle::Limiter>,
     /// A second, independent admission bound on top of
     /// the per-IP limiter above, checked *after* a token has successfully
@@ -101,9 +101,10 @@ pub struct IdentityState {
     admin_token_per_token_limiter: Arc<throttle::TokenLimiter>,
     /// One shared, replica-wide admission bound, checked
     /// *before* the expensive (one database round trip) authentication
-    /// lookup -- bounds distributed floods of invalid-shape or unknown-id
-    /// credentials spread across many client addresses, each individually
-    /// under the per-IP limit, before any of that database work happens.
+    /// lookup -- bounds distributed floods of well-formed unknown-id or
+    /// invalid-secret credentials spread across many client addresses, each
+    /// individually under the per-IP limit, before any of that database work
+    /// happens.
     admin_token_replica_limiter: Arc<throttle::ReplicaLimiter>,
 }
 /// Default rate of admin-token authentication attempts believed per client
@@ -210,6 +211,13 @@ impl IdentityState {
             Arc::new(throttle::TokenLimiter::new(per_token_per_minute));
         self.admin_token_replica_limiter =
             Arc::new(throttle::ReplicaLimiter::new(replica_per_minute));
+        self
+    }
+
+    /// Set a low per-IP admin-token authentication rate for tests.
+    #[cfg(all(test, feature = "integration-tests"))]
+    pub(crate) fn with_admin_token_client_limit(mut self, per_ip_per_minute: u32) -> Self {
+        self.admin_token_limiter = Arc::new(throttle::Limiter::new(per_ip_per_minute));
         self
     }
 
@@ -419,9 +427,11 @@ pub struct BrowserPrincipal {
 }
 
 /// The live admin-token request context includes everything
-/// `authenticate_admin_token` returned, plus the request's resolved client
-/// address (identical resolution as [`throttle::client_ip`]), needed to
-/// enforce the token's optional IP allowlist and to record last use.
+/// `authenticate_admin_token` returned, plus the request's resolved untrusted
+/// client address ([`throttle::allowlist_client_ip`]: `None` when no peer is
+/// present or when a trusted proxy forwarded no valid untrusted hop), needed
+/// to enforce the token's optional IP allowlist fail-closed and to record last
+/// use.
 #[derive(Clone)]
 pub struct AdminTokenContext {
     pub token_id: Uuid,
@@ -503,16 +513,13 @@ impl IntoResponse for AuthError {
         private((self.0, Json(serde_json::json!({"error": message}))).into_response())
     }
 }
+/// The lower-cased email an IdP asserts: uses the shared email shape
+/// (`crate::text::email_valid`) so sign-in matches directory and SCIM rules.
+fn sign_in_email_valid(email: &str) -> bool {
+    crate::text::email_valid(email)
+}
 /// Storage failed while authenticating or signing in: the retryable 503 every
 /// other management storage failure answers (#439), never details. A failed
-/// The lower-cased email an IdP asserts: at most 320 characters, the bound every
-/// management email uses (#405), so a provisioned account can sign in.
-fn sign_in_email_valid(email: &str) -> bool {
-    !email.is_empty()
-        && crate::text::chars_at_most(email, 320)
-        && email.contains('@')
-        && !email.chars().any(|c| c.is_whitespace() || c.is_control())
-}
 /// OS RNG stays a 500 (`random_token`).
 fn internal(error: sqlx::Error) -> AuthError {
     // The sanitized management storage diagnostic: kind, SQLSTATE and object

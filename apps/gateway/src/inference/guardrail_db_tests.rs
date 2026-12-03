@@ -1017,3 +1017,96 @@ async fn system_message_inspected_on(pool: PgPool, provider: &str) {
     }
     assert_eq!(w.hits.load(Ordering::SeqCst), 0, "nothing was sent");
 }
+
+#[dbtest::test]
+async fn personal_data_after_a_failed_candidate_is_blocked_and_redacted_end_to_end(pool: PgPool) {
+    let w = world(pool, "'chat_completions'").await;
+    let cases = [
+        (
+            "card",
+            "Order 1234 5678 9012 3456. Ref 1234 4111 1111 1111 1111",
+            "4111 1111 1111 1111",
+            "[REDACTED:CARD_1]",
+        ),
+        (
+            "iban",
+            "AB12 3456 DE00 0000. ef12 DE89 3704 0044 0532 0130 00",
+            "DE89 3704 0044 0532 0130 00",
+            "[REDACTED:IBAN_1]",
+        ),
+        (
+            "ip",
+            "aa:bb:cc fe80:2606:4700::1111",
+            "2606:4700::1111",
+            "[REDACTED:IP_1]",
+        ),
+        (
+            "phone",
+            "+2026-11-27 415-555-2671",
+            "415-555-2671",
+            "[REDACTED:PHONE_1]",
+        ),
+        (
+            "card",
+            "4000 0000 0000 6 1 1 1 1 1",
+            "4000 0000 0000 6",
+            "[REDACTED:CARD_1]",
+        ),
+        (
+            "email",
+            "x@alice.test@acme.com",
+            "alice.test@acme.com",
+            "[REDACTED:EMAIL_1]",
+        ),
+    ];
+
+    type_default_with(
+        &w,
+        "block",
+        "{personal_data}",
+        &[],
+        &["card", "iban", "ip", "phone", "email"],
+    )
+    .await;
+    for (kind, prompt, _, _) in cases {
+        let body = json!({
+            "model": "company/smart",
+            "messages": [{"role": "user", "content": prompt}]
+        });
+        let (status, _, response) = send(&w, "/v1/chat/completions", body).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{kind}: {response}");
+        assert_eq!(
+            response["error"]["code"], "guardrail_input_blocked",
+            "{kind}"
+        );
+        assert_eq!(
+            response["error"]["guardrail"]["category"], "personal_data",
+            "{kind}"
+        );
+    }
+    assert_eq!(
+        w.hits.load(Ordering::SeqCst),
+        0,
+        "blocked inputs reach no upstream"
+    );
+
+    type_default_with(
+        &w,
+        "redact",
+        "{personal_data}",
+        &[],
+        &["card", "iban", "ip", "phone", "email"],
+    )
+    .await;
+    for (kind, prompt, raw, placeholder) in cases {
+        let body = json!({
+            "model": "company/smart",
+            "messages": [{"role": "user", "content": prompt}]
+        });
+        let (status, _, response) = send(&w, "/v1/chat/completions", body).await;
+        assert_eq!(status, StatusCode::OK, "{kind}: {response}");
+        let sent = w.bodies.lock().unwrap().last().unwrap().1.clone();
+        assert!(sent.contains(placeholder), "{kind}: placeholder missing");
+        assert!(!sent.contains(raw), "{kind}: raw value leaked upstream");
+    }
+}

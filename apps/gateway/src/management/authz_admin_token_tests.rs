@@ -715,7 +715,242 @@ async fn ip_allowlist_follows_the_trusted_proxy_chain_and_fails_closed(pool: PgP
         .unwrap();
     assert_eq!(response.status(), reqwest::StatusCode::FORBIDDEN);
 
+    // An obs-text prefix written by an external client before the trusted
+    // proxy's appended address must not hide the proxy-appended address.
+    let response = client
+        .get(format!("{base}/api/v1/platform/providers"))
+        .header("authorization", format!("Bearer {matching}"))
+        .header(
+            "x-forwarded-for",
+            axum::http::HeaderValue::from_bytes(b"\xff, 203.0.113.9").unwrap(),
+        )
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), reqwest::StatusCode::OK);
+
+    // Token allowlisted to the proxy's own CIDR: requests arriving through
+    // the trusted proxy must fail closed whenever no valid untrusted hop is
+    // resolved, and an obs-text prefix must never collapse to the proxy IP.
+    let (_, proxy_allowlisted) = mint(
+        &pool,
+        f.admin.user_id,
+        &["platform:read"],
+        Some(&["127.0.0.1/32"]),
+    )
+    .await;
+    for xff in [
+        Some(axum::http::HeaderValue::from_bytes(b"\xff, 198.51.100.7").unwrap()),
+        Some(axum::http::HeaderValue::from_bytes(b"\xff").unwrap()),
+        Some(axum::http::HeaderValue::from_static("nonsense")),
+        Some(axum::http::HeaderValue::from_static("127.0.0.1")),
+        None,
+    ] {
+        let mut req = client
+            .get(format!("{base}/api/v1/platform/providers"))
+            .header("authorization", format!("Bearer {proxy_allowlisted}"));
+        if let Some(value) = xff {
+            req = req.header("x-forwarded-for", value);
+        }
+        let response = req.send().await.unwrap();
+        assert_eq!(
+            response.status(),
+            reqwest::StatusCode::FORBIDDEN,
+            "trusted proxy without a valid untrusted client hop must fail closed"
+        );
+    }
+
+    // IPv6 loopback allowlist works and deprecated IPv4-compatible IPv6
+    // addresses (::/96) never match IPv4 CIDRs.
+    let (_, v6_loopback) = mint(
+        &pool,
+        f.admin.user_id,
+        &["platform:read"],
+        Some(&["::1/128"]),
+    )
+    .await;
+    let response = client
+        .get(format!("{base}/api/v1/platform/providers"))
+        .header("authorization", format!("Bearer {v6_loopback}"))
+        .header("x-forwarded-for", "::1")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), reqwest::StatusCode::OK);
+
+    let (_, v4_subnet) = mint(
+        &pool,
+        f.admin.user_id,
+        &["platform:read"],
+        Some(&["10.0.0.0/24"]),
+    )
+    .await;
+    let response = client
+        .get(format!("{base}/api/v1/platform/providers"))
+        .header("authorization", format!("Bearer {v4_subnet}"))
+        .header("x-forwarded-for", "::10.0.0.5")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), reqwest::StatusCode::FORBIDDEN);
+    let response = client
+        .get(format!("{base}/api/v1/platform/providers"))
+        .header("authorization", format!("Bearer {v4_subnet}"))
+        .header("x-forwarded-for", "::ffff:10.0.0.5")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), reqwest::StatusCode::OK);
+
+    let (_, v4_zero_one) = mint(
+        &pool,
+        f.admin.user_id,
+        &["platform:read"],
+        Some(&["0.0.0.1/32"]),
+    )
+    .await;
+    let response = client
+        .get(format!("{base}/api/v1/platform/providers"))
+        .header("authorization", format!("Bearer {v4_zero_one}"))
+        .header("x-forwarded-for", "::1")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), reqwest::StatusCode::FORBIDDEN);
+
     server.abort();
+}
+
+/// Malformed `Authorization: Bearer` tokens that do not match the exact
+/// `omg_admin_<32-hex>.<64-hex>` syntax are rejected with 401 before
+/// touching either the per-IP or replica-wide admin-token rate limiters.
+#[dbtest::test]
+async fn malformed_bearer_tokens_do_not_consume_admin_token_rate_limiters(pool: PgPool) {
+    let f = fixture(&pool).await;
+    let mock = MockProvider::start(None).await;
+    let identity = mock
+        .state(pool.clone())
+        .await
+        .with_admin_token_limits(10, 1);
+    let engine = crate::inference::Engine::new(
+        std::sync::Arc::new(f.s.clone()),
+        crate::providers::ProviderRegistry::default(),
+        crate::inference::EngineLimits::default(),
+    )
+    .unwrap();
+    let app = crate::http::router_with_identity(f.s.clone(), None, engine, identity);
+    let (_, valid_token) = mint(&pool, f.admin.user_id, &["platform:read"], None).await;
+    let client_addr: std::net::SocketAddr = "203.0.113.55:44321".parse().unwrap();
+
+    let non_hex_secret = format!("omg_admin_{}.{}", "0".repeat(32), "g".repeat(64));
+    let short_id = format!("omg_admin_{}.{}", "0".repeat(31), "0".repeat(64));
+    let garbage_tokens = [
+        "garbage",
+        "omg_admin_unknown",
+        "omg_admin_not-a-uuid.not-a-secret",
+        non_hex_secret.as_str(),
+        short_id.as_str(),
+    ];
+    for garbage in garbage_tokens {
+        let mut req = Request::builder()
+            .uri("/api/v1/platform/providers")
+            .header("authorization", format!("Bearer {garbage}"))
+            .body(Body::empty())
+            .unwrap();
+        req.extensions_mut()
+            .insert(axum::extract::ConnectInfo(client_addr));
+        let status = app.clone().oneshot(req).await.unwrap().status();
+        assert_eq!(
+            status,
+            StatusCode::UNAUTHORIZED,
+            "malformed bearer {garbage:?} must return 401 without hitting rate limiters"
+        );
+    }
+
+    // The replica limiter (burst 1) and per-IP limiter must still have their
+    // full budget for a genuine admin-token request.
+    let mut req = Request::builder()
+        .uri("/api/v1/platform/providers")
+        .header("authorization", format!("Bearer {valid_token}"))
+        .body(Body::empty())
+        .unwrap();
+    req.extensions_mut()
+        .insert(axum::extract::ConnectInfo(client_addr));
+    assert_eq!(
+        app.clone().oneshot(req).await.unwrap().status(),
+        StatusCode::OK,
+        "valid admin token must not be starved by prior malformed bearer flood"
+    );
+
+    // A syntactically well-formed unknown admin token does hit the replica
+    // limiter (now exhausted by the single valid request above).
+    let well_formed_unknown = format!("omg_admin_{}.{}", "a".repeat(32), "b".repeat(64));
+    let mut req = Request::builder()
+        .uri("/api/v1/platform/providers")
+        .header("authorization", format!("Bearer {well_formed_unknown}"))
+        .body(Body::empty())
+        .unwrap();
+    req.extensions_mut()
+        .insert(axum::extract::ConnectInfo(client_addr));
+    assert_eq!(
+        app.clone().oneshot(req).await.unwrap().status(),
+        StatusCode::TOO_MANY_REQUESTS,
+        "well-formed unknown admin token must still be rate-limited"
+    );
+
+    // Independently prove the per-IP limiter (burst 1, high replica limit)
+    // is also untouched by malformed bearer floods.
+    let per_ip_identity = mock
+        .state(pool.clone())
+        .await
+        .with_admin_token_limits(10, 1_000)
+        .with_admin_token_client_limit(1);
+    let per_ip_engine = crate::inference::Engine::new(
+        std::sync::Arc::new(f.s.clone()),
+        crate::providers::ProviderRegistry::default(),
+        crate::inference::EngineLimits::default(),
+    )
+    .unwrap();
+    let per_ip_app =
+        crate::http::router_with_identity(f.s.clone(), None, per_ip_engine, per_ip_identity);
+    for garbage in garbage_tokens {
+        let mut req = Request::builder()
+            .uri("/api/v1/platform/providers")
+            .header("authorization", format!("Bearer {garbage}"))
+            .body(Body::empty())
+            .unwrap();
+        req.extensions_mut()
+            .insert(axum::extract::ConnectInfo(client_addr));
+        assert_eq!(
+            per_ip_app.clone().oneshot(req).await.unwrap().status(),
+            StatusCode::UNAUTHORIZED,
+            "malformed bearer {garbage:?} must return 401 without debiting per-IP limiter"
+        );
+    }
+    let mut req = Request::builder()
+        .uri("/api/v1/platform/providers")
+        .header("authorization", format!("Bearer {valid_token}"))
+        .body(Body::empty())
+        .unwrap();
+    req.extensions_mut()
+        .insert(axum::extract::ConnectInfo(client_addr));
+    assert_eq!(
+        per_ip_app.clone().oneshot(req).await.unwrap().status(),
+        StatusCode::OK,
+        "valid admin token must not be starved on per-IP limiter by malformed bearers"
+    );
+    let mut req = Request::builder()
+        .uri("/api/v1/platform/providers")
+        .header("authorization", format!("Bearer {well_formed_unknown}"))
+        .body(Body::empty())
+        .unwrap();
+    req.extensions_mut()
+        .insert(axum::extract::ConnectInfo(client_addr));
+    assert_eq!(
+        per_ip_app.clone().oneshot(req).await.unwrap().status(),
+        StatusCode::TOO_MANY_REQUESTS,
+        "well-formed unknown admin token must debit the per-IP limiter"
+    );
 }
 
 /// Every admitted token attempt (allowed or denied) gets an immutable

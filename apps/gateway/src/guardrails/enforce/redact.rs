@@ -224,7 +224,7 @@ fn found<'r>(
 fn rewrite<'r>(
     text: &mut String,
     place: Place,
-    rules: &[&'r CompiledRule],
+    rules: &[(&'r CompiledRule, &'r dyn Detector)],
     budget: &Budget,
     numbers: &mut Numbers,
     replaced: &mut [Replaced],
@@ -233,11 +233,10 @@ fn rewrite<'r>(
     {
         let mut input = Inspection::default();
         input.push(text.as_str(), Part::Content);
-        for (i, r) in rules.iter().enumerate() {
+        for (i, &(r, detector)) in rules.iter().enumerate() {
             if !covers(r.redact_scope, place) {
                 continue;
             }
-            let detector = r.detector.as_ref().expect("a runnable rule");
             let found = found(r, detector.spans(&input, budget))?;
             hits.extend(found.0.into_iter().map(|f| Hit {
                 span: f.span,
@@ -294,14 +293,13 @@ impl Policy {
     /// values its rules should have replaced.
     pub fn redact(&self, request: &mut ChatRequest) -> Decision {
         let budget = Budget::time(CUSTOM_BUDGET);
-        let rules: Vec<&CompiledRule> = self
+        let rules: Vec<(&CompiledRule, &dyn Detector)> = self
             .rules
             .iter()
             .filter(|r| {
-                r.action == InputAction::Redact
-                    && r.workloads.contains(&Workload::Generation)
-                    && r.detector.is_some()
+                r.action == InputAction::Redact && r.workloads.contains(&Workload::Generation)
             })
+            .filter_map(|r| r.detector.as_deref().map(|d| (r, d)))
             .collect();
         let mut decision = Decision::default();
         let mut numbers = Numbers::default();
@@ -328,7 +326,7 @@ impl Policy {
             }
         }
         drop(places);
-        for (r, by) in rules.iter().zip(&replaced) {
+        for ((r, _), by) in rules.iter().zip(&replaced) {
             for (&(category, kind), values) in by {
                 let count = u32::try_from(values.len())
                     .unwrap_or(u32::MAX)
@@ -368,10 +366,10 @@ fn stopped(mut decision: Decision, Stopped(r, category, kind, refusal): Stopped<
 /// one tool result's parts).
 fn crossing<'r>(
     places: &[Located<'_>],
-    rules: &[&'r CompiledRule],
+    rules: &[(&'r CompiledRule, &'r dyn Detector)],
     budget: &Budget,
 ) -> Result<(), Stopped<'r>> {
-    for r in rules {
+    for &(r, detector) in rules {
         let mut i = 0;
         while i < places.len() {
             let run = places[i].0;
@@ -389,7 +387,6 @@ fn crossing<'r>(
             }
             let mut input = Inspection::default();
             input.push(&joined, Part::Content);
-            let detector = r.detector.as_ref().expect("a runnable rule");
             for f in found(r, detector.spans(&input, budget))?.0 {
                 // A match crosses when a part ends strictly inside it.
                 if ends.iter().any(|&e| f.span.start < e && e < f.span.end) {
@@ -404,7 +401,7 @@ fn crossing<'r>(
 /// What the rules still find in the rewritten request lies outside their
 /// scopes and is sent as it is: recorded as monitored.
 fn remaining(
-    rules: &[&CompiledRule],
+    rules: &[(&CompiledRule, &dyn Detector)],
     request: &ChatRequest,
     budget: &Budget,
     decision: &mut Decision,
@@ -417,8 +414,7 @@ fn remaining(
         builtin: &builtin,
         personal: &personal,
     };
-    for r in rules {
-        let detector = r.detector.as_ref().expect("a runnable rule");
+    for &(r, detector) in rules {
         let Ok(inspected) = detector.inspect(&ctx, &input) else {
             failed(decision, r, r.first(), RefusalKind::DetectorFailed);
             continue;

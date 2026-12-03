@@ -204,8 +204,8 @@ struct Partition {
     upper: UtcInstant,
 }
 
-fn utc(d: CalendarDate) -> UtcInstant {
-    d.midnight().expect("midnight")
+fn utc(d: CalendarDate) -> anyhow::Result<UtcInstant> {
+    d.midnight().context("archive date exceeds UTC range")
 }
 
 /// Archive one month of `group`. See the module documentation.
@@ -330,10 +330,13 @@ async fn locate_partitions(
         let Some((lower, upper)) = bounds else {
             return Err(Refusal::Missing((*parent).into(), month.into()).into());
         };
-        if let Month::Month(d) = req.month
-            && (lower != Some(utc(d)) || upper != utc(d.checked_add_months(1).unwrap()))
-        {
-            return Err(Refusal::Missing((*parent).into(), month.into()).into());
+        if let Month::Month(d) = req.month {
+            let next_month = d
+                .checked_add_months(1)
+                .context("archive month exceeds calendar range")?;
+            if lower != Some(utc(d)?) || upper != utc(next_month)? {
+                return Err(Refusal::Missing((*parent).into(), month.into()).into());
+            }
         }
         parts.push(Partition {
             parent,
@@ -403,12 +406,13 @@ async fn check_retention(
                 .await?
         }
     };
-    let current = CalendarDate::from_ymd_opt(now.year(), now.month(), 1).expect("month");
+    let current = CalendarDate::from_ymd_opt(now.year(), now.month(), 1)
+        .context("clock timestamp month exceeds calendar range")?;
+    let retention = i32::try_from(run.req.retention_months)
+        .context("retention months exceed calendar range")?;
     let limit = utc(current
-        .checked_add_months(
-            -i32::try_from(run.req.retention_months).expect("retention months fit calendar range"),
-        )
-        .expect("retention month"));
+        .checked_add_months(-retention)
+        .context("retention boundary exceeds calendar range")?)?;
     if run.parts.iter().any(|p| p.upper > limit) {
         return Err(Refusal::WithinRetention(run.month.clone(), run.req.retention_months).into());
     }

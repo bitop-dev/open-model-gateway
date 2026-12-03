@@ -241,11 +241,8 @@ fn content(
             (_, next) => out.push(next),
         }
     }
-    if let [Part::Text(_)] = out.as_slice() {
-        let Some(Part::Text(text)) = out.pop() else {
-            unreachable!("one text part")
-        };
-        return Ok(Content::Text(text));
+    if let [Part::Text(text)] = out.as_mut_slice() {
+        return Ok(Content::Text(std::mem::take(text)));
     }
     Ok(Content::Parts(out))
 }

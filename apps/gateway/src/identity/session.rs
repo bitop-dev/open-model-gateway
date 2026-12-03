@@ -184,17 +184,19 @@ async fn authenticate_admin_token_request(
         crate::metrics::METRICS.auth_throttled("admin_token", reason);
         AuthError(StatusCode::UNAUTHORIZED, None).into_response()
     };
-    // Free, format-only rejections (not even shaped like `omg_admin_...`)
-    // never consume the rate limiter below: there is nothing here for a
-    // flood of these to protect (no database access, no admin-token
-    // parsing), and reserving the limiter's budget for credentials that at
-    // least look like an admin token keeps a mixed flood (garbage plus
-    // real-looking attempts) from starving genuine admin-token traffic.
+    // Free, format-only rejections (not matching exact `omg_admin_<32-hex>.<64-hex>`
+    // syntax) never consume the rate limiters below: there is no database
+    // access to protect here, and reserving the limiters' budget for
+    // well-formed admin tokens keeps a flood of garbage bearer credentials
+    // from starving genuine admin-token traffic.
     let Some(token) = bearer_credential(headers) else {
         return pre_auth_fail("malformed_credential");
     };
     if looks_like_inference_key(token) {
         return pre_auth_fail("inference_key_shape");
+    }
+    if !crate::admin_tokens::is_well_formed(token) {
+        return pre_auth_fail("malformed_credential");
     }
     let client = throttle::client_ip(peer, headers, &state.trusted_proxies);
     if let Err(wait) = state
@@ -210,9 +212,9 @@ async fn authenticate_admin_token_request(
     }
     // Aggregate, replica-wide gate, before the expensive (one database
     // round trip) authentication lookup below: bounds
-    // a distributed flood of invalid-shape or unknown-id credentials spread
-    // across many client addresses, each individually under the per-IP
-    // limit above, before any of that database work happens.
+    // a distributed flood of unknown-id, revoked, expired or wrong-secret
+    // credentials spread across many client addresses, each individually
+    // under the per-IP limit above, before any of that database work happens.
     if let Err(wait) = state
         .admin_token_replica_limiter
         .check(std::time::Instant::now())
@@ -250,7 +252,11 @@ async fn authenticate_admin_token_request(
                 owner_user_id: principal.owner_user_id,
                 scopes: principal.scopes,
                 ip_allowlist: principal.ip_allowlist,
-                client_address: client,
+                client_address: throttle::allowlist_client_ip(
+                    peer,
+                    headers,
+                    &state.trusted_proxies,
+                ),
             };
             request
                 .extensions_mut()

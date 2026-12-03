@@ -44,7 +44,7 @@ function validateGraph(data) {
   const matrix = data.jobs["gateway-tests"];
   assert.deepEqual(matrix.strategy, { "fail-fast": false, matrix: { shard: [0, 1, 2, 3] } });
   assert.ok(runs(matrix).includes("node .github/scripts/rust-shards.mjs --shard ${{ matrix.shard }} --count 4"));
-  assert.deepEqual(data.jobs.image.needs, ["gateway", "web", "browser"]);
+  assert.deepEqual(data.jobs.image.needs, ["gateway", "web", "browser", "cargo-deny", "npm-audit", "secret-scan", "helm"]);
   assert.equal(data.jobs["staging-image"].needs, undefined);
   for (const name of dependencies) required(data.jobs[name]);
   for (const name of ["gateway-tests", "gateway-special", "sdk-compat-python"]) {
@@ -149,6 +149,9 @@ test("workflow validator refuses missing/extra/optional shards and weakened depe
     d => d.jobs.gateway.needs.pop(),
     d => d.jobs.gateway.needs.push("extra"),
     d => { d.jobs.gateway.if = "success()"; },
+    ...["gateway", "web", "browser", "cargo-deny", "npm-audit", "secret-scan", "helm"].map(
+      gate => d => { d.jobs.image.needs = d.jobs.image.needs.filter(n => n !== gate); },
+    ),
   ];
   for (const mutate of mutations) {
     const data = structuredClone(original);

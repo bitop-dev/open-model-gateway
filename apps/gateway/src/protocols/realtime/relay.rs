@@ -220,9 +220,19 @@ impl Relay {
         if !self.bucket.take() {
             return Break(End::RateLimited);
         }
+        // Canonical re-serialization can expand compact JSON literals (for
+        // example scientific-notation floats like `1e15`), and `response.create`
+        // injects `event_id` and `max_output_tokens`. Keep every forwarded
+        // client frame within the configured message bound plus a small
+        // allowance so it always fits the upstream write buffer and cannot
+        // trigger an upstream transport fault.
+        let max_forwarded = self.limits.max_message_bytes.saturating_add(256);
         match validate_measured(text.as_str(), self.window) {
             Err(rejection) => Break(End::Rejected(rejection)),
             Ok((ClientAction::Forward(text), size)) => {
+                if text.len() > max_forwarded {
+                    return Break(End::TooLarge);
+                }
                 self.session.client_event(size);
                 if let Err(error) = send_upstream(&mut self.upstream, text).await {
                     return Break(End::Upstream(error));
@@ -237,6 +247,9 @@ impl Relay {
                 },
                 size,
             )) => {
+                if text.len() > max_forwarded {
+                    return Break(End::TooLarge);
+                }
                 self.response_create(text, event_id, max_output_tokens, size)
                     .await
             }
