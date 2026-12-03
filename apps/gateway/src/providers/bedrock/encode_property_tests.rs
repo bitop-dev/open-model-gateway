@@ -924,6 +924,7 @@ proptest! {
         let first = encode(&request);
         let second = encode(&request);
         prop_assert!(same(&first, &second), "not deterministic");
+        prop_assert_eq!(validate::validate(&request), first.as_ref().map(|_| ()).map_err(|e| *e));
         match first {
             Ok(input) => check_carried(&request, &input)?,
             Err(e) => prop_assert!(false, "a valid request was refused: {e:?}"),
@@ -946,6 +947,7 @@ proptest! {
         }
         let first = encode(&request);
         prop_assert!(same(&first, &encode(&request)), "not deterministic");
+        prop_assert_eq!(validate::validate(&request), first.as_ref().map(|_| ()).map_err(|e| *e));
         match first {
             Ok(input) => check_carried(&request, &input)?,
             Err(e) => prop_assert!(refusal_class(&e), "unexpected refusal {e:?}"),
@@ -959,7 +961,9 @@ proptest! {
     fn each_fault_is_refused_with_its_own_class(spec in spec(), fault in fault()) {
         let mut request = build(&spec);
         prop_assert!(encode(&request).is_ok());
+        prop_assert!(validate::validate(&request).is_ok());
         let expected = inject(&mut request, &fault);
+        prop_assert_eq!(validate::validate(&request), Err(expected), "{:?}", fault);
         match encode(&request) {
             Err(got) => prop_assert_eq!(got, expected, "{:?}", fault),
             Ok(_) => prop_assert!(false, "{:?} was accepted", fault),

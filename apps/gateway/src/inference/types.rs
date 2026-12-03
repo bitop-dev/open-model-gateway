@@ -656,8 +656,8 @@ pub struct ToolCallDelta {
     pub arguments: Option<String>,
 }
 
-// `Usage` is a copyable, fixed-size metering record; events are short-lived.
-#[allow(clippy::large_enum_variant)]
+/// Streaming events emitted by provider adapters. `Usage` is boxed so per-token
+/// deltas never carry the ~380-byte metering record inline.
 pub enum ChatEvent {
     /// Validated native Anthropic content-block lifecycle event. Canonical
     /// text/tool deltas accompany it for accounting/telemetry and other codecs.
@@ -670,16 +670,15 @@ pub enum ChatEvent {
         tool_calls: Vec<ToolCallDelta>,
     },
     Finish(FinishReason),
-    Usage(Usage),
+    Usage(Box<Usage>),
     /// Exactly one Done after Finish. EOF without Done is failure, not success.
     Done,
 }
 
 pub type EventStream = Pin<Box<dyn Stream<Item = Result<ChatEvent, InferenceError>> + Send>>;
 
-#[allow(clippy::large_enum_variant)]
 pub enum ProviderOutput {
-    Complete(ChatResponse),
+    Complete(Box<ChatResponse>),
     Stream(EventStream),
 }
 
@@ -743,5 +742,24 @@ impl Capabilities {
                     .iter()
                     .all(|m| m.tool_calls.is_empty() && m.role != Role::Tool))
                 || self.tools)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn streaming_enums_stay_compact() {
+        assert!(
+            std::mem::size_of::<ChatEvent>() <= 64,
+            "ChatEvent is {} bytes; keep large variants boxed",
+            std::mem::size_of::<ChatEvent>()
+        );
+        assert!(
+            std::mem::size_of::<ProviderOutput>() <= 32,
+            "ProviderOutput is {} bytes; keep Complete boxed",
+            std::mem::size_of::<ProviderOutput>()
+        );
     }
 }

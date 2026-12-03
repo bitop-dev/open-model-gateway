@@ -18,8 +18,21 @@ pub struct Readiness {
 /// Next-due time and schedule id of the scheduler's last keyset page (per process).
 pub(crate) type ReportScanFrontier = (gateway_datetime_compat::UtcInstant, uuid::Uuid);
 
+/// Cloneable handle to shared gateway state. Clones increment one `Arc`
+/// refcount rather than cloning each pool, cache, and semaphore individually.
 #[derive(Clone)]
-pub struct Store {
+pub struct Store(std::sync::Arc<StoreInner>);
+
+impl std::ops::Deref for Store {
+    type Target = StoreInner;
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+#[doc(hidden)]
+#[derive(Clone)]
+pub struct StoreInner {
     pub(crate) pool: PgPool,
     /// Immutable operator policy, injected once at startup; empty by default.
     pub(crate) provider_secrets: std::sync::Arc<crate::providers::secrets::EnvSecrets>,
@@ -376,7 +389,7 @@ async fn preflight(connection: &mut PgConnection, initializing: bool) -> anyhow:
 impl Store {
     pub fn new(pool: PgPool) -> Self {
         let gates = crate::governance::LockGates::for_pool(pool.options().get_max_connections());
-        Self {
+        Self(std::sync::Arc::new(StoreInner {
             pool,
             provider_secrets: Default::default(),
             smtp_secrets: Default::default(),
@@ -396,7 +409,11 @@ impl Store {
             traces: None,
             #[cfg(any(test, feature = "integration-tests"))]
             admission_clock: Default::default(),
-        }
+        }))
+    }
+
+    pub(crate) fn inner_mut(&mut self) -> &mut StoreInner {
+        std::sync::Arc::make_mut(&mut self.0)
     }
 
     /// Attach the startup-validated reference allowlists. The resolver keeps
@@ -406,14 +423,15 @@ impl Store {
         providers: crate::providers::secrets::EnvSecrets,
         smtp: crate::providers::secrets::EnvSecrets,
     ) -> Self {
-        self.provider_secrets = std::sync::Arc::new(providers);
-        self.smtp_secrets = std::sync::Arc::new(smtp);
+        let inner = self.inner_mut();
+        inner.provider_secrets = std::sync::Arc::new(providers);
+        inner.smtp_secrets = std::sync::Arc::new(smtp);
         self
     }
 
     /// Dedicated operator-owned webhook approval and signing-reference policy.
     pub fn with_alert_webhooks(mut self, policy: crate::config::AlertWebhookPolicy) -> Self {
-        self.alert_webhooks = std::sync::Arc::new(policy);
+        self.inner_mut().alert_webhooks = std::sync::Arc::new(policy);
         self
     }
 
@@ -421,7 +439,7 @@ impl Store {
     /// bursts on one scope exceed what the production bound admits.
     #[cfg(all(test, feature = "integration-tests"))]
     pub(crate) fn with_admission_lock_wait(mut self, wait: std::time::Duration) -> Self {
-        self.admission_lock_wait = wait;
+        self.inner_mut().admission_lock_wait = wait;
         self
     }
     /// This replica's caches (`crate::cache`).
@@ -441,7 +459,7 @@ impl Store {
 
     /// Run singleton background jobs under `leases` (serve).
     pub fn with_leases(mut self, leases: std::sync::Arc<crate::leases::Leases>) -> Self {
-        self.leases = Some(leases);
+        self.inner_mut().leases = Some(leases);
         self
     }
 
@@ -450,7 +468,7 @@ impl Store {
         mut self,
         exporter: std::sync::Arc<crate::audit_export::Exporter>,
     ) -> Self {
-        self.audit_export = Some(exporter);
+        self.inner_mut().audit_export = Some(exporter);
         self
     }
 
@@ -462,7 +480,7 @@ impl Store {
     /// Attach the bounded trace recorder (#98). `None` disables tracing,
     /// including this store's own background-root spans.
     pub fn with_traces(mut self, traces: Option<crate::telemetry::Recorder>) -> Self {
-        self.traces = traces;
+        self.inner_mut().traces = traces;
         self
     }
 
@@ -668,6 +686,11 @@ mod lineage_tests {
             assert!(!lineage_matches(&bad, expected, false));
             assert!(!lineage_matches(&bad, expected, true));
         }
+    }
+
+    #[test]
+    fn store_is_single_arc_pointer() {
+        assert_eq!(std::mem::size_of::<Store>(), std::mem::size_of::<usize>());
     }
 }
 

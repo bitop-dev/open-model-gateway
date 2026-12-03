@@ -558,7 +558,7 @@ async fn respond(
     };
     match output {
         ProviderOutput::Complete(response) => {
-            Json(complete_body(&id, created, &model, response)).into_response()
+            Json(complete_body(&id, created, &model, *response)).into_response()
         }
         ProviderOutput::Stream(mut upstream) => {
             let events = async_stream::stream! {
@@ -592,7 +592,7 @@ async fn respond(
                         Ok(ChatEvent::Finish(reason)) => chunk(json!({}), json!(finish_reason(reason))),
                         Ok(ChatEvent::Usage(usage)) => {
                             if !include_usage { continue; }
-                            let Some(usage) = usage_json(usage) else { continue; };
+                            let Some(usage) = usage_json(*usage) else { continue; };
                             json!({"id":id,"object":"chat.completion.chunk","created":created,"model":model,"choices":[],"usage":usage})
                         }
                         Ok(ChatEvent::Done) => { yield Ok(Event::default().data("[DONE]")); break; }

@@ -207,7 +207,7 @@ impl ProviderAdapter for FixtureAdapter {
                     tool_calls: vec![],
                 }),
                 Ok(ChatEvent::Finish(FinishReason::Stop)),
-                Ok(ChatEvent::Usage(usage)),
+                Ok(ChatEvent::Usage(Box::new(usage))),
             ];
             if !self.truncate {
                 events.push(Ok(ChatEvent::Done));
@@ -219,14 +219,14 @@ impl ProviderAdapter for FixtureAdapter {
                 while let Some(event) = upstream.next().await { yield event; }
             })))
         } else {
-            Ok(ProviderOutput::Complete(ChatResponse {
+            Ok(ProviderOutput::Complete(Box::new(ChatResponse {
                 messages_content: None,
                 reasoning: None,
                 content: Some("Hello".into()),
                 tool_calls: vec![],
                 finish_reason: FinishReason::Stop,
                 usage,
-            }))
+            })))
         }
     }
 }

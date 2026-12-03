@@ -255,7 +255,7 @@ async fn the_finish_waits_for_the_end() {
     let events = [
         text(""),
         ChatEvent::Finish(crate::inference::types::FinishReason::Length),
-        ChatEvent::Usage(crate::inference::types::Usage::default()),
+        ChatEvent::Usage(Box::default()),
     ];
     assert_eq!(
         fed(&mut stop, &p, &events).await,

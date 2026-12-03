@@ -63,7 +63,7 @@ impl Engine {
             ApiProtocol::ChatCompletions,
         );
         match timeout_at(deadline, call).await {
-            Ok(Ok(ProviderOutput::Complete(response))) => Ok(response),
+            Ok(Ok(ProviderOutput::Complete(response))) => Ok(*response),
             // Not streamed, so never a stream; a provider that answers one
             // anyway is not a judge.
             Ok(Ok(ProviderOutput::Stream(_))) => {

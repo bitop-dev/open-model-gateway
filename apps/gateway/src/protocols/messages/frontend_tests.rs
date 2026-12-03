@@ -721,14 +721,14 @@ async fn translated_reasoning_renders_as_unsigned_thinking_blocks() {
     assert!(text.contains("event: message_stop"));
 
     let response = render(
-        ProviderOutput::Complete(ChatResponse {
+        ProviderOutput::Complete(Box::new(ChatResponse {
             messages_content: None,
             reasoning: Some("plan".into()),
             content: Some("answer".into()),
             tool_calls: vec![],
             finish_reason: FinishReason::Stop,
             usage: Usage::default(),
-        }),
+        })),
         "id".into(),
         "public".into(),
     );
@@ -765,14 +765,14 @@ async fn translated_reasoning_counts_toward_the_output_bound() {
     let text = std::str::from_utf8(&bytes).unwrap();
     assert!(text.contains("event: error") && !text.contains("event: message_stop"));
     let response = render(
-        ProviderOutput::Complete(ChatResponse {
+        ProviderOutput::Complete(Box::new(ChatResponse {
             messages_content: None,
             reasoning: Some("r".repeat(OUTPUT_LIMIT)),
             content: Some("x".into()),
             tool_calls: vec![],
             finish_reason: FinishReason::Stop,
             usage: Usage::default(),
-        }),
+        })),
         "id".into(),
         "public".into(),
     );
@@ -925,14 +925,14 @@ async fn withheld_reasoning_is_still_bounded_and_ordered() {
         assert!(text.contains("event: error") && !text.contains("event: message_stop"));
     }
     let response = render_messages(
-        ProviderOutput::Complete(ChatResponse {
+        ProviderOutput::Complete(Box::new(ChatResponse {
             messages_content: None,
             reasoning: Some("hidden".into()),
             content: Some("answer".into()),
             tool_calls: vec![],
             finish_reason: FinishReason::Stop,
             usage: Usage::default(),
-        }),
+        })),
         "id".into(),
         "public".into(),
         false,

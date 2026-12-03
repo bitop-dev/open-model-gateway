@@ -58,8 +58,9 @@ pub(crate) fn fresh_enough(lag_seconds: f64, max_lag: Duration) -> bool {
 impl Store {
     /// Attach the optional reporting pool (`None` keeps the primary only).
     pub fn with_reporting(mut self, pool: Option<PgPool>, max_lag: Duration) -> Self {
-        self.reporting = pool;
-        self.reporting_max_lag = max_lag;
+        let inner = self.inner_mut();
+        inner.reporting = pool;
+        inner.reporting_max_lag = max_lag;
         self
     }
 

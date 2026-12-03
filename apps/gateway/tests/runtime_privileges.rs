@@ -2560,7 +2560,7 @@ mod jobs_fake {
         ) -> Result<ProviderOutput, InferenceError> {
             open_model_gateway::inference::dispatch::started();
             self.0.lock().unwrap().push("line");
-            Ok(ProviderOutput::Complete(answer()))
+            Ok(ProviderOutput::Complete(Box::new(answer())))
         }
         async fn create_video(
             &self,

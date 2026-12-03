@@ -102,19 +102,19 @@ impl ProviderAdapter for Fixture {
                             .collect(),
                     }),
                     Ok(ChatEvent::Finish(finish_reason)),
-                    Ok(ChatEvent::Usage(usage)),
+                    Ok(ChatEvent::Usage(Box::new(usage))),
                     Ok(ChatEvent::Done),
                 ]),
             )))
         } else {
-            Ok(ProviderOutput::Complete(ChatResponse {
+            Ok(ProviderOutput::Complete(Box::new(ChatResponse {
                 messages_content: None,
                 reasoning: None,
                 content: Some(text.into()),
                 tool_calls: calls,
                 finish_reason,
                 usage,
-            }))
+            })))
         }
     }
 }

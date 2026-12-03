@@ -704,12 +704,8 @@ async fn chunked_sse_preserves_unicode_tools_usage_and_done() {
             ChatEvent::Finish(FinishReason::ToolCalls)
         ));
         assert!(matches!(
-            events[4],
-            ChatEvent::Usage(Usage {
-                input_tokens: Some(9),
-                output_tokens: Some(4),
-                ..
-            })
+            &events[4],
+            ChatEvent::Usage(u) if u.input_tokens == Some(9) && u.output_tokens == Some(4)
         ));
         assert!(matches!(events[5], ChatEvent::Done));
         let captured = mock.requests.lock().unwrap();

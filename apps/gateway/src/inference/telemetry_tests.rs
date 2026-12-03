@@ -197,14 +197,14 @@ impl ProviderAdapter for Adapter {
     ) -> Result<ProviderOutput, InferenceError> {
         let mode = self.mode.lock().unwrap().pop();
         match mode.unwrap_or(Mode::Error(InferenceError::Storage)) {
-            Mode::Complete(usage) => Ok(ProviderOutput::Complete(ChatResponse {
+            Mode::Complete(usage) => Ok(ProviderOutput::Complete(Box::new(ChatResponse {
                 messages_content: None,
                 reasoning: None,
                 content: Some("hello".into()),
                 tool_calls: vec![],
                 finish_reason: FinishReason::Stop,
                 usage,
-            })),
+            }))),
             Mode::Error(error) => Err(error),
             Mode::Hang => std::future::pending().await,
             Mode::Stream(events) => Ok(ProviderOutput::Stream(Box::pin(stream::iter(
@@ -486,11 +486,11 @@ async fn empty_and_tool_call_deltas_set_first_content_correctly() {
             }],
         },
         ChatEvent::Finish(FinishReason::ToolCalls),
-        ChatEvent::Usage(Usage {
+        ChatEvent::Usage(Box::new(Usage {
             input_tokens: Some(2),
             output_tokens: Some(1),
             ..Default::default()
-        }),
+        })),
         ChatEvent::Done,
     ];
     let (engine, _repo, mut rx) = harness(vec![Mode::Stream(events)], true, 1.0);

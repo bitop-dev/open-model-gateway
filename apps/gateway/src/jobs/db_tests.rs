@@ -2359,7 +2359,7 @@ async fn concurrent_settlements_never_exhaust_the_pool(pool: PgPool) {
     .await
     .unwrap()
     .unwrap();
-    j.store.pool = sqlx::postgres::PgPoolOptions::new()
+    j.store.inner_mut().pool = sqlx::postgres::PgPoolOptions::new()
         .max_connections(2)
         .acquire_timeout(crate::config::ACQUIRE_TIMEOUT)
         .connect_with((*f.store.pool.connect_options()).clone())

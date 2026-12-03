@@ -14,7 +14,7 @@ use aws_sdk_bedrockruntime::{
 };
 use aws_smithy_types::{Document, Number};
 use serde_json::Value;
-use tokio::sync::Mutex;
+use tokio::sync::RwLock;
 
 use super::ProviderAdapter;
 use crate::inference::{error::InferenceError, types::*};
@@ -36,6 +36,8 @@ mod stream;
 mod tests;
 #[path = "bedrock/transport.rs"]
 mod transport;
+#[path = "bedrock/validate.rs"]
+mod validate;
 #[path = "bedrock/wire.rs"]
 mod wire;
 
@@ -47,7 +49,7 @@ const MAX_TOOLS: usize = 128;
 pub struct BedrockAdapter {
     http: aws_smithy_runtime_api::client::http::SharedHttpClient,
     streaming_http: aws_smithy_runtime_api::client::http::SharedHttpClient,
-    clients: Mutex<BTreeMap<String, Client>>,
+    clients: RwLock<BTreeMap<String, Client>>,
     timeouts: transport::Timeouts,
     /// Profile and endpoint allowlists, read from the environment at startup.
     policy: auth::Policy,
@@ -61,7 +63,7 @@ impl BedrockAdapter {
             http: transport::client(transport::Timeouts::default(), false)?,
             streaming_http: transport::client(transport::Timeouts::default(), true)?,
             timeouts: transport::Timeouts::default(),
-            clients: Mutex::new(BTreeMap::new()),
+            clients: RwLock::new(BTreeMap::new()),
             policy: auth::Policy::from_env(),
             #[cfg(test)]
             test_client: None,
@@ -102,7 +104,10 @@ impl BedrockAdapter {
             return client.clone();
         }
         let key = plan.key();
-        let mut clients = self.clients.lock().await;
+        if let Some(client) = self.clients.read().await.get(&key) {
+            return client.clone();
+        }
+        let mut clients = self.clients.write().await;
         if let Some(client) = clients.get(&key) {
             return client.clone();
         }
@@ -182,12 +187,11 @@ impl ProviderAdapter for BedrockAdapter {
     fn supports_protocol(&self, protocol: ApiProtocol) -> bool {
         super::capabilities::serves(self.id(), protocol)
     }
-    /// Dry-runs the real, pure `encode` and discards the converted input:
-    /// pre-admission validation can never drift from what `execute` would
-    /// actually reject, and this never resolves credentials or touches the
-    /// network (`execute` only calls `encode` before any of that).
+    /// Pure pre-admission validation (`validate::validate`): enforces every
+    /// rule of `encode` without building AWS SDK payloads or touching
+    /// credentials/network.
     fn validate_chat_request(&self, request: &ChatRequest) -> Result<()> {
-        encode_with(request, false).map(|_| ())
+        validate::validate(request)
     }
     async fn execute(&self, target: &Deployment, request: ChatRequest) -> Result<ProviderOutput> {
         let plan = auth::Plan::new(target, &self.policy).ok_or(InferenceError::Configuration)?;
@@ -236,11 +240,11 @@ impl ProviderAdapter for BedrockAdapter {
                 .map_err(|e| sdk_messages_error(e, request.messages_options.is_some()))?;
             Ok(super::messages::thinking_display(
                 &request,
-                ProviderOutput::Complete(decode_complete_limit(
+                ProviderOutput::Complete(Box::new(decode_complete_limit(
                     output,
                     request.response_limit(),
                     request.messages_options.is_some(),
-                )?),
+                )?)),
             ))
         }
     }
@@ -255,11 +259,6 @@ struct Input {
 }
 
 fn encode(request: &ChatRequest) -> Result<Input> {
-    encode_with(request, true)
-}
-
-/// The Converse input; with `decode` false (validation) images keep no bytes.
-fn encode_with(request: &ChatRequest, decode: bool) -> Result<Input> {
     super::messages::validate(request, super::messages::ProviderClass::Bedrock)?;
     check_request(request)?;
     super::image_body::check_limits(request, &images::LIMITS)?;
@@ -275,7 +274,6 @@ fn encode_with(request: &ChatRequest, decode: bool) -> Result<Input> {
         pending: BTreeSet::new(),
         seen_ids: BTreeSet::new(),
         size,
-        decode,
     };
     for message in &request.messages {
         turns.push(message)?;
@@ -367,9 +365,7 @@ fn tool_specs(
         }
         *size += tool.name.len()
             + tool.description.as_ref().map_or(0, String::len)
-            + serde_json::to_vec(&tool.parameters)
-                .map_err(|_| invalid())?
-                .len();
+            + super::image_body::json_byte_len(&tool.parameters)?;
         if *size > OUTPUT_LIMIT {
             return Err(invalid());
         }
@@ -443,8 +439,6 @@ struct Turns {
     pending: BTreeSet<String>,
     seen_ids: BTreeSet<String>,
     size: usize,
-    /// Images carry their bytes (`false` only for validation).
-    decode: bool,
 }
 
 impl Turns {
@@ -515,7 +509,7 @@ impl Turns {
         // Canonical tool result content is a string, preserved verbatim (JSON
         // strings included; re-emitting would alter them), or text and images.
         let blocks = match message.content.as_ref().ok_or_else(invalid)? {
-            Content::Parts(parts) => images::tool_result_blocks(parts, self.decode)?,
+            Content::Parts(parts) => images::tool_result_blocks(parts)?,
             text => vec![aws::ToolResultContentBlock::Text(
                 text.require_text()?.to_owned(),
             )],
@@ -539,7 +533,7 @@ impl Turns {
     fn text_and_calls(&mut self, message: &Message) -> Result<Vec<aws::ContentBlock>> {
         let mut content = Vec::new();
         if let Some(Content::Parts(parts)) = &message.content {
-            content.extend(images::blocks(parts, self.decode)?);
+            content.extend(images::blocks(parts)?);
         } else if let Some(text) = message
             .content
             .as_ref()
