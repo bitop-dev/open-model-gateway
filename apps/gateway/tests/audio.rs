@@ -83,7 +83,11 @@ impl ProviderAdapter for Fixture {
         open_model_gateway::inference::dispatch::started();
         self.calls.fetch_add(1, Ordering::SeqCst);
         assert_eq!(target.upstream_model, "private-upstream-id");
-        assert_eq!(request.duration_ms, Some(850));
+        match request.format {
+            AudioFormat::Wav => assert_eq!(request.duration_ms, Some(850)),
+            AudioFormat::Mp3 => assert_eq!(request.duration_ms, Some(993)),
+            _ => panic!("unexpected format {:?}", request.format),
+        }
         if request.language.as_deref() == Some("xx") {
             // e.g. OpenRouter 402 without credit.
             return Err(InferenceError::Configuration);
@@ -166,7 +170,7 @@ async fn model_protocol(pool: &PgPool, protocol: &str) {
         .await
         .unwrap();
 }
-async fn v3_price(pool: &PgPool, priced: Value) {
+async fn v3_price_with_max_units(pool: &PgPool, priced: Value, max_units: Value) {
     let deployment: Uuid = sqlx::query_scalar("SELECT id FROM deployments")
         .fetch_one(pool)
         .await
@@ -191,8 +195,17 @@ async fn v3_price(pool: &PgPool, priced: Value) {
     .collect();
     lines.push(priced);
     lines.push(json!({"meter":"requests","microusd_per_batch":"0","batch":1,"unit_label":"/request","sku_label":"Request"}));
-    sqlx::query("INSERT INTO deployment_prices(id,deployment_id,input_token_limit,output_token_limit,pricing_version,price_lines,max_units) VALUES($1,$2,1000,0,3,$3,'{}')")
-        .bind(Uuid::new_v4()).bind(deployment).bind(json!(lines)).execute(pool).await.unwrap();
+    sqlx::query("INSERT INTO deployment_prices(id,deployment_id,input_token_limit,output_token_limit,pricing_version,price_lines,max_units,created_at) SELECT $1,$2,1000,0,3,$3,$4,greatest(clock_timestamp(),coalesce(max(created_at),clock_timestamp())+interval '1 second') FROM deployment_prices WHERE deployment_id=$2")
+        .bind(Uuid::new_v4())
+        .bind(deployment)
+        .bind(json!(lines))
+        .bind(max_units)
+        .execute(pool)
+        .await
+        .unwrap();
+}
+async fn v3_price(pool: &PgPool, priced: Value) {
+    v3_price_with_max_units(pool, priced, json!({})).await;
 }
 
 /// PCM WAV: 16 kHz mono 16-bit silence.
@@ -218,7 +231,12 @@ fn wav(ms: u64) -> Vec<u8> {
     b
 }
 const BOUNDARY: &str = "audio-test-boundary";
-fn multipart(fields: &[(&str, &str)], filename: &str, audio: &[u8]) -> Vec<u8> {
+fn multipart_with_type(
+    fields: &[(&str, &str)],
+    filename: &str,
+    content_type: &str,
+    audio: &[u8],
+) -> Vec<u8> {
     let mut body = Vec::new();
     for (name, value) in fields {
         body.extend_from_slice(
@@ -229,11 +247,33 @@ fn multipart(fields: &[(&str, &str)], filename: &str, audio: &[u8]) -> Vec<u8> {
         );
     }
     body.extend_from_slice(
-        format!("--{BOUNDARY}\r\nContent-Disposition: form-data; name=\"file\"; filename=\"{filename}\"\r\nContent-Type: audio/wav\r\n\r\n").as_bytes(),
+        format!("--{BOUNDARY}\r\nContent-Disposition: form-data; name=\"file\"; filename=\"{filename}\"\r\nContent-Type: {content_type}\r\n\r\n").as_bytes(),
     );
     body.extend_from_slice(audio);
     body.extend_from_slice(format!("\r\n--{BOUNDARY}--\r\n").as_bytes());
     body
+}
+fn multipart(fields: &[(&str, &str)], filename: &str, audio: &[u8]) -> Vec<u8> {
+    multipart_with_type(fields, filename, "audio/wav", audio)
+}
+/// MPEG-1 Layer III, 128 kbps, 44.1 kHz frames (417 bytes, no padding).
+fn mp3_frames(frames: usize) -> Vec<u8> {
+    let mut b = Vec::new();
+    for _ in 0..frames {
+        let mut f = vec![0u8; 417];
+        f[..4].copy_from_slice(&[0xFF, 0xFB, 0x90, 0x00]);
+        b.extend_from_slice(&f);
+    }
+    b
+}
+fn ape_footer_block(size: u32, items: u32, flags: u32) -> Vec<u8> {
+    let mut b = b"APETAGEX".to_vec();
+    b.extend_from_slice(&2000u32.to_le_bytes());
+    b.extend_from_slice(&size.to_le_bytes());
+    b.extend_from_slice(&items.to_le_bytes());
+    b.extend_from_slice(&flags.to_le_bytes());
+    b.extend_from_slice(&[0u8; 8]);
+    b
 }
 fn transcription_request(key: &str, body: Vec<u8>) -> Request<Body> {
     Request::builder()
@@ -614,4 +654,120 @@ async fn audio_routes_enforce_auth_catalog_key_protocol_and_caps(pool: PgPool) {
             .unwrap(),
         0
     );
+}
+
+#[sqlx::test(migrations = "./enterprise_migrations")]
+async fn forged_mp3_ape_footer_cannot_bypass_transcription_budget_hold(pool: PgPool) {
+    let (app, keys, adapter) = setup(
+        &pool,
+        "audio_transcriptions",
+        false,
+        EngineLimits::default(),
+    )
+    .await;
+    v3_price(
+        &pool,
+        json!({"meter":"input_audio_seconds_ms","microusd_per_batch":"6000","batch":60000,"unit_label":"/minute","sku_label":"Audio"}),
+    )
+    .await;
+    sqlx::query(
+        "INSERT INTO policy_budgets(layer,kind,period,amount_microusd) VALUES('type','personal','month',200)",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    // 200 MPEG frames (~5.2 s) with a forged APETAGEX footer whose declared size
+    // would hide 162 frames, leaving 38 frames (~993 ms -> 200 µUSD hold) if
+    // trusted without validating the APEv2 structure.
+    let mut forged = mp3_frames(200);
+    forged.extend_from_slice(&ape_footer_block((162 * 417 + 32) as u32, 0, 0));
+
+    // Without a price max_units ceiling, unknown duration is refused as
+    // price_unbounded before dispatching upstream.
+    let (status, _, body) = read(
+        app.clone()
+            .oneshot(transcription_request(
+                &keys.personal_key.token,
+                multipart_with_type(
+                    &[("model", "company/smart")],
+                    "forged.mp3",
+                    "audio/mpeg",
+                    &forged,
+                ),
+            ))
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(json_of(&body)["error"]["code"], "price_unbounded");
+    assert_eq!(adapter.calls.load(Ordering::SeqCst), 0);
+
+    // Even when max_units is configured on the price, the forged footer cannot
+    // shrink the hold below max_units, so the 200 µUSD budget refuses it.
+    v3_price_with_max_units(
+        &pool,
+        json!({"meter":"input_audio_seconds_ms","microusd_per_batch":"6000","batch":60000,"unit_label":"/minute","sku_label":"Audio"}),
+        json!({"input_audio_seconds_ms": "60000"}),
+    )
+    .await;
+    let (status, _, body) = read(
+        app.clone()
+            .oneshot(transcription_request(
+                &keys.personal_key.token,
+                multipart_with_type(
+                    &[("model", "company/smart")],
+                    "forged.mp3",
+                    "audio/mpeg",
+                    &forged,
+                ),
+            ))
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::TOO_MANY_REQUESTS);
+    assert_eq!(json_of(&body)["error"]["code"], "budget_exceeded");
+    assert_eq!(adapter.calls.load(Ordering::SeqCst), 0);
+
+    // A legitimate 38-frame MP3 (993 ms -> 2 s ceiling -> 200 µUSD hold) with a
+    // structurally valid APEv2 header + item + footer still measures and admits.
+    let mut item = Vec::new();
+    item.extend_from_slice(&2u32.to_le_bytes());
+    item.extend_from_slice(&0u32.to_le_bytes());
+    item.extend_from_slice(b"Title\0ok");
+    let tag_size = (item.len() + 32) as u32;
+    let mut legitimate = mp3_frames(38);
+    legitimate.extend_from_slice(&ape_footer_block(tag_size, 1, 0xA000_0000));
+    legitimate.extend_from_slice(&item);
+    legitimate.extend_from_slice(&ape_footer_block(tag_size, 1, 0x8000_0000));
+
+    let response = app
+        .oneshot(transcription_request(
+            &keys.personal_key.token,
+            multipart_with_type(
+                &[("model", "company/smart")],
+                "valid.mp3",
+                "audio/mpeg",
+                &legitimate,
+            ),
+        ))
+        .await
+        .unwrap();
+    let id = response.headers()["x-request-id"]
+        .to_str()
+        .unwrap()
+        .to_owned();
+    let (status, _, body) = read(response).await;
+    assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
+    let row: (String, i64, i64) = sqlx::query_as(
+        "SELECT state,held_microusd,actual_microusd FROM governance_reservations WHERE execution_id=$1::uuid",
+    )
+    .bind(&id)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(row, ("settled".into(), 200, 100));
+    assert_eq!(adapter.calls.load(Ordering::SeqCst), 1);
 }

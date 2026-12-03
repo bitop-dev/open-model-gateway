@@ -126,7 +126,7 @@ workflows:
 local_actions:
   .github/actions/setup-node/action.yml:
     name: Set up Node.js (pinned, checksum-verified)
-    description: Installs Node.js 22.23.3 from nodejs.org after a SHA-256 check
+    description: Installs Node.js 22.23.4 from nodejs.org after a SHA-256 check
     runs:
       using: composite
       steps:
@@ -139,10 +139,10 @@ local_actions:
             # (tests/supply-chain.test.mjs).
             case "${RUNNER_ARCH}" in
               X64)
-                bash .github/scripts/fetch-verified.sh https://nodejs.org/dist/v22.23.3/node-v22.23.3-linux-x64.tar.xz df450af89261115ef9f9e3830c3eeb2cc9213b63c720b1af623cb5dcbe2e02de "${RUNNER_TEMP}/node.tar.xz"
+                bash .github/scripts/fetch-verified.sh https://nodejs.org/dist/v22.23.4/node-v22.23.4-linux-x64.tar.xz 1805bcd35e6815559bd2eb97db438d3fdb0eb3a5e6a977b7c1badca76337e9ce "${RUNNER_TEMP}/node.tar.xz"
                 ;;
               ARM64)
-                bash .github/scripts/fetch-verified.sh https://nodejs.org/dist/v22.23.3/node-v22.23.3-linux-arm64.tar.xz a44aeb94849a299b22df10b9e622ec2f605c2183501bc40590705131de7c740f "${RUNNER_TEMP}/node.tar.xz"
+                bash .github/scripts/fetch-verified.sh https://nodejs.org/dist/v22.23.4/node-v22.23.4-linux-arm64.tar.xz 6287aa46b6c375d816e63ae66d024fbbfd70404825aabdfdf898a970871d2f4b "${RUNNER_TEMP}/node.tar.xz"
                 ;;
               *)
                 echo "::error::unsupported runner architecture ${RUNNER_ARCH}"
@@ -502,6 +502,7 @@ jobs:
             platforms: ${{ matrix.platform }}
             labels: ${{ needs.meta.outputs.build_labels }}
             outputs: type=oci,dest=${{ runner.temp }}/image.tar,oci-mediatypes=true
+            build-args: CARGO_BUILD_JOBS=4
             attests: type=sbom,generator=mirror.gcr.io/docker/buildkit-syft-scanner:stable-1@sha256:ae4f3b554449e7e25548e7d8ccc029d17357348e30c6e3df01b92bc93654d6a9
             provenance: mode=max
             no-cache: true
@@ -593,15 +594,23 @@ jobs:
           run: |
             set -euo pipefail
             [[ "${DIGEST}" =~ ^sha256:[0-9a-f]{64}$ ]] || { echo "::error::no digest for ${PLATFORM} from the build job ('${DIGEST}')"; exit 1; }
-            echo "${GITHUB_TOKEN}" | docker login ghcr.io --username "${GITHUB_ACTOR}" --password-stdin
+            umask 077
+            export DOCKER_CONFIG
+            DOCKER_CONFIG=$(mktemp -d "${RUNNER_TEMP}/verify-auth.XXXXXXXX")
+            echo "DOCKER_CONFIG=${DOCKER_CONFIG}" >> "$GITHUB_ENV"
+            printf '%s' "${GITHUB_TOKEN}" | docker login ghcr.io --username "${GITHUB_ACTOR}" --password-stdin
             docker pull "${IMAGE}@${DIGEST}"
-            # The image under test, the staging stack and Trivy run in later steps:
-            # leave no registry credential behind for them.
-            docker logout ghcr.io
             got=$(docker image inspect --format '{{.Os}}/{{.Architecture}}' "${IMAGE}@${DIGEST}")
             if [ "${got}" != "${PLATFORM}" ]; then
               echo "::error::the digest for ${PLATFORM} is a ${got} image"
               exit 1
+            fi
+        - name: Remove registry credentials
+          if: always()
+          run: |
+            if [ -n "${DOCKER_CONFIG:-}" ] && [ -d "${DOCKER_CONFIG}" ]; then
+              trap 'rm -rf -- "${DOCKER_CONFIG}"' EXIT
+              docker logout ghcr.io
             fi
         - name: Check the built version
           env:
@@ -609,10 +618,12 @@ jobs:
             TAG: ${{ github.ref_name }}
             SOURCE_REVISION: ${{ github.sha }}
           run: |
+            set -euo pipefail
+            [ ! -d "${DOCKER_CONFIG}" ]
             revision=$(docker image inspect --format '{{index .Config.Labels "org.opencontainers.image.revision"}}' "${IMAGE}@${DIGEST}")
             [ "${revision}" = "${SOURCE_REVISION}" ] || { echo '::error::image source revision mismatch'; exit 1; }
             want=$(sed -n 's/^version = "\([^"]*\)"$/\1/p' apps/gateway/Cargo.toml | head -n1)
-            got=$(docker run --rm "${IMAGE}@${DIGEST}" --version)
+            got=$(docker run --rm --network none --read-only --cap-drop ALL --security-opt no-new-privileges "${IMAGE}@${DIGEST}" --version)
             echo "image reports: ${got}"
             if [ "${got}" != "open-model-gateway ${want}" ]; then
               echo "::error::the image reports '${got}', not 'open-model-gateway ${want}'"
@@ -667,12 +678,14 @@ jobs:
             mkdir -p "${RUNNER_TEMP}/trivy-bin"
             tar -xzf "${RUNNER_TEMP}/trivy.tar.gz" -C "${RUNNER_TEMP}/trivy-bin" trivy
             "${RUNNER_TEMP}/trivy-bin/trivy" --version
-            echo "${RUNNER_TEMP}/trivy-bin" >> "$GITHUB_PATH"
         - name: Scan image (${{ matrix.platform }})
           env:
             PLATFORM: ${{ matrix.platform }}
           run: |
-            trivy image \
+            set -euo pipefail
+            cd "$(mktemp -d)"
+            "${RUNNER_TEMP}/trivy-bin/trivy" image \
+              --image-src docker \
               --platform "${PLATFORM}" \
               --severity CRITICAL,HIGH \
               --exit-code 1 \
@@ -700,11 +713,14 @@ jobs:
           with:
             ref: ${{ github.workflow_sha }}
             persist-credentials: false
-        - name: Validate publication tags before credentials
+        - name: Validate publication tags and annotations before credentials
           env:
             TAGS: ${{ needs.meta.outputs.tags }}
+            ANNOTATIONS: ${{ needs.meta.outputs.annotations }}
             GITHUB_REF: ${{ github.ref }}
             GITHUB_SHA: ${{ github.sha }}
+            GITHUB_REPOSITORY: ${{ github.repository }}
+            GITHUB_REPOSITORY_DESCRIPTION: ${{ github.event.repository.description }}
           run: python3 -I .github/scripts/publication-tags.py
         - name: Require the runner's own Buildx
           run: docker buildx version
@@ -723,6 +739,10 @@ jobs:
           env:
             TAGS: ${{ needs.meta.outputs.tags }}
             ANNOTATIONS: ${{ needs.meta.outputs.annotations }}
+            GITHUB_REF: ${{ github.ref }}
+            GITHUB_SHA: ${{ github.sha }}
+            GITHUB_REPOSITORY: ${{ github.repository }}
+            GITHUB_REPOSITORY_DESCRIPTION: ${{ github.event.repository.description }}
             DIGEST_AMD64: ${{ needs.import-amd64.outputs.digest_linux_amd64 }}
             DIGEST_ARM64: ${{ needs.import-arm64.outputs.digest_linux_arm64 }}
           run: |
@@ -897,6 +917,7 @@ jobs:
             context: .
             platforms: ${{ matrix.platform }}
             outputs: type=oci,dest=${{ runner.temp }}/image.tar,oci-mediatypes=true
+            build-args: CARGO_BUILD_JOBS=4
             attests: type=sbom,generator=mirror.gcr.io/docker/buildkit-syft-scanner:stable-1@sha256:ae4f3b554449e7e25548e7d8ccc029d17357348e30c6e3df01b92bc93654d6a9
             provenance: mode=max
             labels: |
@@ -1450,6 +1471,7 @@ jobs:
             context: .
             load: true
             tags: open-model-gateway:staging
+            build-args: CARGO_BUILD_JOBS=4
             no-cache: true
         - name: Install Trivy (pinned release, SHA-256 verified)
           run: |
@@ -1491,6 +1513,10 @@ jobs:
         - gateway
         - web
         - browser
+        - cargo-deny
+        - npm-audit
+        - secret-scan
+        - helm
       if: github.event_name == 'push' && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v'))
       permissions:
         contents: write

@@ -70,6 +70,12 @@ fn token_id(token: &str) -> Option<Uuid> {
     Uuid::parse_str(id).ok()
 }
 
+/// Whether `token` has the exact `omg_admin_<32-hex>.<64-hex>` syntax required
+/// before any rate-limiter debit or database lookup.
+pub(crate) fn is_well_formed(token: &str) -> bool {
+    token_id(token).is_some()
+}
+
 /// A newly created token's plaintext is returned once, then discarded; it
 /// is never stored, logged, serialized or retained. Intentionally does not
 /// implement `Debug`. `created_at`/`expires_at` are the database's own
@@ -393,31 +399,10 @@ pub fn ip_allowed(allowlist: Option<&[String]>, client: Option<std::net::IpAddr>
         return false;
     };
     allowlist.iter().any(|entry| {
-        crate::egress::parse_network("ip_allowlist", entry)
-            .is_ok_and(|(net, prefix)| network_contains(net, prefix, client))
+        crate::egress::parse_network("ip_allowlist", entry).is_ok_and(|(net, prefix)| {
+            crate::identity::throttle::network_contains(net, prefix, client)
+        })
     })
-}
-
-/// `ip` matches `net/prefix`, after normalizing an IPv4-mapped IPv6 client
-/// address to plain IPv4 (`canonical_allowlist` never stores a mapped
-/// network itself, so the comparison must agree on family).
-fn network_contains(net: std::net::IpAddr, prefix: u8, ip: std::net::IpAddr) -> bool {
-    use std::net::IpAddr;
-    let ip = match ip {
-        IpAddr::V6(v6) => v6.to_ipv4().map_or(IpAddr::V6(v6), IpAddr::V4),
-        v4 => v4,
-    };
-    match (net, ip) {
-        (IpAddr::V4(n), IpAddr::V4(i)) => {
-            let mask = u32::MAX.checked_shl(32 - u32::from(prefix)).unwrap_or(0);
-            (u32::from(n) & mask) == (u32::from(i) & mask)
-        }
-        (IpAddr::V6(n), IpAddr::V6(i)) => {
-            let mask = u128::MAX.checked_shl(128 - u32::from(prefix)).unwrap_or(0);
-            (u128::from(n) & mask) == (u128::from(i) & mask)
-        }
-        _ => false,
-    }
 }
 
 /// Live credential-row check for a caller that already resolved a token's
@@ -538,6 +523,38 @@ mod tests {
         // An IPv4-mapped IPv6 client address is compared as its IPv4 form.
         assert!(ip_allowed(
             Some(&allow),
+            Some("::ffff:10.0.0.5".parse().unwrap())
+        ));
+    }
+
+    #[test]
+    fn ip_allowed_handles_ipv6_loopback_and_rejects_ipv4_compatible_addresses() {
+        let loopback_v6 = vec!["::1/128".to_string()];
+        let unspecified_v6 = vec!["::/128".to_string()];
+        let v4_10 = vec!["10.0.0.0/24".to_string()];
+        let v4_loopback_compat = vec!["0.0.0.1/32".to_string()];
+        let v4_zero = vec!["0.0.0.0/32".to_string()];
+
+        // ::1 and :: must stay IPv6, never collapse to 0.0.0.1 or 0.0.0.0.
+        assert!(ip_allowed(Some(&loopback_v6), Some("::1".parse().unwrap())));
+        assert!(!ip_allowed(
+            Some(&v4_loopback_compat),
+            Some("::1".parse().unwrap())
+        ));
+        assert!(ip_allowed(
+            Some(&unspecified_v6),
+            Some("::".parse().unwrap())
+        ));
+        assert!(!ip_allowed(Some(&v4_zero), Some("::".parse().unwrap())));
+
+        // Deprecated IPv4-compatible IPv6 addresses (::/96) must not match IPv4 CIDRs.
+        assert!(!ip_allowed(
+            Some(&v4_10),
+            Some("::10.0.0.5".parse().unwrap())
+        ));
+        // Only true IPv4-mapped IPv6 addresses (::ffff:0:0/96) match IPv4 CIDRs.
+        assert!(ip_allowed(
+            Some(&v4_10),
             Some("::ffff:10.0.0.5".parse().unwrap())
         ));
     }

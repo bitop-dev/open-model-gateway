@@ -20,7 +20,13 @@ fail() {
 }
 
 : "${TAG:?TAG is not set}" "${DIGEST:?DIGEST is not set}"
-[[ "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.]+)?$ ]] || fail "TAG is not a vX.Y.Z tag: '${TAG}'"
+[[ "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z-]+(\.[0-9A-Za-z-]+)*)?$ ]] || fail "TAG is not a vX.Y.Z tag: '${TAG}'"
+if [[ "$TAG" == *-* ]]; then
+  IFS=. read -r -a pre_parts <<< "${TAG#*-}"
+  for part in "${pre_parts[@]}"; do
+    [[ "$part" =~ ^0[0-9]+$ ]] && fail "TAG has an invalid numeric prerelease identifier: '${TAG}'"
+  done
+fi
 [[ "$DIGEST" =~ ^sha256:[0-9a-f]{64}$ ]] || fail "DIGEST is not a sha256 digest: '${DIGEST}'"
 dry_run="${RELEASE_DRY_RUN:-0}"
 tools=(docker jq sha256sum)
