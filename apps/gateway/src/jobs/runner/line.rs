@@ -129,7 +129,11 @@ impl RunState {
         self.pauses.fetch_add(1, Ordering::SeqCst);
         let streak = self.busy_streak.fetch_add(1, Ordering::SeqCst).min(6);
         let wait = Duration::from_secs(1u64 << streak).min(Duration::from_secs(60));
-        *self.pause_until.lock().expect("pause") = Some(tokio::time::Instant::now() + wait);
+        *self
+            .pause_until
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) =
+            Some(tokio::time::Instant::now() + wait);
     }
     fn succeeded(&self) {
         self.busy_streak.store(0, Ordering::SeqCst);
@@ -138,7 +142,7 @@ impl RunState {
     pub(super) fn paused(&self) -> bool {
         self.pause_until
             .lock()
-            .expect("pause")
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
             .is_some_and(|until| tokio::time::Instant::now() < until)
     }
 }

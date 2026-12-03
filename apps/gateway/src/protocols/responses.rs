@@ -284,11 +284,8 @@ fn message_content(
             _ => out.push(Part::Text(text)),
         }
     }
-    if let [Part::Text(_)] = out.as_slice() {
-        let Some(Part::Text(text)) = out.pop() else {
-            unreachable!("one text part")
-        };
-        return Ok(Content::Text(text));
+    if let [Part::Text(text)] = out.as_mut_slice() {
+        return Ok(Content::Text(std::mem::take(text)));
     }
     Ok(Content::Parts(out))
 }
@@ -600,11 +597,17 @@ fn render(output: ProviderOutput, id: String, model: String, created: u64) -> Re
                 if !done { let e = InferenceError::InvalidUpstream; yield Ok(numbered("error", super::responses_stream_error(e), &mut seq)); return; }
                 let response = match accumulator.finish() { Ok(r) => r, Err(e) => { yield Ok(numbered("error", super::responses_stream_error(e), &mut seq)); return; } };
                 let terminal = snapshot(&id, &model, created, &response);
-                for (i, item) in terminal["output"].as_array().unwrap().iter().enumerate() {
+                for (i, item) in terminal["output"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .enumerate()
+                {
                     if item["type"] == "message" {
-                        let part = &item["content"][0];
-                        yield Ok(numbered("response.output_text.done", json!({"output_index":i,"item_id":item["id"],"content_index":0,"text":part["text"]}), &mut seq));
-                        yield Ok(numbered("response.content_part.done", json!({"output_index":i,"item_id":item["id"],"content_index":0,"part":part}), &mut seq));
+                        if let Some(part) = item["content"].as_array().and_then(|c| c.first()) {
+                            yield Ok(numbered("response.output_text.done", json!({"output_index":i,"item_id":item["id"],"content_index":0,"text":part["text"]}), &mut seq));
+                            yield Ok(numbered("response.content_part.done", json!({"output_index":i,"item_id":item["id"],"content_index":0,"part":part}), &mut seq));
+                        }
                     } else {
                         let mut initial = item.clone(); initial["status"] = "in_progress".into(); initial["arguments"] = "".into();
                         yield Ok(numbered("response.output_item.added", json!({"output_index":i,"item":initial}), &mut seq));

@@ -35,6 +35,15 @@ use crate::inference::{
 type Result<T> = std::result::Result<T, InferenceError>;
 /// Event id of the gateway's own configuration update.
 const INIT_EVENT_ID: &str = "gw_session_init";
+/// Pre-acknowledgement buffer bounds before `session.updated` arrives.
+const MAX_PRE_ACK_EVENTS: usize = 64;
+const MAX_PRE_ACK_BYTES: usize = 1024 * 1024;
+const MAX_PRE_ACK_CONTROL_FRAMES: usize = 64;
+/// Upper bound on tungstenite's outgoing write buffer: covers tungstenite's
+/// 128 KiB `write_buffer_size`, the largest configurable client message
+/// (`MAX_UPSTREAM_MESSAGE_BYTES`), frame headers/masking, and control replies
+/// while preventing unbounded growth against a stalled peer.
+const MAX_WRITE_BUFFER_BYTES: usize = MAX_UPSTREAM_MESSAGE_BYTES + 256 * 1024;
 
 /// Validate the connection before resolving credentials.
 fn authorization(adapter: &OpenAiAdapter, target: &Deployment) -> Result<HeaderValue> {
@@ -195,7 +204,8 @@ pub(super) async fn connect(
         .insert(reqwest::header::AUTHORIZATION, auth);
     let config = WebSocketConfig::default()
         .max_message_size(Some(MAX_UPSTREAM_MESSAGE_BYTES))
-        .max_frame_size(Some(MAX_UPSTREAM_MESSAGE_BYTES));
+        .max_frame_size(Some(MAX_UPSTREAM_MESSAGE_BYTES))
+        .max_write_buffer_size(MAX_WRITE_BUFFER_BYTES);
     let connector = if secure {
         Connector::Rustls(tls()?)
     } else {
@@ -216,37 +226,7 @@ pub(super) async fn connect(
     .await
     .map_err(|_| InferenceError::Timeout)?
     .map_err(|_| InferenceError::UpstreamUnavailable)?;
-    // Wait for the acknowledgement; earlier events are replayed in order.
-    let mut buffered = Vec::new();
-    let config;
-    loop {
-        let message = timeout_at(deadline, upstream.next())
-            .await
-            .map_err(|_| InferenceError::Timeout)?;
-        let event = match message {
-            Some(Ok(message)) => match classify_message(message)? {
-                Some(event) => event,
-                None => continue,
-            },
-            _ => return Err(InferenceError::UpstreamUnavailable),
-        };
-        match event {
-            UpstreamEvent::Error { event_id, .. } if event_id.as_deref() == Some(INIT_EVENT_ID) => {
-                return Err(InferenceError::UpstreamRejected);
-            }
-            UpstreamEvent::Session { event, safe } if event["type"] == "session.updated" => {
-                if !safe {
-                    return Err(InferenceError::InvalidUpstream);
-                }
-                // The acknowledged configuration sizes the first response's
-                // hold (instructions, tools, input audio format).
-                config = crate::inference::realtime::context::session_config(&event["session"]);
-                buffered.push(Ok(UpstreamEvent::Session { event, safe }));
-                break;
-            }
-            other => buffered.push(Ok(other)),
-        }
-    }
+    let (buffered, config) = await_session_ack(&mut upstream, deadline).await?;
     let live = upstream.filter_map(|message| {
         future::ready(match message {
             Ok(message) => classify_message(message).transpose(),
@@ -261,6 +241,77 @@ pub(super) async fn connect(
         events: Box::pin(stream::iter(buffered).chain(live)),
         config,
     })
+}
+
+/// Wait for the acknowledging `session.updated` while replaying earlier events
+/// in order, bounded by event count, control-frame count, cumulative raw wire
+/// bytes, and cumulative parsed JSON structural weight.
+async fn await_session_ack<S>(
+    upstream: &mut S,
+    deadline: Instant,
+) -> Result<(
+    Vec<Result<UpstreamEvent>>,
+    crate::inference::realtime::context::SessionConfig,
+)>
+where
+    S: futures_util::Stream<Item = std::result::Result<Message, tungstenite::Error>> + Unpin,
+{
+    let mut buffered = Vec::new();
+    let mut buffered_bytes: usize = 0;
+    let mut buffered_structure: usize = 0;
+    let mut max_transient_strings: usize = 0;
+    let mut pre_ack_control_frames: usize = 0;
+    loop {
+        let message = timeout_at(deadline, upstream.next())
+            .await
+            .map_err(|_| InferenceError::Timeout)?;
+        let message = match message {
+            Some(Ok(message)) => message,
+            _ => return Err(InferenceError::UpstreamUnavailable),
+        };
+        if let Message::Text(text) = &message {
+            buffered_bytes = buffered_bytes
+                .checked_add(text.len())
+                .filter(|&total| total <= MAX_PRE_ACK_BYTES)
+                .ok_or(InferenceError::InvalidUpstream)?;
+            let weight = crate::inference::json_weight::weight(text.as_bytes());
+            buffered_structure = buffered_structure.saturating_add(weight.structure);
+            max_transient_strings = max_transient_strings.max(weight.strings);
+            if buffered_structure.saturating_add(max_transient_strings)
+                > crate::inference::json_weight::BUDGET
+            {
+                return Err(InferenceError::InvalidUpstream);
+            }
+        }
+        let Some(event) = classify_message(message)? else {
+            pre_ack_control_frames += 1;
+            if pre_ack_control_frames > MAX_PRE_ACK_CONTROL_FRAMES {
+                return Err(InferenceError::InvalidUpstream);
+            }
+            continue;
+        };
+        match event {
+            UpstreamEvent::Error { event_id, .. } if event_id.as_deref() == Some(INIT_EVENT_ID) => {
+                return Err(InferenceError::UpstreamRejected);
+            }
+            UpstreamEvent::Session { event, safe } if event["type"] == "session.updated" => {
+                if !safe {
+                    return Err(InferenceError::InvalidUpstream);
+                }
+                // The acknowledged configuration sizes the first response's
+                // hold (instructions, tools, input audio format).
+                let config = crate::inference::realtime::context::session_config(&event["session"]);
+                buffered.push(Ok(UpstreamEvent::Session { event, safe }));
+                return Ok((buffered, config));
+            }
+            other => {
+                if buffered.len() >= MAX_PRE_ACK_EVENTS {
+                    return Err(InferenceError::InvalidUpstream);
+                }
+                buffered.push(Ok(other));
+            }
+        }
+    }
 }
 
 /// `None` for control frames. A close frame or binary data from upstream is
@@ -293,17 +344,28 @@ fn response_id(event: &Value) -> Result<String> {
 
 pub(crate) fn classify(text: &str) -> Result<UpstreamEvent> {
     let peek: Peek = serde_json::from_str(text).map_err(|_| InferenceError::InvalidUpstream)?;
-    let parse = || serde_json::from_str::<Value>(text).map_err(|_| InferenceError::InvalidUpstream);
+    // Measure structural heap weight and reject duplicate keys at any depth
+    // before extracting session, response, error, or billing fields.
+    let parse = || {
+        if !crate::inference::json_weight::within_budget(text.as_bytes()) {
+            return Err(InferenceError::InvalidUpstream);
+        }
+        crate::providers::framing::json(text.as_bytes())
+            .map_err(|_| InferenceError::InvalidUpstream)
+    };
     Ok(match peek.kind.as_ref() {
         "session.created" | "session.updated" => {
             let event = parse()?;
             let safe = session_safe(&event["session"]);
             UpstreamEvent::Session { event, safe }
         }
-        "response.created" => UpstreamEvent::ResponseCreated {
-            response_id: response_id(&parse()?)?,
-            text: text.to_owned(),
-        },
+        "response.created" => {
+            let event = parse()?;
+            UpstreamEvent::ResponseCreated {
+                response_id: response_id(&event)?,
+                text: event.to_string(),
+            }
+        }
         "response.done" => {
             let event = parse()?;
             UpstreamEvent::ResponseDone {
@@ -312,7 +374,7 @@ pub(crate) fn classify(text: &str) -> Result<UpstreamEvent> {
                     .as_str()
                     .and_then(ResponseStatus::parse),
                 usage: usage(&event["response"]["usage"]),
-                text: text.to_owned(),
+                text: event.to_string(),
             }
         }
         "error" => {
