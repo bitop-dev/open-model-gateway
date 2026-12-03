@@ -352,17 +352,26 @@ fn scan(input: &Inspection<'_>, kind: Kind, budget: &Budget, every: bool) -> (Fi
             // a date or an order number, an IBAN after another token, an
             // IP address after a label): each of its later parts is tried
             // once, with no further retry, so a candidate costs at most one
-            // more search per part (at most eight).
+            // more search per part (at most eight). Only matches starting
+            // inside `m` belong to this candidate; stopping once a search
+            // jumps past `m.end()` leaves later candidates for the outer loop
+            // to test with their own retry parts and avoids rescanning gaps.
             let mut span = None;
             if !failed.contains(&m.start()) {
                 span = accepted(text, m.range(), d, re);
                 if span.is_none() {
                     failed.insert(m.start());
                     for p in (d.resume)(text, &m.range()) {
-                        if p <= m.start() || !text.is_char_boundary(p) {
+                        if p <= m.start() || p >= m.end() || !text.is_char_boundary(p) {
                             continue;
                         }
+                        if budget.check().is_err() {
+                            return (Findings(found), Scan::Spent);
+                        }
                         let Some(c) = re.find_at(text, p) else { break };
+                        if c.start() >= m.end() {
+                            break;
+                        }
                         if failed.contains(&c.start()) {
                             continue;
                         }

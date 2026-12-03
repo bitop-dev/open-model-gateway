@@ -56,7 +56,10 @@ impl WebAssets {
 
         let index = ServeFile::new(self.directory.join("index.html"));
         if path == "/" {
-            return index.oneshot(request).await.unwrap().into_response();
+            return match index.oneshot(request).await {
+                Ok(response) => response.into_response(),
+                Err(never) => match never {},
+            };
         }
         let is_navigation = request
             .headers()
@@ -71,14 +74,15 @@ impl WebAssets {
             || segments.iter().any(|segment| segment.contains('.'));
         let files = ServeDir::new(&self.directory).append_index_html_on_directories(false);
         if is_navigation && !is_asset {
-            files
-                .fallback(index)
-                .oneshot(request)
-                .await
-                .unwrap()
-                .into_response()
+            match files.fallback(index).oneshot(request).await {
+                Ok(response) => response.into_response(),
+                Err(never) => match never {},
+            }
         } else {
-            files.oneshot(request).await.unwrap().into_response()
+            match files.oneshot(request).await {
+                Ok(response) => response.into_response(),
+                Err(never) => match never {},
+            }
         }
     }
 }

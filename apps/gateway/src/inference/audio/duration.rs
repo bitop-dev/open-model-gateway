@@ -5,9 +5,10 @@
 //! allows one:
 //! - **WAV**: PCM/float/A-law/µ-law only, with a self-consistent `fmt ` chunk;
 //!   every byte after the `data` header counts as audio (≥ the declared size).
-//! - **MP3**: walks every MPEG audio frame header to the end (ID3v2/ID3v1/APE
-//!   tags skipped); any junk between frames makes the duration unknown, so
-//!   hidden frames cannot be smuggled past the count.
+//! - **MP3**: walks every MPEG audio frame header to the end (ID3v2, ID3v1,
+//!   and structurally validated APEv1/APEv2 tags skipped); any malformed APE
+//!   tag or junk between frames makes the duration unknown, so hidden frames
+//!   cannot be smuggled past the count.
 //! - **Ogg** (Vorbis/Opus): walks every page with CRC verification, a single
 //!   logical stream, exact end-of-file, and takes the highest granule.
 //! - **FLAC**: the STREAMINFO total sample count. This is a declared value: a
@@ -89,18 +90,30 @@ fn wav(b: &[u8]) -> Option<u64> {
 }
 
 /// Total length of leading ID3v2 tags, if any.
+///
+/// Mirrors FFmpeg's `ff_id3v2_match`/`id3v2_parse` bounds and rejects header
+/// flags that cause stream-parser divergence (leading-tag footers, extended
+/// headers, v2.2 compression, and undefined flag bits).
 pub(super) fn id3_len(b: &[u8]) -> Option<usize> {
     let mut pos = 0usize;
     while b.get(pos..pos + 3) == Some(b"ID3") {
         let h = b.get(pos..pos + 10)?;
-        if h[6..10].iter().any(|x| x & 0x80 != 0) {
+        let allowed_flags = match h[3] {
+            2 => 0x80,
+            3 | 4 => 0xA0,
+            _ => return None,
+        };
+        if h[4] == 0xFF || h[5] & !allowed_flags != 0 || h[6..10].iter().any(|x| x & 0x80 != 0) {
             return None;
         }
         let size = h[6..10]
             .iter()
             .fold(0usize, |n, x| (n << 7) | usize::from(*x));
-        let footer = if h[5] & 0x10 != 0 { 10 } else { 0 };
-        pos = pos.checked_add(10 + size + footer)?;
+        let next = pos.checked_add(10)?.checked_add(size)?;
+        if next > b.len() {
+            return None;
+        }
+        pos = next;
     }
     Some(pos)
 }
@@ -155,23 +168,157 @@ fn mpeg_frame(h: &[u8]) -> Option<(usize, u64, u64)> {
     Some((len, samples, rate as u64))
 }
 
+const APE_PREAMBLE: &[u8; 8] = b"APETAGEX";
+const APE_BLOCK_LEN: usize = 32;
+const APE_FLAG_HAS_HEADER: u32 = 1 << 31;
+const APE_FLAG_IS_HEADER: u32 = 1 << 29;
+const APE_FOOTER_ALLOWED_V2: u32 = APE_FLAG_HAS_HEADER | 0x1;
+const APE_ITEM_ALLOWED_V2: u32 = 0x7;
+const APE_ITEM_TYPE_MASK: u32 = 0x6;
+const APE_ITEM_TYPE_BINARY: u32 = 0x2;
+const APE_ITEM_TYPE_RESERVED: u32 = 0x6;
+const APE_MAX_ITEMS: u32 = 65_536;
+const APE_MAX_TAG_BYTES: usize = 64 * 1024;
+
+fn has_mpeg_sync(bytes: &[u8]) -> bool {
+    bytes
+        .windows(2)
+        .any(|w| w[0] == 0xFF && w[1] & 0xE0 == 0xE0)
+}
+
+fn valid_ape_header(
+    header: &[u8],
+    version: u32,
+    size: usize,
+    item_count: u32,
+    footer_flags: u32,
+) -> Option<()> {
+    if &header[..8] != APE_PREAMBLE
+        || u32le(header, 8)? != version
+        || usize::try_from(u32le(header, 12)?).ok()? != size
+        || u32le(header, 16)? != item_count
+        || u32le(header, 20)? != (footer_flags | APE_FLAG_IS_HEADER)
+        || header[24..32] != [0u8; 8]
+    {
+        return None;
+    }
+    Some(())
+}
+
+fn valid_ape_items(items: &[u8], version: u32, item_count: u32) -> Option<()> {
+    let mut cursor = 0usize;
+    for _ in 0..item_count {
+        let head = items.get(cursor..cursor.checked_add(8)?)?;
+        let val_len = usize::try_from(u32le(head, 0)?).ok()?;
+        let item_flags = u32le(head, 4)?;
+        cursor += 8;
+        let item_type = item_flags & APE_ITEM_TYPE_MASK;
+        let flags_ok = if version == 1000 {
+            item_flags == 0
+        } else {
+            item_flags & !APE_ITEM_ALLOWED_V2 == 0
+                && item_type != APE_ITEM_TYPE_RESERVED
+                && item_type != APE_ITEM_TYPE_BINARY
+        };
+        if !flags_ok {
+            return None;
+        }
+        let key_window = items.get(cursor..items.len().min(cursor.checked_add(256)?))?;
+        let key_len = key_window.iter().position(|&byte| byte == 0)?;
+        let key = &key_window[..key_len];
+        if !(2..=255).contains(&key_len)
+            || !key.iter().all(|&byte| (0x20..=0x7E).contains(&byte))
+            || matches!(key, b"ID3" | b"TAG" | b"OggS" | b"MP+")
+        {
+            return None;
+        }
+        cursor = cursor.checked_add(key_len)?.checked_add(1)?;
+        let val_end = cursor.checked_add(val_len)?;
+        let val = items.get(cursor..val_end)?;
+        // Only UTF-8 text metadata is stripped; binary/non-UTF-8 payloads can
+        // carry raw MPEG audio frames that stream-sync decoders still decode.
+        if std::str::from_utf8(val).is_err() {
+            return None;
+        }
+        cursor = val_end;
+    }
+    (cursor == items.len()).then_some(())
+}
+
+/// Validates a trailing text-only APEv1/APEv2 tag ending at `end` and returns
+/// the new exclusive audio end offset.
+///
+/// Stream-sync MP3 decoders such as FFmpeg's `mp3dec` do not subtract APE tag
+/// lengths from `filesize` and will resynchronize on any MPEG frame header
+/// (`0xFF 0xE0+`) inside a trailing tag. A stripped tag must therefore be
+/// structurally valid, bounded in size, UTF-8 text-only, and free of any MPEG
+/// sync pattern anywhere in its bytes; otherwise duration is unknown (`None`).
+fn strip_ape_tag(b: &[u8], pos: usize, end: usize) -> Option<usize> {
+    let footer_start = end.checked_sub(APE_BLOCK_LEN)?;
+    if footer_start < pos {
+        return None;
+    }
+    let footer = b.get(footer_start..end)?;
+    if &footer[..8] != APE_PREAMBLE {
+        return None;
+    }
+    let version = u32le(footer, 8)?;
+    let size = usize::try_from(u32le(footer, 12)?).ok()?;
+    let item_count = u32le(footer, 16)?;
+    let flags = u32le(footer, 20)?;
+    let flags_ok = match version {
+        1000 => flags == 0,
+        2000 => flags & !APE_FOOTER_ALLOWED_V2 == 0,
+        _ => false,
+    };
+    if !flags_ok || footer[24..32] != [0u8; 8] || item_count > APE_MAX_ITEMS {
+        return None;
+    }
+
+    let items_len = size.checked_sub(APE_BLOCK_LEN)?;
+    let items_start = footer_start.checked_sub(items_len)?;
+    let tag_start = if flags & APE_FLAG_HAS_HEADER != 0 {
+        let header_start = items_start.checked_sub(APE_BLOCK_LEN)?;
+        if header_start < pos {
+            return None;
+        }
+        valid_ape_header(
+            b.get(header_start..items_start)?,
+            version,
+            size,
+            item_count,
+            flags,
+        )?;
+        header_start
+    } else {
+        if items_start < pos {
+            return None;
+        }
+        items_start
+    };
+    let tag_bytes = b.get(tag_start..end)?;
+    if tag_bytes.len() > APE_MAX_TAG_BYTES || has_mpeg_sync(tag_bytes) {
+        return None;
+    }
+
+    valid_ape_items(b.get(items_start..footer_start)?, version, item_count)?;
+    Some(tag_start)
+}
+
 fn mp3(b: &[u8]) -> Option<u64> {
     let mut pos = id3_len(b)?;
     let mut end = b.len();
-    if end >= pos + 128 && &b[end - 128..end - 125] == b"TAG" {
-        end -= 128;
+    if pos >= end {
+        return None;
     }
-    if end >= pos + 32 && &b[end - 32..end - 24] == b"APETAGEX" {
-        let size = u32le(b, end - 20)? as usize;
-        let header = if u32le(b, end - 12)? & 0x8000_0000 != 0 {
-            32
-        } else {
-            0
-        };
-        end = end.checked_sub(size)?.checked_sub(header)?;
-        if end < pos {
+    if end - pos >= 128 && &b[end - 128..end - 125] == b"TAG" {
+        if has_mpeg_sync(&b[end - 128..end]) {
             return None;
         }
+        end -= 128;
+    }
+    if end - pos >= 32 && &b[end - 32..end - 24] == b"APETAGEX" {
+        end = strip_ape_tag(b, pos, end)?;
     }
     let mut samples = 0u64;
     let mut rate = None;

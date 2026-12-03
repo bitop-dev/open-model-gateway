@@ -2174,10 +2174,12 @@ const executable = job => stepsOf(job).map(s => s.run ?? "").join("\n");
 
 // Pin the actual refusal logic, not just the step name or command substrings.
 const VERSION_CHECK_RUN = [
+  "set -euo pipefail",
+  '[ ! -d "${DOCKER_CONFIG}" ]',
   'revision=$(docker image inspect --format \'{{index .Config.Labels "org.opencontainers.image.revision"}}\' "${IMAGE}@${DIGEST}")',
   '[ "${revision}" = "${SOURCE_REVISION}" ] || { echo \'::error::image source revision mismatch\'; exit 1; }',
   'want=$(sed -n \'s/^version = "\\([^"]*\\)"$/\\1/p\' apps/gateway/Cargo.toml | head -n1)',
-  'got=$(docker run --rm "${IMAGE}@${DIGEST}" --version)',
+  'got=$(docker run --rm --network none --read-only --cap-drop ALL --security-opt no-new-privileges "${IMAGE}@${DIGEST}" --version)',
   'echo "image reports: ${got}"',
   'if [ "${got}" != "open-model-gateway ${want}" ]; then',
   '  echo "::error::the image reports \'${got}\', not \'open-model-gateway ${want}\'"',
@@ -2208,6 +2210,7 @@ function assertPublicationGraph(flows) {
     assert.doesNotMatch(JSON.stringify(build), /secrets\.|packages|docker\/login-action|push=true|push-by-digest/);
     const action = stepsOf(build).find(s => actionName(s.uses) === "docker/build-push-action");
     assert.equal(action.with.outputs, "type=oci,dest=${{ runner.temp }}/image.tar,oci-mediatypes=true");
+    assert.equal(action.with["build-args"], "CARGO_BUILD_JOBS=4");
     assert.equal(action.with.push, undefined);
     assert.equal(action.with.tags, undefined);
     assert.equal(action.with.provenance, "mode=max");
@@ -2245,7 +2248,7 @@ function assertPublicationGraph(flows) {
   }
   const image = flows.image;
   for (const name of ["build", "import-amd64", "import-arm64", "verify", "publish"]) {
-    assertRequiredPublication(image.jobs[name], name === "verify" ? ["Stop isolated staging"] : name === "publish" ? ["Job summary", "Remove registry credentials"] : []);
+    assertRequiredPublication(image.jobs[name], name === "verify" ? ["Remove registry credentials", "Stop isolated staging"] : name === "publish" ? ["Job summary", "Remove registry credentials"] : []);
   }
   for (const name of ["build", "import-amd64", "import-arm64", "publish"]) {
     assertRequiredPublication(flows["branch-images"].jobs[name], name === "publish" ? ["Remove registry credentials"] : []);
@@ -2274,13 +2277,25 @@ function assertPublicationGraph(flows) {
   assert.equal(image.jobs.verify["runs-on"], "${{ matrix.runner }}");
   assert.deepEqual(image.jobs.verify.permissions, { contents: "read", packages: "read" });
   assert.equal(image.jobs.verify.env.DIGEST, "${{ needs[matrix.import_job].outputs[matrix.digest_output] }}");
+  const pullStep = image.jobs.verify.steps.find(s => s.name === "Pull the pushed digest");
+  const removeVerifyCreds = image.jobs.verify.steps.find(s => s.name === "Remove registry credentials");
+  assert.ok(pullStep && removeVerifyCreds);
+  assert.match(pullStep.run, /DOCKER_CONFIG=\$\(mktemp -d "\$\{RUNNER_TEMP\}\/verify-auth\.XXXXXXXX"\)/);
+  assert.match(pullStep.run, /echo "DOCKER_CONFIG=\$\{DOCKER_CONFIG\}" >> "\$GITHUB_ENV"/);
+  assert.equal(removeVerifyCreds.if, "always()");
+  assert.match(removeVerifyCreds.run, /trap 'rm -rf -- "\$\{DOCKER_CONFIG\}"' EXIT/);
+  assert.match(removeVerifyCreds.run, /docker logout ghcr\.io/);
+  assert.ok(image.jobs.verify.steps.indexOf(pullStep) < image.jobs.verify.steps.indexOf(removeVerifyCreds));
   const versions = image.jobs.verify.steps.filter(s => s.name === "Check the built version");
   assert.equal(versions.length, 1);
+  assert.ok(image.jobs.verify.steps.indexOf(removeVerifyCreds) < image.jobs.verify.steps.indexOf(versions[0]));
   assert.deepEqual(versions[0].env, { REF_TYPE: "${{ github.ref_type }}", TAG: "${{ github.ref_name }}", SOURCE_REVISION: "${{ github.sha }}" });
   assert.equal(versions[0].run.trim(), VERSION_CHECK_RUN);
   const index = image.jobs.publish.steps.find(s => s.id === "index");
   assert.deepEqual(index.env, {
     TAGS: "${{ needs.meta.outputs.tags }}", ANNOTATIONS: "${{ needs.meta.outputs.annotations }}",
+    GITHUB_REF: "${{ github.ref }}", GITHUB_SHA: "${{ github.sha }}", GITHUB_REPOSITORY: "${{ github.repository }}",
+    GITHUB_REPOSITORY_DESCRIPTION: "${{ github.event.repository.description }}",
     DIGEST_AMD64: "${{ needs.import-amd64.outputs.digest_linux_amd64 }}", DIGEST_ARM64: "${{ needs.import-arm64.outputs.digest_linux_arm64 }}",
   });
   assert.ok(index.run.includes('sources=("${IMAGE}@${DIGEST_AMD64}" "${IMAGE}@${DIGEST_ARM64}")'));
@@ -2290,7 +2305,7 @@ function assertPublicationGraph(flows) {
   assert.equal(image.jobs.meta.if, PROBE_META_IF);
   assert.match(executable(image.jobs.verify), /restore-check/);
   assert.match(executable(image.jobs.verify), /tests\/container-image\.test\.mjs/);
-  assert.match(executable(image.jobs.verify), /trivy image/);
+  assert.match(executable(image.jobs.verify), /trivy"? image/);
   assertCosignPublishPolicy(image);
   assert.equal(flows["loadtest-image"].jobs.build.steps.find(s => actionName(s.uses) === "docker/build-push-action").with["build-args"], "CARGO_BUILD_JOBS=4");
   {
@@ -2399,12 +2414,19 @@ function assertPublicationTagGuard(image) {
   assertRequiredPublication(publish, ["Job summary", "Remove registry credentials"]);
   assert.equal(publish.env, undefined);
   const steps = stepsOf(publish);
-  const guards = steps.filter(s => s.name === "Validate publication tags before credentials");
+  const guards = steps.filter(s => s.name === "Validate publication tags and annotations before credentials");
   assert.equal(guards.length, 1);
   const guard = guards[0];
   assert.deepEqual(guard, {
-    name: "Validate publication tags before credentials",
-    env: { TAGS: "${{ needs.meta.outputs.tags }}", GITHUB_REF: "${{ github.ref }}", GITHUB_SHA: "${{ github.sha }}" },
+    name: "Validate publication tags and annotations before credentials",
+    env: {
+      TAGS: "${{ needs.meta.outputs.tags }}",
+      ANNOTATIONS: "${{ needs.meta.outputs.annotations }}",
+      GITHUB_REF: "${{ github.ref }}",
+      GITHUB_SHA: "${{ github.sha }}",
+      GITHUB_REPOSITORY: "${{ github.repository }}",
+      GITHUB_REPOSITORY_DESCRIPTION: "${{ github.event.repository.description }}",
+    },
     run: "python3 -I .github/scripts/publication-tags.py",
   });
   const checkout = steps.find(s => actionName(s.uses) === "actions/checkout");
@@ -2416,6 +2438,11 @@ function assertPublicationTagGuard(image) {
   const index = steps.find(s => s.id === "index");
   assert.ok(steps.indexOf(guard) < steps.indexOf(index));
   assert.equal(index.env.TAGS, guard.env.TAGS);
+  assert.equal(index.env.ANNOTATIONS, guard.env.ANNOTATIONS);
+  assert.equal(index.env.GITHUB_REF, guard.env.GITHUB_REF);
+  assert.equal(index.env.GITHUB_SHA, guard.env.GITHUB_SHA);
+  assert.equal(index.env.GITHUB_REPOSITORY, guard.env.GITHUB_REPOSITORY);
+  assert.equal(index.env.GITHUB_REPOSITORY_DESCRIPTION, guard.env.GITHUB_REPOSITORY_DESCRIPTION);
   assert.equal(index.env.IMAGE, undefined);
 }
 
@@ -2477,12 +2504,26 @@ function nativeIndexFixture() {
     ] };
   };
   const amd = parent("amd64"), arm = parent("arm64");
-  const index = { schemaVersion: 2, mediaType, manifests: [...amd.manifests, ...arm.manifests] };
+  const repo = "bitop-dev/open-model-gateway";
+  const sha = "a".repeat(40);
+  const indexAnnotations = {
+    "org.opencontainers.image.created": new Date().toISOString(),
+    "org.opencontainers.image.description": "Fixture unicode-é",
+    "org.opencontainers.image.licenses": "MIT",
+    "org.opencontainers.image.revision": sha,
+    "org.opencontainers.image.source": `https://github.com/${repo}`,
+    "org.opencontainers.image.title": "open-model-gateway",
+    "org.opencontainers.image.url": `https://github.com/${repo}`,
+    "org.opencontainers.image.version": "v0.9.0",
+  };
+  const index = { schemaVersion: 2, mediaType, manifests: [...amd.manifests, ...arm.manifests], annotations: indexAnnotations };
   const raced = structuredClone(index);
   raced.manifests[0].digest = hash("different-valid-amd64");
   raced.manifests[1].annotations["vnd.docker.reference.digest"] = raced.manifests[0].digest;
   const env = { ...process.env, PATH: `${bin}:${process.env.PATH}`, RUNNER_TEMP: dir,
-    IMAGE: "ghcr.io/bitop-dev/open-model-gateway", FIXTURE_DIR: dir, GITHUB_OUTPUT: join(dir, "output") };
+    IMAGE: `ghcr.io/${repo}`, FIXTURE_DIR: dir, GITHUB_OUTPUT: join(dir, "output"),
+    GITHUB_REF: "refs/tags/v0.9.0", GITHUB_SHA: sha, GITHUB_REPOSITORY: repo,
+    GITHUB_REPOSITORY_DESCRIPTION: "Fixture unicode-é" };
   for (const [file, value] of Object.entries({ amd, arm, index, raced })) {
     const raw = JSON.stringify(value);
     writeFileSync(join(dir, file + ".json"), raw);
@@ -2491,7 +2532,7 @@ function nativeIndexFixture() {
   env.DIGEST_AMD64 = env.AMD_DIGEST;
   env.DIGEST_ARM64 = env.ARM_DIGEST;
   env.TAGS = `${env.IMAGE}:latest-release\n${env.IMAGE}:v0.9.0\n${env.IMAGE}:v0.9`;
-  env.ANNOTATIONS = "index:org.opencontainers.image.title=fixture title\nindex:fixture=unicode-é";
+  env.ANNOTATIONS = Object.entries(indexAnnotations).map(([k, v]) => `index:${k}=${v}`).join("\n");
   writeFileSync(join(bin, "docker"), `#!${process.execPath}
 const fs = require('node:fs'), path = require('node:path');
 const e = process.env, a = process.argv.slice(2), base = e.FIXTURE_DIR;
@@ -2581,11 +2622,26 @@ test("actual native publication never emits a signing digest after create or ins
   }
 });
 
+test("actual native publication fails closed on unapproved or mismatched annotations without signing output", () => {
+  for (const overrides of [
+    { ANNOTATIONS: "index:org.opencontainers.image.title=open-model-gateway" },
+    { GITHUB_REPOSITORY: "evil/open-model-gateway" },
+    { GITHUB_REPOSITORY_DESCRIPTION: "Unrelated description" },
+  ]) {
+    const f = nativeIndexFixture();
+    try {
+      const result = f.run(overrides);
+      assert.notEqual(result.status, 0);
+      assert.equal(result.output, "");
+    } finally { rmSync(f.dir, { recursive: true, force: true }); }
+  }
+});
+
 test("native image writer guards the exact trusted tag set before credential access", () => assertPublicationTagGuard(publicationData().image));
 
 test("publication tag guard policy refuses missing, optional, bypassed and late guards", () => {
   const original = publicationData().image;
-  const guard = image => image.jobs.publish.steps.find(s => s.name === "Validate publication tags before credentials");
+  const guard = image => image.jobs.publish.steps.find(s => s.name === "Validate publication tags and annotations before credentials");
   for (const mutate of [
     i => { i.jobs.publish.steps = i.jobs.publish.steps.filter(s => s !== guard(i)); },
     i => { guard(i).if = "false"; },
@@ -2594,13 +2650,17 @@ test("publication tag guard policy refuses missing, optional, bypassed and late 
     i => { guard(i).run += " || true"; },
     i => { guard(i).env.GITHUB_REF = "${{ needs.meta.outputs.ref }}"; },
     i => { guard(i).env.GITHUB_SHA = "${{ needs.meta.outputs.sha }}"; },
+    i => { guard(i).env.GITHUB_REPOSITORY = "${{ needs.meta.outputs.repo }}"; },
     i => { guard(i).env.TAGS = "${{ github.ref }}"; },
+    i => { guard(i).env.ANNOTATIONS = ""; },
+    i => { delete guard(i).env.ANNOTATIONS; },
     i => { const s = guard(i); i.jobs.publish.steps = i.jobs.publish.steps.filter(step => step !== s); i.jobs.publish.steps.push(s); },
     i => { const s = guard(i); i.jobs.publish.steps = i.jobs.publish.steps.filter(step => step !== s); i.jobs.publish.steps.unshift(s); },
     i => { i.jobs.publish.steps.unshift({ env: { GITHUB_TOKEN: "${{ secrets.GITHUB_TOKEN }}" }, run: "echo early-access" }); },
     i => { i.jobs.publish.steps.find(s => actionName(s.uses) === "actions/checkout").with.ref = "${{ github.sha }}"; },
     i => { i.env.IMAGE = "ghcr.io/other/image"; },
     i => { i.jobs.publish.steps.find(s => s.id === "index").env.TAGS = "${{ needs.meta.outputs.other_tags }}"; },
+    i => { i.jobs.publish.steps.find(s => s.id === "index").env.ANNOTATIONS = "${{ needs.meta.outputs.other_annotations }}"; },
   ]) {
     const image = structuredClone(original);
     mutate(image);
@@ -3190,6 +3250,7 @@ function assertPullRequestScan(ci, image) {
   assert.equal(steps[0].with?.["persist-credentials"], false);
   assert.equal(steps[2].with.tags, "open-model-gateway:staging");
   assert.equal(steps[2].with.load, true);
+  assert.equal(steps[2].with["build-args"], "CARGO_BUILD_JOBS=4");
   for (const s of steps.slice(0, 3)) assert.deepEqual(Object.keys(s).filter(k => k !== "uses" && k !== "with"), [], "no conditions on the steps before the scan");
   assert.deepEqual(steps[3], PR_TRIVY_INSTALL);
   assert.deepEqual(steps[4], PR_TRIVY_SCAN);
@@ -3331,7 +3392,10 @@ const TAG_TRIVY_SCAN = {
   name: "Scan image (${{ matrix.platform }})",
   env: { PLATFORM: "${{ matrix.platform }}" },
   run: [
-    "trivy image \\",
+    "set -euo pipefail",
+    'cd "$(mktemp -d)"',
+    '"${RUNNER_TEMP}/trivy-bin/trivy" image \\',
+    "  --image-src docker \\",
     '  --platform "${PLATFORM}" \\',
     "  --severity CRITICAL,HIGH \\",
     "  --exit-code 1 \\",
@@ -3347,7 +3411,11 @@ test("the tag run's scan is its exact text, the last step of verify (#837)", () 
   const check = workflow => assert.deepEqual(stepsOf(workflow.jobs.verify).at(-1), TAG_TRIVY_SCAN);
   check(image);
   for (const [name, mutate] of [
-    ["a config file", s => { s.run = s.run.replace("trivy image \\", "trivy image -c /tmp/x.yaml \\"); }],
+    ["no errexit", s => { s.run = s.run.replace("set -euo pipefail", "set +e"); }],
+    ["scan from the checkout", s => { s.run = s.run.replace('cd "$(mktemp -d)"\n', ""); }],
+    ["remote image fallback", s => { s.run = s.run.replace("  --image-src docker \\\n", ""); }],
+    ["PATH lookup instead of full path", s => { s.run = s.run.replace('"${RUNNER_TEMP}/trivy-bin/trivy" image \\', "trivy image \\"); }],
+    ["a config file", s => { s.run = s.run.replace('"${RUNNER_TEMP}/trivy-bin/trivy" image \\', '"${RUNNER_TEMP}/trivy-bin/trivy" image -c /tmp/x.yaml \\'); }],
     ["a later exit code", s => { s.run = s.run.replace('"${IMAGE}@${DIGEST}"', '--exit-code 0 "${IMAGE}@${DIGEST}"'); }],
     ["other scanners", s => { s.run = s.run.replace("--ignore-unfixed", "--ignore-unfixed --scanners secret"); }],
     ["another database", s => { s.run = s.run.replace("--ignore-unfixed", "--ignore-unfixed --db-repository ghcr.io/x/db"); }],
