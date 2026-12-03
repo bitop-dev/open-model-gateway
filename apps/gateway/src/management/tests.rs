@@ -36,6 +36,8 @@ mod audit_export_tests;
 mod audit_names_tests;
 #[path = "authz_matrix_tests.rs"]
 mod authz_matrix_tests;
+#[path = "batch_query_tests.rs"]
+pub(crate) mod batch_query_tests;
 #[path = "batch_scheduling_tests.rs"]
 mod batch_scheduling_tests;
 #[path = "settings/branding_tests.rs"]

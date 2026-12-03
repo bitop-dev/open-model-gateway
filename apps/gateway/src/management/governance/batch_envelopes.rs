@@ -273,13 +273,28 @@ async fn apply(
         *count += 1;
         total.include(e)?;
     }
-    for (workspace, (count, total)) in workspaces {
-        let mut metadata = total.json();
-        metadata["reason"] = json!(reason);
-        metadata["resolved_count"] = json!(count.to_string());
+    if !workspaces.is_empty() {
+        let mut ws_ids = Vec::with_capacity(workspaces.len());
+        let mut metas = Vec::with_capacity(workspaces.len());
+        for (workspace, (count, total)) in workspaces {
+            let mut metadata = total.json();
+            metadata["reason"] = json!(reason);
+            metadata["resolved_count"] = json!(count.to_string());
+            ws_ids.push(workspace);
+            metas.push(metadata);
+        }
         // The actor's export can include this event: every resource/metadata
         // field must remain aggregate-only even for another owner's workspace.
-        sqlx::query("INSERT INTO audit_events(id,workspace_id,actor_user_id,action,resource_type,resource_id,metadata) VALUES(gen_random_uuid(),$1,$2,'usage.batch_envelope_resolved','workspace',$1,$3)").bind(workspace).bind(actor).bind(metadata).execute(&mut **tx).await?;
+        sqlx::query(
+            "INSERT INTO audit_events(id,workspace_id,actor_user_id,action,resource_type,resource_id,metadata) \
+             SELECT gen_random_uuid(),ws,$2,'usage.batch_envelope_resolved','workspace',ws,meta \
+             FROM unnest($1::uuid[],$3::jsonb[]) AS t(ws,meta)",
+        )
+        .bind(&ws_ids)
+        .bind(actor)
+        .bind(&metas)
+        .execute(&mut **tx)
+        .await?;
     }
     Ok(())
 }

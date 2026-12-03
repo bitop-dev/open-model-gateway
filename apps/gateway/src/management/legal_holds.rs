@@ -187,19 +187,6 @@ async fn release(
     Ok(ok())
 }
 
-/// Active holds on a user (user detail; a count only).
-pub(super) async fn active_for_user(
-    tx: &mut Transaction<'_, Postgres>,
-    user: Uuid,
-) -> Result<i64, ApiError> {
-    Ok(sqlx::query_scalar(
-        "SELECT count(*) FROM legal_holds WHERE user_id=$1 AND released_at IS NULL",
-    )
-    .bind(user)
-    .fetch_one(&mut **tx)
-    .await?)
-}
-
 #[cfg(test)]
 mod tests {
     #[test]

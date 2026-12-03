@@ -329,6 +329,16 @@ pub(super) const FILTERED: &str = "started_at>=$4 AND started_at<$5 AND ($6::tex
 pub(super) fn listed_roots(scope: &LogScope, sessions_only: bool) -> String {
     roots(scope, &listed_filter(scope, sessions_only))
 }
+/// [`listed_roots`] preselected for a set of public model names (`$6::text[]`).
+pub(super) fn listed_roots_for_models(scope: &LogScope) -> String {
+    roots(
+        scope,
+        &format!(
+            "e.root_request_id IN(SELECT x.root_request_id FROM inference_executions x WHERE {} AND x.attempt_number=1 AND x.guardrail_parent_request_id IS NULL AND x.started_at>=$4 AND x.started_at<$5 AND x.public_model=ANY($6))",
+            scope.preselect_workspace(),
+        ),
+    )
+}
 fn listed_filter(scope: &LogScope, sessions_only: bool) -> String {
     format!(
         "e.root_request_id IN(SELECT x.root_request_id FROM inference_executions x WHERE {} AND x.attempt_number=1 AND x.guardrail_parent_request_id IS NULL AND x.started_at>=$4 AND x.started_at<$5 AND ($6::text IS NULL OR x.public_model=$6) AND ($7::uuid IS NULL OR x.api_key_id=$7) AND ($11::boolean IS NULL OR x.streamed=$11) AND ($12::text IS NULL OR x.client_session_id=$12){})",

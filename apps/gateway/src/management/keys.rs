@@ -52,7 +52,11 @@ pub(super) async fn with_usage(
     workspace_field: Option<&str>,
     ws: Uuid,
 ) -> Result<(), ApiError> {
-    for row in rows.iter_mut() {
+    if rows.is_empty() {
+        return Ok(());
+    }
+    let mut keys = Vec::with_capacity(rows.len());
+    for row in rows.iter() {
         let lineage = row["lineage_id"]
             .as_str()
             .and_then(|v| Uuid::parse_str(v).ok())
@@ -64,7 +68,11 @@ pub(super) async fn with_usage(
                 .ok_or_else(invalid)?,
             None => ws,
         };
-        row["usage"] = governance::key_usage(tx, ws, lineage).await?;
+        keys.push((ws, lineage));
+    }
+    let usages = governance::key_usage_batch(tx, &keys).await?;
+    for (row, usage) in rows.iter_mut().zip(usages) {
+        row["usage"] = usage;
     }
     Ok(())
 }
@@ -164,7 +172,7 @@ pub(super) async fn update_key(
     Ok(ok())
 }
 /// Usage totals of one key lineage between two instants (started_at), as a JSON object.
-const KEY_TOTALS: &str = "jsonb_build_object('spend_microusd',coalesce(sum(r.actual_microusd),0)::text,'held_microusd',coalesce(sum(r.held_microusd) FILTER(WHERE r.actual_microusd IS NULL AND r.state IN('pending','unknown')),0)::text,'requests',count(DISTINCT e.root_request_id) FILTER(WHERE e.guardrail_parent_request_id IS NULL)::text,'attempts',count(e.id) FILTER(WHERE e.guardrail_parent_request_id IS NULL)::text,'unresolved_attempts',count(e.id) FILTER(WHERE r.actual_microusd IS NULL)::text)";
+const KEY_TOTALS: &str = "jsonb_build_object('spend_microusd',coalesce(sum(actual_microusd),0)::text,'held_microusd',coalesce(sum(held_microusd) FILTER(WHERE actual_microusd IS NULL AND state IN('pending','unknown')),0)::text,'requests',count(DISTINCT root_request_id) FILTER(WHERE guardrail_parent_request_id IS NULL)::text,'attempts',count(id) FILTER(WHERE guardrail_parent_request_id IS NULL)::text,'unresolved_attempts',count(id) FILTER(WHERE actual_microusd IS NULL)::text)";
 /// Key detail: 30-day daily series, today/week/month totals and every
 /// applicable budget window. Key lineage scope (rotations continue the series).
 pub(super) async fn key_stats(
@@ -172,32 +180,55 @@ pub(super) async fn key_stats(
     Extension(u): Extension<BrowserPrincipal>,
     Path((ws, id)): Path<(Uuid, Uuid)>,
 ) -> ApiResult {
+    use crate::governance::BudgetPeriod;
+    use gateway_datetime_compat::{SignedDuration, UtcInstant};
     let (mut tx, a) = resources::workspace_tx(&s, &u, ws).await?;
     resources::detail_access(&a)?;
-    let (lineage, status, last_used): (Uuid, String, Option<gateway_datetime_compat::UtcInstant>) = sqlx::query_as(&format!("SELECT k.governance_key_id,{KEY_STATUS},{LAST_USED} FROM api_keys k WHERE k.workspace_id=$1 AND k.id=$2 AND ($3 OR k.issued_to_user_id=$4)")).bind(ws).bind(id).bind(a.admin).bind(u.user_id).fetch_optional(&mut *tx).await?.ok_or_else(missing)?;
-    let now: gateway_datetime_compat::UtcInstant = sqlx::query_scalar("SELECT clock_timestamp()")
-        .fetch_one(&mut *tx)
-        .await?;
-    let scope = "FROM inference_executions e LEFT JOIN governance_reservations r ON r.execution_id=e.id WHERE e.workspace_id=$1 AND e.api_key_id IN(SELECT id FROM api_keys WHERE workspace_id=$1 AND governance_key_id=$2)";
-    let daily: Value = sqlx::query_scalar(&format!("SELECT coalesce(jsonb_agg(jsonb_build_object('date',d::date::text,'spend_microusd',t->>'spend_microusd','held_microusd',t->>'held_microusd','requests',t->>'requests','unresolved_attempts',t->>'unresolved_attempts') ORDER BY d),'[]'::jsonb) FROM generate_series(($3::timestamptz AT TIME ZONE 'UTC')::date-29,($3::timestamptz AT TIME ZONE 'UTC')::date,interval '1 day') d CROSS JOIN LATERAL (SELECT {KEY_TOTALS} t {scope} AND e.started_at>=(d::date::timestamp AT TIME ZONE 'UTC') AND e.started_at<((d::date+1)::timestamp AT TIME ZONE 'UTC')) x")).bind(ws).bind(lineage).bind(now).fetch_one(&mut *tx).await?;
-    let mut totals = serde_json::Map::new();
-    for (name, period) in [
-        ("today", crate::governance::BudgetPeriod::Day),
-        ("week", crate::governance::BudgetPeriod::Week),
-        ("month", crate::governance::BudgetPeriod::Month),
-    ] {
-        let (start, end) = period.window(now);
-        let v: Value = sqlx::query_scalar(&format!(
-            "SELECT {KEY_TOTALS} {scope} AND e.started_at>=$3 AND e.started_at<$4"
+    let (lineage, status, last_used, now): (Uuid, String, Option<UtcInstant>, UtcInstant) =
+        sqlx::query_as(&format!(
+            "SELECT k.governance_key_id,{KEY_STATUS},{LAST_USED},clock_timestamp() FROM api_keys k WHERE k.workspace_id=$1 AND k.id=$2 AND ($3 OR k.issued_to_user_id=$4)"
         ))
         .bind(ws)
-        .bind(lineage)
-        .bind(start)
-        .bind(end)
-        .fetch_one(&mut *tx)
-        .await?;
-        totals.insert(name.into(), v);
-    }
+        .bind(id)
+        .bind(a.admin)
+        .bind(u.user_id)
+        .fetch_optional(&mut *tx)
+        .await?
+        .ok_or_else(missing)?;
+    let (today_start, today_end) = BudgetPeriod::Day.window(now);
+    let (week_start, week_end) = BudgetPeriod::Week.window(now);
+    let (month_start, month_end) = BudgetPeriod::Month.window(now);
+    let daily_start = today_start - SignedDuration::days(29);
+    let min_start = daily_start
+        .min(today_start)
+        .min(week_start)
+        .min(month_start);
+    let max_end = today_end.max(week_end).max(month_end);
+    let (daily, today, week, month): (Value, Value, Value, Value) = sqlx::query_as(&format!(
+        "WITH scoped AS (SELECT e.id,e.root_request_id,e.guardrail_parent_request_id,e.started_at,r.actual_microusd,r.held_microusd,r.state FROM inference_executions e LEFT JOIN governance_reservations r ON r.execution_id=e.id WHERE e.workspace_id=$1 AND e.api_key_id IN(SELECT id FROM api_keys WHERE workspace_id=$1 AND governance_key_id=$2) AND e.started_at>=$3 AND e.started_at<$4), \
+         by_day AS (SELECT (started_at AT TIME ZONE 'UTC')::date AS day,{KEY_TOTALS} AS t FROM scoped WHERE started_at>=$5 AND started_at<$6 GROUP BY 1) \
+         SELECT \
+           (SELECT coalesce(jsonb_agg(jsonb_build_object('date',d::date::text,'spend_microusd',coalesce(b.t->>'spend_microusd','0'),'held_microusd',coalesce(b.t->>'held_microusd','0'),'requests',coalesce(b.t->>'requests','0'),'unresolved_attempts',coalesce(b.t->>'unresolved_attempts','0')) ORDER BY d),'[]'::jsonb) FROM generate_series(($7::timestamptz AT TIME ZONE 'UTC')::date-29,($7::timestamptz AT TIME ZONE 'UTC')::date,interval '1 day') d LEFT JOIN by_day b ON b.day=d::date), \
+           (SELECT {KEY_TOTALS} FROM scoped WHERE started_at>=$8 AND started_at<$9), \
+           (SELECT {KEY_TOTALS} FROM scoped WHERE started_at>=$10 AND started_at<$11), \
+           (SELECT {KEY_TOTALS} FROM scoped WHERE started_at>=$12 AND started_at<$13)"
+    ))
+    .bind(ws)
+    .bind(lineage)
+    .bind(min_start)
+    .bind(max_end)
+    .bind(daily_start)
+    .bind(today_end)
+    .bind(now)
+    .bind(today_start)
+    .bind(today_end)
+    .bind(week_start)
+    .bind(week_end)
+    .bind(month_start)
+    .bind(month_end)
+    .fetch_one(&mut *tx)
+    .await?;
+    let totals = json!({"today": today, "week": week, "month": month});
     let budgets =
         governance::lineage_budget_windows(&mut tx, ws, lineage, a.view_all_activity).await?;
     tx.commit().await?;
@@ -376,33 +407,24 @@ pub(super) async fn revoke_key(
 }
 /// Pre-extraction key authority. Service keys always require a workspace admin;
 /// admins may inspect/manage human keys, but only the holder may rotate one.
-/// Handlers still recheck locked authority; this snapshot grants no lease.
-pub(super) async fn key_access_snapshot(
-    tx: &mut Transaction<'_, Postgres>,
+/// Handlers still recheck locked authority; this check grants no lease.
+pub(super) fn check_key_access(
     u: &impl Actor,
-    ws: Uuid,
-    id: Uuid,
+    issued: Option<Uuid>,
+    service: Option<Uuid>,
     admin: bool,
     rotate: bool,
 ) -> Result<(), ApiError> {
-    let (issued, service): (Option<Uuid>, Option<Uuid>) = sqlx::query_as(
-        "SELECT issued_to_user_id,service_account_id FROM api_keys WHERE workspace_id=$1 AND id=$2",
-    )
-    .bind(ws)
-    .bind(id)
-    .fetch_optional(&mut **tx)
-    .await?
-    .ok_or_else(missing)?;
     let allowed = if service.is_some() {
         admin
     } else {
         issued == Some(u.user_id()) || (admin && !rotate)
     };
-    // As on main: rotating a service key without workspace management is 403
+    // Rotating a service key without workspace management is 403
     // (the handler's `manage`), while the key-policy routes (`lineage`) answer
     // 404 for any key outside the caller's reach.
     // A workspace admin sees every key in the workspace's list, so refusing
-    // them a rotation hides nothing: 403, as on main. Anyone else is refused
+    // them a rotation hides nothing: 403. Anyone else is refused
     // without learning the key exists.
     if allowed {
         Ok(())
