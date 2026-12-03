@@ -167,6 +167,44 @@ fn custom_patterns_and_personal_data_are_stopped_across_cuts() {
     }
 }
 
+#[test]
+fn personal_data_after_a_failed_candidate_is_stopped_in_stream() {
+    for (kind, payload, value) in [
+        (
+            Kind::Card,
+            "Order 1234 5678 9012 3456. Ref 1234 4111 1111 1111 1111",
+            "4111 1111 1111 1111",
+        ),
+        (
+            Kind::Iban,
+            "AB12 3456 DE00 0000. ef12 DE89 3704 0044 0532 0130 00",
+            "DE89 3704 0044 0532 0130 00",
+        ),
+        (Kind::Ip, "aa:bb:cc fe80:2606:4700::1111", "2606:4700::1111"),
+    ] {
+        let p = policy(&[Category::PersonalData], &[kind], &[], OnError::FailClosed);
+        let lead = filler(700);
+        let text = format!("{lead}{payload} {}", filler(DEFAULT_HOLDBACK * 2));
+        let value_start = lead.len() + payload.find(value).unwrap();
+        for piece in [1, 13, 64] {
+            let fed = feed(&p, &text, piece);
+            let (_, refusal_kind, action) = fed
+                .stopped
+                .unwrap_or_else(|| panic!("{kind:?} not stopped in pieces of {piece}"));
+            assert_eq!(
+                (refusal_kind, action),
+                (RefusalKind::OutputBlocked, Action::Stopped),
+                "{kind:?}"
+            );
+            assert!(
+                fed.released <= value_start,
+                "{kind:?} in pieces of {piece}: {} > {value_start}",
+                fed.released
+            );
+        }
+    }
+}
+
 /// A `stop` rule whose custom pattern can match more than the window holds
 /// fails under its `on_error`: closed, the stream stops at the first read
 /// (nothing let go, `detector_failed`); open, the window lets it be.
