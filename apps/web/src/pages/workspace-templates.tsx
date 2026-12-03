@@ -9,6 +9,7 @@
  */
 import { LayoutTemplate, Plus } from "lucide-react";
 import { api, platformPath, type Session } from "../lib/api";
+import { utcDateTime } from "../lib/format";
 import { applyPath, contentError, describeContent, exampleContent, summarizeContent, parseContent, templatePath, templatesPath, versionStateLabels, versionStateTone, versionStepPath, versionsPath, type TemplateApplication, type TemplateVersion, type WorkspaceTemplate, type WorkspaceTemplateSummary } from "../lib/workspace-templates";
 import { nameField, type Field } from "../lib/forms";
 import type { DirectoryUser } from "../lib/people";
@@ -106,7 +107,7 @@ export function WorkspaceTemplateDetail({ session, id }: { session: Session; id:
     { id: "state", header: "State", accessor: v => v.state, cell: v => <StatusBadge tone={versionStateTone[v.state]}>{versionStateLabels[v.state]}</StatusBadge> },
     { id: "author", header: "Author", accessor: v => isAuthor(v) ? "You" : "Another admin", cell: v => isAuthor(v) ? "You" : <span className={s.secondary}>Another admin</span> },
     { id: "hash", header: "Content hash", accessor: v => v.content_hash, cell: v => <><code title={v.content_hash} aria-hidden>{v.content_hash.slice(0, 12)}</code><span className="sr-only">{v.content_hash}</span></> },
-    { id: "created", header: "Created", accessor: v => v.created_at, cell: v => <span className={s.secondary}>{new Date(v.created_at).toLocaleString()}</span> },
+    { id: "created", header: "Created", accessor: v => v.created_at, muted: true, cell: v => <span className={s.nowrap}>{utcDateTime(v.created_at)}</span> },
   ];
   const actions = (v: TemplateVersion) => !writable ? [] : [
     { label: "Approve…", hidden: v.state !== "pending_review", disabled: isAuthor(v), disabledReason: isAuthor(v) ? "Another Platform Admin reviews the versions you write." : undefined, onSelect: () => step(v, "review") },
