@@ -9,6 +9,7 @@ import { useState, type ReactNode } from "react";
 import { useQueryClient } from "@tanstack/react-query";
 import { Send } from "lucide-react";
 import { api, ApiError, type Session } from "../../lib/api";
+import { invalidateApiPaths } from "../../lib/query-invalidation";
 import { deliveryErrors, emailBody, emailDraft, emailErrors, settingsPath, tlsLabels, tlsPorts, type EmailDraft, type EmailSettings, type EmailTestResult, type TlsMode } from "../../lib/settings";
 import { Badge, Button, DateTime, ErrorNotice, FormField, Input, NativeSelect, Stack, useApi } from "../../components/ui";
 import { Card } from "../../components/ui/card/card";
@@ -42,7 +43,7 @@ export function EmailSettingsPage({ session }: { session: Session }) {
     setBusy(true); setError(undefined); setRejected({});
     try {
       await api(path, { method: "PUT", body: form.enabled ? emailBody(form) : { host: null } });
-      await client.invalidateQueries({ queryKey: ["api"] });
+      await invalidateApiPaths(client, [path]);
       setEdits(undefined); setSubmitted(false); setTest(undefined); toast.success(form.enabled ? "Email settings saved" : "Email delivery turned off");
     } catch (caught) {
       const placed = caught instanceof ApiError && caught.reason ? reasonField[caught.reason] : undefined;
@@ -51,7 +52,7 @@ export function EmailSettingsPage({ session }: { session: Session }) {
   }
   async function sendTest() {
     setTesting(true); setTest(undefined);
-    try { const result = await api<EmailTestResult>(`${path}/test`, { method: "POST" }); setTest(result); void client.invalidateQueries({ queryKey: ["api"] }); }
+    try { const result = await api<EmailTestResult>(`${path}/test`, { method: "POST" }); setTest(result); void invalidateApiPaths(client, [path]); }
     catch (caught) { setTest({ failed: caught }); } finally { setTesting(false); }
   }
   const page = (body: ReactNode) => <SettingsPage title="Email" description="An SMTP relay for invitations. Without one, you send the invite code yourself.">{body}</SettingsPage>;

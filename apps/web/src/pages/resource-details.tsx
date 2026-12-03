@@ -81,7 +81,7 @@ function WorkspaceGeneral({ session, workspace }: Scope) {
       ]} />
     </Card>
     {rename && <Panel title="Rename"><SettingsForm fields={[{ ...nameField, value: workspace.name }]} writable onSave={(v, signal) => api(wsPath(workspace.id), { method: "PATCH", body: { name: v.name }, signal })} /></Panel>}
-    {workspace.kind !== "personal" && rename && detail.data?.object_visibility && <Panel title="Files, batches and videos"><SettingsForm fields={[{ name: "object_visibility", label: "Who sees them", type: "select", value: detail.data.object_visibility, options: visibilityOptions, help: visibilityHelp }]} writable onSave={(v, signal) => api(wsPath(workspace.id), { method: "PATCH", body: { object_visibility: v.object_visibility }, signal })} /></Panel>}
+    {workspace.kind !== "personal" && rename && detail.data?.object_visibility && <Panel title="Files, batches and videos"><SettingsForm fields={[{ name: "object_visibility", label: "Who sees them", type: "select", value: detail.data.object_visibility, options: visibilityOptions, help: visibilityHelp }]} writable invalidate={[wsPath(workspace.id)]} invalidateSession={false} onSave={(v, signal) => api(wsPath(workspace.id), { method: "PATCH", body: { object_visibility: v.object_visibility }, signal })} /></Panel>}
     {session.capabilities.platform_read && <p className={s.note}>You can also manage this {kindLabels[workspace.kind].toLowerCase()} from <ResourceLink search={{ page: "workspace-detail", record: workspace.id, kind: workspace.kind }}>Admin</ResourceLink>.</p>}
   </Stack>;
 }

@@ -2,7 +2,7 @@
  * Admin › Settings: API shapes and client-side checks that mirror the server's
  * strict validation (the server stays authoritative). See docs/settings.md.
  */
-import { API, ApiError, csrfCookie, type InstallationLogo } from "./api";
+import { API, apiUpload, type InstallationLogo } from "./api";
 import { characterCount } from "./forms";
 
 export const settingsPath = `${API}/platform/settings`;
@@ -23,19 +23,8 @@ export function logoFileError(file: { type: string; size: number }, maxBytes = L
   return;
 }
 /** Uploads the raw image (its type as Content-Type); the response is the general settings. */
-export async function uploadLogo(file: Blob, signal?: AbortSignal): Promise<GeneralSettings> {
-  const csrf = csrfCookie(document.cookie);
-  if (!csrf) throw new ApiError(403, "csrf_missing", "Your security token is missing. Reload this page and sign in again.");
-  let response: Response;
-  try { response = await fetch(logoPath, { method: "PUT", headers: { Accept: "application/json", "Content-Type": file.type, "X-CSRF-Token": csrf }, body: file, credentials: "same-origin", cache: "no-store", redirect: "error", signal }); }
-  catch (error) { if (signal?.aborted) throw error; throw new ApiError(0, "network_error", "Cannot reach the gateway. Check your connection and try again."); }
-  let body: unknown; try { body = await response.json(); } catch { body = undefined; }
-  if (response.status === 401) window.dispatchEvent(new Event("omg:unauthorized"));
-  if (!response.ok) {
-    const error = body && typeof body === "object" && "error" in body && body.error && typeof body.error === "object" ? body.error as Record<string, unknown> : {};
-    throw new ApiError(response.status, typeof error.code === "string" ? error.code : "request_failed", typeof error.message === "string" ? error.message : `Upload failed (${response.status}).`, typeof error.reason === "string" ? error.reason : undefined);
-  }
-  return body as GeneralSettings;
+export function uploadLogo(file: Blob, signal?: AbortSignal): Promise<GeneralSettings> {
+  return apiUpload<GeneralSettings>(logoPath, { method: "PUT", body: file, contentType: file.type, signal });
 }
 export type LockedValue<T> = { value: T; stored: T; locked: boolean; source: "installation" | "environment"; variable: string };
 export type PrivacySettings = {

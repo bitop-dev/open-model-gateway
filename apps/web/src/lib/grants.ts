@@ -1,4 +1,5 @@
 import { ApiError } from "./api";
+import { plural } from "./text";
 
 export type BatchResult = { added: string[]; failed: { id: string; message: string }[]; stopped: boolean };
 const reason = (error: unknown) => error instanceof ApiError ? error.message : error instanceof Error ? error.message : "Request failed";
@@ -16,7 +17,6 @@ export async function addEach(ids: string[], post: (id: string) => Promise<unkno
   }
   return result;
 }
-const plural = (n: number, word: string) => `${n} ${word}${n === 1 ? "" : "s"}`;
 /** Human summary of a partial batch; names come from the caller's labels. */
 export function batchFailureMessage(result: BatchResult, total: number, label: (id: string) => string): string {
   const failed = result.failed.map(f => `${label(f.id)} (${f.message})`).join("; ");

@@ -7,6 +7,7 @@
 import { useState, type ReactNode } from "react";
 import { useQueryClient } from "@tanstack/react-query";
 import { api, type Session } from "../../lib/api";
+import { invalidateApiPaths, invalidationForWritePath } from "../../lib/query-invalidation";
 import { settingsPath, type PrivacySettings } from "../../lib/settings";
 import { Badge, ErrorNotice, FormField, Input, Stack, useApi } from "../../components/ui";
 import { Card } from "../../components/ui/card/card";
@@ -43,9 +44,9 @@ export function PrivacySettingsPage({ session }: { session: Session }) {
     setBusy(true); setError(undefined);
     try {
       await api(path, { method: "PUT", body: { openrouter_data_collection: form.policy, request_log_retention_days: form.retention.trim() ? Number(form.retention.trim()) : null } });
-      await client.invalidateQueries({ queryKey: ["api"] });
+      await invalidateApiPaths(client, invalidationForWritePath(path).paths);
       setEdits(undefined); setSubmitted(false); toast.success("Settings saved");
-    } catch (caught) { setError(caught); void client.invalidateQueries({ queryKey: ["api"] }); } finally { setBusy(false); }
+    } catch (caught) { setError(caught); void invalidateApiPaths(client, invalidationForWritePath(path).paths); } finally { setBusy(false); }
   }
   const page = (body: ReactNode) => <SettingsPage title="Data & privacy" description="What providers may do with prompts, and how long request details are kept.">{body}</SettingsPage>;
   if (q.isError) return page(<ErrorNotice error={q.error} retry={() => void q.refetch()} />);

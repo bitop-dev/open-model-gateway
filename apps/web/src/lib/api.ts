@@ -16,6 +16,18 @@ export function csrfCookie(cookie: string): string | undefined {
   try { return decodeURIComponent(value); } catch { return; }
 }
 const requests = new Set<AbortController>();
+const writeListeners = new Set<(path: string) => void>();
+/** Runs `fn` while recording the normalized path of every successful non-GET `api()` call it triggers. */
+export async function captureApiWrites<T>(fn: () => Promise<T>): Promise<{ result: T; paths: string[] }> {
+  const paths: string[] = [];
+  const record = (path: string) => { paths.push(path); };
+  writeListeners.add(record);
+  try {
+    return { result: await fn(), paths };
+  } finally {
+    writeListeners.delete(record);
+  }
+}
 export function abortRequests() { for (const request of requests) request.abort(); requests.clear(); }
 /** Registers an in-flight request with `abortRequests()` so sign-out and 401/403 fences abort it. */
 export function trackRequest(external?: AbortSignal): { signal: AbortSignal; release: () => void } {
@@ -25,9 +37,12 @@ export function trackRequest(external?: AbortSignal): { signal: AbortSignal; rel
   return { signal, release: () => { requests.delete(controller); } };
 }
 export type RequestOptions = ({ body?: unknown; rawJson?: never } | { body?: never; /** Byte-preserving JSON evidence; sent directly, never parsed/stringified. */ rawJson: Blob }) & { method?: "GET" | "POST" | "PUT" | "PATCH" | "DELETE"; signal?: AbortSignal; /** Extra request headers (for example `If-Match`); never a way to set `Content-Type`, `Accept` or the CSRF header, which the client always controls itself. */ headers?: Record<string, string> };
+function assertApiPath(path: string) {
+  if (!path.startsWith(`${API}/`) || path.includes("://") || path.includes("#") || path.includes("\\") || /(?:^|\/)\.\.(?:\/|$)/.test(path)) throw new Error("Invalid API path");
+}
 // Relative paths, browser Origin, exact CSRF cookie, no redirects or response cache.
 export async function api<T>(path: string, options: RequestOptions = {}): Promise<T> {
-  if (!path.startsWith(`${API}/`) || path.includes("://") || path.includes("#") || path.includes("\\") || /(?:^|\/)\.\.(?:\/|$)/.test(path)) throw new Error("Invalid API path");
+  assertApiPath(path);
   if (options.body !== undefined && options.rawJson !== undefined) throw new Error("Choose one request body");
   const method = options.method ?? "GET";
   const headers: Record<string, string> = { Accept: "application/json", ...options.headers };
@@ -66,8 +81,40 @@ export async function api<T>(path: string, options: RequestOptions = {}): Promis
     }
     signal.throwIfAborted();
     if (body === undefined && response.status !== 204) throw new ApiError(response.status, "invalid_response", "The gateway returned an invalid response.");
+    if (method !== "GET" && writeListeners.size > 0) {
+      const cleanPath = path.split("?")[0];
+      for (const listener of writeListeners) listener(cleanPath);
+    }
     return body as T;
   } finally { requests.delete(controller); }
+}
+/**
+ * Same-origin multipart/binary upload with path validation, CSRF, request
+ * tracking (aborted on sign-out / 401), and gateway error decoding.
+ */
+export async function apiUpload<T>(
+  path: string,
+  options: { method: "POST" | "PUT"; body: FormData | Blob; contentType?: string; signal?: AbortSignal },
+): Promise<T> {
+  assertApiPath(path);
+  const csrf = csrfCookie(document.cookie);
+  if (!csrf) throw new ApiError(403, "csrf_missing", "Your security token is missing. Reload this page and sign in again.");
+  const headers: Record<string, string> = { Accept: "application/json", "X-CSRF-Token": csrf };
+  if (options.contentType) headers["Content-Type"] = options.contentType;
+  const tracked = trackRequest(options.signal);
+  try {
+    let response: Response;
+    try { response = await fetch(path, { method: options.method, headers, body: options.body, credentials: "same-origin", cache: "no-store", redirect: "error", signal: tracked.signal }); }
+    catch (error) { if (tracked.signal.aborted) throw error; throw new ApiError(0, "network_error", "Cannot reach the gateway. Check your connection and try again."); }
+    let body: unknown; try { body = await response.json(); } catch { body = undefined; }
+    tracked.signal.throwIfAborted();
+    if (response.status === 401 && typeof window !== "undefined") window.dispatchEvent(new Event("omg:unauthorized"));
+    if (!response.ok) {
+      const error = body && typeof body === "object" && "error" in body && body.error && typeof body.error === "object" ? body.error as Record<string, unknown> : {};
+      throw new ApiError(response.status, typeof error.code === "string" ? error.code : "request_failed", typeof error.message === "string" ? error.message : `Upload failed (${response.status}).`, typeof error.reason === "string" ? error.reason : undefined);
+    }
+    return body as T;
+  } finally { tracked.release(); }
 }
 export type Role = "owner" | "admin" | "member";
 export type PlatformRole = "user" | "auditor" | "admin";

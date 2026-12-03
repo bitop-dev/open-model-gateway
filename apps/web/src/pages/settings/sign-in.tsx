@@ -6,6 +6,7 @@
 import type { ReactNode } from "react";
 import { ArrowRight } from "lucide-react";
 import type { Session } from "../../lib/api";
+import { pluralFormatted } from "../../lib/text";
 import { settingsPath, type JwksStatus, type ScimStatus, type SignInSettings } from "../../lib/settings";
 import { Badge, Button, ErrorNotice, Stack, useApi } from "../../components/ui";
 import { ResourceLink } from "../../components/navigation-link";
@@ -17,12 +18,11 @@ import { SettingsPage } from "./shared";
 import st from "./settings.module.css";
 
 const code = (value?: string) => value ? <code className={st.code}>{value}</code> : "—";
-const plural = (n: number, word: string) => `${n.toLocaleString()} ${word}${n === 1 ? "" : "s"}`;
 
 function SigningKeys({ jwks }: { jwks: JwksStatus }) {
   const badge = jwks.state === "fresh" ? <Badge tone="good">Current</Badge> : jwks.state === "stale" ? <Badge>Cached copy</Badge> : <Badge tone="bad">Unavailable</Badge>;
   return <span title={jwks.last_failure_at ? `Last refresh failed ${new Date(jwks.last_failure_at).toLocaleString()}` : undefined}>
-    {badge} {plural(jwks.keys, "key")} · refreshed <Time value={jwks.refreshed_at} format="relative" />
+    {badge} {pluralFormatted(jwks.keys, "key")} · refreshed <Time value={jwks.refreshed_at} format="relative" />
   </span>;
 }
 
@@ -35,7 +35,7 @@ function Provisioning({ scim }: { scim: ScimStatus }) {
     <DescriptionList dividers items={[
       { label: "Status", value: <Badge tone="good">On</Badge> },
       { label: "Users", value: `${scim.active_users.toLocaleString()} active of ${scim.users.toLocaleString()}` },
-      { label: "Groups", value: `${plural(scim.groups, "group")} · ${plural(scim.memberships, "membership")}` },
+      { label: "Groups", value: `${pluralFormatted(scim.groups, "group")} · ${pluralFormatted(scim.memberships, "membership")}` },
       { label: "Last sync", value: scim.last_sync_at ? <Time value={scim.last_sync_at} format="relative" /> : "Never" },
     ]} />
     <CopyField label="SCIM base URL" name="SCIM base URL" value={scim.base_url} description="Use with the bearer token named by GATEWAY_SCIM_TOKEN_ENV." />

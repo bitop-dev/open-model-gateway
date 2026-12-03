@@ -11,6 +11,7 @@ import { useEffect, useRef, useState } from "react";
 import { useQueryClient } from "@tanstack/react-query";
 import { Send } from "lucide-react";
 import { api, API, type Session } from "../../lib/api";
+import { invalidateApiPaths } from "../../lib/query-invalidation";
 import { countText } from "../../lib/requests";
 import { Badge, Button, DateTime, ErrorNotice, useApi } from "../../components/ui";
 import { Card } from "../../components/ui/card/card";
@@ -49,7 +50,7 @@ export function AuditExportSettingsPage({ session }: { session: Session }) {
     try {
       const r = await api<{ ok: boolean; error: string | null }>(`${path}/test`, { method: "POST", signal: request.signal });
       if (!mounted.current || request.signal.aborted) return;
-      void client.invalidateQueries({ queryKey: ["api"] });
+      void invalidateApiPaths(client, [path]);
       if (r.ok) toast.success("Test delivery accepted by the receiver."); else toast.error(`Test delivery failed: ${errorText(r.error)}`);
     } catch (error) {
       if (mounted.current && !request.signal.aborted && !(error instanceof DOMException && error.name === "AbortError")) toast.error(error instanceof Error ? error.message : "Test delivery failed.");

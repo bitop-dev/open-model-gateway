@@ -190,12 +190,6 @@
         "src/components/ui/meter/meter.tsx": "5cede48e30c0beb255eded0841dbcbb71ac2d939c62c3cbfbcb3d25800a24298"
       }
     },
-    "number-input": {
-      "files": {
-        "src/components/ui/number-input/number-input.module.css": "b76075895383b1ae5d10595d278a2e88fe37bbece1658bffb6983b91e8f72ef9",
-        "src/components/ui/number-input/number-input.tsx": "1206be4854ccc49da7d302203deee35b1c17e4790494b42a9bc297fb2be18e6d"
-      }
-    },
     "page-header": {
       "files": {
         "src/components/ui/page-header/page-header.module.css": "ac0a7970b38b060f05212adbc46ab7bb5c30851e6b648730186bc0b5809bb0a3",

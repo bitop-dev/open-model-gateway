@@ -23,6 +23,8 @@ import { useId, useLayoutEffect, useRef, useState } from "react";
 import { useQueryClient } from "@tanstack/react-query";
 import { Plus } from "lucide-react";
 import { api, platformPath, type Session } from "../lib/api";
+import { invalidateApiPaths } from "../lib/query-invalidation";
+import { copyGuardedSecret } from "../lib/clipboard";
 import {
   adminTokenAllowlistSummary, adminTokenCidrError, adminTokenExpiryDefault, adminTokenExpiryError,
   adminTokenNameError, adminTokenPill, adminTokenScopes, adminTokenScopesError, adminTokenStatus,
@@ -136,7 +138,7 @@ export function CreateAdminTokenDialog({ session, onClose }: { session: Session;
       if (!lifetime.current.mounted || lifetime.current.closed || copyGeneration.current !== generation) return;
       if (typeof created?.token !== "string" || !created.token) throw new Error("No token was returned. Check the list before trying again.");
       succeeded.current = true;
-      void client.invalidateQueries({ queryKey: ["api"] });
+      void invalidateApiPaths(client, [adminTokensPath]);
       setResult(created);
     } catch (caught) {
       if (request.signal.aborted || copyGeneration.current !== generation) return;
@@ -146,11 +148,9 @@ export function CreateAdminTokenDialog({ session, onClose }: { session: Session;
   async function copySecret() {
     if (lifetime.current.closed || copyGeneration.current !== displayedGeneration || !result) return;
     setCopyFailed(false);
-    try {
-      await navigator.clipboard.writeText(result.token);
-      if (copyGeneration.current !== displayedGeneration) return;
-      setCopied(true);
-    } catch { if (copyGeneration.current === displayedGeneration) setCopyFailed(true); }
+    const outcome = await copyGuardedSecret(result.token, () => !lifetime.current.closed && copyGeneration.current === displayedGeneration);
+    if (outcome === "copied") setCopied(true);
+    else if (outcome === "failed") setCopyFailed(true);
   }
   const close = (navigated = false) => { if (!busy) { lifetime.current.closed = true; copyGeneration.current++; controller.current?.abort(); setResult(undefined); onClose(navigated); } };
   if (result) return <Dialog open title="Save your admin API token" description="Use it from your script or automation. It can't sign in to this dashboard." onOpenChange={open => { if (!open) close(); }}

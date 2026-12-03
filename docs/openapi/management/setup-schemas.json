@@ -1239,6 +1239,9 @@
         "provider_name": {
           "type": "string"
         },
+        "provider": {
+          "type": "string"
+        },
         "upstream_model": {
           "type": "string"
         },
@@ -1250,6 +1253,234 @@
         },
         "document_input": {
           "type": "boolean"
+        },
+        "connection_enabled": {
+          "type": "boolean"
+        },
+        "region": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "protocols": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "workload": {
+          "enum": [
+            "generation",
+            "embeddings",
+            "images",
+            "audio_transcriptions",
+            "audio_speech",
+            "rerank",
+            "systemone",
+            "realtime",
+            "videos",
+            "batches"
+          ]
+        },
+        "residency": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "data_policy": {
+          "type": "object",
+          "properties": {
+            "data_collection": {
+              "enum": [
+                "allow",
+                "deny",
+                "unknown"
+              ]
+            },
+            "basis": {
+              "enum": [
+                "current_configuration",
+                "not_configured"
+              ]
+            }
+          },
+          "required": [
+            "data_collection",
+            "basis"
+          ],
+          "additionalProperties": false
+        },
+        "price": {
+          "anyOf": [
+            {
+              "$ref": "#/components/schemas/SetupPriceBrief"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "features": {
+          "type": "array",
+          "items": {
+            "enum": [
+              "cache_pricing",
+              "prompt_size_tiers",
+              "openrouter_free_variant"
+            ]
+          }
+        },
+        "routing": {
+          "type": "object",
+          "properties": {
+            "priority": {
+              "type": "integer",
+              "minimum": -2147483648,
+              "maximum": 2147483647
+            },
+            "weight": {
+              "type": "integer",
+              "minimum": -2147483648,
+              "maximum": 2147483647
+            },
+            "residency": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "failure_threshold": {
+              "type": "integer",
+              "minimum": -2147483648,
+              "maximum": 2147483647
+            },
+            "cooldown_seconds": {
+              "type": "integer",
+              "minimum": -2147483648,
+              "maximum": 2147483647
+            }
+          },
+          "required": [
+            "priority",
+            "weight",
+            "residency",
+            "failure_threshold",
+            "cooldown_seconds"
+          ],
+          "additionalProperties": false
+        },
+        "health": {
+          "type": "object",
+          "properties": {
+            "consecutive_failures": {
+              "type": "integer"
+            },
+            "open_until": {
+              "anyOf": [
+                {
+                  "type": "string",
+                  "format": "date-time"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "last_observed_at": {
+              "anyOf": [
+                {
+                  "type": "string",
+                  "format": "date-time"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "circuit": {
+              "type": "string",
+              "enum": [
+                "closed",
+                "open",
+                "half_open"
+              ],
+              "description": "The circuit at `as_of`: `open` while cooling down, `half_open` once the cooldown has passed (one request decides)."
+            },
+            "cooling_until": {
+              "anyOf": [
+                {
+                  "type": "string",
+                  "format": "date-time"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "While `open`: when the cooldown ends. Otherwise null."
+            },
+            "probe_in_progress": {
+              "type": "boolean",
+              "description": "A request holds the half-open route's unexpired probe slot."
+            },
+            "probe_until": {
+              "anyOf": [
+                {
+                  "type": "string",
+                  "format": "date-time"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "While a probe is in progress: when its slot ends at the latest. Otherwise null."
+            },
+            "reopen_count": {
+              "type": "integer",
+              "minimum": 0,
+              "description": "Openings since the route last served a complete success; each doubles the next cooldown, capped."
+            },
+            "observation": {
+              "type": "string",
+              "enum": [
+                "none",
+                "stale",
+                "current"
+              ],
+              "description": "`none`: never observed; `stale`: not observed for 600 s (the route may have had no traffic); `current` otherwise."
+            },
+            "as_of": {
+              "type": "string",
+              "format": "date-time",
+              "description": "The time the states above were computed."
+            }
+          },
+          "required": [
+            "consecutive_failures",
+            "open_until",
+            "last_observed_at",
+            "circuit",
+            "cooling_until",
+            "probe_in_progress",
+            "probe_until",
+            "reopen_count",
+            "observation",
+            "as_of"
+          ],
+          "additionalProperties": false
         },
         "video": {
           "oneOf": [
@@ -1291,10 +1522,21 @@
         "model_public_name",
         "provider_connection_id",
         "provider_name",
+        "provider",
         "upstream_model",
         "enabled",
         "image_input",
         "document_input",
+        "connection_enabled",
+        "region",
+        "protocols",
+        "workload",
+        "residency",
+        "data_policy",
+        "price",
+        "features",
+        "routing",
+        "health",
         "video"
       ],
       "additionalProperties": false

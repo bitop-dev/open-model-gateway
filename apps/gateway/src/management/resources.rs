@@ -720,7 +720,7 @@ pub(super) fn platform_routes() -> Router<Store> {
         )
         .route(
             "/api/v1/platform/deployments",
-            get(deployments).post(create_deployment),
+            get(super::models_ux::deployments).post(create_deployment),
         )
         .route(
             "/api/v1/platform/deployments/{id}",
@@ -784,16 +784,6 @@ struct CatalogQuery {
     q: Option<String>,
     enabled: Option<bool>,
 }
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct DeploymentQuery {
-    limit: Option<i64>,
-    offset: Option<i64>,
-    q: Option<String>,
-    enabled: Option<bool>,
-    model_id: Option<Uuid>,
-    provider_connection_id: Option<Uuid>,
-}
 pub(super) fn search(q: Option<&str>) -> Result<Option<&str>, ApiError> {
     if q.is_some_and(|s| s.chars().count() > 200) {
         return Err(invalid());
@@ -854,21 +844,6 @@ pub(super) const DIRECT_WORKSPACES: &str = "(SELECT count(*) FROM workspace_mode
 /// model `m` through their default catalogs (every type when none does).
 /// Overrides and local/key limits are not considered.
 pub(super) const APPLICABLE_TYPE_TOKENS_PER_MINUTE: &str = "(SELECT min(t) FROM (SELECT tp.tokens_per_minute t FROM workspace_type_policies tp WHERE NOT EXISTS(SELECT 1 FROM workspace_type_catalogs wtc JOIN catalog_models cm ON cm.catalog_id=wtc.catalog_id WHERE cm.model_id=m.id) OR EXISTS(SELECT 1 FROM workspace_type_catalogs wtc JOIN catalog_models cm ON cm.catalog_id=wtc.catalog_id WHERE cm.model_id=m.id AND wtc.kind=tp.kind)) limits)";
-async fn deployments(
-    State(s): State<Store>,
-    Extension(u): Extension<ManagementPrincipal>,
-    Query(p): Query<DeploymentQuery>,
-) -> ApiResult {
-    let mut tx = catalog_tx(&s, &u, false).await?;
-    let (l, o) = Page {
-        limit: p.limit,
-        offset: p.offset,
-    }
-    .bounds()?;
-    let data:Vec<Value>=sqlx::query_scalar(&format!("SELECT jsonb_build_object('id',d.id,'model_id',d.model_id,'model_public_name',m.public_name,'provider_connection_id',d.provider_connection_id,'provider_name',p.name,'upstream_model',d.upstream_model,'enabled',d.enabled,'image_input',d.image_input,'document_input',d.document_input,'video',{}) FROM deployments d JOIN models m ON m.id=d.model_id JOIN provider_connections p ON p.id=d.provider_connection_id WHERE ($3::text IS NULL OR strpos(lower(d.upstream_model),lower($3))>0) AND ($4::boolean IS NULL OR d.enabled=$4) AND ($5::uuid IS NULL OR d.model_id=$5) AND ($6::uuid IS NULL OR d.provider_connection_id=$6) ORDER BY d.created_at,d.id LIMIT $1 OFFSET $2", super::deployment_video::VIDEO_JSON)).bind(l).bind(o).bind(search(p.q.as_deref())?).bind(p.enabled).bind(p.model_id).bind(p.provider_connection_id).fetch_all(&mut *tx).await?;
-    tx.commit().await?;
-    Ok(Json(json!({"data":data})))
-}
 async fn detail(s: &Store, u: &impl Actor, id: Uuid, query: &str) -> ApiResult {
     let mut tx = catalog_tx(s, u, false).await?;
     let v: Value = sqlx::query_scalar(query)

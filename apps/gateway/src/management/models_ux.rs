@@ -180,15 +180,104 @@ fn governance_money(v: &str) -> Result<i64, ApiError> {
     }
     v.parse().map_err(|_| invalid())
 }
-pub(super) async fn deployment_detail(
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct DeploymentQuery {
+    limit: Option<i64>,
+    offset: Option<i64>,
+    q: Option<String>,
+    enabled: Option<bool>,
+    model_id: Option<Uuid>,
+    provider_connection_id: Option<Uuid>,
+}
+
+pub(super) async fn deployments(
     State(s): State<Store>,
     Extension(u): Extension<ManagementPrincipal>,
-    Path(id): Path<Uuid>,
+    Query(p): Query<DeploymentQuery>,
 ) -> ApiResult {
     let mut tx = resources::catalog_tx(&s, &u, false).await?;
-    let (mut v, provider): (Value, String) = sqlx::query_as(&format!("SELECT jsonb_build_object('id',d.id,'model_id',d.model_id,'model_public_name',m.public_name,'provider_connection_id',d.provider_connection_id,'provider_name',p.name,'provider',p.provider,'upstream_model',d.upstream_model,'enabled',d.enabled,'image_input',d.image_input,'document_input',d.document_input,'video',{VIDEO},'connection_enabled',p.enabled,'region',p.region,'protocols',m.supported_protocols,'workload',{WORKLOAD},'residency',(SELECT r.residency FROM deployment_routing r WHERE r.deployment_id=d.id)),p.provider FROM deployments d JOIN models m ON m.id=d.model_id JOIN provider_connections p ON p.id=d.provider_connection_id WHERE d.id=$1", VIDEO = super::deployment_video::VIDEO_JSON)).bind(id).fetch_optional(&mut *tx).await?.ok_or_else(missing)?;
-    let mut price: Option<Value> = sqlx::query_scalar("SELECT jsonb_build_object('id',id,'pricing_version',pricing_version,'created_at',created_at,'input_microusd_per_million',input_microusd_per_million::text,'output_microusd_per_million',output_microusd_per_million::text,'cache_pricing',cache_pricing,'price_lines',price_lines,'max_units',max_units,'batch_price_lines',batch_price_lines,'input_token_limit',input_token_limit,'output_token_limit',output_token_limit) FROM deployment_prices WHERE deployment_id=$1 ORDER BY created_at DESC,id DESC LIMIT 1").bind(id).fetch_optional(&mut *tx).await?;
+    let (l, o) = Page {
+        limit: p.limit,
+        offset: p.offset,
+    }
+    .bounds()?;
+    // Include each deployment's latest price, connection metadata, routing and
+    // health in one query so Models/Pricing tables avoid per-route waterfalls.
+    let sql = format!(
+        "SELECT jsonb_build_object(\
+            'id',d.id,\
+            'model_id',d.model_id,\
+            'model_public_name',m.public_name,\
+            'provider_connection_id',d.provider_connection_id,\
+            'provider_name',p.name,\
+            'provider',p.provider,\
+            'upstream_model',d.upstream_model,\
+            'enabled',d.enabled,\
+            'image_input',d.image_input,\
+            'document_input',d.document_input,\
+            'video',{VIDEO},\
+            'connection_enabled',p.enabled,\
+            'region',p.region,\
+            'protocols',m.supported_protocols,\
+            'workload',{WORKLOAD},\
+            'residency',r.residency,\
+            'routing',jsonb_build_object('priority',coalesce(r.priority,0),'weight',coalesce(r.weight,1),'residency',r.residency,'failure_threshold',coalesce(r.failure_threshold,3),'cooldown_seconds',coalesce(r.cooldown_seconds,30)),\
+            'health',{HEALTH}\
+        ),p.provider,lp.price \
+        FROM deployments d \
+        JOIN models m ON m.id=d.model_id \
+        JOIN provider_connections p ON p.id=d.provider_connection_id \
+        LEFT JOIN deployment_routing r ON r.deployment_id=d.id \
+        LEFT JOIN deployment_health h ON h.deployment_id=d.id \
+        LEFT JOIN LATERAL (\
+            SELECT jsonb_build_object(\
+                'id',dp.id,\
+                'pricing_version',dp.pricing_version,\
+                'created_at',dp.created_at,\
+                'input_microusd_per_million',dp.input_microusd_per_million::text,\
+                'output_microusd_per_million',dp.output_microusd_per_million::text,\
+                'cache_pricing',dp.cache_pricing,\
+                'price_lines',dp.price_lines,\
+                'max_units',dp.max_units,\
+                'batch_price_lines',dp.batch_price_lines,\
+                'input_token_limit',dp.input_token_limit,\
+                'output_token_limit',dp.output_token_limit\
+            ) AS price \
+            FROM deployment_prices dp \
+            WHERE dp.deployment_id=d.id \
+            ORDER BY dp.created_at DESC,dp.id DESC \
+            LIMIT 1\
+        ) lp ON true \
+        WHERE ($3::text IS NULL OR strpos(lower(d.upstream_model),lower($3))>0) \
+          AND ($4::boolean IS NULL OR d.enabled=$4) \
+          AND ($5::uuid IS NULL OR d.model_id=$5) \
+          AND ($6::uuid IS NULL OR d.provider_connection_id=$6) \
+        ORDER BY d.created_at,d.id LIMIT $1 OFFSET $2",
+        VIDEO = super::deployment_video::VIDEO_JSON,
+        HEALTH = crate::routing::HEALTH_VIEW_SQL.as_str(),
+    );
+    let rows: Vec<(Value, String, Option<Value>)> = sqlx::query_as(&sql)
+        .bind(l)
+        .bind(o)
+        .bind(search(p.q.as_deref())?)
+        .bind(p.enabled)
+        .bind(p.model_id)
+        .bind(p.provider_connection_id)
+        .fetch_all(&mut *tx)
+        .await?;
     tx.commit().await?;
+    let data: Vec<Value> = rows
+        .into_iter()
+        .map(|(mut v, provider, price)| {
+            enrich_deployment(&mut v, &provider, price);
+            v
+        })
+        .collect();
+    Ok(Json(json!({"data":data})))
+}
+
+pub(super) fn enrich_deployment(v: &mut Value, provider: &str, mut price: Option<Value>) {
     if let Some(p) = price.as_mut() {
         governance::prices::add_display(p);
     }
@@ -215,9 +304,21 @@ pub(super) async fn deployment_detail(
     {
         features.push("openrouter_free_variant");
     }
-    v["data_policy"] = super::requests::data_policy(&provider);
+    v["data_policy"] = super::requests::data_policy(provider);
     v["price"] = price.unwrap_or(Value::Null);
     v["features"] = json!(features);
+}
+
+pub(super) async fn deployment_detail(
+    State(s): State<Store>,
+    Extension(u): Extension<ManagementPrincipal>,
+    Path(id): Path<Uuid>,
+) -> ApiResult {
+    let mut tx = resources::catalog_tx(&s, &u, false).await?;
+    let (mut v, provider): (Value, String) = sqlx::query_as(&format!("SELECT jsonb_build_object('id',d.id,'model_id',d.model_id,'model_public_name',m.public_name,'provider_connection_id',d.provider_connection_id,'provider_name',p.name,'provider',p.provider,'upstream_model',d.upstream_model,'enabled',d.enabled,'image_input',d.image_input,'document_input',d.document_input,'video',{VIDEO},'connection_enabled',p.enabled,'region',p.region,'protocols',m.supported_protocols,'workload',{WORKLOAD},'residency',(SELECT r.residency FROM deployment_routing r WHERE r.deployment_id=d.id)),p.provider FROM deployments d JOIN models m ON m.id=d.model_id JOIN provider_connections p ON p.id=d.provider_connection_id WHERE d.id=$1", VIDEO = super::deployment_video::VIDEO_JSON)).bind(id).fetch_optional(&mut *tx).await?.ok_or_else(missing)?;
+    let price: Option<Value> = sqlx::query_scalar("SELECT jsonb_build_object('id',id,'pricing_version',pricing_version,'created_at',created_at,'input_microusd_per_million',input_microusd_per_million::text,'output_microusd_per_million',output_microusd_per_million::text,'cache_pricing',cache_pricing,'price_lines',price_lines,'max_units',max_units,'batch_price_lines',batch_price_lines,'input_token_limit',input_token_limit,'output_token_limit',output_token_limit) FROM deployment_prices WHERE deployment_id=$1 ORDER BY created_at DESC,id DESC LIMIT 1").bind(id).fetch_optional(&mut *tx).await?;
+    tx.commit().await?;
+    enrich_deployment(&mut v, &provider, price);
     Ok(Json(v))
 }
 #[derive(Deserialize)]

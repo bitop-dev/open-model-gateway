@@ -54,9 +54,7 @@ const self = "apps/web/src/lib/browser-requests.test.ts";
 
 /** Reviewed non-literal request URLs: "file | callee | first argument" and why it stays relative. */
 const PINNED_REQUESTS: Record<string, string> = {
-  "src/lib/api.ts | fetch | path": "api() refuses any path that does not start with /api/v1/ or contains :// (api.test.ts)",
-  "src/lib/files.ts | fetch | `${wsPath(ws)}/files/upload`": "wsPath() is /api/v1/workspaces/<id>",
-  "src/lib/settings.ts | fetch | logoPath": "logoPath is a /api/v1 template constant",
+  "src/lib/api.ts | fetch | path": "api() and apiUpload() refuse any path that does not start with /api/v1/ or contains :// (api.test.ts)",
   "src/lib/subject-export.ts | fetch | path": "downloadExport() refuses any path that does not start with /api/v1/",
   "src/lib/usage-export.ts | fetch | `${wsPath(workspace)}/usage-export?${params}`": "wsPath() is /api/v1/workspaces/<id>",
 };

@@ -4,7 +4,7 @@
  * inputs and outputs, and user files.
  * Contents are never shown in the page; downloads are opaque attachments.
  */
-import { ApiError, csrfCookie, trackRequest, wsPath } from "./api";
+import { ApiError, apiUpload, wsPath } from "./api";
 
 export type FilePurpose = "batch" | "batch_output" | "user_data" | "vision" | "assistants" | "evals";
 export type GatewayFile = { id: string; filename: string; purpose: FilePurpose; bytes: number; content_type: string | null; created_at: string; expires_at: string | null; status: "processed"; mine: boolean; via_key: boolean };
@@ -50,23 +50,8 @@ export function uploadErrorText(error: unknown): string {
  * browser; the gateway stores it encrypted as it arrives.
  */
 export async function uploadFile(ws: string, purpose: FilePurpose, file: File, signal?: AbortSignal): Promise<GatewayFile> {
-  const csrf = csrfCookie(document.cookie);
-  if (!csrf) throw new ApiError(403, "csrf_missing", "Your security token is missing. Reload this page and sign in again.");
   const form = new FormData();
   form.append("purpose", purpose);
   form.append("file", file, file.name);
-  const tracked = trackRequest(signal);
-  try {
-    let response: Response;
-    try { response = await fetch(`${wsPath(ws)}/files/upload`, { method: "POST", headers: { Accept: "application/json", "X-CSRF-Token": csrf }, body: form, credentials: "same-origin", cache: "no-store", redirect: "error", signal: tracked.signal }); }
-    catch (error) { if (tracked.signal.aborted) throw error; throw new ApiError(0, "network_error", "Cannot reach the gateway. Check your connection and try again."); }
-    let body: unknown; try { body = await response.json(); } catch { body = undefined; }
-    tracked.signal.throwIfAborted();
-    if (response.status === 401) window.dispatchEvent(new Event("omg:unauthorized"));
-    if (!response.ok) {
-      const error = body && typeof body === "object" && "error" in body && body.error && typeof body.error === "object" ? body.error as Record<string, unknown> : {};
-      throw new ApiError(response.status, typeof error.code === "string" ? error.code : "request_failed", typeof error.message === "string" ? error.message : `Upload failed (${response.status}).`, typeof error.reason === "string" ? error.reason : undefined);
-    }
-    return body as GatewayFile;
-  } finally { tracked.release(); }
+  return apiUpload<GatewayFile>(`${wsPath(ws)}/files/upload`, { method: "POST", body: form, signal });
 }

@@ -3,7 +3,7 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context, Result, ensure};
 use axum::{
     extract::Request,
-    http::{Method, StatusCode, header},
+    http::{HeaderValue, Method, StatusCode, header},
     response::{IntoResponse, Response},
 };
 use percent_encoding::percent_decode_str;
@@ -13,7 +13,10 @@ use tower_http::services::{ServeDir, ServeFile};
 /// Only point this at a trusted frontend build directory, never the repository root.
 #[derive(Clone)]
 pub struct WebAssets {
-    directory: PathBuf,
+    index_path: PathBuf,
+    index: ServeFile,
+    files: ServeDir,
+    navigation: ServeDir<ServeFile>,
 }
 
 impl WebAssets {
@@ -22,16 +25,27 @@ impl WebAssets {
             .canonicalize()
             .context("GATEWAY_WEB_DIR does not exist")?;
         ensure!(directory.is_dir(), "GATEWAY_WEB_DIR must be a directory");
+        let index_path = directory.join("index.html");
         ensure!(
-            directory.join("index.html").is_file(),
+            index_path.is_file(),
             "GATEWAY_WEB_DIR must contain index.html; run `npm run build:web` first"
         );
-        Ok(Self { directory })
+        let index = ServeFile::new(&index_path);
+        let files = ServeDir::new(&directory).append_index_html_on_directories(false);
+        let navigation = files.clone().fallback(index.clone());
+        Ok(Self {
+            index_path,
+            index,
+            files,
+            navigation,
+        })
     }
 
     /// Readiness: the loaded build has not been removed or unmounted.
-    pub fn is_intact(&self) -> bool {
-        self.directory.join("index.html").is_file()
+    pub async fn is_intact(&self) -> bool {
+        tokio::fs::metadata(&self.index_path)
+            .await
+            .is_ok_and(|metadata| metadata.is_file())
     }
 
     pub async fn serve(&self, request: Request) -> Response {
@@ -51,12 +65,15 @@ impl WebAssets {
             return super::http::not_found();
         }
         if !matches!(*request.method(), Method::GET | Method::HEAD) {
-            return StatusCode::METHOD_NOT_ALLOWED.into_response();
+            return (
+                StatusCode::METHOD_NOT_ALLOWED,
+                [(header::ALLOW, HeaderValue::from_static("GET, HEAD"))],
+            )
+                .into_response();
         }
 
-        let index = ServeFile::new(self.directory.join("index.html"));
         if path == "/" {
-            return match index.oneshot(request).await {
+            return match self.index.clone().oneshot(request).await {
                 Ok(response) => response.into_response(),
                 Err(never) => match never {},
             };
@@ -70,19 +87,34 @@ impl WebAssets {
                     .split(',')
                     .any(|part| part.trim().split(';').next() == Some("text/html"))
             });
+        let is_hashed_asset = segments.first() == Some(&"assets") && segments.len() >= 2;
         let is_asset = segments.first() == Some(&"assets")
             || segments.iter().any(|segment| segment.contains('.'));
-        let files = ServeDir::new(&self.directory).append_index_html_on_directories(false);
         if is_navigation && !is_asset {
-            match files.fallback(index).oneshot(request).await {
+            match self.navigation.clone().oneshot(request).await {
                 Ok(response) => response.into_response(),
                 Err(never) => match never {},
             }
         } else {
-            match files.oneshot(request).await {
+            let mut response = match self.files.clone().oneshot(request).await {
                 Ok(response) => response.into_response(),
                 Err(never) => match never {},
+            };
+            // Content-hashed Vite bundles under /assets/* are safe to cache
+            // immutably on success; errors, index.html and root files stay no-store.
+            if is_hashed_asset
+                && matches!(
+                    response.status(),
+                    StatusCode::OK | StatusCode::PARTIAL_CONTENT | StatusCode::NOT_MODIFIED
+                )
+            {
+                response.headers_mut().insert(
+                    header::CACHE_CONTROL,
+                    HeaderValue::from_static("public, max-age=31536000, immutable"),
+                );
+                response.extensions_mut().insert(super::http::PublicCache);
             }
+            response
         }
     }
 }
@@ -275,11 +307,26 @@ mod tests {
                 .unwrap()
                 .contains("javascript")
         );
+        assert_eq!(
+            response.headers()[header::CACHE_CONTROL],
+            "public, max-age=31536000, immutable"
+        );
+        let response = app
+            .clone()
+            .oneshot(request("/assets/app.js", Method::HEAD, "*/*"))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(
+            response.headers()[header::CACHE_CONTROL],
+            "public, max-age=31536000, immutable"
+        );
         let response = app
             .oneshot(request("/workspaces/example", Method::HEAD, "text/html"))
             .await
             .unwrap();
         assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(response.headers()[header::CACHE_CONTROL], "no-store");
         assert!(
             to_bytes(response.into_body(), 4096)
                 .await
@@ -336,6 +383,11 @@ mod tests {
                 .await
                 .unwrap();
             assert_eq!(response.status(), StatusCode::NOT_FOUND, "{path}");
+            assert_eq!(
+                response.headers()[header::CACHE_CONTROL],
+                "no-store",
+                "{path}"
+            );
         }
         let response = app
             .clone()
@@ -347,11 +399,32 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(response.status(), StatusCode::NOT_FOUND);
-        let response = app
-            .oneshot(request("/workspaces/example", Method::POST, "text/html"))
-            .await
-            .unwrap();
-        assert_eq!(response.status(), StatusCode::METHOD_NOT_ALLOWED);
+        assert_eq!(response.headers()[header::CACHE_CONTROL], "no-store");
+        for path in ["/workspaces/example", "/assets/app.js"] {
+            let response = app
+                .clone()
+                .oneshot(request(path, Method::POST, "text/html"))
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::METHOD_NOT_ALLOWED, "{path}");
+            assert_eq!(response.headers()[header::ALLOW], "GET, HEAD", "{path}");
+            assert_eq!(
+                response.headers()[header::CACHE_CONTROL],
+                "no-store",
+                "{path}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn readiness_tracks_whether_index_remains_present() {
+        let directory = tempfile::tempdir().unwrap();
+        let index = directory.path().join("index.html");
+        std::fs::write(&index, "<!doctype html><title>Gateway</title>").unwrap();
+        let assets = WebAssets::load(directory.path()).unwrap();
+        assert!(assets.is_intact().await);
+        std::fs::remove_file(&index).unwrap();
+        assert!(!assets.is_intact().await);
     }
 
     /// The built SPA's root icons (`apps/web/public`: favicon.svg, favicon.ico,
@@ -378,6 +451,11 @@ mod tests {
                     .unwrap();
                 assert_eq!(response.status(), StatusCode::OK, "{path}");
                 assert_eq!(response.headers()[header::CONTENT_TYPE], kind, "{path}");
+                assert_eq!(
+                    response.headers()[header::CACHE_CONTROL],
+                    "no-store",
+                    "{path}"
+                );
                 assert_eq!(
                     to_bytes(response.into_body(), 4096).await.unwrap().as_ref(),
                     body,

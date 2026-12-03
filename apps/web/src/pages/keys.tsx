@@ -19,6 +19,8 @@ import { useQueryClient } from "@tanstack/react-query";
 import { KeyRound, Plus, X } from "lucide-react";
 import { InferenceBaseField } from "../components/inference-base-url";
 import { api, wsPath, type Grant, type OneTimeToken, type ServiceAccount } from "../lib/api";
+import { invalidateApiPaths, invalidationForWritePath } from "../lib/query-invalidation";
+import { copyGuardedSecret } from "../lib/clipboard";
 import { permissions, type DashboardSearch } from "../lib/permissions";
 import { ownKeyHelp } from "../lib/access";
 import { expiryField } from "../lib/forms";
@@ -230,15 +232,16 @@ export function CreateKeyDialog({ session, workspace, options, accounts, onClose
       const days = Number(presetChoiceText(expiry).trim());
       // Limits are validated and stored with the key in one transaction: any rejection creates nothing. Nothing set = inherit.
       const limits = anyLimit ? limitsBody(draftLimits(draft)) : {};
-      const created = await api<OneTimeToken & { policy?: Policy | null }>(`${wsPath(workspace.id)}/keys`, { method: "POST", body: { name: name.trim(), expires_in_days: days, ...ids, ...(owner === "service" ? { service_account_id: account } : {}), ...limits } });
+      const keysPath = `${wsPath(workspace.id)}/keys`;
+      const created = await api<OneTimeToken & { policy?: Policy | null }>(keysPath, { method: "POST", body: { name: name.trim(), expires_in_days: days, ...ids, ...(owner === "service" ? { service_account_id: account } : {}), ...limits } });
       // Any 2xx may have created a key: refresh the list before validating the token.
-      void client.invalidateQueries({ queryKey: ["api"] });
+      void invalidateApiPaths(client, invalidationForWritePath(keysPath).paths);
       if (typeof created?.token !== "string" || !created.token) throw new Error("No token was returned. Check the list before trying again.");
       succeeded.current = true;
       if (!creationLifetime.current.mounted || creationLifetime.current.closed || copyGeneration.current !== generation) return;
       setResult({ id: created.id, token: created.token, policy: created.policy ?? null });
     } catch (caught) {
-      if (issuanceRefusal(caught)) void client.invalidateQueries({ queryKey: ["api"] });
+      if (issuanceRefusal(caught)) void invalidateApiPaths(client, invalidationForWritePath(`${wsPath(workspace.id)}/keys`).paths);
       if (!creationLifetime.current.mounted || creationLifetime.current.closed || copyGeneration.current !== generation) return;
       const placed = rejectionErrors(caught, draft);
       if (placed) { setRejected(placed); setError(new Error("The key wasn't created: a limit isn't allowed here. See the highlighted field.")); }
@@ -247,12 +250,9 @@ export function CreateKeyDialog({ session, workspace, options, accounts, onClose
     finally { inFlight.current = false; if (creationLifetime.current.mounted) setBusy(false); }
   }
   async function copySecret() {
-    if (creationLifetime.current.closed || copyGeneration.current !== displayedGeneration || !result) return;
-    try {
-      await navigator.clipboard.writeText(result.token);
-      if (copyGeneration.current !== displayedGeneration) return;
-      setCopied(true); toast.success("Copied", "Clear your clipboard after storing the key.");
-    } catch { if (copyGeneration.current === displayedGeneration) toast.error("Clipboard unavailable", "Select and copy the key manually."); }
+    const outcome = await copyGuardedSecret(result?.token, () => !creationLifetime.current.closed && copyGeneration.current === displayedGeneration);
+    if (outcome === "copied") { setCopied(true); toast.success("Copied", "Clear your clipboard after storing the key."); }
+    else if (outcome === "failed") toast.error("Clipboard unavailable", "Select and copy the key manually.");
   }
   const close = (navigated = false) => { if (!busy) { creationLifetime.current.closed = true; copyGeneration.current++; setResult(undefined); onClose(navigated); } };
   if (result) return <Dialog open title="Save your API key" description="Use it in your code to call models in this workspace. It can't sign in to this dashboard." onOpenChange={open => { if (!open) close(); }}

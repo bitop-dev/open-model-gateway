@@ -17,6 +17,7 @@
 import { useEffect, useRef, useState } from "react";
 import { useQueryClient } from "@tanstack/react-query";
 import { api, platformPath, type Session } from "../../lib/api";
+import { invalidateApiPaths, invalidationForWritePath } from "../../lib/query-invalidation";
 import type { Policy } from "../../lib/governance";
 import { draftErrors, draftLimits, draftOf, hasErrors, limitsBody, limitsOf, limitsSaveError, sameDraft, type LimitsDraft } from "../../lib/limits";
 import { Button, ErrorNotice, Stack, useApi } from "../../components/ui";
@@ -74,10 +75,10 @@ function ScopeTab({ scope, writable, onDirtyChange }: { scope: typeof limitScope
     setBusy(true); setError(undefined);
     try {
       await api(scope.path, { method: "PUT", body: limitsBody(draftLimits(form), true) });
-      await client.invalidateQueries({ queryKey: ["api"] });
+      await invalidateApiPaths(client, invalidationForWritePath(scope.path).paths);
       setEdits(undefined);
       toast.success("Limits saved", scope.label);
-    } catch (caught) { setError(limitsSaveError(caught)); void client.invalidateQueries({ queryKey: ["api"] }); }
+    } catch (caught) { setError(limitsSaveError(caught)); void invalidateApiPaths(client, invalidationForWritePath(scope.path).paths); }
     finally { setBusy(false); }
   }
   if (q.isError) return <ErrorNotice error={q.error} retry={() => void q.refetch()} />;

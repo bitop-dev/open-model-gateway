@@ -6,6 +6,7 @@
  * disable, revoke) on the key's own page or its confirmation dialog.
  */
 import type { WorkspaceKind } from "./api";
+import { pluralFormatted } from "./text";
 
 export type Severity = "high" | "medium" | "low";
 export type FindingCode = "no_expiry" | "expiry_beyond_max" | "no_limits" | "no_budget" | "owner_lost_access" | "unused" | "never_used" | "broad_model_access" | "not_rotated";
@@ -23,19 +24,18 @@ const rank: Record<Severity, number> = { high: 3, medium: 2, low: 1 };
 export const compareSeverity = (a: Severity, b: Severity) => rank[b] - rank[a];
 
 export const findingLabels: Record<FindingCode, string> = { no_expiry: "No expiry", expiry_beyond_max: "Expiry too long", no_limits: "No limits", no_budget: "No budget", owner_lost_access: "Holder left", unused: "Unused", never_used: "Never used", broad_model_access: "All models", not_rotated: "Not rotated" };
-const plural = (n: number, noun: string) => `${n.toLocaleString("en-US")} ${noun}${n === 1 ? "" : "s"}`;
 /** One short sentence: the tooltip behind a finding badge. */
 export function findingHint(f: Finding, t?: Pick<SafetyThresholds, "max_lifetime_days">): string {
   switch (f.code) {
     case "no_expiry": return "Never expires.";
-    case "expiry_beyond_max": return `Expires in ${plural(f.days ?? 0, "day")}${t ? `; new keys can last at most ${plural(t.max_lifetime_days, "day")}` : ""}.`;
+    case "expiry_beyond_max": return `Expires in ${pluralFormatted(f.days ?? 0, "day")}${t ? `; new keys can last at most ${pluralFormatted(t.max_lifetime_days, "day")}` : ""}.`;
     case "no_limits": return "No budget or rate limit at any level.";
     case "no_budget": return "No spending budget at any level, only rate limits.";
     case "owner_lost_access": return "Its holder is no longer a member here.";
-    case "unused": return `Last used ${plural(f.days ?? 0, "day")} ago.`;
-    case "never_used": return `Never used in ${plural(f.days ?? 0, "day")}.`;
-    case "broad_model_access": return `Can call all ${plural(f.models ?? 0, "model")} here.`;
-    case "not_rotated": return `Secret is ${plural(f.days ?? 0, "day")} old.`;
+    case "unused": return `Last used ${pluralFormatted(f.days ?? 0, "day")} ago.`;
+    case "never_used": return `Never used in ${pluralFormatted(f.days ?? 0, "day")}.`;
+    case "broad_model_access": return `Can call all ${pluralFormatted(f.models ?? 0, "model")} here.`;
+    case "not_rotated": return `Secret is ${pluralFormatted(f.days ?? 0, "day")} old.`;
   }
 }
 

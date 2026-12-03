@@ -4,11 +4,11 @@
  * members see only their own. A refusal is a 429 `key_issuance_limit_exceeded` naming the scope and the wait.
  */
 import { ApiError } from "./api";
+import { plural } from "./text";
 
 export type IssuanceBlock = { used: number; limit: number; next_available_at: string | null };
 export type KeyIssuance = { window_seconds: number; holder: IssuanceBlock; /** Workspace admins only. */ workspace?: IssuanceBlock };
 
-const plural = (n: number, unit: string) => `${n} ${unit}${n === 1 ? "" : "s"}`;
 /** "in 3 hours 5 minutes": the two largest units, rounded up to the minute above a minute. */
 export function retryText(seconds: number): string {
   const total = Math.max(1, Math.ceil(seconds));

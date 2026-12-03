@@ -1,11 +1,10 @@
-import { api } from "../lib/api";
+import { api, platformPath } from "../lib/api";
 import { detailTime } from "../lib/format";
 import { DRAIN_REASON_MAX, drainEndDefault, drainRequestUntil, drainView, type ConnectionDrain, type DeploymentDrain, type Drain } from "../lib/governance";
 import { Button, ErrorNotice, useAction, useApi } from "./ui";
 import { DescriptionList } from "./ui/description-list/description-list";
 import { Inline, Stack } from "./ui/layout/layout";
 
-const platformPath = "/api/v1/platform";
 export const deploymentDrainPath = (id: string) => `${platformPath}/deployments/${encodeURIComponent(id)}/drain`;
 export const connectionDrainPath = (id: string) => `${platformPath}/providers/${encodeURIComponent(id)}/drain`;
 
