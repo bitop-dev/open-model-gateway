@@ -150,7 +150,8 @@ Alerts, key safety, model compare, SCIM, JWKS refresh, metrics and backup toolin
 
 The single-enterprise rebuild: Team, Project and personal workspaces, OIDC platform roles, catalogs, multimodal workloads across five provider families, immutable micro-USD accounting, logs and Admin settings. Migrations `0001` to `0010`. Notes: [`docs/releases/v0.1.0.md`](docs/releases/v0.1.0.md).
 
-[Unreleased]: https://github.com/bitop-dev/open-model-gateway/compare/v0.23.0...HEAD
+[Unreleased]: https://github.com/bitop-dev/open-model-gateway/compare/v0.24.0...HEAD
+[0.24.0]: https://github.com/bitop-dev/open-model-gateway/compare/v0.23.0...v0.24.0
 [0.23.0]: https://github.com/bitop-dev/open-model-gateway/compare/v0.22.0...v0.23.0
 [0.22.0]: https://github.com/bitop-dev/open-model-gateway/compare/v0.21.0...v0.22.0
 [0.21.0]: https://github.com/bitop-dev/open-model-gateway/compare/v0.20.0...v0.21.0
