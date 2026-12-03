@@ -509,6 +509,8 @@ async fn reads_are_bounded_per_key_and_by_the_buffer_before_anything_is_read(poo
         body_bytes: 4 * MIB,
         buffer_bytes: 4 * MIB,
         file_reads_per_key_per_minute: 3,
+        // Pin the UTC-minute window so the two rate-limit requests cannot straddle a minute rollover.
+        pinned_epoch_secs: Some(1_796_312_120),
         ..ImageInputLimits::default()
     };
     let w = files_world(pool, limits).await;
@@ -1043,6 +1045,8 @@ async fn a_request_costs_three_queries_however_many_references_it_holds(pool: Pg
 async fn lookups_are_bounded_per_key_the_same_for_files_that_exist_and_that_do_not(pool: PgPool) {
     let limits = ImageInputLimits {
         file_reads_per_key_per_minute: 5,
+        // Pin the UTC-minute window so the lookup-budget requests cannot straddle a minute rollover.
+        pinned_epoch_secs: Some(1_796_312_120),
         ..ImageInputLimits::default()
     };
     let mut w = files_world(pool, limits).await;
