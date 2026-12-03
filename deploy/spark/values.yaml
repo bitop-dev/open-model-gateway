@@ -37,5 +37,8 @@ cnpg:
       parameters:
         # CNPG rejects a value that exceeds the WAL volume.
         max_wal_size: 512MB
+        # PostgreSQL 17 LLVM JIT loads ~80 MiB of private heap per backend on
+        # OLTP queries; disable it in the 1 GiB Spark demo pod.
+        jit: "off"
   pooler:
     enabled: false
