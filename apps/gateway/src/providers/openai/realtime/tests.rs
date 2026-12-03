@@ -507,3 +507,74 @@ async fn connect_rejects_pre_ack_byte_flood() {
         Some(InferenceError::InvalidUpstream)
     );
 }
+
+#[test]
+fn classify_rejects_duplicate_keys_and_heavy_upstream_json() {
+    for raw in [
+        r#"{"type":"response.done","response":{"id":"r1","status":"completed","usage":{"input_tokens":500,"output_tokens":500},"usage":{"input_tokens":0,"output_tokens":0}}}"#,
+        r#"{"type":"response.created","response":{"id":"r1","id":"r2"}}"#,
+        r#"{"type":"session.updated","session":{"audio":{"input":{"turn_detection":{"type":"server_vad","create_response":true,"create_response":false},"transcription":null}}}}"#,
+        r#"{"type":"error","error":{"type":"invalid_request_error","event_id":"gw_session_init","event_id":"other"}}"#,
+    ] {
+        assert_eq!(
+            classify(raw).err(),
+            Some(InferenceError::InvalidUpstream),
+            "duplicate upstream key must fail closed: {raw}"
+        );
+    }
+
+    // Valid response.done forwards canonical serialized JSON.
+    let raw = "  { \"type\" : \"response.done\", \"response\" : { \"id\" : \"r1\", \"status\" : \"completed\", \"usage\" : { \"input_tokens\" : 1, \"output_tokens\" : 2 } } }  ";
+    match classify(raw).expect("valid response.done") {
+        UpstreamEvent::ResponseDone { text, .. } => {
+            assert_eq!(
+                text,
+                serde_json::from_str::<Value>(raw).unwrap().to_string()
+            );
+        }
+        _ => panic!("expected ResponseDone"),
+    }
+
+    // Structurally heavy JSON within raw wire byte limits must fail closed
+    // before building an oversized Value tree.
+    let mut heavy = String::from(r#"{"type":"session.created","session":{"items":["#);
+    for i in 0..70_000 {
+        if i > 0 {
+            heavy.push(',');
+        }
+        heavy.push_str(r#"{"a":0}"#);
+    }
+    heavy.push_str("]}}");
+    assert!(heavy.len() < MAX_PRE_ACK_BYTES);
+    assert_eq!(
+        classify(&heavy).err(),
+        Some(InferenceError::InvalidUpstream),
+        "heavy upstream JSON must fail closed"
+    );
+}
+
+#[tokio::test]
+async fn connect_rejects_pre_ack_control_frame_flood() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        let (stream, _) = listener.accept().await.unwrap();
+        let mut ws = tokio_tungstenite::accept_async(stream).await.unwrap();
+        let _ = ws.next().await;
+        for _ in 0..=MAX_PRE_ACK_CONTROL_FRAMES {
+            if ws.send(Message::Ping(vec![1u8; 8].into())).await.is_err() {
+                break;
+            }
+        }
+        let _ = ws.send(Message::Text(safe_session_updated().into())).await;
+        let _ = ws.next().await;
+    });
+    let adapter = test_adapter(std::sync::Arc::new(Resolver), format!("http://{addr}/v1"));
+    assert_eq!(
+        adapter
+            .connect_realtime_for_test(&target(), &setup())
+            .await
+            .err(),
+        Some(InferenceError::InvalidUpstream)
+    );
+}

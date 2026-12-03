@@ -38,6 +38,10 @@ const INIT_EVENT_ID: &str = "gw_session_init";
 /// Pre-acknowledgement buffer bounds before `session.updated` arrives.
 const MAX_PRE_ACK_EVENTS: usize = 64;
 const MAX_PRE_ACK_BYTES: usize = 1024 * 1024;
+const MAX_PRE_ACK_CONTROL_FRAMES: usize = 64;
+/// Upper bound on tungstenite's outgoing write buffer so a stalled peer
+/// cannot grow queued replies (such as Pong frames) without limit.
+const MAX_WRITE_BUFFER_BYTES: usize = 1024 * 1024;
 
 /// Validate the connection before resolving credentials.
 fn authorization(adapter: &OpenAiAdapter, target: &Deployment) -> Result<HeaderValue> {
@@ -198,7 +202,8 @@ pub(super) async fn connect(
         .insert(reqwest::header::AUTHORIZATION, auth);
     let config = WebSocketConfig::default()
         .max_message_size(Some(MAX_UPSTREAM_MESSAGE_BYTES))
-        .max_frame_size(Some(MAX_UPSTREAM_MESSAGE_BYTES));
+        .max_frame_size(Some(MAX_UPSTREAM_MESSAGE_BYTES))
+        .max_write_buffer_size(MAX_WRITE_BUFFER_BYTES);
     let connector = if secure {
         Connector::Rustls(tls()?)
     } else {
@@ -223,6 +228,7 @@ pub(super) async fn connect(
     // bounded by count and cumulative raw frame bytes.
     let mut buffered = Vec::new();
     let mut buffered_bytes: usize = 0;
+    let mut pre_ack_control_frames: usize = 0;
     let config;
     loop {
         let message = timeout_at(deadline, upstream.next())
@@ -239,6 +245,10 @@ pub(super) async fn connect(
                 .ok_or(InferenceError::InvalidUpstream)?;
         }
         let Some(event) = classify_message(message)? else {
+            pre_ack_control_frames += 1;
+            if pre_ack_control_frames > MAX_PRE_ACK_CONTROL_FRAMES {
+                return Err(InferenceError::InvalidUpstream);
+            }
             continue;
         };
         match event {
@@ -309,17 +319,28 @@ fn response_id(event: &Value) -> Result<String> {
 
 pub(crate) fn classify(text: &str) -> Result<UpstreamEvent> {
     let peek: Peek = serde_json::from_str(text).map_err(|_| InferenceError::InvalidUpstream)?;
-    let parse = || serde_json::from_str::<Value>(text).map_err(|_| InferenceError::InvalidUpstream);
+    // Measure structural heap weight and reject duplicate keys at any depth
+    // before extracting session, response, error, or billing fields.
+    let parse = || {
+        if !crate::inference::json_weight::within_budget(text.as_bytes()) {
+            return Err(InferenceError::InvalidUpstream);
+        }
+        crate::providers::framing::json(text.as_bytes())
+            .map_err(|_| InferenceError::InvalidUpstream)
+    };
     Ok(match peek.kind.as_ref() {
         "session.created" | "session.updated" => {
             let event = parse()?;
             let safe = session_safe(&event["session"]);
             UpstreamEvent::Session { event, safe }
         }
-        "response.created" => UpstreamEvent::ResponseCreated {
-            response_id: response_id(&parse()?)?,
-            text: text.to_owned(),
-        },
+        "response.created" => {
+            let event = parse()?;
+            UpstreamEvent::ResponseCreated {
+                response_id: response_id(&event)?,
+                text: event.to_string(),
+            }
+        }
         "response.done" => {
             let event = parse()?;
             UpstreamEvent::ResponseDone {
@@ -328,7 +349,7 @@ pub(crate) fn classify(text: &str) -> Result<UpstreamEvent> {
                     .as_str()
                     .and_then(ResponseStatus::parse),
                 usage: usage(&event["response"]["usage"]),
-                text: text.to_owned(),
+                text: event.to_string(),
             }
         }
         "error" => {
