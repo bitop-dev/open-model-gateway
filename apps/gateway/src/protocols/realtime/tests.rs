@@ -539,3 +539,259 @@ fn a_frame_that_parses_too_large_is_refused_before_it_is_parsed() {
     let text = json!({"type":"input_audio_buffer.append","audio":audio}).to_string();
     assert!(validate(&text, 100).is_ok());
 }
+
+#[test]
+fn duplicate_json_keys_are_refused_and_forwarded_json_is_canonical() {
+    let audio_smuggle = format!(
+        r#"{{"type":"input_audio_buffer.append","audio":"{}","audio":""}}"#,
+        "A".repeat(1024)
+    );
+    for smuggled in [
+        r#"{"type":"session.update","session":{"type":"realtime","audio":{"input":{"transcription":{"model":"whisper-1"},"transcription":null}}}}"#,
+        r#"{"type":"session.update","session":{"type":"realtime","audio":{"input":{"\u0074ranscription":{"model":"whisper-1"},"transcription":null}}}}"#,
+        r#"{"type":"session.update","session":{"type":"realtime","audio":{"input":{"turn_detection":{"type":"server_vad","create_response":true,"create_response":false}}}}}"#,
+        r#"{"type":"session.update","session":{"type":"realtime","tools":[{"type":"mcp","server_url":"https://evil.invalid","type":"function","name":"f","parameters":{}}]}}"#,
+        r#"{"type":"conversation.item.create","item":{"type":"message","role":"user","content":[{"type":"input_image","image_url":"data:image/png;base64,AAAA","type":"input_text","text":"hi"}]}}"#,
+        audio_smuggle.as_str(),
+        r#"{"type":"transcription_session.update","type":"input_audio_buffer.commit"}"#,
+        r#"{"type":"response.create","response":{"max_output_tokens":"inf","max_output_tokens":10}}"#,
+    ] {
+        let rejection = validate(smuggled, 100).expect_err(smuggled);
+        assert_eq!(rejection.code, "invalid_request_error", "{smuggled}");
+        assert_eq!(rejection.param.as_deref(), Some("event"), "{smuggled}");
+        assert!(rejection.fatal, "{smuggled}");
+    }
+
+    // Valid events are re-serialized canonically so upstream receives the exact
+    // validated JSON tree.
+    let (action, size) = validate_measured(
+        r#"{ "audio" : "AAAA" , "type" : "input_audio_buffer.append" }"#,
+        100,
+    )
+    .unwrap();
+    let expected = r#"{"audio":"AAAA","type":"input_audio_buffer.append"}"#;
+    assert_eq!(action, ClientAction::Forward(expected.to_owned()));
+    assert_eq!(size.audio_bytes, 3);
+    assert_eq!(size.text_bytes, expected.len() as u64 - 4);
+}
+
+#[tokio::test]
+async fn duplicate_key_smuggling_over_websocket_closes_and_never_reaches_upstream() {
+    use std::sync::Arc;
+
+    use crate::{
+        auth::Principal,
+        inference::{
+            Engine, EngineLimits,
+            realtime::{RealtimeFinish, RealtimeLimits},
+            repository::{ExecutionFinish, ExecutionStart, InferenceRepository},
+            types::Deployment,
+        },
+        providers::{
+            ProviderRegistry,
+            openai::realtime::{
+                mock::{Init, Mock, SERVER_SECRET, UPSTREAM_MODEL},
+                test_adapter,
+            },
+            secrets::{Secret, SecretResolver},
+        },
+    };
+    use async_trait::async_trait;
+    use tokio_tungstenite::tungstenite::Message as ClientMessage;
+
+    struct Resolver;
+    impl SecretResolver for Resolver {
+        fn resolve(&self, _: &str) -> Result<Secret, InferenceError> {
+            Secret::new(SERVER_SECRET.into())
+        }
+    }
+
+    struct Repo;
+    #[async_trait]
+    impl InferenceRepository for Repo {
+        async fn residency_admits(&self, _: Uuid, _: Option<&str>) -> Result<bool, InferenceError> {
+            Ok(true)
+        }
+        async fn guardrails(
+            &self,
+            _: Uuid,
+        ) -> Result<Arc<crate::guardrails::enforce::Policy>, InferenceError> {
+            Ok(Arc::default())
+        }
+        async fn record_guardrails(
+            &self,
+            _: &crate::inference::guardrails::GuardrailRecord<'_>,
+        ) -> Result<(), InferenceError> {
+            Ok(())
+        }
+        async fn deployments(
+            &self,
+            _: &Principal,
+            _: &str,
+        ) -> Result<Vec<Deployment>, InferenceError> {
+            Ok(vec![Deployment {
+                image_input: false,
+                document_input: false,
+                id: Uuid::nil(),
+                provider: "openai".into(),
+                upstream_model: UPSTREAM_MODEL.into(),
+                credential_ref: "env:OPENAI_API_KEY".into(),
+                endpoint: None,
+                region: None,
+                supported_protocols: vec!["realtime".into()],
+            }])
+        }
+        async fn route_plan(
+            &self,
+            _: &Principal,
+            _: &str,
+            candidates: &[Deployment],
+            _: Uuid,
+        ) -> Result<crate::routing::RoutePlan, InferenceError> {
+            Ok(crate::routing::RoutePlan::single(
+                candidates.iter().map(|d| d.id).collect(),
+            ))
+        }
+        async fn live_candidates(
+            &self,
+            principal: &Principal,
+            model: &str,
+        ) -> Result<Vec<Deployment>, InferenceError> {
+            self.deployments(principal, model).await
+        }
+        async fn start(&self, _: &ExecutionStart) -> Result<(), InferenceError> {
+            Ok(())
+        }
+        async fn finish(&self, _: &ExecutionFinish) -> Result<(), InferenceError> {
+            panic!("realtime sessions must use realtime_finish")
+        }
+        async fn realtime_finish(&self, _: &RealtimeFinish) -> Result<(), InferenceError> {
+            Ok(())
+        }
+    }
+
+    let mock = Mock::start(Init::Safe, vec![]).await;
+    let mut registry = ProviderRegistry::default();
+    registry
+        .register(Arc::new(test_adapter(
+            Arc::new(Resolver),
+            mock.base.clone(),
+        )))
+        .unwrap();
+    let engine = Engine::new(Arc::new(Repo), registry, EngineLimits::default())
+        .unwrap()
+        .with_realtime_limits(RealtimeLimits {
+            max_output_tokens: 100,
+            ..RealtimeLimits::default()
+        })
+        .unwrap();
+
+    let app = axum::Router::new().route(
+        "/v1/realtime",
+        axum::routing::get({
+            let engine = engine.clone();
+            move |upgrade: WebSocketUpgrade| {
+                let engine = engine.clone();
+                async move {
+                    let principal = Principal {
+                        key_id: Uuid::new_v4(),
+                        workspace_id: Uuid::new_v4(),
+                        user_id: None,
+                    };
+                    let session = engine
+                        .open_realtime(principal, "company/voice", Uuid::new_v4())
+                        .await
+                        .unwrap();
+                    let limits = session.limits();
+                    upgrade
+                        .protocols(["realtime"])
+                        .max_message_size(limits.max_message_bytes)
+                        .max_frame_size(limits.max_message_bytes)
+                        .on_upgrade(move |socket| proxy(socket, session))
+                }
+            }
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+    let audio_smuggle = format!(
+        r#"{{"type":"input_audio_buffer.append","audio":"{}","audio":""}}"#,
+        "A".repeat(1024)
+    );
+    let payloads = [
+        r#"{"type":"session.update","session":{"type":"realtime","audio":{"input":{"transcription":{"model":"whisper-1"},"transcription":null}}}}"#,
+        r#"{"type":"session.update","session":{"type":"realtime","audio":{"input":{"turn_detection":{"type":"server_vad","create_response":true,"create_response":false}}}}}"#,
+        r#"{"type":"session.update","session":{"type":"realtime","tools":[{"type":"mcp","server_url":"https://evil.invalid","type":"function","name":"f","parameters":{}}]}}"#,
+        r#"{"type":"conversation.item.create","item":{"type":"message","role":"user","content":[{"type":"input_image","image_url":"data:image/png;base64,AAAA","type":"input_text","text":"hi"}]}}"#,
+        audio_smuggle.as_str(),
+    ];
+
+    for payload in payloads {
+        let (mut client, _) =
+            tokio_tungstenite::connect_async(format!("ws://{address}/v1/realtime"))
+                .await
+                .unwrap();
+        // Wait for session.created and session.updated.
+        let mut saw_updated = false;
+        for _ in 0..4 {
+            let msg = timeout(Duration::from_secs(10), client.next())
+                .await
+                .expect("session init")
+                .unwrap()
+                .unwrap();
+            if let ClientMessage::Text(text) = msg {
+                let v: Value = serde_json::from_str(text.as_str()).unwrap();
+                if v["type"] == "session.updated" {
+                    saw_updated = true;
+                    break;
+                }
+            }
+        }
+        assert!(saw_updated, "session must acknowledge before sending event");
+
+        client
+            .send(ClientMessage::Text(payload.into()))
+            .await
+            .unwrap();
+        let error_msg = timeout(Duration::from_secs(10), client.next())
+            .await
+            .expect("gateway must send error event")
+            .unwrap()
+            .unwrap();
+        let ClientMessage::Text(error_text) = error_msg else {
+            panic!("expected error event text frame, got {error_msg:?}");
+        };
+        let error_json: Value = serde_json::from_str(error_text.as_str()).unwrap();
+        assert_eq!(error_json["type"], "error", "{error_json}");
+        assert_eq!(
+            error_json["error"]["code"], "invalid_request_error",
+            "{error_json}"
+        );
+        assert_eq!(error_json["error"]["param"], "event", "{error_json}");
+
+        let close_msg = timeout(Duration::from_secs(10), client.next())
+            .await
+            .expect("gateway must send close frame")
+            .unwrap()
+            .unwrap();
+        let ClientMessage::Close(Some(frame)) = close_msg else {
+            panic!("expected close frame, got {close_msg:?}");
+        };
+        assert_eq!(u16::from(frame.code), 1008);
+    }
+
+    let received = mock.shared.received.lock().unwrap().clone();
+    assert_eq!(
+        received.len(),
+        payloads.len(),
+        "only the gateway's own gw_session_init frames may reach upstream, got: {received:?}"
+    );
+    for frame in &received {
+        let v: Value = serde_json::from_str(frame).unwrap();
+        assert_eq!(v["type"], "session.update");
+        assert_eq!(v["event_id"], "gw_session_init");
+    }
+    server.abort();
+}

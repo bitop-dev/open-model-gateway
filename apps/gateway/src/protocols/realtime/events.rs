@@ -385,8 +385,10 @@ pub(crate) fn validate_measured(
         crate::metrics::METRICS.json_structure_refused("realtime");
         return Err(invalid("event", "The event is too large"));
     }
-    let value: Value =
-        serde_json::from_str(text).map_err(|_| invalid("event", "Events must be JSON objects"))?;
+    // A member name that appears twice in one object at any depth is ambiguous
+    // across JSON parsers, so it is refused rather than read last-wins.
+    let value: Value = crate::providers::framing::json(text.as_bytes())
+        .map_err(|_| invalid("event", "Events must be JSON objects"))?;
     let e = object(&value, "event")?;
     let id = event_id(e)?;
     let with_id = |mut r: Rejection| {
@@ -394,7 +396,8 @@ pub(crate) fn validate_measured(
         r
     };
     let kind = e.get("type").and_then(Value::as_str).unwrap_or_default();
-    let forward = || Ok(ClientAction::Forward(text.to_owned()));
+    // Forward the serialized validated tree, never raw client bytes.
+    let forward = || Ok(ClientAction::Forward(value.to_string()));
     let checked = match kind {
         "session.update" => only(e, &["type", "event_id", "session"], "event")
             .and_then(|_| validate_session(e.get("session").unwrap_or(&Value::Null), window))

@@ -35,6 +35,9 @@ use crate::inference::{
 type Result<T> = std::result::Result<T, InferenceError>;
 /// Event id of the gateway's own configuration update.
 const INIT_EVENT_ID: &str = "gw_session_init";
+/// Pre-acknowledgement buffer bounds before `session.updated` arrives.
+const MAX_PRE_ACK_EVENTS: usize = 64;
+const MAX_PRE_ACK_BYTES: usize = 1024 * 1024;
 
 /// Validate the connection before resolving credentials.
 fn authorization(adapter: &OpenAiAdapter, target: &Deployment) -> Result<HeaderValue> {
@@ -216,19 +219,27 @@ pub(super) async fn connect(
     .await
     .map_err(|_| InferenceError::Timeout)?
     .map_err(|_| InferenceError::UpstreamUnavailable)?;
-    // Wait for the acknowledgement; earlier events are replayed in order.
+    // Wait for the acknowledgement; earlier events are replayed in order,
+    // bounded by count and cumulative raw frame bytes.
     let mut buffered = Vec::new();
+    let mut buffered_bytes: usize = 0;
     let config;
     loop {
         let message = timeout_at(deadline, upstream.next())
             .await
             .map_err(|_| InferenceError::Timeout)?;
-        let event = match message {
-            Some(Ok(message)) => match classify_message(message)? {
-                Some(event) => event,
-                None => continue,
-            },
+        let message = match message {
+            Some(Ok(message)) => message,
             _ => return Err(InferenceError::UpstreamUnavailable),
+        };
+        if let Message::Text(text) = &message {
+            buffered_bytes = buffered_bytes
+                .checked_add(text.len())
+                .filter(|&total| total <= MAX_PRE_ACK_BYTES)
+                .ok_or(InferenceError::InvalidUpstream)?;
+        }
+        let Some(event) = classify_message(message)? else {
+            continue;
         };
         match event {
             UpstreamEvent::Error { event_id, .. } if event_id.as_deref() == Some(INIT_EVENT_ID) => {
@@ -244,7 +255,12 @@ pub(super) async fn connect(
                 buffered.push(Ok(UpstreamEvent::Session { event, safe }));
                 break;
             }
-            other => buffered.push(Ok(other)),
+            other => {
+                if buffered.len() >= MAX_PRE_ACK_EVENTS {
+                    return Err(InferenceError::InvalidUpstream);
+                }
+                buffered.push(Ok(other));
+            }
         }
     }
     let live = upstream.filter_map(|message| {
