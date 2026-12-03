@@ -160,12 +160,13 @@ GRANT UPDATE(requests_per_minute,tokens_per_minute,concurrent_requests,concurren
  public.workspace_platform_policy_overrides,public.workspace_local_policies,public.key_policies
  TO gateway_runtime;
 -- 0009 telemetry is written at finish; client labels are cleared by detail
--- retention. upstream_model is an admission snapshot (INSERT only).
+-- retention. public_model, provider and upstream_model are immutable admission
+-- snapshots (INSERT only).
 -- guardrail_parent_request_id (0103) links a detector call to the client
 -- request it inspected: written at admission (INSERT only), never updated.
 -- reported_upstream_model (0013) is the provider-reported served model, written at finish.
 GRANT UPDATE(state,error_code,input_tokens,output_tokens,billing_usage,elapsed_ms,completed_at,
- public_model,provider,details_redacted_at,meter_usage,output_image_variant,provider_cost_microusd,
+ details_redacted_at,meter_usage,output_image_variant,provider_cost_microusd,
  finish_reason,time_to_first_token_ms,generation_ms,reasoning_tokens,client_session_id,client_app,
  reported_upstream_model)
  ON public.inference_executions TO gateway_runtime;

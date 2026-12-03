@@ -159,9 +159,25 @@ DO $$ DECLARE r record; t text; BEGIN
   IF has_column_privilege('gateway_runtime','public.alert_events',t,'UPDATE') THEN RAISE EXCEPTION 'mutable alert incident: %',t; END IF;
  END LOOP;
  IF has_column_privilege('gateway_runtime','public.alert_deliveries','event_id','UPDATE') OR has_column_privilege('gateway_runtime','public.alert_deliveries','transition','UPDATE') OR has_column_privilege('gateway_runtime','public.alert_deliveries','bucket_id','UPDATE') THEN RAISE EXCEPTION 'mutable alert delivery identity'; END IF;
- FOREACH t IN ARRAY ARRAY['workload_kind','cost_center_id','cost_center_name','cost_center_code','workspace_id','api_key_id','deployment_id','upstream_model','root_request_id','attempt_number','streamed','guardrail_parent_request_id'] LOOP
+ FOREACH t IN ARRAY ARRAY['workload_kind','cost_center_id','cost_center_name','cost_center_code','workspace_id','api_key_id','deployment_id','public_model','provider','upstream_model','root_request_id','attempt_number','streamed','guardrail_parent_request_id'] LOOP
   IF has_column_privilege('gateway_runtime','public.inference_executions',t,'UPDATE') THEN RAISE EXCEPTION 'mutable admission attribution: %',t; END IF;
  END LOOP;
+ -- Route health and half-open probe state (0001/0093): runtime maintains
+ -- circuit and probe columns, never deletes, truncates or re-keys a row.
+ IF NOT has_table_privilege('gateway_runtime','public.deployment_health','SELECT,INSERT')
+  OR has_table_privilege('gateway_runtime','public.deployment_health','DELETE,TRUNCATE')
+  OR has_column_privilege('gateway_runtime','public.deployment_health','deployment_id','UPDATE') THEN
+  RAISE EXCEPTION 'deployment_health table or key ACL misconfigured';
+ END IF;
+ FOREACH t IN ARRAY ARRAY['consecutive_failures','open_until','last_observed_at','probe_holder','probe_until','probe_epoch','reopen_count'] LOOP
+  IF NOT has_column_privilege('gateway_runtime','public.deployment_health',t,'UPDATE') THEN RAISE EXCEPTION 'deployment_health column not maintainable by runtime: %',t; END IF;
+ END LOOP;
+ IF EXISTS(SELECT FROM information_schema.columns c WHERE c.table_schema='public' AND c.table_name='deployment_health' AND has_column_privilege('gateway_runtime','public.deployment_health',c.column_name,'UPDATE') AND c.column_name NOT IN ('consecutive_failures','open_until','last_observed_at','probe_holder','probe_until','probe_epoch','reopen_count')) THEN
+  RAISE EXCEPTION 'unexpected writable column on deployment_health';
+ END IF;
+ IF NOT EXISTS(SELECT FROM pg_constraint WHERE conrelid='public.deployment_health'::regclass AND conname='deployment_health_probe_whole' AND convalidated) THEN
+  RAISE EXCEPTION 'deployment_health probe constraint missing';
+ END IF;
  -- Partitions are reached through their parents only (checked below).
  FOR t IN SELECT c.relname FROM pg_class c WHERE c.relnamespace='public'::regnamespace AND c.relkind IN ('r','p') AND NOT c.relispartition AND c.relname<>'_sqlx_migrations' LOOP
   IF NOT has_table_privilege('gateway_runtime','public.'||t,'SELECT') THEN RAISE EXCEPTION 'unreviewed table: %',t; END IF;
@@ -594,6 +610,21 @@ BEGIN
   RAISE EXCEPTION 'deployment or connection columns writable beyond enabled, image and document input, its references and the drain';
  END IF;
  BEGIN UPDATE provider_connections SET name='renamed' WHERE id=pc; RAISE EXCEPTION 'connection rename allowed'; EXCEPTION WHEN insufficient_privilege THEN NULL; END;
+ -- Route health and half-open probe slot (0093): runtime maintains circuit
+ -- and probe columns, subject to the paired holder/until and non-negative checks,
+ -- and cannot re-key or remove rows.
+ INSERT INTO deployment_health(deployment_id,consecutive_failures,open_until,last_observed_at)
+  VALUES(d,1,now()+interval '1 minute',now())
+  ON CONFLICT(deployment_id) DO UPDATE SET consecutive_failures=EXCLUDED.consecutive_failures,open_until=EXCLUDED.open_until,last_observed_at=EXCLUDED.last_observed_at;
+ UPDATE deployment_health SET probe_holder=gen_random_uuid(),probe_until=now()+interval '1 minute',probe_epoch=probe_epoch+1,reopen_count=reopen_count+1 WHERE deployment_id=d;
+ BEGIN UPDATE deployment_health SET probe_holder=gen_random_uuid(),probe_until=NULL WHERE deployment_id=d; RAISE EXCEPTION 'partial route probe slot allowed'; EXCEPTION WHEN check_violation THEN NULL; END;
+ BEGIN UPDATE deployment_health SET probe_holder=NULL,probe_until=now()+interval '1 minute' WHERE deployment_id=d; RAISE EXCEPTION 'orphan route probe expiry allowed'; EXCEPTION WHEN check_violation THEN NULL; END;
+ BEGIN UPDATE deployment_health SET probe_epoch=-1 WHERE deployment_id=d; RAISE EXCEPTION 'negative probe epoch allowed'; EXCEPTION WHEN check_violation THEN NULL; END;
+ BEGIN UPDATE deployment_health SET reopen_count=-1 WHERE deployment_id=d; RAISE EXCEPTION 'negative reopen count allowed'; EXCEPTION WHEN check_violation THEN NULL; END;
+ UPDATE deployment_health SET consecutive_failures=0,open_until=NULL,probe_holder=NULL,probe_until=NULL,reopen_count=0,last_observed_at=now() WHERE deployment_id=d;
+ BEGIN UPDATE deployment_health SET deployment_id=gen_random_uuid() WHERE deployment_id=d; RAISE EXCEPTION 'deployment health re-key allowed'; EXCEPTION WHEN insufficient_privilege THEN NULL; END;
+ BEGIN DELETE FROM deployment_health WHERE deployment_id=d; RAISE EXCEPTION 'deployment health removal allowed'; EXCEPTION WHEN insufficient_privilege THEN NULL; END;
+ BEGIN TRUNCATE deployment_health; RAISE EXCEPTION 'deployment health truncate allowed'; EXCEPTION WHEN insufficient_privilege THEN NULL; END;
  -- #87: restore links under the runtime role. Revision 1 recorded false,
  -- revision 2 true; the link is consumed by the change that records it.
  PERFORM set_config('omg.configuration_restore',(SELECT id::text FROM configuration_changes WHERE deployment_id=d AND revision=1),true);
@@ -777,6 +808,8 @@ BEGIN
  UPDATE inference_executions SET finish_reason='stop',time_to_first_token_ms=1,generation_ms=2,reasoning_tokens=0 WHERE root_request_id=e;
  UPDATE inference_executions SET client_session_id=NULL,client_app=NULL,details_redacted_at=now() WHERE root_request_id=e AND client_session_id IS NOT NULL;
  PERFORM count(*) FROM inference_executions WHERE workspace_id=ws AND client_session_id='probe session';
+ BEGIN UPDATE inference_executions SET public_model='rewrite' WHERE id=e; RAISE EXCEPTION 'public model snapshot rewrite allowed'; EXCEPTION WHEN insufficient_privilege THEN NULL; END;
+ BEGIN UPDATE inference_executions SET provider='rewrite' WHERE id=e; RAISE EXCEPTION 'provider snapshot rewrite allowed'; EXCEPTION WHEN insufficient_privilege THEN NULL; END;
  BEGIN UPDATE inference_executions SET upstream_model='rewrite' WHERE id=e; RAISE EXCEPTION 'upstream snapshot rewrite allowed'; EXCEPTION WHEN insufficient_privilege THEN NULL; END;
  BEGIN UPDATE inference_executions SET finish_reason='bogus' WHERE id=e; RAISE EXCEPTION 'finish reason constraint absent'; EXCEPTION WHEN check_violation THEN NULL; END;
  BEGIN UPDATE inference_executions SET client_session_id=' padded' WHERE id=e; RAISE EXCEPTION 'session label constraint absent'; EXCEPTION WHEN check_violation THEN NULL; END;

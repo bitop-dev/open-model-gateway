@@ -36,6 +36,92 @@ async fn controlled_lock_stall_recovers_on_runtime_http_path(pool: PgPool) {
     stall_recovery::run(pool).await;
 }
 
+/// Re-applying `grants apply` on an upgraded database must revoke legacy
+/// column-level UPDATE privileges on immutable `inference_executions` snapshot
+/// columns while preserving `deployment_health` route-probe column grants.
+async fn check_immutable_execution_snapshot_revocation(
+    pool: &PgPool,
+    store: &open_model_gateway::store::Store,
+) {
+    sqlx::query(
+        "GRANT UPDATE(public_model,provider) ON public.inference_executions TO gateway_runtime",
+    )
+    .execute(pool)
+    .await
+    .unwrap();
+    for column in ["public_model", "provider"] {
+        let granted: bool = sqlx::query_scalar(
+            "SELECT has_column_privilege('gateway_runtime','public.inference_executions',$1,'UPDATE')",
+        )
+        .bind(column)
+        .fetch_one(pool)
+        .await
+        .unwrap();
+        assert!(
+            granted,
+            "fixture must grant legacy UPDATE({column}) before grants apply"
+        );
+    }
+
+    store.apply_runtime_grants().await.unwrap();
+
+    for column in ["public_model", "provider"] {
+        let granted: bool = sqlx::query_scalar(
+            "SELECT has_column_privilege('gateway_runtime','public.inference_executions',$1,'UPDATE')",
+        )
+        .bind(column)
+        .fetch_one(pool)
+        .await
+        .unwrap();
+        assert!(
+            !granted,
+            "grants apply must revoke UPDATE({column}) on public.inference_executions"
+        );
+
+        let mut tx = pool.begin().await.unwrap();
+        sqlx::query("SET LOCAL ROLE gateway_runtime")
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+        let err = sqlx::query(&format!(
+            "UPDATE public.inference_executions SET {column}='rewrite' WHERE false"
+        ))
+        .execute(&mut *tx)
+        .await
+        .expect_err("runtime must not update immutable execution snapshot columns");
+        assert_eq!(
+            err.as_database_error().and_then(|e| e.code()).as_deref(),
+            Some("42501"),
+            "runtime UPDATE({column}) on inference_executions must fail with insufficient_privilege"
+        );
+        tx.rollback().await.unwrap();
+    }
+
+    for column in ["probe_holder", "probe_until", "probe_epoch", "reopen_count"] {
+        let granted: bool = sqlx::query_scalar(
+            "SELECT has_column_privilege('gateway_runtime','public.deployment_health',$1,'UPDATE')",
+        )
+        .bind(column)
+        .fetch_one(pool)
+        .await
+        .unwrap();
+        assert!(
+            granted,
+            "grants apply must grant UPDATE({column}) on public.deployment_health"
+        );
+    }
+    let key_writable: bool = sqlx::query_scalar(
+        "SELECT has_column_privilege('gateway_runtime','public.deployment_health','deployment_id','UPDATE')",
+    )
+    .fetch_one(pool)
+    .await
+    .unwrap();
+    assert!(
+        !key_writable,
+        "grants apply must not grant UPDATE(deployment_id) on public.deployment_health"
+    );
+}
+
 async fn report_probe_releases_lease(pool: &PgPool) {
     let holder = uuid::Uuid::new_v4();
     let acquire = "SELECT omg_lease_acquire('report_scheduler',$1,120) FROM set_config('gateway.report_tzdb',(SELECT report_tzdb FROM work_leases WHERE name='report_scheduler'),true)";
@@ -107,7 +193,9 @@ async fn enterprise_runtime_allowlist_and_rollback_probes(pool: PgPool) {
     // This used to fail before grants: 0066's tables were missing from preflight.
     store.migrate_enterprise().await.unwrap();
     store.preflight_enterprise().await.unwrap();
-    store.apply_runtime_grants().await.unwrap();
+    // Simulate an upgraded database that previously granted UPDATE on immutable
+    // admission snapshot columns, then confirm `grants apply` revokes them.
+    check_immutable_execution_snapshot_revocation(&pool, &store).await;
     // Idempotent: reapplying after every migration must succeed.
     store.apply_runtime_grants().await.unwrap();
     store.verify_runtime_grants().await.unwrap();
@@ -124,6 +212,7 @@ async fn enterprise_runtime_allowlist_and_rollback_probes(pool: PgPool) {
     for table in [
         "users",
         "api_keys",
+        "deployment_health",
         "inference_executions",
         "monetary_ledger",
         "audit_events",
