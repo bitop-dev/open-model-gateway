@@ -132,16 +132,24 @@ function RequestRoute({ session, scope, id }: { session: Session; scope: LogsSco
 export function GuardrailDecisions({ decisions }: { decisions: GuardrailDecision[] }) {
   const categories: Record<string, string> = { secret: "Secrets", custom: "Custom patterns", personal_data: "Personal data", moderation: "Moderation", prompt_injection: "Prompt injection" };
   const layers: Record<string, string> = { type_default: "Workspace-type default", workspace_override: "Platform override", workspace_local: "Workspace's own rule" };
-  // A not-readable decision let its request through only when no decision refused it.
-  const refusedBy = decisions.some(d => d.refused);
+  // A not-readable input decision let its request through only when no input decision refused it.
+  const refusedInput = decisions.some(d => d.stage !== "output" && d.refused);
+  const outcomeNote = (d: GuardrailDecision) => {
+    if (d.refused) return d.stage === "output" ? (d.action === "stopped" ? "Stopped the response" : "Withheld the response") : "Refused the request";
+    if (d.stage === "output") return d.action === "skipped" ? "Not read: past the size checked, the gateway was busy, or a provider-run batch's results" : null;
+    return d.action === "skipped" && !refusedInput ? "Let through unread" : null;
+  };
   return <Card title="Guardrail decisions" titleAs="h2" description="What each rule decided on the input, and on the response it delivered. Findings count distinct matched values; the matched text is never kept or shown." flush>
-    <Table caption="Guardrail decisions" stack columns={["Outcome", "Checked", "Looked for", "Rule", { label: "Findings", numeric: true }]}>{decisions.map((d, i) => <Tr key={`${d.rule_id}:${d.stage}:${d.category}:${i}`}>
-      <Td><StatusBadge size="sm" tone={d.action === "blocked" || d.refused ? "danger" : d.action === "monitored" ? "info" : "warning"}>{d.stage === "output" ? outputActionLabels[d.action] ?? d.action : guardrailActionLabels[d.action] ?? d.action}</StatusBadge>{d.refused ? <span className={s.secondary}>Refused the request</span> : d.stage === "output" ? d.action === "skipped" && <span className={s.secondary}>Not read: past the size checked, the gateway was busy, or a provider-run batch's results</span> : d.action === "skipped" && !refusedBy && <span className={s.secondary}>Let through unread</span>}</Td>
-      <Td>{d.stage === "output" ? "Response" : "Input"}</Td>
-      <Td>{categories[d.category] ?? d.category}{d.kind ? ` · ${kindLabel(d.kind)}` : ""}</Td>
-      <Td><span className={s.primary}>{layers[d.layer] ?? d.layer}</span><span className={s.secondary}>Revision {d.revision} · <code title={d.rule_id}>{shortId(d.rule_id)}</code></span></Td>
-      <Td>{d.action === "monitored" || d.action === "redacted" || d.action === "blocked" ? d.count : "—"}</Td>
-    </Tr>)}</Table>
+    <Table caption="Guardrail decisions" stack columns={["Outcome", "Checked", "Looked for", "Rule", { label: "Findings", numeric: true }]}>{decisions.map((d, i) => {
+      const note = outcomeNote(d);
+      return <Tr key={`${d.rule_id}:${d.stage}:${d.category}:${i}`}>
+        <Td><StatusBadge size="sm" tone={d.action === "blocked" || d.action === "stopped" || d.refused ? "danger" : d.action === "monitored" ? "info" : "warning"}>{d.stage === "output" ? outputActionLabels[d.action] ?? d.action : guardrailActionLabels[d.action] ?? d.action}</StatusBadge>{note && <span className={s.secondary}>{note}</span>}</Td>
+        <Td>{d.stage === "output" ? "Response" : "Input"}</Td>
+        <Td>{categories[d.category] ?? d.category}{d.kind ? ` · ${kindLabel(d.kind)}` : ""}</Td>
+        <Td><span className={s.primary}>{layers[d.layer] ?? d.layer}</span><span className={s.secondary}>Revision {d.revision} · <code title={d.rule_id}>{shortId(d.rule_id)}</code></span></Td>
+        <Td numeric>{d.action === "monitored" || d.action === "redacted" || d.action === "blocked" || d.action === "stopped" ? d.count : "—"}</Td>
+      </Tr>;
+    })}</Table>
   </Card>;
 }
 /** The guardrail detector calls a request made (#843): each its own request, billed to the same key, listed here and never in Logs on its own. */
@@ -151,7 +159,7 @@ export function GuardrailRequests({ requests, more = 0, link }: { requests: Guar
       <Td>{link(d.root_request_id)}</Td>
       <Td>{d.model}</Td>
       <Td><StatusBadge size="sm" tone={requestStatusTone(d.status)}>{requestStatusLabel(d.status)}</StatusBadge></Td>
-      <Td>{d.cost_microusd !== null ? <Money value={d.cost_microusd} /> : d.held_microusd && d.held_microusd !== "0" ? `${formatUsd(d.held_microusd)} on hold` : "Not known yet"}</Td>
+      <Td numeric>{d.cost_microusd !== null ? <Money value={d.cost_microusd} /> : d.held_microusd && d.held_microusd !== "0" ? `${formatUsd(d.held_microusd)} on hold` : "Not known yet"}</Td>
     </Tr>)}</Table>
     {more > 0 && <p className={s.note}>{countText(String(more))} more detector call{more === 1 ? "" : "s"} not listed; Cost records list every one.</p>}
   </Card>;

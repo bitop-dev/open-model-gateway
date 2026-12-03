@@ -7,9 +7,11 @@
  * redirect or stop the export; they can see whether it keeps up and send a
  * test.
  */
-import { useState } from "react";
+import { useEffect, useRef, useState } from "react";
+import { useQueryClient } from "@tanstack/react-query";
 import { Send } from "lucide-react";
 import { api, API, type Session } from "../../lib/api";
+import { countText } from "../../lib/requests";
 import { Badge, Button, DateTime, ErrorNotice, useApi } from "../../components/ui";
 import { Card } from "../../components/ui/card/card";
 import { Alert } from "../../components/ui/alert/alert";
@@ -37,14 +39,23 @@ const errorText = (e: string | null) => e ? exportErrors[e] ?? e : "None";
 const transports = { webhook: "HTTPS webhook", syslog: "Syslog over TLS", otlp: "OpenTelemetry (OTLP)" } as const;
 
 export function AuditExportSettingsPage({ session }: { session: Session }) {
-  const q = useApi<AuditExportStatus>(path), writable = session.capabilities.platform_write;
-  const [testing, setTesting] = useState(false);
+  const q = useApi<AuditExportStatus>(path), client = useQueryClient(), writable = session.capabilities.platform_write;
+  const [testing, setTesting] = useState(false), mounted = useRef(true), controller = useRef<AbortController | undefined>(undefined);
+  useEffect(() => { mounted.current = true; return () => { mounted.current = false; controller.current?.abort(); }; }, []);
   async function test() {
+    if (testing) return;
+    const request = new AbortController(); controller.current = request;
     setTesting(true);
     try {
-      const r = await api<{ ok: boolean; error: string | null }>(`${path}/test`, { method: "POST" });
+      const r = await api<{ ok: boolean; error: string | null }>(`${path}/test`, { method: "POST", signal: request.signal });
+      if (!mounted.current || request.signal.aborted) return;
+      void client.invalidateQueries({ queryKey: ["api"] });
       if (r.ok) toast.success("Test delivery accepted by the receiver."); else toast.error(`Test delivery failed: ${errorText(r.error)}`);
-    } catch (error) { toast.error(error instanceof Error ? error.message : "Test delivery failed."); } finally { setTesting(false); }
+    } catch (error) {
+      if (mounted.current && !request.signal.aborted && !(error instanceof DOMException && error.name === "AbortError")) toast.error(error instanceof Error ? error.message : "Test delivery failed.");
+    } finally {
+      if (mounted.current) setTesting(false);
+    }
   }
   const description = "Streams the platform audit log to your SIEM, as signed HTTPS deliveries, syslog over TLS or OpenTelemetry (OTLP) logs. The server operator sets the destination; it can't be changed here.";
   if (q.isPending) return <SettingsPage title="Audit export" description={description}><p role="status">Loading…</p></SettingsPage>;
@@ -64,8 +75,8 @@ export function AuditExportSettingsPage({ session }: { session: Session }) {
         { label: "Waiting", value: s.queued === 0 ? "None" : <>{s.queued.toLocaleString()} events{s.oldest_queued_at && <>, oldest <DateTime value={s.oldest_queued_at} /></>}</> },
         { label: "Last delivery", value: s.last_success_at ? <DateTime value={s.last_success_at} /> : "Never" },
         { label: "Last error", value: s.last_error_at ? <>{errorText(s.last_error)} <DateTime value={s.last_error_at} /></> : "None" },
-        { label: "Delivered", value: `${Number(s.delivered_total).toLocaleString()} events` },
-        { label: "Next sequence number", value: Number(s.next_seq).toLocaleString() },
+        { label: "Delivered", value: `${countText(s.delivered_total)} events` },
+        { label: "Next sequence number", value: countText(s.next_seq) },
         { label: "Last heartbeat", value: s.last_heartbeat_at ? <DateTime value={s.last_heartbeat_at} /> : "None yet (sent after a minute without events)" },
         { label: "Format", value: <code>{s.schema}</code> },
       ]} />

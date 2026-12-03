@@ -1,15 +1,27 @@
-import { describe, expect, it } from "vitest";
-import { ApiError } from "../lib/api";
+// @vitest-environment jsdom
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { cleanup, render, screen, waitFor, within } from "@testing-library/react";
+import userEvent from "@testing-library/user-event";
+import { QueryClientProvider } from "@tanstack/react-query";
+import { abortRequests, ApiError } from "../lib/api";
 import { filesQuery, isFilePurpose, purposeLabel, uploadErrorText, uploadPurposes, type FilesResponse } from "../lib/files";
 import { composeLimits, draftErrors, draftLimits, draftOf, limitsBody, limitsOf, limitsSummary, noLimits, parseStorage, policyRejection, storageError, storageText } from "../lib/limits";
 import { dashboardHref, parseDashboardLocation } from "../lib/locations";
 import { dashboardSearch } from "../lib/permissions";
-import { markup, member, policy, session, team } from "../lib/test-fixtures";
+import { markup, member, policy, session, team, testClient } from "../lib/test-fixtures";
 import { usagePeriod } from "../lib/usage";
 import { FilesPage } from "../pages/files";
+import { ActionProvider } from "./ui";
 import { bytesText, bytesTitle } from "./templates/storage-bar";
 import { StorageUsageCard } from "../pages/usage/storage";
 import { ScopeLimits } from "./scope-limits";
+
+beforeEach(() => {
+  document.cookie = "omg_csrf=test-csrf; Path=/";
+  vi.stubGlobal("ResizeObserver", class { observe() {} unobserve() {} disconnect() {} });
+  Object.defineProperty(window, "matchMedia", { configurable: true, writable: true, value: () => ({ matches: false, addListener() {}, removeListener() {}, addEventListener() {}, removeEventListener() {}, dispatchEvent() { return false; } }) });
+});
+afterEach(() => { cleanup(); abortRequests(); vi.unstubAllGlobals(); vi.restoreAllMocks(); });
 
 const GB = 1073741824;
 const list: FilesResponse = {
@@ -51,6 +63,45 @@ describe("Files API store in the workspace", () => {
     expect(html).toContain("File storage is off"); expect(html).toContain("Files you uploaded");
     expect(html).toMatch(/<button[^>]*disabled[^>]*>(?:<[^>]+>)*[^<]*Upload/);
     expect(html).toContain("No files yet");
+  });
+  it("aborts an in-flight upload on unmount or sign-out and omits stale user-file copy", async () => {
+    const userFilesList: FilesResponse = { ...list, store: { configured: true, batch: true, user_files: true } };
+    const signals: AbortSignal[] = [];
+    const fetch = vi.fn().mockImplementation((url: string, init?: RequestInit) => {
+      if (url.endsWith("/files/upload")) {
+        const signal = init?.signal ?? undefined;
+        if (signal) signals.push(signal);
+        return new Promise<Response>((_, reject) => {
+          signal?.addEventListener("abort", () => reject(new DOMException("Aborted", "AbortError")));
+        });
+      }
+      return Promise.resolve(Response.json(userFilesList));
+    });
+    vi.stubGlobal("fetch", fetch);
+    const user = userEvent.setup();
+    const { unmount } = render(<QueryClientProvider client={testClient()}><ActionProvider><FilesPage session={session} workspace={team} /></ActionProvider></QueryClientProvider>);
+    await user.click(await screen.findByRole("button", { name: "Upload" }));
+    const dialog = await screen.findByRole("dialog", { name: "Upload file" });
+    await user.selectOptions(within(dialog).getByLabelText("Purpose"), "user_data");
+    expect(dialog.textContent).not.toContain("using files in requests is coming");
+    const fileInput = dialog.querySelector('input[type="file"]') as HTMLInputElement;
+    await user.upload(fileInput, new File(["hello"], "note.txt", { type: "text/plain" }));
+    await user.click(within(dialog).getByRole("button", { name: "Upload" }));
+    await waitFor(() => expect(signals).toHaveLength(1));
+    expect(signals[0]!.aborted).toBe(false);
+    unmount();
+    expect(signals[0]!.aborted).toBe(true);
+    // Also aborts via abortRequests() on sign-out / session expiry.
+    render(<QueryClientProvider client={testClient()}><ActionProvider><FilesPage session={session} workspace={team} /></ActionProvider></QueryClientProvider>);
+    await user.click(await screen.findByRole("button", { name: "Upload" }));
+    const dialog2 = await screen.findByRole("dialog", { name: "Upload file" });
+    const fileInput2 = dialog2.querySelector('input[type="file"]') as HTMLInputElement;
+    await user.upload(fileInput2, new File(["{}"], "req.jsonl", { type: "application/jsonl" }));
+    await user.click(within(dialog2).getByRole("button", { name: "Upload" }));
+    await waitFor(() => expect(signals).toHaveLength(2));
+    expect(signals[1]!.aborted).toBe(false);
+    abortRequests();
+    expect(signals[1]!.aborted).toBe(true);
   });
 });
 
