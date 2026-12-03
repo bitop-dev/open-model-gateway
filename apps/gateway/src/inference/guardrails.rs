@@ -53,6 +53,8 @@ pub struct GuardrailRecord<'a> {
     pub model: &'a str,
     /// Whether the client asked for a stream.
     pub streamed: bool,
+    /// Optional client-supplied session and app labels.
+    pub client: &'a super::client::ClientMetadata,
     /// `input`, or `output` for a delivered attempt's output check.
     pub stage: &'static str,
     /// The rows to write (the refused one first).
@@ -233,12 +235,14 @@ impl Store {
         throttled(principal)?;
         if let Some(decision) = output {
             let (events, omitted) = rows(&decision, "output");
+            let client = super::client::current();
             self.record_guardrail_events(&GuardrailRecord {
                 root_request_id: request.request_id,
                 principal: *principal,
                 operation: request.operation,
                 model: request.model,
                 streamed: request.streamed,
+                client: &client,
                 stage: "output",
                 events: &events,
                 omitted,
@@ -250,12 +254,14 @@ impl Store {
         let decision = policy.decide_unread(request.workload);
         let (events, omitted) = rows(&decision, "input");
         if !events.is_empty() {
+            let client = super::client::current();
             self.record_guardrail_events(&GuardrailRecord {
                 root_request_id: request.request_id,
                 principal: *principal,
                 operation: request.operation,
                 model: request.model,
                 streamed: request.streamed,
+                client: &client,
                 stage: "input",
                 events: &events,
                 omitted,
@@ -283,6 +289,7 @@ impl Store {
             return;
         }
         let (events, omitted) = rows(&policy.output_skipped(), "output");
+        let client = super::client::current();
         let written = self
             .record_guardrail_events(&GuardrailRecord {
                 root_request_id: request.request_id,
@@ -290,6 +297,7 @@ impl Store {
                 operation: request.operation,
                 model: request.model,
                 streamed: request.streamed,
+                client: &client,
                 stage: "output",
                 events: &events,
                 omitted,
@@ -318,8 +326,8 @@ impl Store {
             })
             .collect();
         sqlx::query(
-            "INSERT INTO guardrail_events(id,root_request_id,workspace_id,api_key_id,operation,model,streamed,stage,rule_set_id,rule_id,revision,layer,detector_kind,category,action,count,refused,tightened,omitted,kind,refuses,failure)
-             SELECT id,$2,$3,$4,$5,$6,$16,$21,rule_set_id,rule_id,revision,layer,detector_kind,category,action,count,refused,tightened,omitted,kind,refuses,failure
+            "INSERT INTO guardrail_events(id,root_request_id,workspace_id,api_key_id,operation,model,streamed,stage,rule_set_id,rule_id,revision,layer,detector_kind,category,action,count,refused,tightened,omitted,kind,refuses,failure,client_session_id,client_app)
+             SELECT id,$2,$3,$4,$5,$6,$16,$21,rule_set_id,rule_id,revision,layer,detector_kind,category,action,count,refused,tightened,omitted,kind,refuses,failure,$23,$24
              FROM unnest($1::uuid[],$7::uuid[],$8::uuid[],$9::bigint[],$10::text[],$11::text[],$12::text[],$13::text[],$14::int[],$15::boolean[],$17::boolean[],$18::int[],$19::text[],$20::boolean[],$22::text[])
               AS t(id,rule_set_id,rule_id,revision,layer,detector_kind,category,action,count,refused,tightened,omitted,kind,refuses,failure)",
         )
@@ -352,6 +360,8 @@ impl Store {
         .bind(record.stage)
         // Why a detector failed (`Event::failure`), else null.
         .bind(e.iter().map(|v| v.failure).collect::<Vec<_>>())
+        .bind(record.client.session_id.as_deref())
+        .bind(record.client.app.as_deref())
         .execute(&self.pool)
         .await
         .map_err(route_lookup_storage)?;
@@ -665,6 +675,7 @@ impl super::Engine {
         let unadmitted =
             Unadmitted::new((self.per_key_bound && !events.is_empty()).then_some(principal.key_id));
         if !events.is_empty() {
+            let client = super::client::current();
             self.repository
                 .record_guardrails(&GuardrailRecord {
                     root_request_id: request_id,
@@ -672,6 +683,7 @@ impl super::Engine {
                     operation,
                     model,
                     streamed,
+                    client: &client,
                     stage: "input",
                     events: &events,
                     omitted,

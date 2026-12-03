@@ -609,8 +609,8 @@ async fn duplicate_key_smuggling_over_websocket_closes_and_never_reaches_upstrea
     struct Repo;
     #[async_trait]
     impl InferenceRepository for Repo {
-        async fn residency_admits(&self, _: Uuid, _: Option<&str>) -> Result<bool, InferenceError> {
-            Ok(true)
+        async fn residency_admits(&self, _: Uuid, _: Option<&str>) -> Result<(), InferenceError> {
+            Ok(())
         }
         async fn guardrails(
             &self,
