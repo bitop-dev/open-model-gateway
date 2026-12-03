@@ -30,7 +30,6 @@
 //!   cancels it) and settles the attempt failed with what the provider had
 //!   reported: the rest is unknown and keeps its hold, never zero.
 use std::collections::VecDeque;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use super::error::InferenceError;
@@ -523,20 +522,9 @@ impl OutputCheck {
     }
 }
 
-/// Whether the client a check decides for is still there: a check whose
-/// client left must not start work that costs money (a detector model's
-/// call), and has `LEFT_BOUND` left.
-#[derive(Clone, Default)]
-pub(crate) struct Audience(Arc<AtomicBool>);
-impl Audience {
-    pub(crate) fn left(&self) -> bool {
-        self.0.load(Ordering::Relaxed)
-    }
-    /// An audience that is gone already: the check starts no detector call.
-    pub(crate) fn gone() -> Self {
-        Self(Arc::new(AtomicBool::new(true)))
-    }
-}
+#[path = "output_audience.rs"]
+mod audience;
+pub(crate) use audience::Audience;
 
 /// The refusal of the decision on `text` (`decide_apart`). A check whose
 /// answer never comes (its task ended without one, or there is no runtime)
@@ -575,7 +563,7 @@ fn decide_apart(
     let (mut tell, told) = tokio::sync::oneshot::channel();
     runtime.spawn(async move {
         let workspace = facts.principal.workspace_id;
-        let audience = Audience::default();
+        let audience = Audience::watched();
         text.shrink();
         let judged = Judged::of(&facts.policy, &text);
         let (decision, place) = held_decision(
@@ -685,7 +673,7 @@ async fn held_decision(
     let place = tokio::select! {
         place = OUTPUT_CHECKS.enter(workspace, deadline) => place,
         () = tell.closed() => {
-            audience.0.store(true, Ordering::Relaxed);
+            audience.mark_left();
             let by = tokio::time::Instant::now() + LEFT_BOUND;
             left_by = Some(by);
             OUTPUT_CHECKS.enter(workspace, by.min(deadline)).await
@@ -714,7 +702,7 @@ async fn held_decision(
             None => tokio::select! {
                 decision = &mut check => decision,
                 () = tell.closed() => {
-                    audience.0.store(true, Ordering::Relaxed);
+                    audience.mark_left();
                     // The check itself ends within `LEFT_BOUND` of this
                     // (`Engine::decide_output`), its pattern findings kept;
                     // this bound is for a check that never answers.

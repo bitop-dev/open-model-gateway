@@ -362,10 +362,8 @@ async fn check(facts: Facts, text: OutputText, released: bool, place: PendingChe
 }
 
 /// Ends `bound` after `audience`'s client has left (never, while it stays).
-async fn gone_for(audience: &super::output_hold::Audience, bound: Duration) {
-    while !audience.left() {
-        tokio::time::sleep(Duration::from_millis(25)).await;
-    }
+pub(super) async fn gone_for(audience: &super::output_hold::Audience, bound: Duration) {
+    audience.wait_left().await;
     tokio::time::sleep(bound).await;
 }
 
@@ -447,15 +445,22 @@ impl super::Engine {
             crate::metrics::guardrail_capacity_denied();
             &gone
         };
-        // Within the deadline, and `LEFT_BOUND` from when the client leaves;
-        // past either, only the rules that got no verdict are decided, as
-        // calls not made.
+        // Within the deadline, and `LEFT_BOUND` from when the client leaves
+        // (skipped on unwatched monitor checks that can never cancel); past
+        // either, only the rules that got no verdict are decided, as calls
+        // not made.
         let answered = {
             let staged = self.output_model_stage(policy, stage(audience), judged, &mut decision);
-            tokio::select! {
-                () = staged => true,
-                () = tokio::time::sleep_until(check.deadline) => false,
-                () = gone_for(check.audience, super::output_hold::LEFT_BOUND) => false,
+            if check.audience.is_watched() {
+                tokio::select! {
+                    () = staged => true,
+                    () = tokio::time::sleep_until(check.deadline) => false,
+                    () = gone_for(check.audience, super::output_hold::LEFT_BOUND) => false,
+                }
+            } else {
+                tokio::time::timeout_at(check.deadline, staged)
+                    .await
+                    .is_ok()
             }
         };
         if !answered {

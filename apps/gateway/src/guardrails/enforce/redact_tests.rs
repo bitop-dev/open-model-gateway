@@ -563,6 +563,7 @@ fn a_pattern_that_matches_the_tokens_does_not_refuse() {
     let d = run(&p, &mut r);
     assert!(d.refusal.is_none());
     assert_eq!(texts(&r), ["see [REDACTED:CUSTOM_1] now"]);
+    assert_eq!(actions(&d), [(Action::Redacted, 1)]);
 }
 
 #[test]
@@ -699,4 +700,208 @@ fn personal_data_after_a_failed_candidate_is_redacted() {
         assert_eq!(actions(&d), vec![(Action::Redacted, 1)], "{kind:?}");
         assert_eq!(texts(&req), vec![expected], "{kind:?}");
     }
+}
+
+#[test]
+fn mixed_redact_scopes_still_monitor_each_rules_out_of_scope_text() {
+    let secret_all = rule(
+        &[Category::Secret],
+        &[],
+        InputAction::Redact,
+        RedactScope::All,
+    );
+    let email_latest = rule(
+        &[Category::PersonalData],
+        &[Kind::Email],
+        InputAction::Redact,
+        RedactScope::LatestUserTurn,
+    );
+    let p = policy(vec![secret_all, email_latest]);
+    let mut r = request(vec![
+        said(Role::User, "old alice@acme-corp.io"),
+        said(Role::Assistant, "ok"),
+        said(Role::Tool, "tool bob@acme-corp.io"),
+        said(Role::User, "new carol@acme-corp.io"),
+    ]);
+    let d = run(&p, &mut r);
+    assert!(d.refusal.is_none());
+    assert_eq!(
+        texts(&r),
+        [
+            "old alice@acme-corp.io",
+            "ok",
+            "tool bob@acme-corp.io",
+            "new [REDACTED:EMAIL_1]",
+        ]
+    );
+    assert_eq!(actions(&d), [(Action::Redacted, 1), (Action::Monitored, 2)]);
+}
+
+#[test]
+fn native_text_block_extra_fields_are_still_monitored_after_redaction() {
+    let p = email(RedactScope::UserText);
+    let native = vec![json!({
+        "role": "user",
+        "content": [
+            {"type": "text", "text": "mail alice@acme-corp.io", "meta": "ops@acme-corp.io"}
+        ]
+    })];
+    let mut r = request(vec![said(Role::User, "mail alice@acme-corp.io")]);
+    r.messages_options = Some(std::sync::Arc::new(MessagesOptions {
+        native_messages: native,
+        ..Default::default()
+    }));
+    let d = run(&p, &mut r);
+    assert!(d.refusal.is_none());
+    assert_eq!(
+        r.messages_options.as_ref().unwrap().native_messages[0]["content"][0]["text"],
+        "mail [REDACTED:EMAIL_1]"
+    );
+    assert_eq!(actions(&d), [(Action::Redacted, 1), (Action::Monitored, 1)]);
+}
+
+#[test]
+fn rewrite_redacts_boundary_unmasked_personal_data() {
+    let p = policy(vec![rule(
+        &[Category::Secret, Category::PersonalData],
+        &[Kind::UsSsn],
+        InputAction::Redact,
+        RedactScope::UserText,
+    )]);
+    let pem = format!("-----{} PRIVATE KEY-----", "BEGIN");
+    let mut r = request(vec![said(Role::User, &format!("123-45-6789{pem}"))]);
+    let d = run(&p, &mut r);
+    assert!(d.refusal.is_none());
+    assert_eq!(texts(&r), ["[REDACTED:US_SSN_1][REDACTED:SECRET_1]"]);
+    assert_eq!(actions(&d), [(Action::Redacted, 1), (Action::Redacted, 1)]);
+}
+
+#[test]
+fn rewrite_redacts_boundary_unmasked_secret_after_custom() {
+    let mut custom = rule(
+        &[Category::Custom],
+        &[],
+        InputAction::Redact,
+        RedactScope::UserText,
+    );
+    custom.protection = Protection::Custom;
+    custom.detector.patterns = vec!["FOOBARBAZ".into()];
+    let p = policy(vec![
+        rule(
+            &[Category::Secret],
+            &[],
+            InputAction::Redact,
+            RedactScope::UserText,
+        ),
+        custom,
+    ]);
+    let aws = format!("{}IOSFODNN7EXAMPLE", "AKIA");
+    let mut r = request(vec![said(Role::User, &format!("FOOBARBAZ{aws}"))]);
+    let d = run(&p, &mut r);
+    assert!(d.refusal.is_none());
+    assert_eq!(texts(&r), ["[REDACTED:CUSTOM_1][REDACTED:SECRET_1]"]);
+    assert_eq!(actions(&d), [(Action::Redacted, 1), (Action::Redacted, 1)]);
+}
+
+#[test]
+fn rewrite_blocks_boundary_unmasked_crossing_value() {
+    let p = policy(vec![rule(
+        &[Category::Secret, Category::PersonalData],
+        &[Kind::UsSsn],
+        InputAction::Redact,
+        RedactScope::UserText,
+    )]);
+    let pem = format!("-----{} PRIVATE KEY-----", "BEGIN");
+    let mut r = request(vec![Message {
+        content: Some(Content::Parts(vec![
+            crate::inference::types::Part::Text("123-45-".into()),
+            crate::inference::types::Part::Text(format!("6789{pem}")),
+        ])),
+        ..said(Role::User, "")
+    }]);
+    let d = run(&p, &mut r);
+    assert_eq!(d.refusal.map(|r| r.kind), Some(RefusalKind::InputBlocked));
+}
+
+#[test]
+fn native_cross_block_text_with_non_text_block_remains_monitored() {
+    let p = email(RedactScope::UserText);
+    let native = vec![json!({
+        "role": "user",
+        "content": [
+            {"type": "text", "text": "mail alice@acme-"},
+            {"type": "custom_block", "text": "corp.io"}
+        ]
+    })];
+    let mut r = request(vec![said(Role::User, "mail alice@acme-")]);
+    r.messages_options = Some(std::sync::Arc::new(MessagesOptions {
+        native_messages: native,
+        ..Default::default()
+    }));
+    let d = run(&p, &mut r);
+    assert!(d.refusal.is_none());
+    assert_eq!(actions(&d), [(Action::Monitored, 1)]);
+}
+
+#[test]
+fn rewrite_blocks_match_straddling_inserted_token() {
+    let p = policy(vec![rule(
+        &[Category::Secret],
+        &[],
+        InputAction::Redact,
+        RedactScope::UserText,
+    )]);
+    let pem = format!("-----{} PRIVATE KEY-----", "BEGIN");
+    let mut r = request(vec![said(
+        Role::User,
+        &format!("postgres://admin:REAL_DB_PASS_123456{pem}@db.prod.internal"),
+    )]);
+    let d = run(&p, &mut r);
+    assert_eq!(d.refusal.map(|r| r.kind), Some(RefusalKind::InputBlocked));
+    assert!(d.events.iter().all(|e| e.action != Action::Redacted));
+}
+
+#[test]
+fn native_tool_result_text_field_participates_in_cross_block_monitoring() {
+    let p = email(RedactScope::All);
+    let native = vec![json!({
+        "role": "user",
+        "content": [
+            {"type": "text", "text": "mail alice@acme-"},
+            {"type": "tool_result", "content": "ok", "text": "corp.io"}
+        ]
+    })];
+    let mut r = request(vec![said(Role::User, "mail alice@acme-")]);
+    r.messages_options = Some(std::sync::Arc::new(MessagesOptions {
+        native_messages: native,
+        ..Default::default()
+    }));
+    let d = run(&p, &mut r);
+    assert!(d.refusal.is_none());
+    assert_eq!(actions(&d), [(Action::Monitored, 1)]);
+}
+
+#[test]
+fn native_text_blocks_split_by_tool_result_are_blocked_by_crossing() {
+    let p = policy(vec![rule(
+        &[Category::PersonalData],
+        &[Kind::UsSsn],
+        InputAction::Redact,
+        RedactScope::UserText,
+    )]);
+    let native = vec![json!({
+        "role": "user",
+        "content": [
+            {"type": "text", "text": "123-45-"},
+            {"type": "tool_result", "content": "ok"},
+            {"type": "text", "text": "6789"}
+        ]
+    })];
+    let mut r = request(vec![said(Role::User, "123-45-")]);
+    r.messages_options = Some(std::sync::Arc::new(MessagesOptions {
+        native_messages: native,
+        ..Default::default()
+    }));
+    let d = run(&p, &mut r);
+    assert_eq!(d.refusal.map(|r| r.kind), Some(RefusalKind::InputBlocked));
 }

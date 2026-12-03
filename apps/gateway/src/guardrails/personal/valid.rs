@@ -5,32 +5,47 @@ use std::net::{Ipv4Addr, Ipv6Addr};
 use std::ops::Range;
 use std::sync::LazyLock;
 
+fn ends_with_ignore_ascii_case(s: &str, suffix: &str) -> bool {
+    s.len() >= suffix.len()
+        && s.as_bytes()[s.len() - suffix.len()..].eq_ignore_ascii_case(suffix.as_bytes())
+}
+
 /// Domains reserved for examples and testing (RFC 2606, RFC 6761): their
 /// addresses belong to no one.
 fn reserved_domain(domain: &str) -> bool {
-    let d = domain.to_ascii_lowercase();
-    ["example.com", "example.net", "example.org"]
+    const RESERVED_DOMAINS: &[&str] = &["example.com", "example.net", "example.org"];
+    const RESERVED_TLDS: &[&str] = &[".example", ".test", ".invalid", ".localhost"];
+    RESERVED_DOMAINS.iter().any(|&r| {
+        domain.eq_ignore_ascii_case(r)
+            || (domain.len() > r.len()
+                && domain.as_bytes()[domain.len() - r.len() - 1] == b'.'
+                && domain.as_bytes()[domain.len() - r.len()..].eq_ignore_ascii_case(r.as_bytes()))
+    }) || RESERVED_TLDS
         .iter()
-        .any(|r| d == *r || d.ends_with(&format!(".{r}")))
-        || [".example", ".test", ".invalid", ".localhost"]
-            .iter()
-            .any(|t| d.ends_with(t))
+        .any(|&t| ends_with_ignore_ascii_case(domain, t))
 }
 pub(super) fn email(v: &str) -> bool {
     let Some((local, domain)) = v.rsplit_once('@') else {
         return false;
     };
-    let labels: Vec<&str> = domain.split('.').collect();
-    let tld = labels.last().copied().unwrap_or("");
-    local.chars().count() <= 64
-        && labels.len() <= 9
-        && labels.iter().all(|l| !l.is_empty() && l.len() <= 63)
-        && (2..=63).contains(&tld.len())
+    let mut label_count = 0usize;
+    let mut tld = "";
+    for l in domain.split('.') {
+        label_count += 1;
+        if label_count > 9 || l.is_empty() || l.len() > 63 {
+            return false;
+        }
+        tld = l;
+    }
+    (2..=63).contains(&tld.len())
+        && local.chars().count() <= 64
         && !local.starts_with('.')
         && !local.ends_with('.')
         && !local.contains("..")
         && !reserved_domain(domain)
-        && !FILE_EXTENSIONS.contains(&tld.to_ascii_lowercase().as_str())
+        && !FILE_EXTENSIONS
+            .iter()
+            .any(|ext| ext.eq_ignore_ascii_case(tld))
 }
 /// Final labels that are common file extensions and no top-level domain
 /// (`logo@2x.png`): the `@` of a file name, not an address. Extensions
@@ -58,7 +73,7 @@ pub(super) fn phone(v: &str) -> bool {
         {
             return false;
         }
-        let digits: String = rest.chars().filter(char::is_ascii_digit).collect();
+        let digit_count = rest.bytes().filter(u8::is_ascii_digit).count();
         // A date after a `+` (an added line in a diff: `+2026-11-27`,
         // `+20240101`, `+2026-11-27 10:00:00`) is no number.
         if leading_date(rest) {
@@ -74,22 +89,32 @@ pub(super) fn phone(v: &str) -> bool {
             .as_bytes()
             .windows(2)
             .all(|w| !(b" -.".contains(&w[0]) && b" -.".contains(&w[1])));
-        return (8..=15).contains(&digits.len()) && separated;
+        return (8..=15).contains(&digit_count) && separated;
     }
     // Two zeros without a separator start any number (a zero-padded
     // identifier, `0090012345`): no phone.
     if v.starts_with("00") {
         return false;
     }
-    let digits: String = v.chars().filter(char::is_ascii_digit).collect();
     // North American: NPA-NXX-XXXX (with an optional leading `1` and
     // separator) with one kind of separator, the fictional 555-0100 to
     // 555-0199 excepted.
-    if !(10..=11).contains(&digits.len()) {
+    let mut digits = [0u8; 11];
+    let mut digit_count = 0usize;
+    for b in v.bytes() {
+        if b.is_ascii_digit() {
+            if digit_count == digits.len() {
+                return false;
+            }
+            digits[digit_count] = b;
+            digit_count += 1;
+        }
+    }
+    if digit_count < 10 {
         return false;
     }
-    let national = &digits[digits.len() - 10..];
-    let fictional = national[3..6] == *"555" && national[6..].starts_with("01");
+    let national = &digits[digit_count - 10..digit_count];
+    let fictional = &national[3..6] == b"555" && &national[6..8] == b"01";
     let rest = ["1-", "1."]
         .iter()
         .find_map(|p| v.strip_prefix(p))
@@ -97,8 +122,15 @@ pub(super) fn phone(v: &str) -> bool {
     if rest.starts_with('(') {
         return !fictional;
     }
-    let seps: Vec<u8> = rest.bytes().filter(|b| !b.is_ascii_digit()).collect();
-    !seps.is_empty() && seps.windows(2).all(|w| w[0] == w[1]) && !fictional
+    let mut first_sep = None;
+    for b in rest.bytes().filter(|b| !b.is_ascii_digit()) {
+        match first_sep {
+            None => first_sep = Some(b),
+            Some(s) if s == b => {}
+            Some(_) => return false,
+        }
+    }
+    first_sep.is_some() && !fictional
 }
 
 /// Whether `rest` starts with a date: `YYYY-MM-DD`, `YYYY.MM.DD` or
@@ -107,16 +139,22 @@ fn leading_date(rest: &str) -> bool {
     let b = rest.as_bytes();
     let digit = |r: Range<usize>| b.get(r).is_some_and(|d| d.iter().all(u8::is_ascii_digit));
     if digit(0..4) && digit(5..7) && digit(8..10) && b[4] == b[7] && b"-.".contains(&b[4]) {
-        let d = format!("{}{}{}", &rest[..4], &rest[5..7], &rest[8..10]);
-        return date(&d) && !b.get(10).is_some_and(u8::is_ascii_digit);
+        return date(&b[0..4], &b[5..7], &b[8..10]) && !b.get(10).is_some_and(u8::is_ascii_digit);
     }
-    digit(0..8) && !b.get(8).is_some_and(u8::is_ascii_digit) && date(&rest[..8])
+    digit(0..8) && !b.get(8).is_some_and(u8::is_ascii_digit) && date(&b[0..4], &b[4..6], &b[6..8])
 }
 
-/// Whether eight digits read as a date, YYYYMMDD, from 1900 to 2099.
-fn date(d: &str) -> bool {
-    let n = |r: Range<usize>| d[r].parse::<u32>().unwrap_or(0);
-    (1900..=2099).contains(&n(0..4)) && (1..=12).contains(&n(4..6)) && (1..=31).contains(&n(6..8))
+fn ascii_u32(bytes: &[u8]) -> u32 {
+    bytes
+        .iter()
+        .fold(0u32, |acc, &b| acc * 10 + u32::from(b - b'0'))
+}
+
+/// Whether ASCII digit slices read as a date, YYYY / MM / DD, from 1900 to 2099.
+fn date(year: &[u8], month: &[u8], day: &[u8]) -> bool {
+    (1900..=2099).contains(&ascii_u32(year))
+        && (1..=12).contains(&ascii_u32(month))
+        && (1..=31).contains(&ascii_u32(day))
 }
 
 fn luhn(digits: &[u8]) -> bool {
@@ -218,14 +256,26 @@ pub(super) static IBAN_LENGTHS: LazyLock<Vec<(&'static str, usize)>> = LazyLock:
         .collect()
 });
 pub(super) fn iban(v: &str) -> bool {
-    let compact: String = v
-        .chars()
-        .filter(|c| *c != ' ')
-        .map(|c| c.to_ascii_uppercase())
-        .collect();
+    // ISO 13616 IBANs are at most 34 ASCII alphanumeric characters.
+    let mut compact = [0u8; 34];
+    let mut compact_len = 0usize;
+    for b in v.bytes() {
+        if b == b' ' {
+            continue;
+        }
+        if compact_len == compact.len() {
+            return false;
+        }
+        compact[compact_len] = b.to_ascii_uppercase();
+        compact_len += 1;
+    }
+    if compact_len < 4 {
+        return false;
+    }
+    let compact = &compact[..compact_len];
     let Some(len) = IBAN_LENGTHS
         .iter()
-        .find(|(c, _)| compact.starts_with(c))
+        .find(|(c, _)| compact.starts_with(c.as_bytes()))
         .map(|(_, l)| *l)
     else {
         return false;
@@ -237,12 +287,11 @@ pub(super) fn iban(v: &str) -> bool {
         return false;
     }
     // Move the first four characters to the end, letters as 10..35, mod 97.
-    let rotated = compact[4..].chars().chain(compact[..4].chars());
     let mut rem = 0u32;
-    for c in rotated {
-        let n = match c {
-            '0'..='9' => u32::from(c as u8 - b'0'),
-            'A'..='Z' => u32::from(c as u8 - b'A') + 10,
+    for &b in compact[4..].iter().chain(&compact[..4]) {
+        let n = match b {
+            b'0'..=b'9' => u32::from(b - b'0'),
+            b'A'..=b'Z' => u32::from(b - b'A') + 10,
             _ => return false,
         };
         rem = if n >= 10 {
@@ -268,7 +317,8 @@ pub(super) fn ssn(v: &str) -> bool {
         && area < 900
         && group != "00"
         && serial != "0000"
-        && !["078-05-1120", "219-09-9999"].contains(&v.replace(' ', "-").as_str())
+        && v != "078-05-1120"
+        && v != "219-09-9999"
 }
 
 /// Whether an IPv4 address is globally routable (IANA special-purpose
