@@ -653,6 +653,39 @@ fn personal_data_after_a_failed_candidate_is_redacted() {
             "aa:bb:cc fe80:2606:4700::1111",
             "aa:bb:cc fe80:[REDACTED:IP_1]",
         ),
+        (
+            Kind::Phone,
+            "+2026-11-27 415-555-2671",
+            "+2026-11-27 [REDACTED:PHONE_1]",
+        ),
+        (
+            Kind::Phone,
+            "+2026-11-27 (415) 555-2671",
+            "+2026-11-27 [REDACTED:PHONE_1]",
+        ),
+        (Kind::Phone, "+12  415-555-2671", "+12  [REDACTED:PHONE_1]"),
+        (
+            Kind::Phone,
+            "+9999999999999999 415-555-2671",
+            "+9999999999999999 [REDACTED:PHONE_1]",
+        ),
+        (
+            Kind::Phone,
+            "+12  0044 20 7946 0958",
+            "+12  [REDACTED:PHONE_1]",
+        ),
+        (
+            Kind::Card,
+            "4000 0000 0000 6 1 1 1 1 1",
+            "[REDACTED:CARD_1] 1 1 1 1 1",
+        ),
+        (
+            Kind::Card,
+            "5000 0000 0000 09 1 1 1 1 1",
+            "[REDACTED:CARD_1] 1 1 1 1 1",
+        ),
+        (Kind::Email, "x@alice.test@acme.com", "x@[REDACTED:EMAIL_1]"),
+        (Kind::Email, "x@alice.log@acme.com", "x@[REDACTED:EMAIL_1]"),
     ] {
         let p = policy(vec![rule(
             &[Category::PersonalData],

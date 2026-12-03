@@ -164,69 +164,98 @@ enum Phase {
     Upgraded,
 }
 
+mod framing;
+use framing::Wire;
+
+#[derive(Debug)]
+struct ConnState {
+    phase: Phase,
+    wire: Wire,
+    ended: u64,
+}
+
 /// One connection's phase, shared by its I/O ([`Bounded`]) and the requests
 /// on it ([`track`]).
 #[derive(Debug)]
 pub struct Conn {
-    phase: Mutex<Phase>,
+    state: Mutex<ConnState>,
     bounds: Bounds,
 }
 
 impl Conn {
     fn new(bounds: Bounds) -> Self {
         Self {
-            phase: Mutex::new(Phase::Head(Instant::now())),
+            state: Mutex::new(ConnState {
+                phase: Phase::Head(Instant::now()),
+                wire: Wire::new(),
+                ended: 0,
+            }),
             bounds,
         }
     }
 
-    fn with<T>(&self, f: impl FnOnce(&mut Phase) -> T) -> T {
+    fn with<T>(&self, f: impl FnOnce(&mut ConnState) -> T) -> T {
         f(&mut self
-            .phase
+            .state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner))
     }
 
-    /// A request head is complete: no timer runs until its response ends.
+    /// A request head is complete: no connection-level head/idle timer runs
+    /// while in flight (request bodies are bounded by `http::read_deadline`).
     fn begin(&self) {
-        self.with(|phase| {
-            *phase = match *phase {
+        self.with(|state| {
+            state.phase = match state.phase {
                 Phase::Busy(n) => Phase::Busy(n + 1),
                 Phase::Upgraded => Phase::Upgraded,
                 Phase::Head(_) | Phase::Idle(_) => Phase::Busy(1),
-            }
+            };
         });
     }
 
     /// A response ended (its body done, or the request abandoned).
     fn end(&self) {
-        self.with(|phase| {
-            if let Phase::Busy(n) = *phase {
-                *phase = if n > 1 {
-                    Phase::Busy(n - 1)
+        self.with(|state| {
+            if let Phase::Busy(n) = state.phase {
+                state.ended = state.ended.saturating_add(1);
+                if n > 1 {
+                    state.phase = Phase::Busy(n - 1);
+                    return;
+                }
+                let now = Instant::now();
+                if state.wire.received() != state.ended || !state.wire.at_boundary() {
+                    // Bytes of a later request were already buffered in hyper
+                    // before this response finished, or wire framing ended out
+                    // of sync; fail closed to `header_read`, never `idle`.
+                    state.phase = Phase::Head(now);
                 } else {
-                    Phase::Idle(Instant::now())
-                };
+                    state.phase = Phase::Idle(now);
+                }
             }
         });
     }
 
     fn upgrade(&self) {
-        self.with(|phase| *phase = Phase::Upgraded);
+        self.with(|state| state.phase = Phase::Upgraded);
     }
 
-    /// Bytes arrived: an idle connection is now reading a request head.
-    fn read(&self) {
-        self.with(|phase| {
-            if let Phase::Idle(_) = *phase {
-                *phase = Phase::Head(Instant::now());
+    /// Bytes arrived: an idle connection is now reading a request head, and
+    /// the wire-framing tracker advances over the delivered bytes.
+    fn read(&self, bytes: &[u8]) {
+        self.with(|state| {
+            if matches!(state.phase, Phase::Upgraded) {
+                return;
             }
+            if let Phase::Idle(_) = state.phase {
+                state.phase = Phase::Head(Instant::now());
+            }
+            state.wire.advance(bytes);
         });
     }
 
     /// When the connection is closed unless something happens first.
     fn deadline(&self) -> Option<Instant> {
-        self.with(|phase| match *phase {
+        self.with(|state| match state.phase {
             Phase::Head(since) => Some(since + self.bounds.header_read),
             Phase::Idle(since) => Some(since + self.bounds.idle),
             Phase::Busy(_) | Phase::Upgraded => None,
@@ -328,13 +357,14 @@ impl AsyncRead for Bounded {
         let before = buf.filled().len();
         match Pin::new(&mut this.io).poll_read(cx, buf) {
             Poll::Ready(Ok(())) if buf.filled().len() > before => {
-                if this.opens_http2(&buf.filled()[before..]) {
+                let received = &buf.filled()[before..];
+                if this.opens_http2(received) {
                     // HTTP/1 only: end it before HTTP/2 sees its preface.
                     buf.set_filled(before);
                     this.expired = true;
                     return Poll::Ready(Ok(()));
                 }
-                this.conn.read();
+                this.conn.read(received);
                 Poll::Ready(Ok(()))
             }
             Poll::Ready(result) => Poll::Ready(result),

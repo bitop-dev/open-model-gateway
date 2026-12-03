@@ -360,6 +360,15 @@ fn personal_data_after_a_failed_candidate_blocks_output() {
             "AB12 3456 DE00 0000. ef12 DE89 3704 0044 0532 0130 00",
         ),
         (Kind::Ip, "aa:bb:cc fe80:2606:4700::1111"),
+        (Kind::Phone, "+2026-11-27 415-555-2671"),
+        (Kind::Phone, "+2026-11-27 (415) 555-2671"),
+        (Kind::Phone, "+12  415-555-2671"),
+        (Kind::Phone, "+9999999999999999 415-555-2671"),
+        (Kind::Phone, "+12  0044 20 7946 0958"),
+        (Kind::Card, "4000 0000 0000 6 1 1 1 1 1"),
+        (Kind::Card, "5000 0000 0000 09 1 1 1 1 1"),
+        (Kind::Email, "x@alice.test@acme.com"),
+        (Kind::Email, "x@alice.log@acme.com"),
     ] {
         let mut r = blocking(&[Category::PersonalData], &[kind], &[], OnError::FailClosed);
         r.protection = Protection::PersonalData;

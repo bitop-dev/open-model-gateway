@@ -36,23 +36,32 @@ pub(crate) async fn lock_users(
     tx: &mut Transaction<'_, Postgres>,
     users: &[Uuid],
 ) -> Result<(), sqlx::Error> {
+    lock_users_with(tx, users, []).await
+}
+
+/// [`lock_users`] merged with additional authority scopes (for example an
+/// admin token's owner scope) in one canonical `governance::locks::exclusive`
+/// call, so every Workspace, User and Lineage lock is acquired in ascending
+/// order without a separate earlier User lock.
+pub(crate) async fn lock_users_with(
+    tx: &mut Transaction<'_, Postgres>,
+    users: &[Uuid],
+    extra: impl IntoIterator<Item = crate::governance::locks::Scope>,
+) -> Result<(), sqlx::Error> {
     use crate::governance::locks::{Scope, exclusive};
-    if users.is_empty() {
-        return Ok(());
-    }
-    let rows: Vec<(i16, Uuid)> = sqlx::query_as("SELECT 1::int2,id FROM workspaces WHERE kind='personal' AND owner_user_id=ANY($1) UNION SELECT 2::int2,u FROM unnest($1::uuid[]) u UNION SELECT 3::int2,governance_key_id FROM api_keys WHERE issued_to_user_id=ANY($1)")
-        .bind(users)
-        .fetch_all(&mut **tx)
-        .await?;
-    exclusive(
-        tx,
-        rows.into_iter().map(|(kind, id)| match kind {
+    let mut scopes: Vec<Scope> = extra.into_iter().collect();
+    if !users.is_empty() {
+        let rows: Vec<(i16, Uuid)> = sqlx::query_as("SELECT 1::int2,id FROM workspaces WHERE kind='personal' AND owner_user_id=ANY($1) UNION SELECT 2::int2,u FROM unnest($1::uuid[]) u UNION SELECT 3::int2,governance_key_id FROM api_keys WHERE issued_to_user_id=ANY($1)")
+            .bind(users)
+            .fetch_all(&mut **tx)
+            .await?;
+        scopes.extend(rows.into_iter().map(|(kind, id)| match kind {
             1 => Scope::Workspace(id),
             2 => Scope::User(id),
             _ => Scope::Lineage(id),
-        }),
-    )
-    .await
+        }));
+    }
+    exclusive(tx, scopes).await
 }
 
 /// Remove a departed user's personal data. `Ok(false)` while the user is on

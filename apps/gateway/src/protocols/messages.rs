@@ -490,6 +490,12 @@ pub(crate) fn large_body_refusal(response: Response) -> Response {
             .headers_mut()
             .insert(axum::http::header::RETRY_AFTER, retry.clone());
     }
+    if status == StatusCode::REQUEST_TIMEOUT {
+        shaped.headers_mut().insert(
+            axum::http::header::CONNECTION,
+            axum::http::HeaderValue::from_static("close"),
+        );
+    }
     shaped
 }
 /// A large body whose bytes outside its image sources' base64 already

@@ -1185,6 +1185,22 @@ fn sign_in_email_counts_characters() {
     }
 }
 
+#[test]
+fn sign_in_email_rejects_malformed_addresses_matching_directory_and_scim() {
+    for bad in [
+        "", "@", "a@", "@b", "a@@b", "a@b@c", "a b@c", "a\n@b", "a\0@b",
+    ] {
+        assert!(!sign_in_email_valid(bad), "must reject {bad:?}");
+    }
+    for good in [
+        "a@b",
+        "user@example.test",
+        "first.last+tag@sub.example.test",
+    ] {
+        assert!(sign_in_email_valid(good), "must accept {good:?}");
+    }
+}
+
 /// #33: a private or metadata issuer stops startup before any request,
 /// naming the setting that would allow a private one.
 #[tokio::test]
@@ -3267,6 +3283,280 @@ mod database {
         .await
         .unwrap();
         assert_eq!(grants(outsider).await, ["Legacy"]);
+    }
+
+    #[dbtest::test]
+    async fn oidc_callback_rejects_malformed_email_claims(pool: sqlx::PgPool) {
+        let mock = MockProvider::start(None).await;
+        let state = mock.state(pool.clone()).await;
+        let app = router(state.clone()).with_state(state.store.clone());
+        sqlx::query("INSERT INTO oidc_group_mappings(id,issuer,group_value,target_kind,platform_role) VALUES($1,$2,'entitled','platform','user')")
+            .bind(Uuid::new_v4())
+            .bind(&mock.issuer)
+            .execute(&pool)
+            .await
+            .unwrap();
+        for bad_email in ["@", "a@", "@b", "a@@b"] {
+            let login_res = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .uri("/api/v1/auth/login")
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(login_res.status(), StatusCode::SEE_OTHER);
+            let url = Url::parse(login_res.headers()[header::LOCATION].to_str().unwrap()).unwrap();
+            let params: HashMap<_, _> = url
+                .query_pairs()
+                .map(|(k, v)| (k.into_owned(), v.into_owned()))
+                .collect();
+            {
+                let mut claims = mock.claims.lock().unwrap();
+                claims["nonce"] = json!(params["nonce"]);
+                claims["email"] = json!(bad_email);
+                claims["email_verified"] = json!(true);
+                claims["groups"] = json!(["entitled"]);
+            }
+            let browser = response_cookie(&login_res, BROWSER);
+            let callback_res = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .uri(format!(
+                            "/api/v1/auth/callback?state={}&code=good",
+                            params["state"]
+                        ))
+                        .header(header::COOKIE, format!("{BROWSER}={browser}"))
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(
+                callback_res.status(),
+                StatusCode::BAD_REQUEST,
+                "malformed email {bad_email:?} must fail callback verification"
+            );
+        }
+        let users: i64 = sqlx::query_scalar("SELECT count(*) FROM users")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(users, 0, "malformed OIDC emails must never create users");
+    }
+
+    #[dbtest::test]
+    async fn scim_rebind_filters_scim_managed_groups_before_creating_account(pool: sqlx::PgPool) {
+        let store = Store::new(pool.clone());
+        let issuer = "https://id.test";
+        let scim_group = Uuid::new_v4();
+        for group in ["Engineering", "grp-eng", "Legacy"] {
+            sqlx::query("INSERT INTO oidc_group_mappings(id,issuer,group_value,target_kind,platform_role) VALUES($1,$2,$3,'platform','user')")
+                .bind(Uuid::new_v4())
+                .bind(issuer)
+                .bind(group)
+                .execute(&pool)
+                .await
+                .unwrap();
+        }
+        sqlx::query("INSERT INTO scim_groups(id,display_name,external_id) VALUES($1,'Engineering','grp-eng')")
+            .bind(scim_group)
+            .execute(&pool)
+            .await
+            .unwrap();
+
+        let old = resolve_identity_with(
+            &store,
+            issuer,
+            "rebind-sub",
+            "rebind@example.test",
+            &["Legacy".into()],
+            true,
+        )
+        .await
+        .unwrap();
+        // Lose entitlement, then clean up the expired account.
+        assert_eq!(
+            resolve_identity_with(
+                &store,
+                issuer,
+                "rebind-sub",
+                "rebind@example.test",
+                &[],
+                true,
+            )
+            .await
+            .unwrap_err()
+            .0,
+            StatusCode::FORBIDDEN
+        );
+        sqlx::query("UPDATE users SET cleanup_due_at=now()-interval '1 second' WHERE id=$1")
+            .bind(old)
+            .execute(&pool)
+            .await
+            .unwrap();
+        assert_eq!(
+            lifecycle::cleanup_inactive_accounts(&store).await.unwrap(),
+            1
+        );
+
+        // Token claims only SCIM-managed groups (display name or external id):
+        // must be refused before creating any new user or rebinding identity.
+        for claimed in [vec!["Engineering".into()], vec!["grp-eng".into()]] {
+            assert_eq!(
+                resolve_identity_with(
+                    &store,
+                    issuer,
+                    "rebind-sub",
+                    "rebind@example.test",
+                    &claimed,
+                    true,
+                )
+                .await
+                .unwrap_err()
+                .0,
+                StatusCode::FORBIDDEN
+            );
+            let users: i64 = sqlx::query_scalar("SELECT count(*) FROM users")
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+            assert_eq!(users, 1, "must not create an orphaned users row");
+            let bound: Uuid = sqlx::query_scalar(
+                "SELECT user_id FROM oidc_identities WHERE issuer=$1 AND subject='rebind-sub'",
+            )
+            .bind(issuer)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+            assert_eq!(
+                bound, old,
+                "identity binding must remain on the cleaned user"
+            );
+            let rebounds: i64 = sqlx::query_scalar(
+                "SELECT count(*) FROM audit_events WHERE action='identity.rebound'",
+            )
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+            assert_eq!(rebounds, 0, "must not audit identity.rebound on refusal");
+        }
+
+        // A pre-provisioned SCIM user with the same email who is NOT in the SCIM
+        // group still cannot rebind using a token-claimed SCIM-managed group.
+        let reprovisioned = Uuid::new_v4();
+        sqlx::query(
+            "INSERT INTO users(id,email,oidc_link_allowed) VALUES($1,'rebind@example.test',true)",
+        )
+        .bind(reprovisioned)
+        .execute(&pool)
+        .await
+        .unwrap();
+        assert_eq!(
+            resolve_identity_with(
+                &store,
+                issuer,
+                "rebind-sub",
+                "rebind@example.test",
+                &["Engineering".into()],
+                true,
+            )
+            .await
+            .unwrap_err()
+            .0,
+            StatusCode::FORBIDDEN
+        );
+        let bound: Uuid = sqlx::query_scalar(
+            "SELECT user_id FROM oidc_identities WHERE issuer=$1 AND subject='rebind-sub'",
+        )
+        .bind(issuer)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(bound, old, "must not rebind to an unentitled SCIM user");
+        let link_allowed: bool =
+            sqlx::query_scalar("SELECT oidc_link_allowed FROM users WHERE id=$1")
+                .bind(reprovisioned)
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert!(
+            link_allowed,
+            "failed rebind must not consume oidc_link_allowed"
+        );
+
+        // Once the pre-provisioned user is placed in the SCIM group, rebind succeeds
+        // even with an empty token group claim.
+        sqlx::query("INSERT INTO scim_group_members(group_id,user_id) VALUES($1,$2)")
+            .bind(scim_group)
+            .bind(reprovisioned)
+            .execute(&pool)
+            .await
+            .unwrap();
+        let rebound = resolve_identity_with(
+            &store,
+            issuer,
+            "rebind-sub",
+            "rebind@example.test",
+            &[],
+            true,
+        )
+        .await
+        .unwrap();
+        assert_eq!(rebound, reprovisioned);
+        let rebounds: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM audit_events WHERE action='identity.rebound' AND resource_id=$1",
+        )
+        .bind(reprovisioned)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(rebounds, 1);
+
+        // Also verify unmanaged OIDC group rebind still works when SCIM is enabled.
+        let old2 = resolve_identity_with(
+            &store,
+            issuer,
+            "rebind-sub-2",
+            "rebind2@example.test",
+            &["Legacy".into()],
+            true,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            resolve_identity_with(
+                &store,
+                issuer,
+                "rebind-sub-2",
+                "rebind2@example.test",
+                &[],
+                true,
+            )
+            .await
+            .unwrap_err()
+            .0,
+            StatusCode::FORBIDDEN
+        );
+        sqlx::query("UPDATE users SET cleanup_due_at=now()-interval '1 second' WHERE id=$1")
+            .bind(old2)
+            .execute(&pool)
+            .await
+            .unwrap();
+        let new2 = resolve_identity_with(
+            &store,
+            issuer,
+            "rebind-sub-2",
+            "rebind2@example.test",
+            &["Legacy".into()],
+            true,
+        )
+        .await
+        .unwrap();
+        assert_ne!(new2, old2);
     }
 }
 

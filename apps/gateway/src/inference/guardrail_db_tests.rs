@@ -1040,9 +1040,34 @@ async fn personal_data_after_a_failed_candidate_is_blocked_and_redacted_end_to_e
             "2606:4700::1111",
             "[REDACTED:IP_1]",
         ),
+        (
+            "phone",
+            "+2026-11-27 415-555-2671",
+            "415-555-2671",
+            "[REDACTED:PHONE_1]",
+        ),
+        (
+            "card",
+            "4000 0000 0000 6 1 1 1 1 1",
+            "4000 0000 0000 6",
+            "[REDACTED:CARD_1]",
+        ),
+        (
+            "email",
+            "x@alice.test@acme.com",
+            "alice.test@acme.com",
+            "[REDACTED:EMAIL_1]",
+        ),
     ];
 
-    type_default_with(&w, "block", "{personal_data}", &[], &["card", "iban", "ip"]).await;
+    type_default_with(
+        &w,
+        "block",
+        "{personal_data}",
+        &[],
+        &["card", "iban", "ip", "phone", "email"],
+    )
+    .await;
     for (kind, prompt, _, _) in cases {
         let body = json!({
             "model": "company/smart",
@@ -1070,7 +1095,7 @@ async fn personal_data_after_a_failed_candidate_is_blocked_and_redacted_end_to_e
         "redact",
         "{personal_data}",
         &[],
-        &["card", "iban", "ip"],
+        &["card", "iban", "ip", "phone", "email"],
     )
     .await;
     for (kind, prompt, raw, placeholder) in cases {

@@ -14,12 +14,7 @@ pub struct DevelopmentKeys {
 /// Explicit trusted operator bootstrap/recovery. Grants are auditable; email linking is one-use.
 pub async fn provision_user(store: &Store, email: &str, platform_admin: bool) -> Result<Uuid> {
     let email = email.trim().to_lowercase();
-    anyhow::ensure!(
-        crate::text::chars_at_most(&email, 320)
-            && email.contains('@')
-            && !email.chars().any(|c| c.is_whitespace() || c.is_control()),
-        "invalid email"
-    );
+    anyhow::ensure!(crate::text::email_valid(&email), "invalid email");
     let mut tx = crate::db::begin(&store.pool).await?;
     lifecycle::lock(&mut tx).await?;
     let id: Uuid = sqlx::query_scalar("INSERT INTO users(id,email,oidc_link_allowed) VALUES($1,$2,true) ON CONFLICT(lower(email)) DO UPDATE SET oidc_link_allowed=NOT EXISTS(SELECT 1 FROM oidc_identities i WHERE i.user_id=users.id) RETURNING id")
