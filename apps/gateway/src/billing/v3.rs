@@ -214,10 +214,13 @@ impl PriceLines {
             .filter(|m| m.is_token() && *m != Meter::OutputTokens)
             .all(|m| self.not_applicable(m))
     }
-    /// Every line is a zero rate or not applicable (an explicitly free price).
-    /// Every base meter ([`Meter::ALL`]) must be stated; workload-specific
-    /// meters may be absent, and when stated (or marked unknown) must be zero
-    /// or not applicable.
+    /// Every stated meter is zero-rated for every prompt length and variant
+    /// (including a free default line whenever named variants exist) or not
+    /// applicable, and every base meter ([`Meter::ALL`]) is stated.
+    /// Workload-specific optional meters (`OutputVideoSecondsMs`, audio tokens,
+    /// `InputImageTokens`) may be absent in stored prices because serialization
+    /// omits explicit unknowns; callers for those workloads must also require
+    /// their applicable meter to be stated.
     pub fn all_free_or_not_applicable(&self) -> bool {
         self.1.is_empty()
             && Meter::EVERY
@@ -225,10 +228,23 @@ impl PriceLines {
                 .all(|m| match group(self, m, None) {
                     Group::NotApplicable => self.of(m).iter().all(|l| l.rate.is_none()),
                     Group::Missing => !m.is_base(),
-                    Group::Lines(_) => self
-                        .of(m)
-                        .iter()
-                        .all(|l| l.rate.is_some_and(|r| r.microusd_per_batch == 0)),
+                    Group::Lines(default) => {
+                        let all = self.of(m);
+                        free(&default)
+                            && all
+                                .iter()
+                                .filter_map(|l| l.variant)
+                                .collect::<BTreeSet<_>>()
+                                .into_iter()
+                                .all(|v| {
+                                    let variant_lines: Vec<_> = all
+                                        .iter()
+                                        .copied()
+                                        .filter(|l| l.variant == Some(v))
+                                        .collect();
+                                    free(&variant_lines)
+                                })
+                    }
                 })
             && self
                 .0
@@ -344,7 +360,7 @@ fn tier<'a>(g: &[&'a PriceLine], prompt: Option<u64>) -> Tier<'a> {
         .map_or(Tier::Unpriced, Tier::Line)
 }
 fn free(g: &[&PriceLine]) -> bool {
-    !g.is_empty()
+    g.iter().any(|l| l.min_prompt_tokens.is_none())
         && g.iter()
             .all(|l| l.rate.is_some_and(|r| r.microusd_per_batch == 0))
 }
@@ -1235,5 +1251,86 @@ mod tests {
         for m in Meter::EVERY {
             assert_eq!(m.is_base(), Meter::ALL.contains(&m));
         }
+
+        // A tier-only zero-rate line (min_prompt_tokens > 0 without a base
+        // tier) leaves short/unreported prompts unpriced and must not pass
+        // either `all_free_or_not_applicable` or `value` settlement.
+        let mut tier_only: Vec<serde_json::Value> = base_free()
+            .into_iter()
+            .filter(|v| v["meter"] != "input_tokens")
+            .collect();
+        tier_only.push(json!({
+            "meter": "input_tokens",
+            "microusd_per_batch": "0",
+            "batch": 1_000_000,
+            "unit_label": "/M tokens",
+            "sku_label": "Long prompt free",
+            "min_prompt_tokens": 100_000
+        }));
+        let tier_only_lines = lines(json!(tier_only));
+        assert!(
+            !tier_only_lines.all_free_or_not_applicable(),
+            "tier-only meter without base line must not be treated as free"
+        );
+        let short_prompt = billing(500, 500, 0);
+        let short_val = value(
+            &tier_only_lines,
+            &MaxUnits::default(),
+            &Observed {
+                billing: Some(&short_prompt),
+                output_tokens: Some(0),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert!(
+            short_val.components.is_none(),
+            "tier-only zero meter must stay unpriced for short prompts"
+        );
+
+        // Variant-only zero-rate meters without a free default line leave
+        // unlisted/unreported variants unpriced and must not be treated as free.
+        let mut variant_only_images: Vec<serde_json::Value> = base_free()
+            .into_iter()
+            .filter(|v| v["meter"] != "output_images")
+            .collect();
+        variant_only_images.push(json!({
+            "meter": "output_images",
+            "microusd_per_batch": "0",
+            "batch": 1,
+            "unit_label": "/image",
+            "sku_label": "Low square free",
+            "variant": "low:1024x1024"
+        }));
+        assert!(
+            !lines(json!(variant_only_images)).all_free_or_not_applicable(),
+            "variant-only output_images without default must not be treated as free"
+        );
+
+        let mut variant_only_video = base_free();
+        variant_only_video.push(json!({
+            "meter": "output_video_seconds_ms",
+            "microusd_per_batch": "0",
+            "batch": 1_000,
+            "unit_label": "/second",
+            "sku_label": "720p free",
+            "variant": "720p"
+        }));
+        assert!(
+            !lines(json!(variant_only_video)).all_free_or_not_applicable(),
+            "variant-only video meter without default must not be treated as free"
+        );
+
+        // Adding a free default alongside the free variant makes it free,
+        // unless the variant itself only has a prompt-tiered line.
+        let mut with_default = variant_only_video;
+        with_default.push(json!({
+            "meter": "output_video_seconds_ms",
+            "microusd_per_batch": "0",
+            "batch": 1_000,
+            "unit_label": "/second",
+            "sku_label": "Default free"
+        }));
+        assert!(lines(json!(with_default)).all_free_or_not_applicable());
     }
 }
