@@ -90,18 +90,29 @@ fn wav(b: &[u8]) -> Option<u64> {
 }
 
 /// Total length of leading ID3v2 tags, if any.
+///
+/// Mirrors FFmpeg's `ff_id3v2_match`/`id3v2_parse` bounds: version major must
+/// be 2..=4, revision must not be 0xFF, and the 10-byte footer flag (0x10)
+/// applies only to ID3v2.4.
 pub(super) fn id3_len(b: &[u8]) -> Option<usize> {
     let mut pos = 0usize;
     while b.get(pos..pos + 3) == Some(b"ID3") {
         let h = b.get(pos..pos + 10)?;
-        if h[6..10].iter().any(|x| x & 0x80 != 0) {
+        if !(2..=4).contains(&h[3]) || h[4] == 0xFF || h[6..10].iter().any(|x| x & 0x80 != 0) {
             return None;
         }
         let size = h[6..10]
             .iter()
             .fold(0usize, |n, x| (n << 7) | usize::from(*x));
-        let footer = if h[5] & 0x10 != 0 { 10 } else { 0 };
-        pos = pos.checked_add(10 + size + footer)?;
+        let footer = if h[3] == 4 && h[5] & 0x10 != 0 { 10 } else { 0 };
+        let next = pos
+            .checked_add(10)?
+            .checked_add(size)?
+            .checked_add(footer)?;
+        if next > b.len() {
+            return None;
+        }
+        pos = next;
     }
     Some(pos)
 }
@@ -162,8 +173,11 @@ const APE_FLAG_HAS_HEADER: u32 = 1 << 31;
 const APE_FLAG_IS_HEADER: u32 = 1 << 29;
 const APE_FOOTER_ALLOWED_V2: u32 = APE_FLAG_HAS_HEADER | 0x1;
 const APE_ITEM_ALLOWED_V2: u32 = 0x7;
+const APE_ITEM_TYPE_MASK: u32 = 0x6;
+const APE_ITEM_TYPE_BINARY: u32 = 0x2;
 const APE_ITEM_TYPE_RESERVED: u32 = 0x6;
 const APE_MAX_ITEMS: u32 = 65_536;
+const APE_MAX_TAG_BYTES: usize = 64 * 1024;
 
 fn valid_ape_header(
     header: &[u8],
@@ -191,17 +205,20 @@ fn valid_ape_items(items: &[u8], version: u32, item_count: u32) -> Option<()> {
         let val_len = usize::try_from(u32le(head, 0)?).ok()?;
         let item_flags = u32le(head, 4)?;
         cursor += 8;
+        let item_type = item_flags & APE_ITEM_TYPE_MASK;
         let flags_ok = if version == 1000 {
             item_flags == 0
         } else {
             item_flags & !APE_ITEM_ALLOWED_V2 == 0
-                && (item_flags & APE_ITEM_TYPE_RESERVED) != APE_ITEM_TYPE_RESERVED
+                && item_type != APE_ITEM_TYPE_RESERVED
+                && item_type != APE_ITEM_TYPE_BINARY
         };
         if !flags_ok {
             return None;
         }
-        let key_len = items.get(cursor..)?.iter().position(|&byte| byte == 0)?;
-        let key = &items[cursor..cursor + key_len];
+        let key_window = items.get(cursor..items.len().min(cursor.checked_add(256)?))?;
+        let key_len = key_window.iter().position(|&byte| byte == 0)?;
+        let key = &key_window[..key_len];
         if !(2..=255).contains(&key_len)
             || !key.iter().all(|&byte| (0x20..=0x7E).contains(&byte))
             || matches!(key, b"ID3" | b"TAG" | b"OggS" | b"MP+")
@@ -209,20 +226,26 @@ fn valid_ape_items(items: &[u8], version: u32, item_count: u32) -> Option<()> {
             return None;
         }
         cursor = cursor.checked_add(key_len)?.checked_add(1)?;
-        cursor = cursor.checked_add(val_len)?;
-        if cursor > items.len() {
+        let val_end = cursor.checked_add(val_len)?;
+        let val = items.get(cursor..val_end)?;
+        // Only UTF-8 text metadata is stripped; binary/non-UTF-8 payloads can
+        // carry raw MPEG audio frames that stream-sync decoders still decode.
+        if std::str::from_utf8(val).is_err() {
             return None;
         }
+        cursor = val_end;
     }
     (cursor == items.len()).then_some(())
 }
 
-/// Validates a trailing APEv1/APEv2 tag ending at `end` and returns the new
-/// exclusive audio end offset.
+/// Validates a trailing text-only APEv1/APEv2 tag ending at `end` and returns
+/// the new exclusive audio end offset.
 ///
-/// The footer, any declared header preamble, and every item-table entry must
-/// satisfy the APE tag structure and account for the exact declared tag byte
-/// count; otherwise the tag is malformed and duration is unknown (`None`).
+/// Stream-sync MP3 decoders such as FFmpeg's `mp3dec` do not subtract APE tag
+/// lengths from `filesize` and will resynchronize on any MPEG frame header
+/// (`0xFF 0xE0+`) inside a trailing tag. A stripped tag must therefore be
+/// structurally valid, bounded in size, UTF-8 text-only, and free of any MPEG
+/// sync pattern anywhere in its bytes; otherwise duration is unknown (`None`).
 fn strip_ape_tag(b: &[u8], pos: usize, end: usize) -> Option<usize> {
     let footer_start = end.checked_sub(APE_BLOCK_LEN)?;
     if footer_start < pos {
@@ -266,6 +289,14 @@ fn strip_ape_tag(b: &[u8], pos: usize, end: usize) -> Option<usize> {
         }
         items_start
     };
+    let tag_bytes = b.get(tag_start..end)?;
+    if tag_bytes.len() > APE_MAX_TAG_BYTES
+        || tag_bytes
+            .windows(2)
+            .any(|w| w[0] == 0xFF && w[1] & 0xE0 == 0xE0)
+    {
+        return None;
+    }
 
     valid_ape_items(b.get(items_start..footer_start)?, version, item_count)?;
     Some(tag_start)

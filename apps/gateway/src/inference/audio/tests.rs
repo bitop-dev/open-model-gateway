@@ -154,7 +154,6 @@ fn duration_mp3_accepts_valid_ape_tags() {
     let entries = [
         ape_item(0, b"Title", b"Quarterly Call"),
         ape_item(1, b"Artist", b"Example"),
-        ape_item(2, b"Cover Art (Front)", b"cover.jpg\0\x89PNG\r\n"),
         ape_item(4, b"WebLink", b"https://example.invalid/audio"),
     ];
     // APEv2 without header.
@@ -210,6 +209,83 @@ fn duration_mp3_rejects_forged_and_malformed_ape_tags() {
     let mut forged_items = mp3(200);
     forged_items.extend_from_slice(&ape_block(2000, hidden_bytes, 1, 0, [0; 8]));
     assert_eq!(duration::measure(AudioFormat::Mp3, &forged_items), None);
+
+    // Structurally valid APEv2 tag smuggling genuine MPEG audio frames inside a
+    // binary item (or non-UTF-8 text item) must return None so stream-sync
+    // decoders cannot decode hidden audio beyond the measured hold.
+    let hidden_audio = mp3(100);
+    for flags in [0u32, 2u32] {
+        let mut smuggled = mp3(38);
+        smuggled.extend_from_slice(&ape_tag(
+            2000,
+            true,
+            false,
+            &[ape_item(flags, b"Cover Art (Front)", &hidden_audio)],
+        ));
+        assert_eq!(
+            duration::measure(AudioFormat::Mp3, &smuggled),
+            None,
+            "smuggled MPEG frames inside APE item (flags={flags}) must be rejected"
+        );
+    }
+    // Any binary APE item (even without MPEG sync bytes) is rejected.
+    let mut binary_item = mp3(38);
+    binary_item.extend_from_slice(&ape_tag(
+        2000,
+        false,
+        false,
+        &[ape_item(2, b"Cover Art (Front)", b"cover.jpg\0\x89PNG\r\n")],
+    ));
+    assert_eq!(duration::measure(AudioFormat::Mp3, &binary_item), None);
+    // An APE tag exceeding the 64 KiB cap (even pure ASCII text) is rejected.
+    let big_text = vec![b'a'; 65 * 1024];
+    let mut oversized_ape = mp3(38);
+    oversized_ape.extend_from_slice(&ape_tag(
+        2000,
+        false,
+        false,
+        &[ape_item(0, b"Comment", &big_text)],
+    ));
+    assert_eq!(duration::measure(AudioFormat::Mp3, &oversized_ape), None);
+    // An APE tag whose numeric length field encodes an MPEG sync pattern (0xFF 0xE0)
+    // is rejected so stream-sync decoders cannot resync on tag metadata bytes.
+    let sync_len_text = vec![b'a'; 57_599]; // 0x0000E0FF LE -> bytes FF E0 00 00
+    let mut sync_in_len = mp3(38);
+    sync_in_len.extend_from_slice(&ape_tag(
+        2000,
+        false,
+        false,
+        &[ape_item(0, b"Comment", &sync_len_text)],
+    ));
+    assert_eq!(duration::measure(AudioFormat::Mp3, &sync_in_len), None);
+
+    // ID3v2 parser differentials vs FFmpeg: 0xFF version/revision and non-v2.4
+    // footer flags must not skip hidden MPEG frames.
+    let hidden = mp3(100);
+    let synchsafe = |n: usize| -> [u8; 4] {
+        [
+            ((n >> 21) & 0x7F) as u8,
+            ((n >> 14) & 0x7F) as u8,
+            ((n >> 7) & 0x7F) as u8,
+            (n & 0x7F) as u8,
+        ]
+    };
+    let mut bad_id3_ver = b"ID3\xff\x00\x00".to_vec();
+    bad_id3_ver.extend_from_slice(&synchsafe(hidden.len()));
+    bad_id3_ver.extend_from_slice(&hidden);
+    bad_id3_ver.extend_from_slice(&mp3(38));
+    assert_eq!(duration::measure(AudioFormat::Mp3, &bad_id3_ver), None);
+
+    let mut bad_id3_v3_footer = b"ID3\x03\x00\x10\x00\x00\x00\x00".to_vec();
+    bad_id3_v3_footer.extend_from_slice(&[b'x'; 10]);
+    bad_id3_v3_footer.extend_from_slice(b"ID3\x04\x00\x00");
+    bad_id3_v3_footer.extend_from_slice(&synchsafe(hidden.len()));
+    bad_id3_v3_footer.extend_from_slice(&hidden);
+    bad_id3_v3_footer.extend_from_slice(&mp3(38));
+    assert_eq!(
+        duration::measure(AudioFormat::Mp3, &bad_id3_v3_footer),
+        None
+    );
 
     // Bad version values.
     for version in [0, 999, 1001, 1999, 2001, 3000, u32::MAX] {
