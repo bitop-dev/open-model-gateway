@@ -312,7 +312,7 @@ function DashboardView({ session, search, workspace, navigate, workspaceUnavaila
 }
 export function DashboardContent(props: { session: Session; search: DashboardSearch; workspace?: Workspace; navigate: (next: DashboardSearch) => void; workspaceUnavailable?: boolean }) {
   const boundaryKey = `${props.search.page}:${props.workspace?.id ?? ""}:${props.search.record ?? ""}:${props.search.tab ?? ""}:${props.search.run ?? ""}`;
-  return <ErrorBoundary key={boundaryKey}><Suspense fallback={<PageFallback />}><DashboardView {...props} /></Suspense></ErrorBoundary>;
+  return <ErrorBoundary resetKey={boundaryKey}><Suspense fallback={<PageFallback />}><DashboardView {...props} /></Suspense></ErrorBoundary>;
 }
 declare module "@tanstack/history" {
   interface HistoryState { workspaceUnavailable?: boolean }
