@@ -353,6 +353,200 @@ fn resume_checks_budget_and_stops_past_the_candidate() {
     assert_eq!(100 - budget.left().unwrap(), 5);
 }
 
+#[test]
+fn phone_inner_resume_catches_numbers_after_failed_international_prefix() {
+    for (text, value) in [
+        ("+2026-11-27 415-555-2671", "415-555-2671"),
+        ("+2026-11-27 (415) 555-2671", "(415) 555-2671"),
+        ("+12  415-555-2671", "415-555-2671"),
+        ("+9999999999999999 415-555-2671", "415-555-2671"),
+        ("+2026-11-27 1-415-555-2671", "1-415-555-2671"),
+        ("+2026-11-27 1.415.555.2671", "1.415.555.2671"),
+        ("+2026-11-27 1-(415) 555-2671", "1-(415) 555-2671"),
+        ("+12  0044 20 7946 0958", "0044 20 7946 0958"),
+        ("+2026-11-27 (0044 20 7946 0958)", "0044 20 7946 0958"),
+        ("+1 (234) (5) 0044 20 7946 0958", "0044 20 7946 0958"),
+        ("0049 1234 5678 415-555-2671", "415-555-2671"),
+        ("+1  415-555-0123 415-555-2671", "415-555-2671"),
+        ("+1  0044  415-555-2671", "415-555-2671"),
+        ("+1  2 3 4 5 6 7 8 9 415-555-2671", "415-555-2671"),
+    ] {
+        holds(Kind::Phone, text, value);
+        let mut input = Inspection::default();
+        input.push(text, Part::Content);
+        let Spans::Found(spans) = spans_of(&input, Kind::Phone, &Budget::steps(u64::MAX)) else {
+            panic!("expected phone spans");
+        };
+        assert_eq!(
+            spans
+                .0
+                .iter()
+                .map(|f| &text[f.span.clone()])
+                .collect::<Vec<_>>(),
+            vec![value],
+            "spans_of missed a {}-byte phone",
+            value.len()
+        );
+    }
+
+    // Two valid numbers absorbed into the same failed prefix are both found.
+    let pair = "+1  415-555-2671 415-555-2672";
+    let mut input = Inspection::default();
+    input.push(pair, Part::Content);
+    let Spans::Found(spans) = spans_of(&input, Kind::Phone, &Budget::steps(u64::MAX)) else {
+        panic!("expected phone spans");
+    };
+    assert_eq!(
+        spans
+            .0
+            .iter()
+            .map(|f| &pair[f.span.clone()])
+            .collect::<Vec<_>>(),
+        vec!["415-555-2671", "415-555-2672"]
+    );
+
+    // False-positive guards stay intact.
+    for text in [
+        "+2026-11-27 0044 20 7946 0958",
+        "+2026-11-27 415-555-0123",
+        "+12  123-456-7890",
+        "x1-415-555-2671",
+    ] {
+        miss(Kind::Phone, text);
+    }
+}
+
+#[test]
+fn card_group_runs_catches_grouped_cards_with_many_trailing_short_groups() {
+    for (text, value) in [
+        ("4000 0000 0000 6 1 1 1 1 1", "4000 0000 0000 6"),
+        ("4000 0000 0000 6 1 1 1 1 1 1", "4000 0000 0000 6"),
+        ("5000 0000 0000 09 1 1 1 1 1", "5000 0000 0000 09"),
+        ("4000-0000-0000-6-1-1-1-1-1", "4000-0000-0000-6"),
+        (
+            "1 2 3 4 5 6 7 8 9 4000 0000 0000 6 1 1 1 1 1",
+            "4000 0000 0000 6",
+        ),
+    ] {
+        holds(Kind::Card, text, value);
+        let mut input = Inspection::default();
+        input.push(text, Part::Content);
+        let Spans::Found(spans) = spans_of(&input, Kind::Card, &Budget::steps(u64::MAX)) else {
+            panic!("expected card spans");
+        };
+        assert_eq!(
+            spans
+                .0
+                .iter()
+                .map(|f| &text[f.span.clone()])
+                .collect::<Vec<_>>(),
+            vec![value],
+            "spans_of missed a {}-byte card",
+            value.len()
+        );
+    }
+
+    for text in [
+        "4 0 0 0 0 0 0 0 0 0 0 0 6 1 1 1 1 1",
+        "4000 0000 0000 7 1 1 1 1 1",
+    ] {
+        miss(Kind::Card, text);
+    }
+}
+
+#[test]
+fn email_inner_resume_catches_addresses_after_failed_at_prefix() {
+    for (text, value) in [
+        ("x@alice.test@acme.com", "alice.test@acme.com"),
+        ("x@alice.log@acme.com", "alice.log@acme.com"),
+        ("x@alice.png@acme.com", "alice.png@acme.com"),
+        ("x@alice.example.com@acme.com", "alice.example.com@acme.com"),
+        ("x@a.b@acme.com", "a.b@acme.com"),
+        ("x@alice.com_foo@acme.com", "alice.com_foo@acme.com"),
+        ("x@alice.com-foo@acme.com", "alice.com-foo@acme.com"),
+        ("x@alice.com1@acme.com", "alice.com1@acme.com"),
+        ("a..b@alice.com@acme.com", "alice.com@acme.com"),
+        ("andré@alice.test@acme.com", "alice.test@acme.com"),
+        ("x@a.test@b.test@acme.com", "b.test@acme.com"),
+        ("x@a.test@b.test@c.test@acme.com", "c.test@acme.com"),
+        ("x@a.test_foo@b.test_bar@acme.com", "b.test_bar@acme.com"),
+    ] {
+        holds(Kind::Email, text, value);
+        let mut input = Inspection::default();
+        input.push(text, Part::Content);
+        let Spans::Found(spans) = spans_of(&input, Kind::Email, &Budget::steps(u64::MAX)) else {
+            panic!("expected email spans");
+        };
+        assert_eq!(
+            spans
+                .0
+                .iter()
+                .map(|f| &text[f.span.clone()])
+                .collect::<Vec<_>>(),
+            vec![value],
+            "spans_of missed a {}-byte email",
+            value.len()
+        );
+    }
+
+    for text in [
+        "x@alice.test@bob.test",
+        "x@alice.log@bob.png",
+        "a@b.c@d.e",
+        "x@alice.test@acme.com-",
+    ] {
+        miss(Kind::Email, text);
+    }
+}
+
+#[test]
+fn adversarial_overlapping_inputs_stay_linear_in_steps_and_catch_trailing_values() {
+    let phone_chain = format!("{}+2026-11-27 415-555-2671", "+1  415-000 ".repeat(200));
+    let card_chain = format!(
+        "{}4000 0000 0000 6 1 1 1 1 1",
+        "4000 0000 0000 7 1 1 1 1 1 ".repeat(200)
+    );
+    let short_digit_chain = format!("{}4000 0000 0000 6 1 1 1 1 1", "4 1 ".repeat(500));
+    let email_chain = format!("x@{}acme.com", "a.test@".repeat(500));
+    let wide_email_chain = format!(
+        "{}x@alice.test@acme.com",
+        format!("x@{}.test@", "a".repeat(2_000)).repeat(10)
+    );
+
+    for (kind, text, expected, max_steps) in [
+        (Kind::Phone, phone_chain.as_str(), "415-555-2671", 1_000u64),
+        (Kind::Card, card_chain.as_str(), "4000 0000 0000 6", 1_500),
+        (
+            Kind::Card,
+            short_digit_chain.as_str(),
+            "4000 0000 0000 6",
+            1_000,
+        ),
+        (Kind::Email, email_chain.as_str(), "a.test@acme.com", 1_500),
+        (
+            Kind::Email,
+            wide_email_chain.as_str(),
+            "alice.test@acme.com",
+            100,
+        ),
+    ] {
+        let mut input = Inspection::default();
+        input.push(text, Part::Content);
+        let budget = Budget::steps(max_steps);
+        let (found, spent) = findings_of(&input, kind, &budget);
+        assert!(!spent, "{kind:?}: exceeded linear step bound {max_steps}");
+        assert_eq!(
+            found
+                .0
+                .iter()
+                .map(|f| &text[f.span.clone()])
+                .collect::<Vec<_>>(),
+            vec![expected],
+            "{kind:?}: trailing value missed"
+        );
+    }
+}
+
 /// What design §14 says still evades, and what it says matches although it
 /// may not be personal data: kept true by these.
 #[test]
