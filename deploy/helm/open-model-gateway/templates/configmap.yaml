@@ -1,3 +1,61 @@
+{{- /* Validate gateway.env keys and reject secret-bearing variables in the
+unencrypted ConfigMap: every key must be a valid environment variable name,
+chart-managed secret allowlist variables must use their dedicated chart fields,
+and no secret pointer target or allowlisted variable may be defined here. */}}
+{{- $envMap := .Values.gateway.env | default dict -}}
+{{- range $key, $value := $envMap }}
+{{- if ne $value nil }}
+{{- if not (regexMatch "^[A-Za-z_][A-Za-z0-9_]*$" $key) }}
+{{- fail (printf "gateway.env key %q is not a valid environment variable name ([A-Za-z_][A-Za-z0-9_]*)" $key) }}
+{{- end }}
+{{- end }}
+{{- end }}
+{{- $secretPointers := list
+  "GATEWAY_FILE_ENCRYPTION_KEYS_ENV"
+  "GATEWAY_S3_ACCESS_KEY_ID_ENV"
+  "GATEWAY_S3_SECRET_ACCESS_KEY_ENV"
+  "GATEWAY_SCIM_TOKEN_ENV"
+  "GATEWAY_AUDIT_WEBHOOK_SECRET_ENV"
+  "GATEWAY_AUDIT_OTLP_HEADERS_ENV"
+  "GATEWAY_TRACES_OTLP_HEADERS_ENV"
+  "GATEWAY_METRICS_OTLP_HEADERS_ENV"
+  "GATEWAY_LOGS_OTLP_HEADERS_ENV"
+-}}
+{{- range $pointer := $secretPointers }}
+{{- $target := toString (index $envMap $pointer | default "") | trim }}
+{{- if and $target (hasKey $envMap $target) (ne (index $envMap $target) nil) }}
+{{- fail (printf "gateway.env must not define %s (named by %s): secret-bearing values belong in a Secret referenced through gateway.extraEnvFrom, never in the ConfigMap" $target $pointer) }}
+{{- end }}
+{{- end }}
+{{- if .Values.secrets.fileStore.enabled }}
+{{- $fileKeysVar := toString (.Values.secrets.fileStore.encryptionKeysEnvVar | default "") | trim }}
+{{- if and $fileKeysVar (hasKey $envMap $fileKeysVar) (ne (index $envMap $fileKeysVar) nil) }}
+{{- fail (printf "gateway.env must not define %s (configured as secrets.fileStore.encryptionKeysEnvVar): file-store encryption keys must come from secrets.fileStore.existingSecret, never the ConfigMap" $fileKeysVar) }}
+{{- end }}
+{{- end }}
+{{- $allowlisted := list -}}
+{{- range $raw := concat (.Values.gateway.secretEnvAllowlist | default list) (.Values.gateway.smtpSecretEnvAllowlist | default list) }}
+{{- range (splitList "," (toString $raw)) }}
+{{- if trim . }}{{- $allowlisted = append $allowlisted (trim .) }}{{- end }}
+{{- end }}
+{{- end }}
+{{- range $allowlistKey := list "GATEWAY_SECRET_ENV_ALLOWLIST" "GATEWAY_SMTP_SECRET_ENV_ALLOWLIST" "GATEWAY_ALERT_WEBHOOK_SECRET_ENV_ALLOWLIST" }}
+{{- with (index $envMap $allowlistKey) }}
+{{- range (splitList "," (toString .)) }}
+{{- if trim . }}{{- $allowlisted = append $allowlisted (trim .) }}{{- end }}
+{{- end }}
+{{- end }}
+{{- end }}
+{{- range $name := $allowlisted }}
+{{- if and (hasKey $envMap $name) (ne (index $envMap $name) nil) }}
+{{- fail (printf "gateway.env must not define %s (listed in a secret env allowlist): secret-bearing values belong in a Secret referenced through gateway.extraEnvFrom, never in the ConfigMap" $name) }}
+{{- end }}
+{{- end }}
+{{- range $managed := list "GATEWAY_SECRET_ENV_ALLOWLIST" "GATEWAY_SMTP_SECRET_ENV_ALLOWLIST" }}
+{{- if and (hasKey $envMap $managed) (ne (index $envMap $managed) nil) }}
+{{- fail (printf "gateway.env must not define %s: set gateway.secretEnvAllowlist / gateway.smtpSecretEnvAllowlist instead" $managed) }}
+{{- end }}
+{{- end }}
 apiVersion: v1
 kind: ConfigMap
 metadata:
@@ -7,7 +65,9 @@ metadata:
     {{- include "omg.labels" . | nindent 4 }}
 data:
   {{- range $key, $value := .Values.gateway.env }}
-  {{ $key }}: {{ $value | quote }}
+  {{- if ne $value nil }}
+  {{ $key | quote }}: {{ $value | quote }}
+  {{- end }}
   {{- end }}
   {{- if .Values.gateway.secretEnvAllowlist }}
   GATEWAY_SECRET_ENV_ALLOWLIST: {{ .Values.gateway.secretEnvAllowlist | join "," | quote }}
