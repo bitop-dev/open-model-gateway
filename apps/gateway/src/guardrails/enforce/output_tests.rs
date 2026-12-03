@@ -347,3 +347,30 @@ fn output_past_the_cap_while_held_is_stopped_without_a_scan() {
         assert!(d.events.iter().all(|e| !e.refused || e.refuses));
     }
 }
+
+#[test]
+fn personal_data_after_a_failed_candidate_blocks_output() {
+    for (kind, body) in [
+        (
+            Kind::Card,
+            "Order 1234 5678 9012 3456. Ref 1234 4111 1111 1111 1111",
+        ),
+        (
+            Kind::Iban,
+            "AB12 3456 DE00 0000. ef12 DE89 3704 0044 0532 0130 00",
+        ),
+        (Kind::Ip, "aa:bb:cc fe80:2606:4700::1111"),
+    ] {
+        let mut r = blocking(&[Category::PersonalData], &[kind], &[], OnError::FailClosed);
+        r.protection = Protection::PersonalData;
+        let d = policy(vec![r]).decide_output(&streamed(&[body]));
+        let refusal = d.refusal.unwrap_or_else(|| panic!("{kind:?} not blocked"));
+        assert_eq!(refusal.kind, RefusalKind::OutputBlocked, "{kind:?}");
+        assert!(refusal.output, "{kind:?}");
+        assert_eq!(
+            actions(&d),
+            vec![(Action::Blocked, Category::PersonalData, Some(kind), 1)],
+            "{kind:?}"
+        );
+    }
+}

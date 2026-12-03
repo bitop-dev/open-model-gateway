@@ -289,6 +289,70 @@ fn a_scan_out_of_budget_keeps_what_it_found_and_says_so() {
     assert!(spent && found.0.is_empty());
 }
 
+#[test]
+fn a_failed_candidate_never_poisons_a_later_candidates_resume() {
+    for (kind, text, value) in [
+        (
+            Kind::Card,
+            "Order 1234 5678 9012 3456. Ref 1234 4111 1111 1111 1111",
+            "4111 1111 1111 1111",
+        ),
+        (
+            Kind::Iban,
+            "AB12 3456 DE00 0000. ef12 DE89 3704 0044 0532 0130 00",
+            "DE89 3704 0044 0532 0130 00",
+        ),
+        (Kind::Ip, "aa:bb:cc fe80:2606:4700::1111", "2606:4700::1111"),
+    ] {
+        holds(kind, text, value);
+        let mut input = Inspection::default();
+        input.push(text, Part::Content);
+        let Spans::Found(spans) = spans_of(&input, kind, &Budget::steps(u64::MAX)) else {
+            panic!("{kind:?}: expected spans");
+        };
+        assert_eq!(
+            spans
+                .0
+                .iter()
+                .map(|f| &text[f.span.clone()])
+                .collect::<Vec<_>>(),
+            vec![value],
+            "{kind:?}: spans_of missed a {}-byte value",
+            value.len()
+        );
+    }
+}
+
+#[test]
+fn resume_checks_budget_and_stops_past_the_candidate() {
+    // One step for the segment, one for the outer candidate; the resume
+    // loop spends its own step and stops once the budget runs out.
+    let mut input = Inspection::default();
+    input.push("1234 2222 3333 4444", Part::Content);
+    let (_, spent) = findings_of(&input, Kind::Card, &Budget::steps(2));
+    assert!(spent, "resume loop must charge the step budget");
+    assert!(matches!(
+        spans_of(&input, Kind::Card, &Budget::steps(2)),
+        Spans::Spent
+    ));
+
+    // When the first resume offset jumps past the failed candidate's end,
+    // the loop breaks instead of rescanning the gap for every later group.
+    let gap = format!(
+        "1234 2222 3333 4444. {} 1234 4111 1111 1111 1111",
+        "x".repeat(64)
+    );
+    let mut input = Inspection::default();
+    input.push(&gap, Part::Content);
+    let budget = Budget::steps(100);
+    let (found, spent) = findings_of(&input, Kind::Card, &budget);
+    assert!(!spent);
+    assert_eq!(found.0.len(), 1);
+    assert_eq!(&gap[found.0[0].span.clone()], "4111 1111 1111 1111");
+    // 1 segment + 1 first candidate + 1 resume jump past m.end() + 1 second candidate + 1 resume hit.
+    assert_eq!(100 - budget.left().unwrap(), 5);
+}
+
 /// What design §14 says still evades, and what it says matches although it
 /// may not be personal data: kept true by these.
 #[test]
