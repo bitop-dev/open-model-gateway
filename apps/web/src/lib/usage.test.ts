@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { chartLabeler, chartNumber, compareDecimal, customRangeError, decimalChange, dimensionOptions, divideExact, exactInteger, exploreCsv, exploreQuery, formatDecimalMicroUsd, formatMetric, formatRatioPercent, groupName, groupStats, meanDecimal, parseDecimal, periodLabel, periodToSearch, pivotFromUsageSearch, pivotToUsageSearch, recordCostText, recordStatusText, recordsQuery, statusList, usageContext, usageFilters, usagePeriod, usageQuery, visibleBudgets, type ExploreResponse } from "./usage";
+import { addDays, chartLabeler, chartNumber, compareDecimal, customRangeError, decimalChange, dimensionOptions, divideExact, exactInteger, exploreCsv, exploreQuery, formatDecimalMicroUsd, formatMetric, formatRatioPercent, groupName, groupStats, meanDecimal, parseDecimal, periodLabel, periodToSearch, pivotFromUsageSearch, pivotToUsageSearch, recordCostText, recordStatusText, recordsQuery, statusList, usageContext, usageFilters, usagePeriod, usageQuery, visibleBudgets, type ExploreResponse } from "./usage";
 import { dashboardHref, parseDashboardLocation } from "./locations";
 import { personal, team, member } from "./test-fixtures";
 
@@ -20,6 +20,14 @@ describe("usage period (URL-backed, UTC)", () => {
     expect(customRangeError("2026-10-01", "2026-10-09", now)).toContain("future");
     expect(customRangeError("2026-01-01", "2026-06-01", now)).toBe("Pick up to 93 days.");
     expect(() => usagePeriod({ range: "custom", start_date: "2026-01-01", end_date: "2026-06-01" }, now)).toThrow("93");
+    expect(() => usagePeriod({ range: "custom", start_date: "2026-01-01", end_date: "2026-99-99" }, now)).toThrow("Enter real dates (YYYY-MM-DD).");
+    expect(() => usagePeriod({ range: "custom", start_date: "2026-01-01", end_date: "2026-02-30" }, now)).toThrow("Enter real dates (YYYY-MM-DD).");
+    expect(() => usagePeriod({ range: "custom", start_date: "2025-02-29", end_date: "2025-03-01" }, now)).toThrow("Enter real dates (YYYY-MM-DD).");
+    expect(() => usagePeriod({ range: "custom", start_date: "2026-00-01", end_date: "2026-01-02" }, now)).toThrow("Enter real dates (YYYY-MM-DD).");
+    expect(usagePeriod({ range: "custom", start_date: "2024-02-29", end_date: "2024-03-01" }, now)).toMatchObject({ start_date: "2024-02-29", end_date: "2024-03-01", last_date: "2024-02-29", days: 1 });
+    expect(() => addDays("2026-99-99", -1)).toThrow("Enter real dates (YYYY-MM-DD).");
+    expect(() => addDays("2026-02-30", 1)).toThrow("Enter real dates (YYYY-MM-DD).");
+    expect(() => addDays("9999-12-31", 1)).toThrow("Enter real dates (YYYY-MM-DD).");
     expect(periodToSearch("custom", { start: "2026-09-01", last: "2026-09-30" })).toEqual({ range: "custom", start_date: "2026-09-01", end_date: "2026-10-01" });
     expect(periodToSearch("month")).toEqual({ range: undefined, start_date: undefined, end_date: undefined });
     const href = dashboardHref({ page: "costs", ws: "team", tab: "chart", metric: "spend", range: "7d" });

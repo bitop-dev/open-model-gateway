@@ -43,6 +43,10 @@ pub(super) fn upload_routes() -> Router<Store> {
         .layer(tower_http::limit::RequestBodyLimitLayer::new(
             parser::MAX_BYTES,
         ))
+        .layer(middleware::from_fn_with_state(
+            crate::http::read_deadline::ReadLimits::for_body_limit(parser::MAX_BYTES),
+            crate::http::read_deadline::enforce,
+        ))
 }
 
 // Do not format the rejection or call IntoResponse: Axum's default response
@@ -183,6 +187,152 @@ struct ModelMapping {
     upstream_model: String,
 }
 
+/// One effective binding per provider workspace, and no overlapping reverse
+/// ownership of a connection/deployment (wildcard `deployment_id = None`
+/// overlaps any binding on the same connection). Checked in O(N log N).
+fn validate_no_overlaps(bindings: &[Binding]) -> Result<(), ApiError> {
+    use std::collections::HashMap;
+    let mut by_provider_ws: HashMap<Option<&str>, Vec<(UtcInstant, UtcInstant)>> = HashMap::new();
+    let mut by_connection: HashMap<Uuid, Vec<(UtcInstant, UtcInstant, Option<Uuid>)>> =
+        HashMap::new();
+    for b in bindings {
+        by_provider_ws
+            .entry(b.provider_workspace_id.as_deref())
+            .or_default()
+            .push((b.effective_start, b.effective_end));
+        by_connection.entry(b.connection_id).or_default().push((
+            b.effective_start,
+            b.effective_end,
+            b.deployment_id,
+        ));
+    }
+    for intervals in by_provider_ws.values_mut() {
+        intervals.sort_unstable();
+        let mut max_end: Option<UtcInstant> = None;
+        for &(start, end) in intervals.iter() {
+            if max_end.is_some_and(|m| start < m) {
+                return Err(invalid());
+            }
+            max_end = Some(max_end.map_or(end, |m| m.max(end)));
+        }
+    }
+    for intervals in by_connection.values_mut() {
+        intervals.sort_unstable_by_key(|&(start, end, _)| (start, end));
+        let mut any_max_end: Option<UtcInstant> = None;
+        let mut wildcard_max_end: Option<UtcInstant> = None;
+        let mut dep_max_end: HashMap<Uuid, UtcInstant> = HashMap::new();
+        for &(start, end, dep) in intervals.iter() {
+            let overlaps = match dep {
+                None => any_max_end.is_some_and(|m| start < m),
+                Some(d) => {
+                    wildcard_max_end.is_some_and(|m| start < m)
+                        || dep_max_end.get(&d).is_some_and(|&m| start < m)
+                }
+            };
+            if overlaps {
+                return Err(invalid());
+            }
+            any_max_end = Some(any_max_end.map_or(end, |m| m.max(end)));
+            match dep {
+                None => wildcard_max_end = Some(wildcard_max_end.map_or(end, |m| m.max(end))),
+                Some(d) => {
+                    dep_max_end
+                        .entry(d)
+                        .and_modify(|m| *m = (*m).max(end))
+                        .or_insert(end);
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+async fn validate_binding_refs(
+    tx: &mut Transaction<'_, Postgres>,
+    bindings: &[Binding],
+) -> Result<(), ApiError> {
+    if bindings.is_empty() {
+        return Ok(());
+    }
+    let conn_ids: Vec<Uuid> = bindings.iter().map(|b| b.connection_id).collect();
+    let dep_ids: Vec<Option<Uuid>> = bindings.iter().map(|b| b.deployment_id).collect();
+    let ws_ids: Vec<Option<Uuid>> = bindings.iter().map(|b| b.workspace_id).collect();
+    let valid: bool = sqlx::query_scalar(
+        "SELECT coalesce(bool_and(\
+           EXISTS(SELECT FROM provider_connections c WHERE c.id=q.connection_id AND c.provider='anthropic' \
+             AND (q.deployment_id IS NULL OR EXISTS(SELECT FROM deployments d WHERE d.id=q.deployment_id AND d.provider_connection_id=c.id))) \
+           AND (q.workspace_id IS NULL OR EXISTS(SELECT FROM workspaces w WHERE w.id=q.workspace_id))\
+         ),true) \
+         FROM (SELECT DISTINCT connection_id,deployment_id,workspace_id FROM unnest($1::uuid[],$2::uuid[],$3::uuid[]) AS t(connection_id,deployment_id,workspace_id)) q",
+    )
+    .bind(&conn_ids)
+    .bind(&dep_ids)
+    .bind(&ws_ids)
+    .fetch_one(&mut **tx)
+    .await?;
+    if !valid {
+        return Err(invalid());
+    }
+    Ok(())
+}
+
+async fn insert_bindings(
+    tx: &mut Transaction<'_, Postgres>,
+    mapping_id: Uuid,
+    bindings: &[Binding],
+) -> Result<(), ApiError> {
+    if bindings.is_empty() {
+        return Ok(());
+    }
+    let n = bindings.len();
+    let mut numbers = Vec::with_capacity(n);
+    let mut provider_ws = Vec::with_capacity(n);
+    let mut conn_ids = Vec::with_capacity(n);
+    let mut dep_ids = Vec::with_capacity(n);
+    let mut ws_ids = Vec::with_capacity(n);
+    let mut starts = Vec::with_capacity(n);
+    let mut ends = Vec::with_capacity(n);
+    let mut exclusives = Vec::with_capacity(n);
+    let mut non_omgs = Vec::with_capacity(n);
+    let mut attesteds = Vec::with_capacity(n);
+    let mut evidences = Vec::with_capacity(n);
+    let mut models = Vec::with_capacity(n);
+    for (index, binding) in bindings.iter().enumerate() {
+        numbers.push(index as i32 + 1);
+        provider_ws.push(binding.provider_workspace_id.as_deref());
+        conn_ids.push(binding.connection_id);
+        dep_ids.push(binding.deployment_id);
+        ws_ids.push(binding.workspace_id);
+        starts.push(binding.effective_start);
+        ends.push(binding.effective_end);
+        exclusives.push(binding.exclusive);
+        non_omgs.push(binding.non_omg_traffic);
+        attesteds.push(binding.attested);
+        evidences.push(binding.evidence_reference.as_str());
+        models.push(json!(binding.model_mappings));
+    }
+    sqlx::query(
+        "INSERT INTO provider_cost_bindings(mapping_id,binding_number,provider_workspace_id,connection_id,deployment_id,workspace_id,effective_start,effective_end,exclusive,non_omg_traffic,attested,evidence_reference,model_mappings) \
+         SELECT $1,t.* FROM unnest($2::integer[],$3::text[],$4::uuid[],$5::uuid[],$6::uuid[],$7::timestamptz[],$8::timestamptz[],$9::boolean[],$10::boolean[],$11::boolean[],$12::text[],$13::jsonb[]) AS t",
+    )
+    .bind(mapping_id)
+    .bind(&numbers)
+    .bind(&provider_ws)
+    .bind(&conn_ids)
+    .bind(&dep_ids)
+    .bind(&ws_ids)
+    .bind(&starts)
+    .bind(&ends)
+    .bind(&exclusives)
+    .bind(&non_omgs)
+    .bind(&attesteds)
+    .bind(&evidences)
+    .bind(&models)
+    .execute(&mut **tx)
+    .await?;
+    Ok(())
+}
+
 async fn create_mapping(
     State(s): State<Store>,
     Extension(u): Extension<BrowserPrincipal>,
@@ -196,7 +346,7 @@ async fn create_mapping(
     {
         return Err(invalid());
     }
-    for (index, binding) in b.bindings.iter().enumerate() {
+    for binding in &b.bindings {
         if !binding.attested
             || !bounded(&binding.evidence_reference, 256)
             || binding
@@ -218,27 +368,9 @@ async fn create_mapping(
                 return Err(invalid());
             }
         }
-        // One effective binding per provider workspace. Also refuse overlapping
-        // reverse ownership of a connection/deployment: never double-count an
-        // estimate under two provider workspaces or pretend it proves ownership.
-        for previous in &b.bindings[..index] {
-            if binding.effective_start < previous.effective_end
-                && binding.effective_end > previous.effective_start
-                && (binding.provider_workspace_id == previous.provider_workspace_id
-                    || (binding.connection_id == previous.connection_id
-                        && (binding.deployment_id.is_none()
-                            || previous.deployment_id.is_none()
-                            || binding.deployment_id == previous.deployment_id)))
-            {
-                return Err(invalid());
-            }
-        }
-        let valid: bool = sqlx::query_scalar("SELECT EXISTS(SELECT FROM provider_connections c WHERE c.id=$1 AND c.provider='anthropic' AND ($2::uuid IS NULL OR EXISTS(SELECT FROM deployments d WHERE d.id=$2 AND d.provider_connection_id=c.id))) AND ($3::uuid IS NULL OR EXISTS(SELECT FROM workspaces WHERE id=$3))")
-            .bind(binding.connection_id).bind(binding.deployment_id).bind(binding.workspace_id).fetch_one(&mut *tx).await?;
-        if !valid {
-            return Err(invalid());
-        }
     }
+    validate_no_overlaps(&b.bindings)?;
+    validate_binding_refs(&mut tx, &b.bindings).await?;
     account_lock(&mut tx, &b.account_id).await?;
     let latest: Option<Uuid> = sqlx::query_scalar("SELECT id FROM provider_cost_mappings m WHERE account_id=$1 AND NOT EXISTS(SELECT FROM provider_cost_mappings c WHERE c.supersedes=m.id)")
         .bind(&b.account_id).fetch_optional(&mut *tx).await?;
@@ -248,12 +380,7 @@ async fn create_mapping(
     let id = Uuid::now_v7();
     sqlx::query("INSERT INTO provider_cost_mappings(id,account_id,supersedes,evidence_reference,actor_user_id,binding_count) VALUES($1,$2,$3,$4,$5,$6)")
         .bind(id).bind(&b.account_id).bind(b.supersedes).bind(&b.evidence_reference).bind(u.user_id).bind(b.bindings.len() as i32).execute(&mut *tx).await?;
-    for (index, binding) in b.bindings.iter().enumerate() {
-        sqlx::query("INSERT INTO provider_cost_bindings(mapping_id,binding_number,provider_workspace_id,connection_id,deployment_id,workspace_id,effective_start,effective_end,exclusive,non_omg_traffic,attested,evidence_reference,model_mappings) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13)")
-            .bind(id).bind(index as i32+1).bind(&binding.provider_workspace_id).bind(binding.connection_id).bind(binding.deployment_id).bind(binding.workspace_id)
-            .bind(binding.effective_start).bind(binding.effective_end).bind(binding.exclusive).bind(binding.non_omg_traffic).bind(binding.attested)
-            .bind(&binding.evidence_reference).bind(json!(binding.model_mappings)).execute(&mut *tx).await?;
-    }
+    insert_bindings(&mut tx, id, &b.bindings).await?;
     audit(
         &mut tx,
         &u,

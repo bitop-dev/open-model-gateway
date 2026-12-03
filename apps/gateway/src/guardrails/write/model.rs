@@ -29,13 +29,13 @@ pub(super) fn model_fields(
     if model.as_deref().is_some_and(|m| !valid_model_name(m)) {
         return field(DetectorField::Model);
     }
-    let default = crate::guardrails::systemone::DEFAULT_THRESHOLD;
+    let threshold = threshold.or_else(|| kind.default_threshold());
     let scope = scope
         .as_deref()
         .map_or(Ok(DetectorScope::NewContent), |v| {
             name_of(DetectorScope::parse, v)
         })?;
-    Ok((model, Some(scope), Some(threshold.unwrap_or(default))))
+    Ok((model, Some(scope), threshold))
 }
 
 /// A detector model's name as a write may give it: 1 to 200 characters,

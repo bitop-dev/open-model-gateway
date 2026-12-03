@@ -79,10 +79,19 @@ pub(crate) async fn platform_read_tx(
     s: &Store,
     u: &impl Actor,
 ) -> Result<Transaction<'static, Postgres>, ApiError> {
+    platform_read_tx_role(s, u).await.map(|(tx, _)| tx)
+}
+pub(crate) async fn platform_read_tx_role(
+    s: &Store,
+    u: &impl Actor,
+) -> Result<(Transaction<'static, Postgres>, String), ApiError> {
     let mut tx = read_snapshot(s).await?;
     revalidate_admin_token_snapshot(&mut tx, u).await?;
-    platform_read_snapshot(&mut tx, u.user_id()).await?;
-    Ok(tx)
+    let role = platform_role_snapshot(&mut tx, u.user_id()).await?;
+    if !matches!(role.as_str(), "admin" | "auditor") {
+        return Err(denied());
+    }
+    Ok((tx, role))
 }
 /// Lock-free [`workspace_tx`] for read-only handlers (no row locks).
 pub(crate) async fn workspace_snapshot_tx(
@@ -154,18 +163,22 @@ async fn role_inner(
 /// cannot see a token revoked, or an owner demoted/suspended/cleaned up,
 /// after preflight but before this handler's own transaction. A no-op for
 /// a browser principal.
+pub(crate) async fn platform_read_role(
+    tx: &mut Transaction<'_, Postgres>,
+    u: &impl Actor,
+) -> Result<String, ApiError> {
+    revalidate_admin_token(tx, u).await?;
+    let role = platform_role(tx, u.user_id()).await?;
+    if !matches!(role.as_str(), "admin" | "auditor") {
+        return Err(denied());
+    }
+    Ok(role)
+}
 pub(crate) async fn platform_read(
     tx: &mut Transaction<'_, Postgres>,
     u: &impl Actor,
 ) -> Result<(), ApiError> {
-    revalidate_admin_token(tx, u).await?;
-    if !matches!(
-        platform_role(tx, u.user_id()).await?.as_str(),
-        "admin" | "auditor"
-    ) {
-        return Err(denied());
-    }
-    Ok(())
+    platform_read_role(tx, u).await.map(|_| ())
 }
 /// [`platform_read`] in a lock-free snapshot (`crate::reporting`).
 pub(crate) async fn platform_read_snapshot(
@@ -422,6 +435,7 @@ pub(crate) async fn workspace_access_snapshot(
 }
 /// Route preflight, in a primary read snapshot; handlers retain their own
 /// transaction/locking checks so a preflight cannot preserve revoked authority.
+#[cfg(all(test, feature = "integration-tests"))]
 pub(super) async fn workspace_boundary_snapshot(
     tx: &mut Transaction<'_, Postgres>,
     u: &impl Actor,
@@ -430,31 +444,6 @@ pub(super) async fn workspace_boundary_snapshot(
 ) -> Result<WorkspaceAccess, ApiError> {
     access_inner(tx, u, ws, allow_disabled, false).await
 }
-/// Administrative metadata writes require the platform role first, even for
-/// an unknown workspace. Do not perform a workspace read for a non-admin.
-pub(super) async fn workspace_platform_write_snapshot(
-    tx: &mut Transaction<'_, Postgres>,
-    u: &impl Actor,
-    ws: Uuid,
-) -> Result<(), ApiError> {
-    let role = platform_role_snapshot(tx, u.user_id()).await?;
-    if role != "admin" {
-        return Err(denied());
-    }
-    let (kind, owner, disabled): (String, Option<Uuid>, bool) = sqlx::query_as(
-        "SELECT kind,owner_user_id,disabled_at IS NOT NULL FROM workspaces WHERE id=$1",
-    )
-    .bind(ws)
-    .fetch_optional(&mut **tx)
-    .await?
-    .ok_or_else(missing)?;
-    // Membership does not grant this platform-controlled operation. The same
-    // decision still enforces personal ownership and disabled-workspace rules.
-    let a = workspace_authority(u.user_id(), &role, kind, owner, disabled, None, false)?;
-    debug_assert!(a.platform_writer);
-    a.metadata_read()
-}
-
 async fn access_inner(
     tx: &mut Transaction<'_, Postgres>,
     u: &impl Actor,
@@ -522,7 +511,7 @@ async fn access_inner(
 mod authority_tests;
 
 // One decision implementation for transactional handlers and route preflight.
-fn workspace_authority(
+pub(super) fn workspace_authority(
     user: Uuid,
     role: &str,
     kind: String,

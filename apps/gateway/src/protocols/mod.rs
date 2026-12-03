@@ -148,11 +148,16 @@ pub(crate) fn image_input_busy() -> Response {
 /// (`inference::image_buffer::BODY_IDLE`/`BODY_TOTAL`): its share of the
 /// buffer is back and nothing was admitted or sent.
 pub(crate) fn body_timeout() -> Response {
-    (
+    let mut response = (
         StatusCode::REQUEST_TIMEOUT,
         axum::Json(serde_json::json!({"error":{"message":"The request body did not arrive in time","type":"invalid_request_error","code":"request_timeout","param":null}})),
     )
-        .into_response()
+        .into_response();
+    response.headers_mut().insert(
+        axum::http::header::CONNECTION,
+        HeaderValue::from_static("close"),
+    );
+    response
 }
 /// The answer to a large image input body whose read failed before any
 /// handler ran: the read deadline is 408, a body past its declared length

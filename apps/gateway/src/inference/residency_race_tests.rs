@@ -61,7 +61,7 @@ impl InferenceRepository for AfterPlan {
         &self,
         deployment: Uuid,
         planned: Option<&str>,
-    ) -> Result<bool, InferenceError> {
+    ) -> Result<(), InferenceError> {
         self.store.residency_admits(deployment, planned).await
     }
     async fn guardrails(

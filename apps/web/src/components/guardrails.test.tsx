@@ -1067,4 +1067,64 @@ describe("System One rules (#843)", () => {
     await waitFor(() => expect(writes(fetch)).toHaveLength(1));
     expect(writes(fetch)[0]![2].rules).toEqual([toInput(codes), { tightens: "r-guard", on_error: "fail_closed" }]);
   });
+  it("labels judge rules as Model judge, warns accurately on local_only, and omits judge rules from read-only copy", async () => {
+    const judge: StoredRule = { ...guard, id: "r-judge", name: "Falcon", protection: "custom", detector: { kind: "llm_judge", categories: ["custom"], model: "company/chat", egress: "model", rubric: "Flag Project Falcon.", has_rubric: true } };
+    const judgeOnly: TypeDefault = { kind: "team", rule_set: { ...platformSet, rules: [secrets, judge] }, inspected_workloads: ["generation", "embeddings"] };
+    serve({ [typeDefaultPath("team")]: () => judgeOnly });
+    const user = mount(<AdminGuardrails session={admin} tab="team" onTabChange={() => {}} />);
+    expect(await screen.findByText(/^Model judge · /)).toBeTruthy();
+    expect(screen.queryByText(/^System One · /)).toBeNull();
+    await user.click(screen.getByRole("button", { name: /^Text stays inside/ }));
+    const dialog = await screen.findByRole("dialog", { name: "Keep text inside the gateway?" });
+    expect(dialog.textContent).toContain("This layer holds a model judge rule, which sends the text it reads to its detector model: remove it before turning this on.");
+    expect(dialog.textContent).not.toContain("System One rule");
+    cleanup();
+    // Both System One and judge rules in one layer name both kinds.
+    serve({ [typeDefaultPath("team")]: () => ({ ...judgeOnly, rule_set: { ...platformSet, rules: [guard, judge] } }) });
+    const mixed = mount(<AdminGuardrails session={admin} tab="team" onTabChange={() => {}} />);
+    await mixed.click(await screen.findByRole("button", { name: /^Text stays inside/ }));
+    expect((await screen.findByRole("dialog")).textContent).toContain("This layer holds System One and model judge rules");
+    cleanup();
+    // Read-only alert for unwritable legacy rules does not claim model judge rules are unwritable.
+    const legacy: StoredRule = { ...guard, id: "r-legacy", name: "Old personal data", protection: "personal_data", detector: { ...guard.detector, categories: ["personal_data"], kinds: ["email"] } };
+    serve({ [typeDefaultPath("team")]: () => ({ ...judgeOnly, rule_set: { ...platformSet, rules: [legacy] } }) });
+    mount(<AdminGuardrails session={admin} tab="team" onTabChange={() => {}} />);
+    const alertText = (await screen.findByText(/which this release can't write back/)).textContent ?? "";
+    expect(alertText).not.toContain("model judge rule");
+    expect(alertText).toContain("a model rule naming personal-data kinds");
+  });
+  it("names the tightened platform rule on workspace tightenings and aligns numeric decision totals", async () => {
+    const tightening = { id: "t-1", tightens: "r-secrets", input: { action: "block" as const } };
+    serve({ [guardrailsPath(team.id)]: () => view({ local: { ...localSet, rules: [tightening] }, effective: [{ ...effective(secrets, "type_default", "set-p"), input: { action: "block" }, tightened_by: ["t-1"] }] }) });
+    const user = mount(<WorkspaceGuardrailsTab workspace={team} />);
+    expect(await screen.findByText("Tightens “Secrets”")).toBeTruthy();
+    await user.click(screen.getByRole("button", { name: "Remove tightening of Secrets" }));
+    expect((await screen.findByRole("dialog")).textContent).toContain("Remove tightening of “Secrets”?");
+    cleanup();
+    const adminHtml = markup(<WorkspaceGuardrailsAdmin id={team.id} writable={false} />, [[platformGuardrailsPath(team.id), platformView({
+      local: { ...localSet, rules: [tightening] },
+      decisions_this_month: [{ stage: "output", action: "stopped", category: "secret", decisions: 3, findings: 2 }],
+    })]]);
+    expect(adminHtml).toContain("Tightens “Secrets”");
+    expect(adminHtml).toMatch(/<table[^>]*data-stack=""[^>]*><caption[^>]*>Guardrail decisions this month<\/caption>/);
+    expect(adminHtml).toMatch(/<td[^>]*data-numeric=""[^>]*>3<\/td><td[^>]*data-numeric=""[^>]*>2<\/td>/);
+  });
+  it("counts stopped output findings, labels output stops and blocks accurately, and aligns numeric cells on request detail", () => {
+    const decisionsHtml = markup(<GuardrailDecisions decisions={[
+      { rule_set_id: "set-p", rule_id: "11111111-2222-4333-8444-555555555555", revision: 3, layer: "type_default", stage: "input", detector: "pattern", category: "secret", kind: null, action: "skipped", count: 0, refused: false, created_at: "2026-11-26T00:00:00Z" },
+      { rule_set_id: "set-p", rule_id: "11111111-2222-4333-8444-555555555555", revision: 3, layer: "type_default", stage: "output", detector: "pattern", category: "secret", kind: null, action: "stopped", count: 2, refused: true, created_at: "2026-11-26T00:00:00Z" },
+      { rule_set_id: "set-p", rule_id: "22222222-2222-4333-8444-555555555555", revision: 3, layer: "type_default", stage: "output", detector: "pattern", category: "custom", kind: null, action: "blocked", count: 1, refused: true, created_at: "2026-11-26T00:00:00Z" },
+    ]} />);
+    expect(decisionsHtml).toContain("Stopped the response");
+    expect(decisionsHtml).toContain("Withheld the response");
+    expect(decisionsHtml).not.toContain("Refused the request");
+    expect(decisionsHtml).toContain("Let through unread");
+    expect(decisionsHtml).toMatch(/<td[^>]*data-numeric=""[^>]*>2<\/td>/);
+    expect(decisionsHtml).toMatch(/<td[^>]*data-numeric=""[^>]*>1<\/td>/);
+    expect(decisionsHtml).toMatch(/<td[^>]*data-numeric=""[^>]*>—<\/td>/);
+    const reqsHtml = markup(<GuardrailRequests link={id => <span>{id.slice(0, 8)}</span>} requests={[
+      { root_request_id: "aaaaaaaa-0000-4000-8000-000000000001", started_at: "2026-11-26T00:00:00Z", model: "company/guard", status: "succeeded", attempts: 1, cost_microusd: "5000", held_microusd: null },
+    ]} />);
+    expect(reqsHtml).toMatch(/<td[^>]*data-numeric=""[^>]*>.*\$0\.0050<\/span><\/td>/);
+  });
 });

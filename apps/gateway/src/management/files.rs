@@ -34,7 +34,11 @@ pub(super) fn upload_routes() -> Router<Store> {
         "/api/v1/workspaces/{ws}/files/upload",
         post(upload_file)
             .layer::<_, std::convert::Infallible>(axum::extract::DefaultBodyLimit::max(bytes))
-            .layer(tower_http::limit::RequestBodyLimitLayer::new(bytes)),
+            .layer(tower_http::limit::RequestBodyLimitLayer::new(bytes))
+            .layer(middleware::from_fn_with_state(
+                crate::http::read_deadline::ReadLimits::file_upload(),
+                crate::http::read_deadline::enforce,
+            )),
     )
 }
 

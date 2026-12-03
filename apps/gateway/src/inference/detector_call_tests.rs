@@ -641,7 +641,7 @@ async fn a_batch_line_engine_s_detector_call_uses_the_interactive_repository(poo
 struct Unusable;
 #[async_trait::async_trait]
 impl super::repository::InferenceRepository for Unusable {
-    async fn residency_admits(&self, _: Uuid, _: Option<&str>) -> Result<bool, InferenceError> {
+    async fn residency_admits(&self, _: Uuid, _: Option<&str>) -> Result<(), InferenceError> {
         unreachable!("a detector call asked the line's repository")
     }
     async fn guardrails(

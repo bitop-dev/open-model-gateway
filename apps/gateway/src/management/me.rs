@@ -44,38 +44,56 @@ pub(super) async fn summary(
         .await?;
     let (cur_start, cur_end) = BudgetPeriod::Month.window(now);
     let prev_start = cur_start.checked_add_months(-1).ok().ok_or_else(invalid)?;
-    let grouped: Vec<(Uuid, bool, Value)> = if q.totals_only {
-        vec![]
+    let usage_rows: Vec<(Option<Uuid>, bool, Value)> = if q.totals_only {
+        sqlx::query_as(&format!(
+            "SELECT NULL::uuid,e.started_at>=$3,{USAGE} {OWN} AND e.started_at>=$4 AND e.started_at<$5 GROUP BY 2"
+        ))
+        .bind(u.user_id)
+        .bind(&ids)
+        .bind(cur_start)
+        .bind(prev_start)
+        .bind(cur_end)
+        .fetch_all(&mut *tx)
+        .await?
     } else {
-        sqlx::query_as(&format!("SELECT e.workspace_id,e.started_at>=$3,{USAGE} {OWN} AND e.started_at>=$4 AND e.started_at<$5 GROUP BY 1,2")).bind(u.user_id).bind(&ids).bind(cur_start).bind(prev_start).bind(cur_end).fetch_all(&mut *tx).await?
+        sqlx::query_as(&format!(
+            "SELECT e.workspace_id,e.started_at>=$3,{USAGE} {OWN} AND e.started_at>=$4 AND e.started_at<$5 GROUP BY GROUPING SETS ((e.workspace_id,e.started_at>=$3),(e.started_at>=$3))"
+        ))
+        .bind(u.user_id)
+        .bind(&ids)
+        .bind(cur_start)
+        .bind(prev_start)
+        .bind(cur_end)
+        .fetch_all(&mut *tx)
+        .await?
     };
-    let totals: Vec<(bool, Value)> = sqlx::query_as(&format!(
-        "SELECT e.started_at>=$3,{USAGE} {OWN} AND e.started_at>=$4 AND e.started_at<$5 GROUP BY 1"
-    ))
-    .bind(u.user_id)
-    .bind(&ids)
-    .bind(cur_start)
-    .bind(prev_start)
-    .bind(cur_end)
-    .fetch_all(&mut *tx)
-    .await?;
     let active: Vec<(Uuid, i64)> = if q.totals_only {
         vec![]
     } else {
         sqlx::query_as("SELECT workspace_id,count(*) FROM api_keys WHERE issued_to_user_id=$1 AND workspace_id=ANY($2) AND revoked_at IS NULL AND disabled_at IS NULL AND (expires_at IS NULL OR expires_at>now()) GROUP BY 1").bind(u.user_id).bind(&ids).fetch_all(&mut *tx).await?
     };
     let pick = |ws: Option<Uuid>, current: bool| {
-        match ws {
-            Some(ws) => grouped
-                .iter()
-                .find(|(w, c, _)| *w == ws && *c == current)
-                .map(|g| g.2.clone()),
-            None => totals
-                .iter()
-                .find(|(c, _)| *c == current)
-                .map(|g| g.1.clone()),
-        }
-        .unwrap_or_else(empty_usage)
+        usage_rows
+            .iter()
+            .find(|(w, c, _)| *w == ws && *c == current)
+            .map(|g| g.2.clone())
+            .unwrap_or_else(empty_usage)
+    };
+    let admin_ws_ids: Vec<Uuid> = if q.totals_only {
+        vec![]
+    } else {
+        rows.iter()
+            .filter(|(_, _, kind, _, membership, _)| {
+                kind == "personal" || matches!(membership.as_deref(), Some("owner" | "admin"))
+            })
+            .map(|(id, ..)| *id)
+            .collect()
+    };
+    // Workspace-wide budget use only where the caller administers the workspace.
+    let mut budgets_by_ws = if admin_ws_ids.is_empty() {
+        std::collections::HashMap::new()
+    } else {
+        governance::workspace_budget_windows_batch(&mut tx, &admin_ws_ids, now).await?
     };
     let mut workspaces = Vec::new();
     for (id, name, kind, _, membership, _) in rows.iter().filter(|_| !q.totals_only) {
@@ -84,9 +102,8 @@ pub(super) async fn summary(
         } else {
             membership.as_deref()
         };
-        // Workspace-wide budget use only where the caller administers the workspace.
         let budgets = if matches!(role, Some("owner" | "admin")) {
-            Some(governance::workspace_budget_windows(&mut tx, *id).await?)
+            Some(budgets_by_ws.remove(id).unwrap_or_default())
         } else {
             None
         };

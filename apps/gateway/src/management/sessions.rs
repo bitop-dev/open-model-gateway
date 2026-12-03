@@ -23,7 +23,7 @@ pub(super) fn routes() -> Router<Store> {
 }
 
 /// Live: not revoked, not expired, and still bound to a verified sign-in.
-const LIVE: &str = "revoked_at IS NULL AND expires_at>now() AND (idle_expires_at IS NULL OR idle_expires_at>now()) AND verified_email IS NOT NULL";
+pub(super) const LIVE: &str = "revoked_at IS NULL AND expires_at>now() AND (idle_expires_at IS NULL OR idle_expires_at>now()) AND verified_email IS NOT NULL";
 
 async fn list(
     State(s): State<Store>,
@@ -143,17 +143,4 @@ async fn revoke_all_for_user(
     .await?;
     tx.commit().await?;
     Ok(Json(json!({ "revoked": revoked })))
-}
-
-/// Live session count for the platform user detail (no device details).
-pub(super) async fn live_count(
-    tx: &mut Transaction<'_, Postgres>,
-    user: Uuid,
-) -> Result<i64, ApiError> {
-    Ok(sqlx::query_scalar(&format!(
-        "SELECT count(*) FROM browser_sessions WHERE user_id=$1 AND {LIVE}"
-    ))
-    .bind(user)
-    .fetch_one(&mut **tx)
-    .await?)
 }

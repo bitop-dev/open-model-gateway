@@ -119,7 +119,7 @@ pub(super) async fn detail(
     // Neighbours within the current list filters.
     let all = format!(
         "{} SELECT root_request_id FROM roots WHERE {FILTERED}{}{}",
-        logs::listed_roots_with_refused(&scope),
+        logs::listed_roots_with_refused(&scope, false),
         f.workload_sql("workload_kind"),
         f.guardrail_sql()
     );

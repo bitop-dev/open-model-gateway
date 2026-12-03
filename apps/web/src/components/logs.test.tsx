@@ -6,7 +6,7 @@ import userEvent from "@testing-library/user-event";
 import { QueryClientProvider } from "@tanstack/react-query";
 import { DashboardNavigationProvider } from "./navigation-link";
 import { ActionProvider } from "./ui";
-import { LogsPage } from "../pages/logs";
+import { LogsPage, PeriodControl } from "../pages/logs";
 import { PlatformSessionDetailPage, SessionDetailPage } from "../pages/logs-session";
 import { PlatformRequestDetailPage, attemptItem } from "../pages/request-detail";
 import type { DashboardSearch } from "../lib/permissions";
@@ -154,6 +154,16 @@ describe("Logs URLs and formatting", () => {
     expect(requestFilters({ finish_reason: "stop,length", session_id: "s" })).toMatchObject({ finish_reason: "stop,length", session_id: "s" });
     expect(String(requestQuery({ finish_reason: "error", streamed: "false", session_id: "s-1", workspace_id: "w" }).query)).toBe("finish_reason=error&streamed=false&session_id=s-1&workspace_id=w");
     expect(validSessionId("a".repeat(129))).toBe(false);
+  });
+  it("never crashes on invalid or impossible custom dates in URLs or PeriodControl", () => {
+    const parsed = parseDashboardLocation("/admin/logs?range=custom&start_date=2026-01-01&end_date=2026-99-99");
+    expect(parsed).toMatchObject({ page: "platform-logs", range: "custom", start_date: "2026-01-01" });
+    expect(parsed?.end_date).toBeUndefined();
+    expect(requestQuery({ range: "custom", start_date: "2026-01-01", end_date: "2026-99-99" }).error).toBe("Choose valid dates.");
+    expect(requestQuery({ range: "custom", start_date: "2026-02-01", end_date: "2026-02-30" }).error).toBe("Choose valid dates.");
+    // Even if passed an invalid end_date directly, PeriodControl renders cleanly without RangeError.
+    expect(() => markup(<PeriodControl filters={{ range: "custom", start_date: "2026-01-01", end_date: "2026-99-99" }} onChange={() => {}} />)).not.toThrow();
+    expect(() => markup(<PeriodControl filters={{ range: "custom", start_date: "2026-01-01", end_date: "2026-02-30" }} onChange={() => {}} />)).not.toThrow();
   });
   it("formats rates and speeds exactly, never inventing zero", () => {
     expect(rateText("0.0250")).toBe("2.5%"); expect(rateText("1.0000")).toBe("100%"); expect(rateText(null)).toBe("Unknown");

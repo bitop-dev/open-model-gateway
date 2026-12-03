@@ -16,6 +16,133 @@ use axum::{
     middleware::Next,
 };
 
+/// Single-statement preflight check directly on `&s.pool`: PostgreSQL evaluates
+/// every single `SELECT` in its own atomic read-only MVCC snapshot and returns
+/// the connection to the pool immediately, avoiding the `BEGIN`/`SET TRANSACTION`
+/// /`ROLLBACK` round trips while preserving live authority checks.
+async fn workspace_report_admin_preflight(
+    s: &Store,
+    u: &impl Actor,
+    ws: Uuid,
+) -> Result<(), ApiError> {
+    let (kind, owner, is_admin): (Option<String>, Option<Uuid>, bool) = sqlx::query_as(
+        "SELECT w.kind,w.owner_user_id,EXISTS(SELECT FROM effective_workspace_memberships m WHERE m.workspace_id=w.id AND m.user_id=p.user_id AND m.role IN ('owner','admin')) FROM effective_platform_roles p LEFT JOIN workspaces w ON w.id=$2 AND w.disabled_at IS NULL AND (w.kind<>'personal' OR w.owner_user_id=p.user_id) WHERE p.user_id=$1",
+    )
+    .bind(u.user_id())
+    .bind(ws)
+    .fetch_optional(&s.pool)
+    .await?
+    .ok_or_else(denied)?;
+    let kind = kind.ok_or_else(missing)?;
+    if kind == "personal" && owner == Some(u.user_id()) {
+        return Ok(());
+    }
+    if !shared(&kind) || !is_admin {
+        return Err(denied());
+    }
+    Ok(())
+}
+
+async fn workspace_platform_write_preflight(
+    s: &Store,
+    u: &impl Actor,
+    ws: Uuid,
+) -> Result<(), ApiError> {
+    type Row = (String, Option<String>, Option<Uuid>, Option<bool>);
+    let (role, kind, owner, disabled): Row = sqlx::query_as(
+        "SELECT p.role,w.kind,w.owner_user_id,w.disabled_at IS NOT NULL FROM effective_platform_roles p LEFT JOIN workspaces w ON w.id=$2 AND p.role='admin' WHERE p.user_id=$1",
+    )
+    .bind(u.user_id())
+    .bind(ws)
+    .fetch_optional(&s.pool)
+    .await?
+    .ok_or_else(denied)?;
+    if role != "admin" {
+        return Err(denied());
+    }
+    let a = resources::workspace_authority(
+        u.user_id(),
+        &role,
+        kind.ok_or_else(missing)?,
+        owner,
+        disabled.ok_or_else(missing)?,
+        None,
+        false,
+    )?;
+    debug_assert!(a.platform_writer);
+    a.metadata_read()
+}
+
+async fn workspace_preflight(
+    s: &Store,
+    u: &impl Actor,
+    access: Access,
+    ws: Uuid,
+    key: Option<Uuid>,
+) -> Result<(), ApiError> {
+    let allow_disabled = matches!(
+        access,
+        Access::WorkspaceMetadata | Access::WorkspaceAdminOrReader
+    );
+    let key_id = if matches!(access, Access::WorkspaceKey | Access::WorkspaceKeyRotate) {
+        key
+    } else {
+        None
+    };
+    type Row = (
+        String,
+        Option<String>,
+        Option<Uuid>,
+        Option<bool>,
+        Option<String>,
+        Option<Uuid>,
+        Option<Uuid>,
+        Option<Uuid>,
+    );
+    let (role, kind, owner_user, disabled, membership, key_found, key_issued, key_service): Row =
+        sqlx::query_as(
+            "SELECT p.role,w.kind,w.owner_user_id,w.disabled_at IS NOT NULL,m.role,k.id,k.issued_to_user_id,k.service_account_id FROM effective_platform_roles p LEFT JOIN workspaces w ON w.id=$2 LEFT JOIN effective_workspace_memberships m ON m.workspace_id=w.id AND m.user_id=p.user_id LEFT JOIN api_keys k ON $3::uuid IS NOT NULL AND k.workspace_id=w.id AND k.id=$3 WHERE p.user_id=$1",
+        )
+        .bind(u.user_id())
+        .bind(ws)
+        .bind(key_id)
+        .fetch_optional(&s.pool)
+        .await?
+        .ok_or_else(denied)?;
+    let a = resources::workspace_authority(
+        u.user_id(),
+        &role,
+        kind.ok_or_else(missing)?,
+        owner_user,
+        disabled.ok_or_else(missing)?,
+        membership,
+        allow_disabled,
+    )?;
+    match access {
+        Access::WorkspaceMetadata => a.metadata_read(),
+        Access::WorkspaceMember => resources::detail_access(&a),
+        Access::WorkspaceKey | Access::WorkspaceKeyRotate => {
+            resources::detail_access(&a)?;
+            let _ = key.ok_or_else(missing)?;
+            if key_found.is_none() {
+                return Err(missing());
+            }
+            keys::check_key_access(
+                u,
+                key_issued,
+                key_service,
+                a.admin,
+                access == Access::WorkspaceKeyRotate,
+            )
+        }
+        Access::WorkspaceAdmin => resources::manage(&a),
+        Access::WorkspaceAdminOrReader if a.admin || (a.platform_reader && shared(&a.kind)) => {
+            Ok(())
+        }
+        _ => Err(denied()),
+    }
+}
+
 async fn database_access(
     s: &Store,
     u: &impl Actor,
@@ -37,69 +164,28 @@ async fn database_access(
         // These use separate routers; accidental management merges fail closed.
         return Err(denied());
     }
-    let mut tx = s.snapshot().await?;
-    let result = async {
-        match access {
-            Access::PlatformRead | Access::PlatformWrite => {
-                let role = resources::platform_role_snapshot(&mut tx, u.user_id()).await?;
-                if role == "admin" || (access == Access::PlatformRead && role == "auditor") {
-                    Ok(())
-                } else {
-                    Err(denied())
-                }
-            }
-            Access::WorkspaceReportAdmin => {
-                scheduled_reports::workspace_authority(&mut tx, u, ws.ok_or_else(missing)?).await?;
+    match access {
+        Access::PlatformRead | Access::PlatformWrite => {
+            let role: String =
+                sqlx::query_scalar("SELECT role FROM effective_platform_roles WHERE user_id=$1")
+                    .bind(u.user_id())
+                    .fetch_optional(&s.pool)
+                    .await?
+                    .ok_or_else(denied)?;
+            if role == "admin" || (access == Access::PlatformRead && role == "auditor") {
                 Ok(())
-            }
-            Access::WorkspacePlatformWrite => {
-                resources::workspace_platform_write_snapshot(&mut tx, u, ws.ok_or_else(missing)?)
-                    .await
-            }
-            _ => {
-                let ws = ws.ok_or_else(missing)?;
-                let a = resources::workspace_boundary_snapshot(
-                    &mut tx,
-                    u,
-                    ws,
-                    matches!(
-                        access,
-                        Access::WorkspaceMetadata | Access::WorkspaceAdminOrReader
-                    ),
-                )
-                .await?;
-                match access {
-                    Access::WorkspaceMetadata => a.metadata_read(),
-                    Access::WorkspaceMember => resources::detail_access(&a),
-                    Access::WorkspaceKey | Access::WorkspaceKeyRotate => {
-                        resources::detail_access(&a)?;
-                        let key = key.ok_or_else(missing)?;
-                        keys::key_access_snapshot(
-                            &mut tx,
-                            u,
-                            ws,
-                            key,
-                            a.admin,
-                            access == Access::WorkspaceKeyRotate,
-                        )
-                        .await
-                    }
-                    Access::WorkspaceAdmin => resources::manage(&a),
-                    Access::WorkspaceAdminOrReader
-                        if a.admin || (a.platform_reader && shared(&a.kind)) =>
-                    {
-                        Ok(())
-                    }
-                    _ => Err(denied()),
-                }
+            } else {
+                Err(denied())
             }
         }
+        Access::WorkspaceReportAdmin => {
+            workspace_report_admin_preflight(s, u, ws.ok_or_else(missing)?).await
+        }
+        Access::WorkspacePlatformWrite => {
+            workspace_platform_write_preflight(s, u, ws.ok_or_else(missing)?).await
+        }
+        _ => workspace_preflight(s, u, access, ws.ok_or_else(missing)?, key).await,
     }
-    .await;
-    // Release this primary connection, even on a refusal, before the handler
-    // starts its own transaction. Never hold two pool connections per request.
-    tx.rollback().await?;
-    result
 }
 
 /// Exact methods and route templates whose handlers accept admin tokens.
