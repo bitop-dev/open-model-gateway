@@ -39,9 +39,11 @@ const INIT_EVENT_ID: &str = "gw_session_init";
 const MAX_PRE_ACK_EVENTS: usize = 64;
 const MAX_PRE_ACK_BYTES: usize = 1024 * 1024;
 const MAX_PRE_ACK_CONTROL_FRAMES: usize = 64;
-/// Upper bound on tungstenite's outgoing write buffer so a stalled peer
-/// cannot grow queued replies (such as Pong frames) without limit.
-const MAX_WRITE_BUFFER_BYTES: usize = 1024 * 1024;
+/// Upper bound on tungstenite's outgoing write buffer: covers tungstenite's
+/// 128 KiB `write_buffer_size`, the largest configurable client message
+/// (`MAX_UPSTREAM_MESSAGE_BYTES`), frame headers/masking, and control replies
+/// while preventing unbounded growth against a stalled peer.
+const MAX_WRITE_BUFFER_BYTES: usize = MAX_UPSTREAM_MESSAGE_BYTES + 256 * 1024;
 
 /// Validate the connection before resolving credentials.
 fn authorization(adapter: &OpenAiAdapter, target: &Deployment) -> Result<HeaderValue> {
@@ -224,12 +226,41 @@ pub(super) async fn connect(
     .await
     .map_err(|_| InferenceError::Timeout)?
     .map_err(|_| InferenceError::UpstreamUnavailable)?;
-    // Wait for the acknowledgement; earlier events are replayed in order,
-    // bounded by count and cumulative raw frame bytes.
+    let (buffered, config) = await_session_ack(&mut upstream, deadline).await?;
+    let live = upstream.filter_map(|message| {
+        future::ready(match message {
+            Ok(message) => classify_message(message).transpose(),
+            Err(_) => Some(Err(InferenceError::UpstreamUnavailable)),
+        })
+    });
+    let sink = sink
+        .sink_map_err(|_| InferenceError::UpstreamUnavailable)
+        .with(|text: String| future::ready(Ok::<_, InferenceError>(Message::Text(text.into()))));
+    Ok(RealtimeUpstream {
+        sink: Box::pin(sink),
+        events: Box::pin(stream::iter(buffered).chain(live)),
+        config,
+    })
+}
+
+/// Wait for the acknowledging `session.updated` while replaying earlier events
+/// in order, bounded by event count, control-frame count, cumulative raw wire
+/// bytes, and cumulative parsed JSON structural weight.
+async fn await_session_ack<S>(
+    upstream: &mut S,
+    deadline: Instant,
+) -> Result<(
+    Vec<Result<UpstreamEvent>>,
+    crate::inference::realtime::context::SessionConfig,
+)>
+where
+    S: futures_util::Stream<Item = std::result::Result<Message, tungstenite::Error>> + Unpin,
+{
     let mut buffered = Vec::new();
     let mut buffered_bytes: usize = 0;
+    let mut buffered_structure: usize = 0;
+    let mut max_transient_strings: usize = 0;
     let mut pre_ack_control_frames: usize = 0;
-    let config;
     loop {
         let message = timeout_at(deadline, upstream.next())
             .await
@@ -243,6 +274,14 @@ pub(super) async fn connect(
                 .checked_add(text.len())
                 .filter(|&total| total <= MAX_PRE_ACK_BYTES)
                 .ok_or(InferenceError::InvalidUpstream)?;
+            let weight = crate::inference::json_weight::weight(text.as_bytes());
+            buffered_structure = buffered_structure.saturating_add(weight.structure);
+            max_transient_strings = max_transient_strings.max(weight.strings);
+            if buffered_structure.saturating_add(max_transient_strings)
+                > crate::inference::json_weight::BUDGET
+            {
+                return Err(InferenceError::InvalidUpstream);
+            }
         }
         let Some(event) = classify_message(message)? else {
             pre_ack_control_frames += 1;
@@ -261,9 +300,9 @@ pub(super) async fn connect(
                 }
                 // The acknowledged configuration sizes the first response's
                 // hold (instructions, tools, input audio format).
-                config = crate::inference::realtime::context::session_config(&event["session"]);
+                let config = crate::inference::realtime::context::session_config(&event["session"]);
                 buffered.push(Ok(UpstreamEvent::Session { event, safe }));
-                break;
+                return Ok((buffered, config));
             }
             other => {
                 if buffered.len() >= MAX_PRE_ACK_EVENTS {
@@ -273,20 +312,6 @@ pub(super) async fn connect(
             }
         }
     }
-    let live = upstream.filter_map(|message| {
-        future::ready(match message {
-            Ok(message) => classify_message(message).transpose(),
-            Err(_) => Some(Err(InferenceError::UpstreamUnavailable)),
-        })
-    });
-    let sink = sink
-        .sink_map_err(|_| InferenceError::UpstreamUnavailable)
-        .with(|text: String| future::ready(Ok::<_, InferenceError>(Message::Text(text.into()))));
-    Ok(RealtimeUpstream {
-        sink: Box::pin(sink),
-        events: Box::pin(stream::iter(buffered).chain(live)),
-        config,
-    })
 }
 
 /// `None` for control frames. A close frame or binary data from upstream is

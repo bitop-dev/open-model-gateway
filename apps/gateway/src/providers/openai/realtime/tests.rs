@@ -511,6 +511,7 @@ async fn connect_rejects_pre_ack_byte_flood() {
 #[test]
 fn classify_rejects_duplicate_keys_and_heavy_upstream_json() {
     for raw in [
+        r#"{"type":"response.done","type":"response.output_text.delta"}"#,
         r#"{"type":"response.done","response":{"id":"r1","status":"completed","usage":{"input_tokens":500,"output_tokens":500},"usage":{"input_tokens":0,"output_tokens":0}}}"#,
         r#"{"type":"response.created","response":{"id":"r1","id":"r2"}}"#,
         r#"{"type":"session.updated","session":{"audio":{"input":{"turn_detection":{"type":"server_vad","create_response":true,"create_response":false},"transcription":null}}}}"#,
@@ -523,7 +524,19 @@ fn classify_rejects_duplicate_keys_and_heavy_upstream_json() {
         );
     }
 
-    // Valid response.done forwards canonical serialized JSON.
+    // Valid response.created and response.done forward canonical serialized JSON.
+    let raw_created = "  { \"type\" : \"response.created\", \"response\" : { \"id\" : \"r1\" } }  ";
+    match classify(raw_created).expect("valid response.created") {
+        UpstreamEvent::ResponseCreated { text, .. } => {
+            assert_eq!(
+                text,
+                serde_json::from_str::<Value>(raw_created)
+                    .unwrap()
+                    .to_string()
+            );
+        }
+        _ => panic!("expected ResponseCreated"),
+    }
     let raw = "  { \"type\" : \"response.done\", \"response\" : { \"id\" : \"r1\", \"status\" : \"completed\", \"usage\" : { \"input_tokens\" : 1, \"output_tokens\" : 2 } } }  ";
     match classify(raw).expect("valid response.done") {
         UpstreamEvent::ResponseDone { text, .. } => {
@@ -577,4 +590,74 @@ async fn connect_rejects_pre_ack_control_frame_flood() {
             .err(),
         Some(InferenceError::InvalidUpstream)
     );
+}
+
+#[tokio::test]
+async fn connect_rejects_multi_frame_pre_ack_structural_weight_flood() {
+    // Each session.created frame stays under json_weight::BUDGET on its own
+    // and all frames combined stay under MAX_PRE_ACK_BYTES and MAX_PRE_ACK_EVENTS,
+    // but their cumulative parsed Value structure exceeds json_weight::BUDGET.
+    let mut part = String::from(r#"{"type":"session.created","session":{"items":["#);
+    for i in 0..14_000 {
+        if i > 0 {
+            part.push(',');
+        }
+        part.push_str(r#"{"a":0}"#);
+    }
+    part.push_str("]}}");
+    assert!(crate::inference::json_weight::within_budget(
+        part.as_bytes()
+    ));
+    let mut frames = vec![part; 4];
+    let total_bytes: usize = frames.iter().map(String::len).sum();
+    assert!(total_bytes < MAX_PRE_ACK_BYTES);
+    assert!(frames.len() < MAX_PRE_ACK_EVENTS);
+    frames.push(safe_session_updated());
+
+    let base = start_pre_ack_server(frames).await;
+    let adapter = test_adapter(std::sync::Arc::new(Resolver), base);
+    assert_eq!(
+        adapter
+            .connect_realtime_for_test(&target(), &setup())
+            .await
+            .err(),
+        Some(InferenceError::InvalidUpstream)
+    );
+}
+
+#[tokio::test]
+async fn connect_forwards_max_default_client_message() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let (tx_received, rx_received) = tokio::sync::oneshot::channel::<String>();
+    tokio::spawn(async move {
+        let (stream, _) = listener.accept().await.unwrap();
+        let mut ws = tokio_tungstenite::accept_async(stream).await.unwrap();
+        let _ = ws.next().await;
+        let _ = ws.send(Message::Text(safe_session_updated().into())).await;
+        if let Some(Ok(Message::Text(text))) = ws.next().await {
+            let _ = tx_received.send(text.to_string());
+        }
+    });
+    let adapter = test_adapter(std::sync::Arc::new(Resolver), format!("http://{addr}/v1"));
+    let mut upstream = adapter
+        .connect_realtime_for_test(&target(), &setup())
+        .await
+        .expect("handshake must succeed");
+    let max_bytes = crate::inference::realtime::RealtimeLimits::default().max_message_bytes;
+    let prefix = r#"{"type":"input_audio_buffer.append","audio":""#;
+    let suffix = r#""}"#;
+    let payload = format!(
+        "{prefix}{}{suffix}",
+        "A".repeat(max_bytes - prefix.len() - suffix.len())
+    );
+    assert_eq!(payload.len(), max_bytes);
+    upstream
+        .sink
+        .send(payload.clone())
+        .await
+        .expect("forwarding a max_message_bytes frame must succeed");
+    let received = rx_received.await.expect("upstream must receive the frame");
+    assert_eq!(received.len(), max_bytes);
+    assert_eq!(received, payload);
 }
