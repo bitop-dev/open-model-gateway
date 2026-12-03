@@ -10,6 +10,7 @@ import { useQueryClient } from "@tanstack/react-query";
 import { BellRing, CheckCheck, History, Plus, Webhook } from "lucide-react";
 import { AlertWebhooks } from "./alert-webhooks";
 import { api, platformPath, type Provider, type Session, type Workspace } from "../lib/api";
+import { utcDay } from "../lib/format";
 import { conditionText, draftOf, emailStatusText, eventsPath, kindHints, kindLabels, kindsFor, layerLabels, layersFor, lockWaitChoices, newDraft, isRequestNotification, notificationsPath, requestNotificationText, recipientsText, resolutionLabels, ruleBody, sourceText, ruleErrors, rulePath, rulesPath, spendPeriodLabels, unknownCostNote, whereText, type AlertEvent, type AlertKind, type AlertRule, type AlertScope, type BudgetLayer, type Notification, type RuleDraft, type RuleList, type SpendPeriod, isReviewNotification, isAlertNotification, reviewNotificationText, reviewStateLabels, reviewStateTone } from "../lib/alerts";
 import { permissions, type DashboardSearch } from "../lib/permissions";
 import { Button, ErrorNotice, FormField, Heading, Input, NativeSelect, Stack, Textarea, useAction, useApi, useChoices } from "../components/ui";
@@ -242,7 +243,7 @@ export function NotificationsPage({ session }: { session: Session }) {
   // Aged unknown-hold incidents (#101) open the Holds tab: the workspace's own, or Admin's queue.
   const holdsLink = (n: Notification): DashboardSearch | undefined => isAlertNotification(n) ? agedHoldLink(session, n) : undefined;
   // A reminder names its campaign and due date only.
-  const whereOf = (n: Notification) => isRequestNotification(n) ? n.workspace_name_at_request : isReviewNotification(n) ? `Due ${new Date(n.due_at).toLocaleDateString()}` : whereText(n);
+  const whereOf = (n: Notification) => isRequestNotification(n) ? n.workspace_name_at_request : isReviewNotification(n) ? `Due ${utcDay(n.due_at)}` : whereText(n);
   // #90: a reminder opens the reviewer's list.
   const reviewLink = (n: Notification): DashboardSearch | undefined => isReviewNotification(n) ? { page: "access-reviews" } : undefined;
   const title = (n: Notification) => isRequestNotification(n) ? requestNotificationText(n) : isReviewNotification(n) ? reviewNotificationText(n) : n.summary;

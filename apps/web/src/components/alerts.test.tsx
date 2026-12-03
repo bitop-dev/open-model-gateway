@@ -171,13 +171,15 @@ describe("Access-request notifications (#83)", () => {
 });
 
 describe("Access review reminders (#90)", () => {
-  const due: Notification = { source: "access_review", id: "camp-1", state: "due_soon", campaign_name: "Q4 review", due_at: "2026-11-20T12:00:00Z", at: "2026-11-19T12:00:00Z", read: false };
-  const overdue: Notification = { source: "access_review", id: "camp-2", state: "overdue", campaign_name: "Q3 review", due_at: "2026-10-01T12:00:00Z", at: "2026-10-01T12:00:00Z", read: true };
+  const due: Notification = { source: "access_review", id: "camp-1", state: "due_soon", campaign_name: "Q4 review", due_at: "2026-11-20T00:00:00Z", at: "2026-11-19T12:00:00Z", read: false };
+  const overdue: Notification = { source: "access_review", id: "camp-2", state: "overdue", campaign_name: "Q3 review", due_at: "2026-10-01T00:00:00Z", at: "2026-10-01T12:00:00Z", read: true };
   it("names the campaign and its state, never what is under review, and opens the reviewer list, not alert actions", async () => {
     const user = userEvent.setup();
     serve(session, path => path.startsWith("/api/v1/me/notifications?") ? { data: [due, overdue], has_more: false } : undefined);
     const { client } = await mount("/notifications");
     await screen.findByText("Access review “Q4 review” is due soon");
+    expect(screen.getByText("Due Nov 20, 2026")).toBeTruthy();
+    expect(screen.getByText("Due Oct 1, 2026")).toBeTruthy();
     expect(screen.getByText("Access review “Q3 review” is overdue")).toBeTruthy();
     expect(screen.getByText("Due soon")).toBeTruthy();
     expect(screen.getByText("Overdue")).toBeTruthy();

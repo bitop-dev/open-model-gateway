@@ -47,6 +47,7 @@ describe("Review access (#90)", () => {
     const fetch = serve({ [inboxPath]: () => ({ data: [inbox({}), inbox({ id: "i-2", user_id: "u-2", email: "grouped@example.invalid", display_name: null, source: "group" }), inbox({ id: "i-3", subject_kind: "platform_role", workspace_id: null, workspace_name: null, role: "auditor", user_id: "u-3", email: "aud@example.invalid", display_name: "Aud" })] }), [decisionPath("i-1")]: () => ({ ...base, decision: "remove", active: false }), [decisionPath("i-2")]: () => ({ ...base, decision: "flag_idp" }) });
     const user = mount(<AccessReviewInbox session={admin} />);
     expect((await screen.findAllByText("Member of Product")).length).toBe(2);
+    expect(screen.getAllByText("Due Nov 20, 2026").length).toBe(3);
     expect(screen.getByText("Platform Auditor")).toBeTruthy();
     await user.click(screen.getByRole("button", { name: "Actions for Blair, Member of Product" }));
     const removeItem = await screen.findByRole("menuitem", { name: "Remove…" });
@@ -105,6 +106,9 @@ describe("Admin › Access reviews (#90)", () => {
     const fetch = serve({ [reviewsPath]: init => init?.method === "POST" ? campaign : { data: [campaign] }, [schedulesPath]: () => ({ data: [] }) });
     const user = mount(<PlatformAccessReviewsPage session={admin} />);
     await screen.findByText("Q4 review");
+    const dueEl = screen.getByText("Nov 20, 2099");
+    expect(dueEl.className).toMatch(/nowrap/);
+    expect(dueEl.className).not.toMatch(/secondary/);
     expect(screen.getByText("Open")).toBeTruthy();
     await user.click(screen.getByRole("button", { name: /Start review/ }));
     const dialog = await screen.findByRole("dialog", { name: "Start an access review" });
@@ -144,6 +148,7 @@ describe("An access review (#90)", () => {
     const fetch = serve({ [reviewPath("c-1")]: () => campaign, [reviewItemsPath("c-1")]: () => ({ data: items }), [reviewerPath("c-1", "i-1")]: () => base, ["/api/v1/platform/users?status=active&role=any"]: () => ({ data: [{ id: "u-rev", email: "rev@example.invalid", display_name: "Rev", platform_role: "user", disabled_at: null }] }), [reviewerPath("c-1", "i-2")]: () => base, [reviewClosePath("c-1")]: () => ({ ...campaign, closed_at: "2026-11-08T00:00:00Z" }) });
     const user = mount(<AccessReviewDetail session={admin} id="c-1" />);
     await screen.findByText("Blair");
+    expect(screen.getByText(/due Nov 20, 2099/)).toBeTruthy();
     expect(screen.getByText(/2 undecided · 1 kept · 0 removed · 0 flagged · 1 without a reviewer/)).toBeTruthy();
     expect(screen.getByText("Kept")).toBeTruthy();
     expect(screen.getByText("Assigned")).toBeTruthy();
@@ -205,8 +210,8 @@ describe("Keys in access reviews (#90 slice 6)", () => {
     expect(screen.getByText("Held by Blair")).toBeTruthy();
     expect(screen.getByText("Service account zebra-robot")).toBeTruthy();
     expect(screen.getAllByText("Key in Product").length).toBe(2);
-    expect(screen.getByText(`Expires ${new Date("2099-01-01T00:00:00Z").toLocaleDateString()} · No recorded use`)).toBeTruthy();
-    expect(screen.getByText(`Expires ${new Date("2099-01-01T00:00:00Z").toLocaleDateString()} · Last used ${new Date("2026-11-01T00:00:00Z").toLocaleDateString()}`)).toBeTruthy();
+    expect(screen.getByText("Expires Jan 1, 2099 · No recorded use")).toBeTruthy();
+    expect(screen.getByText("Expires Jan 1, 2099 · Last used Nov 1, 2026")).toBeTruthy();
     await user.click(screen.getByRole("button", { name: "Actions for zebra-human-key, Held by Blair, Key in Product" }));
     const remove = await screen.findByRole("menuitem", { name: "Revoke…" });
     expect(screen.queryByRole("menuitem", { name: "Remove…" })).toBeNull();

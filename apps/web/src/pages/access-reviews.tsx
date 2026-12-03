@@ -16,6 +16,7 @@
  */
 import { CalendarClock, ClipboardCheck, Plus } from "lucide-react";
 import { api, platformPath, type Session } from "../lib/api";
+import { utcDay } from "../lib/format";
 import { accessText, decisionText, isKey, keyIdentity, keyHolderText, keyText, keyUseText, subjectsText, itemLabel, removalTarget, campaignState, campaignStateLabels, campaignStateTone, decisionPath, decisionTone, inboxPath, personText, removalConsequence, reviewClosePath, reviewExportPath, reviewerPath, reviewItemsPath, reviewPath, reviewsPath, sourceLabels, subjectLabels, type ReviewSubject, type InboxItem, type ReviewCampaign, type ReviewCampaignDetail, type ReviewItem } from "../lib/access-reviews";
 import { cadenceLabels, cadenceText, calendarBody, lastRunText, monthNames, scheduleNameError, schedulePath, schedulesPath, scheduleState, utcDate, type ReviewSchedule } from "../lib/access-review-schedules";
 import { nameField, type Field, type Values } from "../lib/forms";
@@ -61,7 +62,7 @@ export function AccessReviewInbox({ session }: { session: Session }) {
   const columns: DataTableColumn<InboxItem>[] = [
     personColumn<InboxItem>(),
     accessColumn<InboxItem>(),
-    { id: "review", header: "Review", accessor: i => i.campaign_name, cell: i => <CellText primary={i.campaign_name} secondary={`Due ${new Date(i.due_at).toLocaleDateString()}`} /> },
+    { id: "review", header: "Review", accessor: i => i.campaign_name, cell: i => <CellText primary={i.campaign_name} secondary={`Due ${utcDay(i.due_at)}`} /> },
     { id: "decision", header: "Decision", accessor: i => i.decision ?? "", cell: i => <DecisionCell item={i} /> },
   ];
   return <Stack gap={6} className={s.page}>
@@ -106,7 +107,7 @@ export function PlatformAccessReviewsPage({ session }: { session: Session }) {
     { id: "name", header: "Review", accessor: c => c.name, rowHeader: true, hideable: false, cell: c => <ResourceLink search={{ page: "access-review-detail", record: c.id }}>{c.name}</ResourceLink> },
     { id: "scope", header: "Covers", accessor: c => c.subjects.join(","), cell: c => <CellText primary={subjectsText(c.subjects)} secondary={c.workspace_ids.length ? `${c.workspace_ids.length} selected workspaces` : undefined} /> },
     { id: "items", header: "Items", accessor: c => c.item_count, cell: c => c.item_count },
-    { id: "due", header: "Due", accessor: c => c.due_at, cell: c => <span className={s.secondary}>{new Date(c.due_at).toLocaleDateString()}</span> },
+    { id: "due", header: "Due", accessor: c => c.due_at, muted: true, cell: c => <span className={s.nowrap}>{utcDay(c.due_at)}</span> },
     { id: "state", header: "Status", accessor: c => campaignState(c), cell: c => <StatusBadge tone={campaignStateTone[campaignState(c)]}>{campaignStateLabels[campaignState(c)]}</StatusBadge> },
   ];
   return <Stack gap={6} className={s.page}>
@@ -168,7 +169,7 @@ function AccessReviewSchedules({ session }: { session: Session }) {
   const columns: DataTableColumn<ReviewSchedule>[] = [
     { id: "name", header: "Schedule", accessor: x => x.name, rowHeader: true, hideable: false, cell: x => <CellText primary={x.name} secondary={`${subjectsText(x.subjects)}${x.workspace_ids.length ? ` · ${x.workspace_ids.length} selected workspaces` : ""}`} /> },
     { id: "repeats", header: "Repeats", accessor: x => x.cadence, cell: x => <CellText primary={cadenceText(x)} secondary={`Due after ${x.open_days} days`} /> },
-    { id: "next", header: "Next start", accessor: x => x.next_run_at ?? "", cell: x => x.next_run_at ? <span className={s.secondary}>{utcDate(x.next_run_at)}</span> : <StatusBadge tone="neutral">Paused</StatusBadge> },
+    { id: "next", header: "Next start", accessor: x => x.next_run_at ?? "", muted: true, cell: x => x.next_run_at ? <span className={s.nowrap}>{utcDate(x.next_run_at)}</span> : <StatusBadge tone="neutral">Paused</StatusBadge> },
     { id: "last", header: "Last run", accessor: x => x.last_run?.ran_at ?? "", cell: x => <CellText primary={lastRunText(x.last_run)} secondary={x.last_run ? `Ran ${utcDate(x.last_run.ran_at)}` : undefined} /> },
     { id: "review", header: "Last review", accessor: x => x.last_campaign?.created_at ?? "", cell: x => x.last_campaign ? <ResourceLink search={{ page: "access-review-detail", record: x.last_campaign.id }}>{x.last_campaign.name}</ResourceLink> : <span className={s.muted}>None yet</span> },
   ];
@@ -212,7 +213,7 @@ export function AccessReviewDetail({ session, id }: { session: Session; id: stri
   ];
   const summary = `${n.by_decision.pending} undecided · ${n.by_decision.keep} kept · ${n.by_decision.remove} removed${n.by_kind.workspace_key ? " or revoked" : ""} · ${n.by_decision.flag_idp} flagged${n.without_reviewer ? ` · ${n.without_reviewer} without a reviewer` : ""}${n.inactive ? ` · ${n.inactive} no longer in effect` : ""}`;
   return <Stack gap={6} className={s.page}>
-    <Heading title={c.name} description={`${subjectsText(c.subjects)} · ${c.item_count} items · due ${new Date(c.due_at).toLocaleDateString()} · ${summary}${c.schedule_id ? " · started by a schedule" : ""}`}
+    <Heading title={c.name} description={`${subjectsText(c.subjects)} · ${c.item_count} items · due ${utcDay(c.due_at)} · ${summary}${c.schedule_id ? " · started by a schedule" : ""}`}
       actions={<Inline gap={2}><StatusBadge tone={campaignStateTone[state]}>{campaignStateLabels[state]}</StatusBadge><TextLink href={reviewExportPath(id)} download>Export CSV</TextLink>{writable && open && <Button variant="secondary" onClick={close}>Close review</Button>}</Inline>} />
     <DirectoryTable<ReviewItem> path={reviewItemsPath(id)} label="Items" storageKey="access-review-items" columns={columns} rowKey={i => i.id} rowLabel={itemLabel}
       rowActions={i => !writable || !open || isKey(i) || i.user_id === session.user.id ? [] : [
