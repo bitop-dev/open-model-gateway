@@ -450,15 +450,57 @@ impl ImageBuffer {
     }
 }
 
-/// The current UTC minute, and the seconds until the next one.
-fn minute_and_wait() -> (i64, u32) {
-    let now = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |d| d.as_secs());
+fn minute_and_wait_at(now: u64) -> (i64, u32) {
     (
         i64::try_from(now / 60).unwrap_or(i64::MAX),
         u32::try_from(60 - now % 60).unwrap_or(60),
     )
+}
+
+#[cfg(all(test, feature = "integration-tests"))]
+static TEST_EPOCH_SECS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Pins the UTC-minute clock used by [`ImageBuffer::admit_file_reads`] and
+/// [`ImageBuffer::admit_file_lookups`] while held, so router integration tests
+/// do not cross a wall-clock minute boundary mid-assertion. Requires holding
+/// [`ROUTER_TESTS`] so concurrent tests never observe another test's pinned time.
+#[cfg(all(test, feature = "integration-tests"))]
+pub(crate) struct PinnedClock(u64);
+
+#[cfg(all(test, feature = "integration-tests"))]
+impl PinnedClock {
+    pub(crate) fn pin(_guard: &tokio::sync::MutexGuard<'static, ()>, epoch_secs: u64) -> Self {
+        assert!(epoch_secs > 0, "pinned epoch seconds must be non-zero");
+        let prev = TEST_EPOCH_SECS.swap(epoch_secs, std::sync::atomic::Ordering::SeqCst);
+        Self(prev)
+    }
+}
+
+#[cfg(all(test, feature = "integration-tests"))]
+impl Drop for PinnedClock {
+    fn drop(&mut self) {
+        TEST_EPOCH_SECS.store(self.0, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+/// The current UTC minute, and the seconds until the next one.
+fn minute_and_wait() -> (i64, u32) {
+    #[cfg(all(test, feature = "integration-tests"))]
+    let now = {
+        let pinned = TEST_EPOCH_SECS.load(std::sync::atomic::Ordering::SeqCst);
+        if pinned != 0 {
+            pinned
+        } else {
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_secs())
+        }
+    };
+    #[cfg(not(all(test, feature = "integration-tests")))]
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs());
+    minute_and_wait_at(now)
 }
 
 /// Held by every test that sends large bodies through a router, so each can
@@ -734,5 +776,12 @@ mod tests {
         ] {
             assert!(limits(&[bad]).is_err(), "{bad:?}");
         }
+    }
+
+    #[test]
+    fn minute_and_wait_rolls_over_at_utc_minute_boundaries() {
+        assert_eq!(minute_and_wait_at(1_796_312_100), (29_938_535, 60));
+        assert_eq!(minute_and_wait_at(1_796_312_159), (29_938_535, 1));
+        assert_eq!(minute_and_wait_at(1_796_312_160), (29_938_536, 60));
     }
 }

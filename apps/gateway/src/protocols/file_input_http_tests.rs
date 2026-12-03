@@ -512,6 +512,8 @@ async fn reads_are_bounded_per_key_and_by_the_buffer_before_anything_is_read(poo
         ..ImageInputLimits::default()
     };
     let w = files_world(pool, limits).await;
+    // Pin the UTC-minute window so the two rate-limit requests cannot straddle a minute rollover.
+    let _clock = w.pin_file_clock(1_796_312_120);
     let me = bearer(&w);
     // Its stored bytes and their base64 (about 4.7 MiB) can never fit the
     // key's 4 MiB share: refused for good, before any read, and not charged.
@@ -1046,6 +1048,8 @@ async fn lookups_are_bounded_per_key_the_same_for_files_that_exist_and_that_do_n
         ..ImageInputLimits::default()
     };
     let mut w = files_world(pool, limits).await;
+    // Pin the UTC-minute window so the lookup-budget requests cannot straddle a minute rollover.
+    let _clock = w.pin_file_clock(1_796_312_120);
     let first = bearer(&w);
     let id = upload(&w, &first, "vision", &png(256, "bound")).await;
     let second = format!(
