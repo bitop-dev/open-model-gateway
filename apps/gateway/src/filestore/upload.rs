@@ -319,20 +319,24 @@ async fn accepts(files: &FileStorage, purpose: Purpose) -> Result<(), UploadErro
     }
 }
 
-/// The fields before the file, and the file part's header. A purpose before
-/// the file decides how the file is checked and staged; the expiry is read
-/// with whatever follows the file, so its two fields may sit on either side.
+struct Head {
+    header: super::multipart::PartHeader,
+    filename: String,
+    known: Option<(&'static str, Purpose)>,
+    /// Enabled store purpose to stage under before trailing fields are read.
+    staged_purpose: Purpose,
+}
+
+/// The fields before the file, the file part's header, and the store purpose
+/// to stage under. A purpose before the file decides how the file is checked
+/// and staged; the expiry is read with whatever follows the file, so its two
+/// fields may sit on either side. When the file arrives first, the storage
+/// policy is checked here so disabled Files API purposes never stage bytes.
 async fn head<S, E>(
     files: &FileStorage,
     form: &mut FormReader<S>,
     fields: &mut Fields,
-) -> Result<
-    (
-        super::multipart::PartHeader,
-        Option<(&'static str, Purpose)>,
-    ),
-    UploadError,
->
+) -> Result<Head, UploadError>
 where
     S: Stream<Item = Result<Bytes, E>> + Unpin + Send + 'static,
 {
@@ -350,15 +354,40 @@ where
     if files.runtime().store().is_none() {
         return Err(UploadError::StoreOff);
     }
+    let filename = header
+        .filename
+        .as_deref()
+        .and_then(super::files::sanitize_filename)
+        .unwrap_or_else(|| "file".to_owned());
     let known = fields
         .purpose
         .is_some()
         .then(|| fields.purpose())
         .transpose()?;
-    if let Some((_, purpose)) = known {
-        accepts(files, purpose).await?;
-    }
-    Ok((header, known))
+    let staged_purpose = match known {
+        Some((_, purpose)) => {
+            accepts(files, purpose).await?;
+            purpose
+        }
+        None => {
+            let policy = files.policy().await.map_err(|_| UploadError::Unavailable)?;
+            match (policy.batch_enabled, policy.user_files_enabled) {
+                (false, false) => return Err(UploadError::PurposeOff),
+                (true, false) => Purpose::BatchInput,
+                (false, true) => Purpose::UserFile,
+                (true, true) if filename.to_ascii_lowercase().ends_with(".jsonl") => {
+                    Purpose::BatchInput
+                }
+                (true, true) => Purpose::UserFile,
+            }
+        }
+    };
+    Ok(Head {
+        header,
+        filename,
+        known,
+        staged_purpose,
+    })
 }
 
 /// Reads the form and stores the file. Every refusal before or during the
@@ -368,10 +397,10 @@ where
 /// Field order: OpenAI's Python SDK sends `purpose` first; its Node SDK sends
 /// `file` first. With `purpose` first, the purpose is validated and its
 /// content sniffed while streaming. With `file` first, the file is staged
-/// under a provisional purpose (batch input for `.jsonl` names, otherwise a
-/// user file), the trailing fields are read, and the file is then committed,
-/// moved to the right purpose (a streamed re-encryption, never buffered) or
-/// discarded.
+/// under an enabled provisional purpose (when both Files API purposes are
+/// disabled the upload is refused before staging), the trailing fields are
+/// read, and the file is then committed, moved to the right purpose (a
+/// streamed re-encryption, never buffered) or discarded.
 #[cfg_attr(not(test), expect(clippy::too_many_lines, reason = "#499"))]
 pub async fn receive<S, E>(
     files: &FileStorage,
@@ -391,18 +420,12 @@ where
     // A refusal here leaves the file unread; the HTTP layer reads (and
     // drops) a bounded amount of what the client is still sending before the
     // answer (`http::refused_body`).
-    let (header, known) = head(files, &mut form, &mut fields).await?;
-    let filename = header
-        .filename
-        .as_deref()
-        .and_then(super::files::sanitize_filename)
-        .unwrap_or_else(|| "file".to_owned());
-    // Provisional store purpose while the real one is unknown.
-    let staged_purpose = match known {
-        Some((_, p)) => p,
-        None if filename.to_ascii_lowercase().ends_with(".jsonl") => Purpose::BatchInput,
-        None => Purpose::UserFile,
-    };
+    let Head {
+        header,
+        filename,
+        known,
+        staged_purpose,
+    } = head(files, &mut form, &mut fields).await?;
     let client_type = header
         .content_type
         .as_deref()
