@@ -1,8 +1,33 @@
+use axum::http::{HeaderMap, HeaderValue, header};
 use sha2::{Digest, Sha256};
 use subtle::ConstantTimeEq;
 use uuid::Uuid;
 
 use crate::store::Store;
+
+/// Parse a single `Authorization: Bearer <token>` header value.
+/// Strict: case-insensitive `Bearer` scheme, one ASCII space separator, and a
+/// non-empty token with no ASCII whitespace.
+pub(crate) fn parse_bearer(value: &HeaderValue) -> Option<&str> {
+    let (scheme, token) = value.to_str().ok()?.split_once(' ')?;
+    if !scheme.eq_ignore_ascii_case("bearer")
+        || token.is_empty()
+        || token.bytes().any(|b| b.is_ascii_whitespace())
+    {
+        return None;
+    }
+    Some(token)
+}
+
+/// Extract the `Bearer` token when `headers` carries exactly one
+/// `Authorization` header. Missing or duplicate headers return `None`.
+pub(crate) fn single_bearer(headers: &HeaderMap) -> Option<&str> {
+    let mut values = headers.get_all(header::AUTHORIZATION).iter();
+    match (values.next(), values.next()) {
+        (Some(value), None) => parse_bearer(value),
+        _ => None,
+    }
+}
 
 #[derive(Clone, Copy, Debug)]
 pub struct Principal {
@@ -40,13 +65,23 @@ pub(crate) fn token_digest(token: &str) -> [u8; 32] {
     digest(token)
 }
 
-fn token_id(token: &str) -> Option<Uuid> {
-    if token.len() != 101 {
+const UUID_HEX_LEN: usize = 32;
+const SECRET_HEX_LEN: usize = 64;
+
+pub(crate) const fn prefixed_token_len(prefix: &str) -> usize {
+    prefix.len() + UUID_HEX_LEN + 1 + SECRET_HEX_LEN
+}
+
+/// Strict parse of `<prefix><32-hex uuid>.<64-hex secret>` before any database
+/// access: exact length, exact separator position, every id/secret byte an
+/// ASCII hex digit, and a valid UUID. Anything else is rejected with no query.
+pub(crate) fn parse_prefixed_token_id(token: &str, prefix: &str) -> Option<Uuid> {
+    if token.len() != prefixed_token_len(prefix) {
         return None;
     }
-    let (id, secret) = token.strip_prefix("omg_")?.split_once('.')?;
-    if id.len() != 32
-        || secret.len() != 64
+    let (id, secret) = token.strip_prefix(prefix)?.split_once('.')?;
+    if id.len() != UUID_HEX_LEN
+        || secret.len() != SECRET_HEX_LEN
         || !id
             .bytes()
             .chain(secret.bytes())
@@ -55,6 +90,10 @@ fn token_id(token: &str) -> Option<Uuid> {
         return None;
     }
     Uuid::parse_str(id).ok()
+}
+
+fn token_id(token: &str) -> Option<Uuid> {
+    parse_prefixed_token_id(token, "omg_")
 }
 
 #[derive(sqlx::FromRow)]

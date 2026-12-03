@@ -1222,13 +1222,9 @@ async fn demotion_after_authentication_but_before_the_authority_check_still_deni
     );
 }
 
-/// Finding 1, end to end on the real served router (not the stub): a GET-
-/// only token-ready route answers a real HEAD request with an empty body
-/// and the completion row carries the real 200, never the stub-matrix's
-/// NOT_IMPLEMENTED symptom this finding described. `route_policy::find`'s
-/// own HEAD->GET fallback already resolved the Access/TokenPolicy decision
-/// correctly before this fix; only the separate `TOKEN_READY_ROUTES`
-/// readiness lookup had its own, un-mirrored exact-method comparison.
+/// A GET-only Scope route answers a real HEAD request with an empty body
+/// and records the 200 completion status (`route_policy::find`'s HEAD->GET
+/// fallback admits the request through the real router).
 #[dbtest::test]
 async fn head_on_a_get_only_ready_route_succeeds_with_a_correct_completion(pool: PgPool) {
     let f = fixture(&pool).await;

@@ -25,3 +25,11 @@ pub mod stored;
 pub mod systemone;
 pub mod view;
 pub mod write;
+
+/// The char boundary at or after `i`.
+fn boundary_up(text: &str, mut i: usize) -> usize {
+    while i < text.len() && !text.is_char_boundary(i) {
+        i += 1;
+    }
+    i
+}

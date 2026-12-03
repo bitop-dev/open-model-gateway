@@ -3,7 +3,7 @@
   "version": "0.23.0",
   "private": true,
   "type": "module",
-  "scripts": { "dev": "vite", "build": "tsc --noEmit && vite build", "typecheck": "tsc --noEmit", "test": "vitest run", "ui:check": "node ../../../../typescript/bitop-ui/packages/cli/bin/bitop.mjs diff --check --registry ../../../../typescript/bitop-ui" },
+  "scripts": { "dev": "vite", "build": "tsc --noEmit && vite build", "typecheck": "tsc --noEmit", "test": "vitest run" },
   "dependencies": {
     "@base-ui/react": "1.9.0",
     "@fontsource-variable/inter": "5.3.0",

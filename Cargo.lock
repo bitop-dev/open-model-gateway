@@ -2599,6 +2599,7 @@ dependencies = [
  "jsonschema",
  "lettre",
  "libc",
+ "memchr",
  "mime",
  "openidconnect",
  "percent-encoding",

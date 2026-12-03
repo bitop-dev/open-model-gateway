@@ -57,6 +57,9 @@ lettre = { version = "=0.11.24", default-features = false, features = ["builder"
 # The large image input body check reads Content-Type as Axum's Json
 # extractor does; the version Axum already locks.
 mime = "=0.3.18"
+# Linear-time SIMD substring search for streaming multipart boundaries
+# (filestore/multipart.rs); the version regex already locks.
+memchr = "=2.8.3"
 percent-encoding = "2"
 # The already-locked reqwest transport's typed EOF/closed-connection errors;
 # never classify webhook retryability by attacker-controlled error text.

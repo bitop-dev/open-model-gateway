@@ -41,22 +41,47 @@ pub(crate) static INSTANCE: LazyLock<Result<uuid::Uuid, crate::entropy::EntropyU
         Ok(uuid::Builder::from_random_bytes(crate::entropy::bytes_quiet::<16>()?).into_uuid())
     });
 
-/// `service.name`, `service.version`, `deployment.environment.name` and
-/// `service.instance.id`: the resource attributes shared by metrics and
-/// operational logs (traces use the first three only). Only this attribute
+pub(crate) const SERVICE_NAME: &str = "open-model-gateway";
+
+pub(crate) fn string_attribute(key: &str, value: &str) -> Value {
+    json!({"key": key, "value": {"stringValue": value}})
+}
+
+pub(crate) fn int_attribute(key: &str, value: i64) -> Value {
+    json!({"key": key, "value": {"intValue": value.to_string()}})
+}
+
+/// `service.name`, `service.version`, `deployment.environment.name` and, when
+/// `instance` is `Some`, `service.instance.id` (metrics and operational logs
+/// include the per-process UUID; traces pass `None`). Only this attribute
 /// carries the per-process UUID; it is never an installation or user id.
 /// `version` is the caller's own `env!("CARGO_PKG_VERSION")`: this module
 /// stays free of process configuration, including compile-time env macros.
 pub(crate) fn resource_attributes(
     environment: crate::config::Environment,
-    instance: uuid::Uuid,
+    instance: Option<uuid::Uuid>,
     version: &str,
 ) -> Value {
+    let mut attributes = vec![
+        string_attribute("service.name", SERVICE_NAME),
+        string_attribute("service.version", version),
+        string_attribute("deployment.environment.name", environment.as_str()),
+    ];
+    if let Some(instance) = instance {
+        attributes.push(string_attribute(
+            "service.instance.id",
+            &instance.to_string(),
+        ));
+    }
+    Value::Array(attributes)
+}
+
+/// Resource attributes for audit-export OTLP log records (`service.name` and
+/// `omg.installation_id`).
+pub(crate) fn audit_resource_attributes(installation: uuid::Uuid) -> Value {
     json!([
-        {"key":"service.name","value":{"stringValue":"open-model-gateway"}},
-        {"key":"service.version","value":{"stringValue":version}},
-        {"key":"deployment.environment.name","value":{"stringValue":environment.as_str()}},
-        {"key":"service.instance.id","value":{"stringValue":instance.to_string()}}
+        string_attribute("service.name", SERVICE_NAME),
+        string_attribute("omg.installation_id", &installation.to_string()),
     ])
 }
 
