@@ -67,11 +67,22 @@ impl TrustedProxies {
     }
 
     pub(crate) fn contains(&self, ip: IpAddr) -> bool {
-        let ip = canonical(ip);
         self.0
             .iter()
-            .any(|&(net, prefix)| net.is_ipv4() == ip.is_ipv4() && masked(ip, prefix) == net)
+            .any(|&(net, prefix)| network_contains(net, prefix, ip))
     }
+}
+
+/// Whether `ip` belongs to `net/prefix`, after normalizing an IPv4-mapped IPv6
+/// address (`::ffff:0:0/96`) to plain IPv4. Deprecated IPv4-compatible IPv6
+/// addresses (`::/96`, including `::` and `::1`) remain IPv6.
+pub(crate) fn network_contains(net: IpAddr, prefix: u8, ip: IpAddr) -> bool {
+    let max = if net.is_ipv4() { 32 } else { 128 };
+    if prefix > max {
+        return false;
+    }
+    let ip = canonical(ip);
+    net.is_ipv4() == ip.is_ipv4() && masked(ip, prefix) == masked(net, prefix)
 }
 
 /// An IPv4-mapped IPv6 address is the IPv4 address.
@@ -111,42 +122,91 @@ fn parse_hop(hop: &str) -> Option<IpAddr> {
     addr.parse::<Ipv4Addr>().ok().map(IpAddr::V4)
 }
 
+fn parse_hop_bytes(hop: &[u8]) -> Option<IpAddr> {
+    let hop = std::str::from_utf8(hop).ok()?;
+    // Trim HTTP OWS (SP / HTAB) only so non-ASCII whitespace is never stripped.
+    parse_hop(hop.trim_matches(|c| c == ' ' || c == '\t'))
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct ResolvedClient {
+    /// The resolved untrusted client address, or `None` when the peer is a
+    /// trusted proxy and no valid untrusted `X-Forwarded-For` hop was reached.
+    untrusted: Option<IpAddr>,
+    /// The address to bucket under for rate limiting: `untrusted` if resolved,
+    /// otherwise the last trusted hop reached.
+    bucket: IpAddr,
+}
+
+fn resolve_client(
+    peer: Option<IpAddr>,
+    headers: &HeaderMap,
+    trusted: &TrustedProxies,
+) -> Option<ResolvedClient> {
+    let mut current = canonical(peer?);
+    if !trusted.contains(current) {
+        return Some(ResolvedClient {
+            untrusted: Some(current),
+            bucket: current,
+        });
+    }
+    // Walk right to left over every header line and comma-separated entry on
+    // raw bytes so an attacker-controlled obs-text prefix left of a
+    // proxy-appended entry never hides the valid entry to its right.
+    let lines: Vec<&[u8]> = headers
+        .get_all("x-forwarded-for")
+        .iter()
+        .map(axum::http::HeaderValue::as_bytes)
+        .collect();
+    for line in lines.into_iter().rev() {
+        for hop in line.rsplit(|&b| b == b',') {
+            let Some(ip) = parse_hop_bytes(hop) else {
+                return Some(ResolvedClient {
+                    untrusted: None,
+                    bucket: current,
+                });
+            };
+            current = canonical(ip);
+            if !trusted.contains(current) {
+                return Some(ResolvedClient {
+                    untrusted: Some(current),
+                    bucket: current,
+                });
+            }
+        }
+    }
+    Some(ResolvedClient {
+        untrusted: None,
+        bucket: current,
+    })
+}
+
 /// The client address to rate-limit. The connection's peer, unless the peer
 /// is a trusted proxy: then the right-most `X-Forwarded-For` entry that is not
-/// itself a trusted proxy. The walk ends at an unparsable entry or at a header
-/// line that isn't visible ASCII, and nothing left of it is used (the client
-/// may have written it), so such a request counts under the last trusted hop.
-/// Without a peer (in-process tests), `None`.
+/// itself a trusted proxy. Entries are parsed right to left on raw bytes so
+/// obs-text left of a proxy-appended entry does not hide it; the walk ends at
+/// an unparsable or non-ASCII entry and nothing left of it is used, so such a
+/// request counts under the last trusted hop. Without a peer (in-process
+/// tests), `None`.
 pub(crate) fn client_ip(
     peer: Option<IpAddr>,
     headers: &HeaderMap,
     trusted: &TrustedProxies,
 ) -> Option<IpAddr> {
-    let mut current = canonical(peer?);
-    if !trusted.contains(current) {
-        return Some(current);
-    }
-    // Right to left over every line, then every entry of the line.
-    let lines: Vec<Option<&str>> = headers
-        .get_all("x-forwarded-for")
-        .iter()
-        .map(|v| v.to_str().ok())
-        .collect();
-    for line in lines.into_iter().rev() {
-        let Some(line) = line else {
-            return Some(current);
-        };
-        for hop in line.rsplit(',') {
-            let Some(ip) = parse_hop(hop.trim()) else {
-                return Some(current);
-            };
-            current = canonical(ip);
-            if !trusted.contains(current) {
-                return Some(current);
-            }
-        }
-    }
-    Some(current)
+    resolve_client(peer, headers, trusted).map(|resolved| resolved.bucket)
+}
+
+/// The resolved untrusted client address for allowlist enforcement. Identical
+/// walk to [`client_ip`], except it fails closed (`None`) whenever the peer is
+/// a trusted proxy and no valid untrusted hop is resolved (missing header,
+/// unparsable right-most hop, or only trusted hops), so an allowlist matching
+/// the proxy's own CIDR never admits an unresolved forwarded client.
+pub(crate) fn allowlist_client_ip(
+    peer: Option<IpAddr>,
+    headers: &HeaderMap,
+    trusted: &TrustedProxies,
+) -> Option<IpAddr> {
+    resolve_client(peer, headers, trusted).and_then(|resolved| resolved.untrusted)
 }
 
 /// Bucket key: an IPv4 address, or an IPv6 /64 (one subscriber's allocation).
@@ -453,14 +513,43 @@ mod tests {
             client_ip(peer("10.0.0.5"), &garbage, &trusted),
             peer("10.0.0.5")
         );
-        // So does a line that isn't visible ASCII, even if lines before it parse.
-        let mut opaque = xff(&["9.9.9.9"]);
-        opaque.append(
+        // Obs-text to the left of a proxy-appended entry does not hide the
+        // valid right-most entry; only an opaque right-most entry stops the walk.
+        let mut opaque_prefix = xff(&["9.9.9.9"]);
+        opaque_prefix.append(
             "x-forwarded-for",
             HeaderValue::from_bytes(b"\xff, 203.0.113.9").unwrap(),
         );
         assert_eq!(
-            client_ip(peer("10.0.0.5"), &opaque, &trusted),
+            client_ip(peer("10.0.0.5"), &opaque_prefix, &trusted),
+            peer("203.0.113.9")
+        );
+        let mut opaque_right = xff(&["9.9.9.9"]);
+        opaque_right.append(
+            "x-forwarded-for",
+            HeaderValue::from_bytes(b"203.0.113.9, \xff").unwrap(),
+        );
+        assert_eq!(
+            client_ip(peer("10.0.0.5"), &opaque_right, &trusted),
+            peer("10.0.0.5")
+        );
+        let mut opaque_before_trusted = xff(&["9.9.9.9"]);
+        opaque_before_trusted.append(
+            "x-forwarded-for",
+            HeaderValue::from_bytes(b"\xff, 10.1.1.1").unwrap(),
+        );
+        assert_eq!(
+            client_ip(peer("10.0.0.5"), &opaque_before_trusted, &trusted),
+            peer("10.1.1.1")
+        );
+        // Non-ASCII whitespace (UTF-8 NBSP) is not HTTP OWS and stops the walk.
+        let mut nbsp = HeaderMap::new();
+        nbsp.append(
+            "x-forwarded-for",
+            HeaderValue::from_bytes(b"\xc2\xa0203.0.113.9").unwrap(),
+        );
+        assert_eq!(
+            client_ip(peer("10.0.0.5"), &nbsp, &trusted),
             peer("10.0.0.5")
         );
         // No header: the proxy itself.
@@ -487,6 +576,58 @@ mod tests {
         );
         assert_eq!(parse_hop("1.2.3.4:notaport"), None);
         assert_eq!(parse_hop("[2001:db8::1]"), None);
+    }
+
+    #[test]
+    fn allowlist_client_ip_fails_closed_for_unresolved_trusted_proxy_hops() {
+        let trusted = TrustedProxies::parse("10.0.0.0/8").unwrap();
+        let peer = |s| Some(ip(s));
+        // Untrusted peer is returned directly regardless of X-Forwarded-For.
+        assert_eq!(
+            allowlist_client_ip(peer("198.51.100.1"), &xff(&["203.0.113.9"]), &trusted),
+            peer("198.51.100.1")
+        );
+        // Valid proxy-appended untrusted hop resolves even with an obs-text prefix.
+        let mut obs_prefix = HeaderMap::new();
+        obs_prefix.append(
+            "x-forwarded-for",
+            HeaderValue::from_bytes(b"\xff, 203.0.113.9").unwrap(),
+        );
+        assert_eq!(
+            allowlist_client_ip(peer("10.0.0.5"), &obs_prefix, &trusted),
+            peer("203.0.113.9")
+        );
+        // Missing header, unparseable right-most hop, or all-trusted chain fail closed.
+        let mut obs_only = HeaderMap::new();
+        obs_only.append("x-forwarded-for", HeaderValue::from_bytes(b"\xff").unwrap());
+        let mut obs_right = HeaderMap::new();
+        obs_right.append(
+            "x-forwarded-for",
+            HeaderValue::from_bytes(b"203.0.113.9, \xff").unwrap(),
+        );
+        let mut obs_before_trusted = xff(&["203.0.113.9"]);
+        obs_before_trusted.append(
+            "x-forwarded-for",
+            HeaderValue::from_bytes(b"\xff, 10.1.1.1").unwrap(),
+        );
+        for headers in [
+            HeaderMap::new(),
+            obs_only,
+            obs_right,
+            obs_before_trusted,
+            xff(&["nonsense"]),
+            xff(&["10.1.1.1"]),
+            xff(&["10.2.2.2", "10.1.1.1"]),
+        ] {
+            assert_eq!(
+                allowlist_client_ip(peer("10.0.0.5"), &headers, &trusted),
+                None
+            );
+        }
+        assert_eq!(
+            allowlist_client_ip(None, &xff(&["203.0.113.9"]), &trusted),
+            None
+        );
     }
 
     #[test]
