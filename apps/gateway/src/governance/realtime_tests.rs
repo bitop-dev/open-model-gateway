@@ -1208,9 +1208,9 @@ async fn reserve_window_excludes_gateway_batch_lines_and_counts_observed_excess(
         .await
         .unwrap();
 
-    // Admit a gateway-run batch envelope and a batch line (batch_job_id IS NOT NULL)
-    // reserving 100+100=200 tokens (times 10 lines on envelope, plus a 200-token line
-    // and manually inflated reserved_tokens=2000 on a second batch line) in the same minute.
+    // Admit a gateway-run batch envelope (10 lines) and 8 batch lines
+    // (batch_job_id IS NOT NULL), each reserving 100+100=200 tokens (1600 total >
+    // 1500 TPM limit) in the same minute.
     let input_file = Uuid::new_v4();
     let work_file = Uuid::new_v4();
     for fid in [input_file, work_file] {
