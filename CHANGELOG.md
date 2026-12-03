@@ -6,7 +6,11 @@ The project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html). 
 
 ## [Unreleased]
 
-Changes after v0.22.0: [unreleased notes](docs/releases/unreleased.md).
+Changes after v0.23.0: [unreleased notes](docs/releases/unreleased.md).
+
+## [0.23.0]
+
+Security and correctness hardening across connections, authentication, realtime framing, billing, guardrails, identity/SCIM and CI supply chain. Slow request bodies and pipelined keep-alive heads are bounded; admin-token IP allowlists refuse `X-Forwarded-For` `obs-text` bytes and match IPv6 CIDRs accurately; garbage bearer tokens no longer drain the auth limiter; realtime rejects duplicate JSON keys and caps pre-ack and post-serialization frames; MP3 duration measurement validates APEv1/APEv2 and ID3 tags strictly; cross-period batch budget transfers and free-price side-token bypasses are closed; personal-data scanner bypasses and cross-candidate `failed` poisoning are fixed; streamed guardrail logs no longer drop refused requests and retain `session_id`/`client_app` on input refusals; SCIM rebind order, canonical scope-lock order and access-review key assignment are fixed; file-first uploads refuse before staging when all purposes are disabled; unused `UPDATE(public_model, provider)` runtime grants are removed; and image publication is gated on security and Helm checks. Drain replicas, apply migration **0108**, and apply the runtime grants before starting the new binary. [Notes](docs/releases/v0.23.0.md).
 
 ## [0.22.0]
 
@@ -142,7 +146,8 @@ Alerts, key safety, model compare, SCIM, JWKS refresh, metrics and backup toolin
 
 The single-enterprise rebuild: Team, Project and personal workspaces, OIDC platform roles, catalogs, multimodal workloads across five provider families, immutable micro-USD accounting, logs and Admin settings. Migrations `0001` to `0010`. Notes: [`docs/releases/v0.1.0.md`](docs/releases/v0.1.0.md).
 
-[Unreleased]: https://github.com/bitop-dev/open-model-gateway/compare/v0.22.0...HEAD
+[Unreleased]: https://github.com/bitop-dev/open-model-gateway/compare/v0.23.0...HEAD
+[0.23.0]: https://github.com/bitop-dev/open-model-gateway/compare/v0.22.0...v0.23.0
 [0.22.0]: https://github.com/bitop-dev/open-model-gateway/compare/v0.21.0...v0.22.0
 [0.21.0]: https://github.com/bitop-dev/open-model-gateway/compare/v0.20.0...v0.21.0
 [0.20.0]: https://github.com/bitop-dev/open-model-gateway/compare/v0.19.0...v0.20.0
