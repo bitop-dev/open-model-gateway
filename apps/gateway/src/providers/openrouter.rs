@@ -593,10 +593,10 @@ impl ProviderAdapter for OpenRouterAdapter {
                 request.messages_options.is_some(),
             ))
         } else {
-            ProviderOutput::Complete(decode_chat(
+            ProviderOutput::Complete(Box::new(decode_chat(
                 &read_limit(response, request.response_limit()).await?,
                 request.messages_options.is_some(),
-            )?)
+            )?))
         };
         Ok(super::messages::thinking_display(&request, output))
     }

@@ -79,12 +79,21 @@ pub(crate) async fn platform_read_tx(
     s: &Store,
     u: &impl Actor,
 ) -> Result<Transaction<'static, Postgres>, ApiError> {
-    let mut tx = read_snapshot(s).await?;
-    platform_read_snapshot(&mut tx, u.user_id()).await?;
-    Ok(tx)
+    platform_read_tx_role(s, u).await.map(|(tx, _)| tx)
 }
-/// [`workspace_tx`] for read-only handlers: the same live access rules in a
-/// [`read_snapshot`], without row locks.
+pub(crate) async fn platform_read_tx_role(
+    s: &Store,
+    u: &impl Actor,
+) -> Result<(Transaction<'static, Postgres>, String), ApiError> {
+    let mut tx = read_snapshot(s).await?;
+    revalidate_admin_token_snapshot(&mut tx, u).await?;
+    let role = platform_role_snapshot(&mut tx, u.user_id()).await?;
+    if !matches!(role.as_str(), "admin" | "auditor") {
+        return Err(denied());
+    }
+    Ok((tx, role))
+}
+/// Lock-free [`workspace_tx`] for read-only handlers (no row locks).
 pub(crate) async fn workspace_snapshot_tx(
     s: &Store,
     u: &impl Actor,
@@ -286,10 +295,7 @@ pub(crate) async fn revalidate_admin_token_locked(
     }
     revalidate_token_row(tx, token_id, u.user_id()).await
 }
-/// Thin wrapper over the shared validator (`crate::admin_tokens::token_row_live`)
-/// so governance's own two-transaction reconciliation path
-/// (`governance::resolve_usage`) can reuse the identical check without
-/// depending on this management module.
+/// Thin wrapper over the shared validator (`crate::admin_tokens::token_row_live`).
 async fn revalidate_token_row(
     tx: &mut Transaction<'_, Postgres>,
     token_id: Uuid,
@@ -299,6 +305,17 @@ async fn revalidate_token_row(
         return Err(denied());
     }
     Ok(())
+}
+pub(crate) async fn revalidate_admin_token_snapshot(
+    tx: &mut Transaction<'_, Postgres>,
+    u: &impl Actor,
+) -> Result<(), ApiError> {
+    match u.token_id() {
+        Some(id) if !crate::admin_tokens::token_row_live_snapshot(tx, id, u.user_id()).await? => {
+            Err(denied())
+        }
+        _ => Ok(()),
+    }
 }
 pub(crate) async fn catalog_tx<'a>(
     s: &'a Store,
@@ -387,18 +404,15 @@ pub(crate) async fn workspace_tx<'a>(
     let a = workspace_access(&mut tx, u, ws).await?;
     Ok((tx, a))
 }
-/// Read-only variant of [`workspace_tx`]: Platform Admins/Auditors may also
-/// open a disabled Team/Project to read its configuration (limits, catalogs,
-/// models, effective access). Everyone else gets the usual 404, and a disabled
-/// workspace never yields member/admin powers, keys or request details.
-/// Handlers using it must not mutate.
-pub(crate) async fn workspace_read_tx<'a>(
-    s: &'a Store,
+/// Lock-free read-only variant of [`workspace_tx`]: Platform Admins/Auditors
+/// may also open a disabled Team/Project read-only (no member/admin powers).
+pub(crate) async fn workspace_read_tx(
+    s: &Store,
     u: &impl Actor,
     ws: Uuid,
-) -> Result<(Transaction<'a, Postgres>, WorkspaceAccess), ApiError> {
-    let mut tx = installation_tx(s).await?;
-    let a = access_inner(&mut tx, u, ws, true, true).await?;
+) -> Result<(Transaction<'static, Postgres>, WorkspaceAccess), ApiError> {
+    let mut tx = read_snapshot(s).await?;
+    let a = access_inner(&mut tx, u, ws, true, false).await?;
     Ok((tx, a))
 }
 pub(crate) async fn workspace_access(
@@ -459,6 +473,7 @@ async fn access_inner(
         };
         (role, kind, owner_user, disabled, membership)
     } else {
+        revalidate_admin_token_snapshot(tx, u).await?;
         // The same live authority views as the locked path, fetched in one
         // statement. A LEFT JOIN preserves entitlement-before-missing-workspace
         // semantics. Authorization decisions below are shared by both paths.
@@ -745,7 +760,7 @@ async fn server_policy(
     State(s): State<Store>,
     Extension(u): Extension<ManagementPrincipal>,
 ) -> ApiResult {
-    let tx = catalog_tx(&s, &u, false).await?;
+    let tx = platform_read_tx(&s, &u).await?;
     tx.commit().await?;
     Ok(Json(server_policy_json(
         crate::providers::openrouter::DataCollection::configured(),
@@ -777,7 +792,7 @@ pub(super) fn search(q: Option<&str>) -> Result<Option<&str>, ApiError> {
     Ok(q)
 }
 async fn collection(s: &Store, u: &impl Actor, p: CatalogQuery, query: &str) -> ApiResult {
-    let mut tx = catalog_tx(s, u, false).await?;
+    let mut tx = platform_read_tx(s, u).await?;
     let (l, o) = Page {
         limit: p.limit,
         offset: p.offset,
@@ -825,7 +840,7 @@ pub(super) const DIRECT_WORKSPACES: &str = "(SELECT count(*) FROM workspace_mode
 /// Overrides and local/key limits are not considered.
 pub(super) const APPLICABLE_TYPE_TOKENS_PER_MINUTE: &str = "(SELECT min(t) FROM (SELECT tp.tokens_per_minute t FROM workspace_type_policies tp WHERE NOT EXISTS(SELECT 1 FROM workspace_type_catalogs wtc JOIN catalog_models cm ON cm.catalog_id=wtc.catalog_id WHERE cm.model_id=m.id) OR EXISTS(SELECT 1 FROM workspace_type_catalogs wtc JOIN catalog_models cm ON cm.catalog_id=wtc.catalog_id WHERE cm.model_id=m.id AND wtc.kind=tp.kind)) limits)";
 async fn detail(s: &Store, u: &impl Actor, id: Uuid, query: &str) -> ApiResult {
-    let mut tx = catalog_tx(s, u, false).await?;
+    let mut tx = platform_read_tx(s, u).await?;
     let v: Value = sqlx::query_scalar(query)
         .bind(id)
         .fetch_optional(&mut *tx)
@@ -1384,7 +1399,7 @@ async fn platform_audit(
     Extension(u): Extension<ManagementPrincipal>,
     Query(p): Query<AuditQuery>,
 ) -> ApiResult {
-    let mut tx = catalog_tx(&s, &u, false).await?;
+    let mut tx = platform_read_tx(&s, &u).await?;
     let (actor, excluded) = p.filters()?;
     let (l, o) = Page {
         limit: p.limit,

@@ -31,17 +31,25 @@ impl StreamState {
     }
     pub(crate) fn decode(&mut self, data: &[u8]) -> Result<Vec<ChatEvent>> {
         if data == b"[DONE]" {
-            if !self.finished {
-                return Err(InferenceError::InvalidUpstream);
-            }
-            return Ok(vec![ChatEvent::Done]);
+            return self.decode_done();
         }
         let value: Value =
             serde_json::from_slice(data).map_err(|_| InferenceError::InvalidUpstream)?;
-        object(&value)?;
+        self.decode_value(&value)
+    }
+
+    pub(crate) fn decode_done(&mut self) -> Result<Vec<ChatEvent>> {
+        if !self.finished {
+            return Err(InferenceError::InvalidUpstream);
+        }
+        Ok(vec![ChatEvent::Done])
+    }
+
+    pub(crate) fn decode_value(&mut self, value: &Value) -> Result<Vec<ChatEvent>> {
+        object(value)?;
         if !empty(&value["error"]) {
             return Err(super::super::stream_error::openai_chat(
-                &value,
+                value,
                 self.messages,
             ));
         }
@@ -112,7 +120,7 @@ impl StreamState {
                 None => usage(&value["usage"])?,
             };
             usage.reported_model = self.model;
-            events.push(ChatEvent::Usage(usage));
+            events.push(ChatEvent::Usage(Box::new(usage)));
             self.used = true;
         }
         Ok(events)

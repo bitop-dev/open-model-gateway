@@ -593,3 +593,551 @@ async fn rekey_moves_live_files_to_the_new_key(pool: PgPool) {
             .is_empty()
     );
 }
+
+struct FaultyDeleteStore {
+    inner: std::sync::Arc<dyn FileStore>,
+    fail_deletes: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    delete_calls: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    delete_done: std::sync::Arc<tokio::sync::Notify>,
+}
+
+#[async_trait::async_trait]
+impl FileStore for FaultyDeleteStore {
+    async fn put(
+        &self,
+        key: &ObjectKey,
+        body: ByteStream,
+        meta: PutMeta,
+    ) -> Result<StoredObject, FileStoreError> {
+        self.inner.put(key, body, meta).await
+    }
+    async fn get(&self, key: &ObjectKey) -> Result<ByteStream, FileStoreError> {
+        self.inner.get(key).await
+    }
+    async fn delete(&self, key: &ObjectKey) -> Result<(), FileStoreError> {
+        self.delete_calls
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let result = if self.fail_deletes.load(std::sync::atomic::Ordering::SeqCst) {
+            Err(FileStoreError::Unavailable)
+        } else {
+            self.inner.delete(key).await
+        };
+        self.delete_done.notify_waiters();
+        result
+    }
+    async fn head(&self, key: &ObjectKey) -> Result<Option<ObjectInfo>, FileStoreError> {
+        self.inner.head(key).await
+    }
+    async fn health(&self) -> Result<StoreHealth, FileStoreError> {
+        self.inner.health().await
+    }
+    async fn rekey(&self, key: &ObjectKey, to: &str) -> Result<Rekeyed, FileStoreError> {
+        self.inner.rekey(key, to).await
+    }
+}
+
+fn faulty_runtime() -> (
+    FileStoreRuntime,
+    std::sync::Arc<std::sync::atomic::AtomicBool>,
+    std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    std::sync::Arc<tokio::sync::Notify>,
+) {
+    let fail_deletes = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let delete_calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let delete_done = std::sync::Arc::new(tokio::sync::Notify::new());
+    let store = std::sync::Arc::new(FaultyDeleteStore {
+        inner: memory_store(),
+        fail_deletes: fail_deletes.clone(),
+        delete_calls: delete_calls.clone(),
+        delete_done: delete_done.clone(),
+    });
+    (
+        FileStoreRuntime::from_store(store, BackendKind::Memory, vec!["memory".into()]),
+        fail_deletes,
+        delete_calls,
+        delete_done,
+    )
+}
+
+#[derive(Debug, PartialEq, Eq, sqlx::FromRow)]
+struct AbandonedRow {
+    deleted_is_null: bool,
+    uncommitted: bool,
+    delete_attempts: i32,
+    last_delete_error: Option<String>,
+    has_attempt_time: bool,
+    expired: bool,
+    filename: Option<String>,
+    content_type: Option<String>,
+}
+
+async fn load_abandoned_row(pool: &PgPool, id: Uuid) -> AbandonedRow {
+    sqlx::query_as(
+        "SELECT deleted_at IS NULL AS deleted_is_null, committed_at IS NULL AS uncommitted, delete_attempts, last_delete_error, last_delete_attempt_at IS NOT NULL AS has_attempt_time, coalesce(expires_at <= now(), false) AS expired, filename, content_type FROM stored_files WHERE id=$1",
+    )
+    .bind(id)
+    .fetch_one(pool)
+    .await
+    .unwrap()
+}
+
+#[dbtest::test]
+async fn discard_delete_failure_leaves_row_sweep_eligible_and_releases_quota(pool: PgPool) {
+    use std::sync::atomic::Ordering;
+
+    let f = fixture(pool.clone()).await;
+    sqlx::query("UPDATE installation_settings SET file_user_files_enabled=true")
+        .execute(&pool)
+        .await
+        .unwrap();
+    sqlx::query("UPDATE workspace_type_policies SET storage_bytes=100000 WHERE kind='project'")
+        .execute(&pool)
+        .await
+        .unwrap();
+    let (rt, fail_deletes, delete_calls, _) = faulty_runtime();
+    let db = Store::new(pool.clone());
+    let files = FileStorage::new(db.clone(), rt.clone());
+    let store = rt.store().unwrap();
+
+    let mut new = NewFile::new(Purpose::UserFile, Some(f.ws));
+    new.created_by_user_id = Some(f.user);
+    new.created_by_api_key_id = Some(f.key);
+    new.filename = Some("staged.bin".into());
+    new.content_type = Some("application/octet-stream".into());
+    let staged = files
+        .stage(new.clone(), body(&[7u8; 60_000]))
+        .await
+        .unwrap();
+    let (id, object_key): (Uuid, String) =
+        sqlx::query_as("SELECT id,object_key FROM stored_files WHERE workspace_id=$1")
+            .bind(f.ws)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    let key = ObjectKey::parse(&object_key).unwrap();
+    assert!(store.head(&key).await.unwrap().is_some());
+    assert_eq!(
+        files.workspace_storage(f.ws).await.unwrap().used_bytes,
+        100_000
+    );
+
+    // Deleting the staged object fails transiently during discard.
+    fail_deletes.store(true, Ordering::SeqCst);
+    files.discard(staged).await;
+    assert_eq!(delete_calls.load(Ordering::SeqCst), 1);
+
+    // The blob is still in storage, so deleted_at must remain NULL with
+    // failure metadata recorded, client metadata cleared, and quota released.
+    assert!(store.head(&key).await.unwrap().is_some());
+    assert_eq!(
+        load_abandoned_row(&pool, id).await,
+        AbandonedRow {
+            deleted_is_null: true,
+            uncommitted: true,
+            delete_attempts: 1,
+            last_delete_error: Some("unavailable".into()),
+            has_attempt_time: true,
+            expired: true,
+            filename: None,
+            content_type: None,
+        }
+    );
+    assert_eq!(files.workspace_storage(f.ws).await.unwrap().used_bytes, 0);
+    assert!(files.get(id, Some(f.ws)).await.unwrap().is_none());
+
+    // verify reports the failed delete without misreporting an uncommitted row.
+    let report = verify(&db, &rt, 100).await.unwrap();
+    assert!(report.consistent(), "{report:?}");
+    assert_eq!(report.delete_failures, 1);
+
+    // Quota is genuinely free: a new 60 KB upload succeeds, while a second one
+    // is refused by the 100 KB quota.
+    let live = files
+        .create(new.clone(), body(&[1u8; 60_000]))
+        .await
+        .unwrap();
+    assert_eq!(
+        files.create(new, body(&[2u8; 60_000])).await.unwrap_err(),
+        FileError::QuotaExceeded
+    );
+    assert_eq!(
+        files.workspace_storage(f.ws).await.unwrap().used_bytes,
+        60_000
+    );
+
+    // Sweeper respects the 5-minute retry lease immediately after failure.
+    assert_eq!(sweep_once(&db, &rt, 100).await.unwrap().claimed, 0);
+
+    // After the lease expires, a still-failing store increments delete_attempts.
+    sqlx::query(
+        "UPDATE stored_files SET last_delete_attempt_at=now()-interval '6 minutes' WHERE id=$1",
+    )
+    .bind(id)
+    .execute(&pool)
+    .await
+    .unwrap();
+    let retry_fail = sweep_once(&db, &rt, 100).await.unwrap();
+    assert_eq!(
+        (retry_fail.claimed, retry_fail.deleted, retry_fail.failed),
+        (1, 0, 1)
+    );
+    assert!(store.head(&key).await.unwrap().is_some());
+
+    // Once storage recovers, the sweeper deletes the blob and sets deleted_at.
+    fail_deletes.store(false, Ordering::SeqCst);
+    sqlx::query(
+        "UPDATE stored_files SET last_delete_attempt_at=now()-interval '6 minutes' WHERE id=$1",
+    )
+    .bind(id)
+    .execute(&pool)
+    .await
+    .unwrap();
+    let retry_ok = sweep_once(&db, &rt, 100).await.unwrap();
+    assert_eq!(
+        (retry_ok.claimed, retry_ok.deleted, retry_ok.failed),
+        (1, 1, 0)
+    );
+    assert_eq!(store.head(&key).await.unwrap(), None);
+    let (deleted, attempts): (bool, i32) = sqlx::query_as(
+        "SELECT deleted_at IS NOT NULL, delete_attempts FROM stored_files WHERE id=$1",
+    )
+    .bind(id)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!((deleted, attempts), (true, 2));
+    assert_eq!(sweep_once(&db, &rt, 100).await.unwrap().claimed, 0);
+    // The committed file is untouched.
+    assert!(files.get(live.id, Some(f.ws)).await.unwrap().is_some());
+}
+
+#[dbtest::test]
+async fn pending_upload_drop_delete_failure_leaves_row_sweep_eligible_even_when_held(pool: PgPool) {
+    use std::sync::atomic::Ordering;
+
+    let f = fixture(pool.clone()).await;
+    sqlx::query("UPDATE installation_settings SET file_user_files_enabled=true")
+        .execute(&pool)
+        .await
+        .unwrap();
+    sqlx::query("UPDATE workspace_type_policies SET storage_bytes=100000 WHERE kind='project'")
+        .execute(&pool)
+        .await
+        .unwrap();
+    let (rt, fail_deletes, _, delete_done) = faulty_runtime();
+    let db = Store::new(pool.clone());
+    let files = FileStorage::new(db.clone(), rt.clone());
+    let store = rt.store().unwrap();
+
+    let mut new = NewFile::new(Purpose::UserFile, Some(f.ws));
+    new.filename = Some("dropped.bin".into());
+    new.content_type = Some("text/plain".into());
+    let staged = files.stage(new, body(&[9u8; 60_000])).await.unwrap();
+    let (id, object_key): (Uuid, String) =
+        sqlx::query_as("SELECT id,object_key FROM stored_files WHERE workspace_id=$1")
+            .bind(f.ws)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    let key = ObjectKey::parse(&object_key).unwrap();
+    assert!(store.head(&key).await.unwrap().is_some());
+
+    // Dropping the staged handle triggers PendingUpload::drop while deletes fail.
+    fail_deletes.store(true, Ordering::SeqCst);
+    let notified = delete_done.notified();
+    tokio::pin!(notified);
+    notified.as_mut().enable();
+    drop(staged);
+    tokio::time::timeout(std::time::Duration::from_secs(5), notified)
+        .await
+        .expect("PendingUpload::drop must invoke store.delete");
+
+    // Wait for the spawned cleanup task to record the failed delete attempt.
+    let mut settled = false;
+    for _ in 0..100 {
+        let state: (bool, i32) = sqlx::query_as(
+            "SELECT deleted_at IS NOT NULL, delete_attempts FROM stored_files WHERE id=$1",
+        )
+        .bind(id)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        if state.0 || state.1 > 0 {
+            settled = true;
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    assert!(
+        settled,
+        "PendingUpload::drop task never updated stored_files"
+    );
+
+    assert_eq!(
+        load_abandoned_row(&pool, id).await,
+        AbandonedRow {
+            deleted_is_null: true,
+            uncommitted: true,
+            delete_attempts: 1,
+            last_delete_error: Some("unavailable".into()),
+            has_attempt_time: true,
+            expired: true,
+            filename: None,
+            content_type: None,
+        }
+    );
+    assert!(store.head(&key).await.unwrap().is_some());
+    assert_eq!(files.workspace_storage(f.ws).await.unwrap().used_bytes, 0);
+
+    // Even if the workspace is under a legal hold, an uncommitted abandoned
+    // upload holds no committed data and is still swept once storage recovers.
+    sqlx::query("INSERT INTO legal_holds(id,workspace_id,reference) VALUES($1,$2,'CASE-987')")
+        .bind(Uuid::new_v4())
+        .bind(f.ws)
+        .execute(&pool)
+        .await
+        .unwrap();
+    fail_deletes.store(false, Ordering::SeqCst);
+    sqlx::query(
+        "UPDATE stored_files SET last_delete_attempt_at=now()-interval '6 minutes' WHERE id=$1",
+    )
+    .bind(id)
+    .execute(&pool)
+    .await
+    .unwrap();
+    let report = sweep_once(&db, &rt, 100).await.unwrap();
+    assert_eq!((report.claimed, report.deleted, report.failed), (1, 1, 0));
+    assert_eq!(store.head(&key).await.unwrap(), None);
+    let deleted: bool =
+        sqlx::query_scalar("SELECT deleted_at IS NOT NULL FROM stored_files WHERE id=$1")
+            .bind(id)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert!(deleted);
+}
+
+#[dbtest::test]
+async fn commit_failure_delete_failure_leaves_row_sweep_eligible(pool: PgPool) {
+    use std::sync::atomic::Ordering;
+
+    let f = fixture(pool.clone()).await;
+    sqlx::query("UPDATE installation_settings SET file_user_files_enabled=true")
+        .execute(&pool)
+        .await
+        .unwrap();
+    let (rt, fail_deletes, _, _) = faulty_runtime();
+    let db = Store::new(pool.clone());
+    let files = FileStorage::new(db.clone(), rt.clone());
+    let store = rt.store().unwrap();
+
+    let staged = files
+        .stage(NewFile::new(Purpose::UserFile, Some(f.ws)), body(b"hello"))
+        .await
+        .unwrap();
+    let (id, object_key): (Uuid, String) =
+        sqlx::query_as("SELECT id,object_key FROM stored_files WHERE workspace_id=$1")
+            .bind(f.ws)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    let key = ObjectKey::parse(&object_key).unwrap();
+
+    // Simulate a sweeper/delete claim beating commit.
+    sqlx::query(
+        "UPDATE stored_files SET last_delete_attempt_at=now(),expires_at=now() WHERE id=$1",
+    )
+    .bind(id)
+    .execute(&pool)
+    .await
+    .unwrap();
+    fail_deletes.store(true, Ordering::SeqCst);
+    assert_eq!(
+        files.commit(staged, None, None).await.unwrap_err(),
+        FileError::Database
+    );
+    let row: (bool, bool, i32, Option<String>) = sqlx::query_as(
+        "SELECT deleted_at IS NULL, committed_at IS NULL, delete_attempts, last_delete_error FROM stored_files WHERE id=$1",
+    )
+    .bind(id)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(row, (true, true, 1, Some("unavailable".into())));
+    assert!(store.head(&key).await.unwrap().is_some());
+
+    // Storage recovers and the sweeper removes the blob.
+    fail_deletes.store(false, Ordering::SeqCst);
+    sqlx::query(
+        "UPDATE stored_files SET last_delete_attempt_at=now()-interval '6 minutes' WHERE id=$1",
+    )
+    .bind(id)
+    .execute(&pool)
+    .await
+    .unwrap();
+    let report = sweep_once(&db, &rt, 100).await.unwrap();
+    assert_eq!((report.claimed, report.deleted, report.failed), (1, 1, 0));
+    assert_eq!(store.head(&key).await.unwrap(), None);
+}
+
+#[dbtest::test]
+async fn abandon_staged_does_not_delete_committed_object(pool: PgPool) {
+    let f = fixture(pool.clone()).await;
+    sqlx::query("UPDATE installation_settings SET file_user_files_enabled=true")
+        .execute(&pool)
+        .await
+        .unwrap();
+    let (rt, _, _, _) = faulty_runtime();
+    let db = Store::new(pool.clone());
+    let files = FileStorage::new(db, rt.clone());
+    let store = rt.store().unwrap();
+
+    let staged = files
+        .stage(NewFile::new(Purpose::UserFile, Some(f.ws)), body(b"hello"))
+        .await
+        .unwrap();
+    let (id, object_key): (Uuid, String) =
+        sqlx::query_as("SELECT id,object_key FROM stored_files WHERE workspace_id=$1")
+            .bind(f.ws)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    let key = ObjectKey::parse(&object_key).unwrap();
+    assert!(store.head(&key).await.unwrap().is_some());
+
+    // Simulate PostgreSQL having already committed the row when a drop or
+    // commit fallback triggers abandon_staged.
+    sqlx::query(
+        "UPDATE stored_files SET committed_at=clock_timestamp(),size_bytes=5,sha256=$2 WHERE id=$1",
+    )
+    .bind(id)
+    .bind([0u8; 32].as_slice())
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    files.discard(staged).await;
+
+    assert!(
+        store.head(&key).await.unwrap().is_some(),
+        "abandon_staged must not delete the object of a committed row"
+    );
+    let row: (bool, bool, i32) = sqlx::query_as(
+        "SELECT committed_at IS NOT NULL, deleted_at IS NULL, delete_attempts FROM stored_files WHERE id=$1",
+    )
+    .bind(id)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(row, (true, true, 0));
+}
+
+#[dbtest::test]
+async fn expired_uncommitted_row_cannot_reserve_or_commit(pool: PgPool) {
+    let f = fixture(pool.clone()).await;
+    sqlx::query("UPDATE installation_settings SET file_user_files_enabled=true")
+        .execute(&pool)
+        .await
+        .unwrap();
+    let (rt, _, _, _) = faulty_runtime();
+    let db = Store::new(pool.clone());
+    let files = FileStorage::new(db, rt.clone());
+    let store = rt.store().unwrap();
+
+    // 1. An uncommitted row whose expires_at passed cannot grow its quota
+    // reservation during streaming.
+    let pool_for_stream = pool.clone();
+    let ws = f.ws;
+    let expiring_body: ByteStream = Box::pin(futures::stream::once(async move {
+        sqlx::query(
+            "UPDATE stored_files SET expires_at=now()-interval '1 second' WHERE workspace_id=$1 AND committed_at IS NULL",
+        )
+        .bind(ws)
+        .execute(&pool_for_stream)
+        .await
+        .unwrap();
+        Ok(Bytes::from_static(b"late chunk"))
+    }));
+    let err = files
+        .stage(NewFile::new(Purpose::UserFile, Some(f.ws)), expiring_body)
+        .await
+        .err()
+        .expect("expired pending upload must fail quota reservation");
+    assert_eq!(err, FileError::Database);
+
+    // 2. A staged row whose expires_at passed before commit() cannot commit
+    // (and is abandoned instead of leaving a committed expired row).
+    let staged_expired = files
+        .stage(NewFile::new(Purpose::UserFile, Some(f.ws)), body(b"abc"))
+        .await
+        .unwrap();
+    let (id_exp, key_exp): (Uuid, String) = sqlx::query_as(
+        "SELECT id,object_key FROM stored_files WHERE workspace_id=$1 AND deleted_at IS NULL ORDER BY created_at DESC LIMIT 1",
+    )
+    .bind(f.ws)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    sqlx::query("UPDATE stored_files SET expires_at=now()-interval '1 second' WHERE id=$1")
+        .bind(id_exp)
+        .execute(&pool)
+        .await
+        .unwrap();
+    assert_eq!(
+        files.commit(staged_expired, None, None).await.unwrap_err(),
+        FileError::Database
+    );
+    let committed_exp: bool =
+        sqlx::query_scalar("SELECT committed_at IS NOT NULL FROM stored_files WHERE id=$1")
+            .bind(id_exp)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert!(!committed_exp, "expired row must never be committed");
+    assert_eq!(
+        store
+            .head(&ObjectKey::parse(&key_exp).unwrap())
+            .await
+            .unwrap(),
+        None
+    );
+
+    // 3. A staged row older than the 1-day uncommitted cutoff cannot commit.
+    let staged_old = files
+        .stage(NewFile::new(Purpose::UserFile, Some(f.ws)), body(b"def"))
+        .await
+        .unwrap();
+    let (id_old, key_old): (Uuid, String) = sqlx::query_as(
+        "SELECT id,object_key FROM stored_files WHERE workspace_id=$1 AND deleted_at IS NULL ORDER BY created_at DESC LIMIT 1",
+    )
+    .bind(f.ws)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    sqlx::query("UPDATE stored_files SET created_at=now()-interval '25 hours' WHERE id=$1")
+        .bind(id_old)
+        .execute(&pool)
+        .await
+        .unwrap();
+    assert_eq!(
+        files.commit(staged_old, None, None).await.unwrap_err(),
+        FileError::Database
+    );
+    let committed_old: bool =
+        sqlx::query_scalar("SELECT committed_at IS NOT NULL FROM stored_files WHERE id=$1")
+            .bind(id_old)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert!(
+        !committed_old,
+        "stale >1 day uncommitted row must never be committed"
+    );
+    assert_eq!(
+        store
+            .head(&ObjectKey::parse(&key_old).unwrap())
+            .await
+            .unwrap(),
+        None
+    );
+}

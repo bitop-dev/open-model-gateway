@@ -1043,14 +1043,14 @@ impl ProviderAdapter for GenerationAdapter {
                 json!({"type":"text","text":"hello"}),
                 json!({"type":"tool_use","id":"call_0","name":"ping","input":{"nested":[null,true,1,"text",{},[]]}}),
             ]);
-            return Ok(ProviderOutput::Complete(ChatResponse {
+            return Ok(ProviderOutput::Complete(Box::new(ChatResponse {
                 messages_content,
                 reasoning: None,
                 content,
                 tool_calls: calls,
                 finish_reason,
                 usage,
-            }));
+            })));
         }
         let mut events = vec![];
         if mode == "native" && request.messages_options.is_some() {
@@ -1094,7 +1094,7 @@ impl ProviderAdapter for GenerationAdapter {
             }
             events.extend([
                 Ok(ChatEvent::Finish(finish_reason)),
-                Ok(ChatEvent::Usage(usage)),
+                Ok(ChatEvent::Usage(Box::new(usage))),
                 Ok(ChatEvent::Done),
             ]);
         }

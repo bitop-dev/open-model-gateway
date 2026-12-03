@@ -52,7 +52,7 @@ async fn a_drained_route_takes_no_new_attempt_and_its_drain_lifts_on_its_own(poo
         // Through the per-replica caches (`serve` with the config cache on)
         // and without them.
         let mut store = f.store.clone();
-        store.caches = std::sync::Arc::new(crate::cache::Caches::new());
+        store.inner_mut().caches = std::sync::Arc::new(crate::cache::Caches::new());
         if caching {
             store.caches.versions.enable();
         }

@@ -205,7 +205,7 @@ async fn native_json_and_byte_fragmented_sse() {
     let usage: Vec<_> = events
         .iter()
         .filter_map(|e| match e {
-            Ok(ChatEvent::Usage(u)) => Some(telemetry(u)),
+            Ok(ChatEvent::Usage(u)) => Some(telemetry(u.as_ref())),
             _ => None,
         })
         .collect();

@@ -10,7 +10,7 @@
     "apps/gateway/src/management/catalogs.rs": 983,
     "apps/gateway/src/management/directory.rs": 1318,
     "apps/gateway/src/management/governance/policies.rs": 1239,
-    "apps/gateway/src/management/resources.rs": 1410,
+    "apps/gateway/src/management/resources.rs": 1461,
     "apps/gateway/src/telemetry.rs": 890
   },
   "baseline": {

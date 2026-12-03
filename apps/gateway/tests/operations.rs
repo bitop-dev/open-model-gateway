@@ -43,7 +43,7 @@ impl ProviderAdapter for OpsMock {
         _request: ChatRequest,
     ) -> Result<ProviderOutput, InferenceError> {
         open_model_gateway::inference::dispatch::started();
-        Ok(ProviderOutput::Complete(ChatResponse {
+        Ok(ProviderOutput::Complete(Box::new(ChatResponse {
             messages_content: None,
             reasoning: None,
             content: Some("ok".into()),
@@ -54,7 +54,7 @@ impl ProviderAdapter for OpsMock {
                 output_tokens: Some(2),
                 ..Default::default()
             },
-        }))
+        })))
     }
 }
 

@@ -254,11 +254,11 @@ Every replica uses these connections:
 
 | Consumer | Connections | Target |
 |---|---|---|
-| Main pool | `GATEWAY_DATABASE_MAX_CONNECTIONS` (default 10, chart 32, range 2–500), all opened before `serve` listens and kept open (#132) | PgBouncer or the primary |
+| Main pool | `GATEWAY_DATABASE_MAX_CONNECTIONS` (default 20, chart 32, range 2–500), all opened before `serve` listens and kept open (#132) | PgBouncer or the primary |
 | LISTEN session | 1, when `GATEWAY_CONFIG_CACHE=on` | the primary directly |
 | Reporting pool (optional) | up to `GATEWAY_DATABASE_MAX_CONNECTIONS`, opened lazily | the standby set in `GATEWAY_REPORTING_DATABASE_URL` |
 
-Inside the main pool, scoped admissions use at most half the connections and settlements three tenths. The rest is left for authentication and routing.
+Inside the main pool, scoped admissions use at most two fifths of the connections and settlements three tenths. At least three tenths is left for authentication, routing, management reads, health checks and background loops.
 
 Outside the replicas:
 

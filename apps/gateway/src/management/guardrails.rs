@@ -347,12 +347,11 @@ async fn platform_tx<'a>(
     u: &impl Actor,
     write: bool,
 ) -> std::result::Result<Transaction<'a, Postgres>, ApiError> {
-    let mut tx = resources::installation_tx(s).await?;
-    if write {
-        resources::platform_write(&mut tx, u).await?;
-    } else {
-        resources::platform_read(&mut tx, u).await?;
+    if !write {
+        return resources::platform_read_tx(s, u).await;
     }
+    let mut tx = resources::installation_tx(s).await?;
+    resources::platform_write(&mut tx, u).await?;
     Ok(tx)
 }
 
@@ -618,7 +617,7 @@ async fn workspace_guardrails(
     Extension(u): Extension<ManagementPrincipal>,
     Path(ws): Path<Uuid>,
 ) -> Result<Json<Value>> {
-    let (mut tx, a) = resources::workspace_tx(&s, &u, ws).await?;
+    let (mut tx, a) = resources::workspace_snapshot_tx(&s, &u, ws).await?;
     a.metadata_read()?;
     let mut v = workspace_view(&mut tx, ws, &a).await?;
     v["can_edit"] = json!(a.admin);

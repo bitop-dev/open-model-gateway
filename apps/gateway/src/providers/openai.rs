@@ -17,7 +17,8 @@ use crate::jobs::types::{
 const BASE: &str = "https://api.openai.com/v1";
 #[cfg(test)]
 const BODY_LIMIT: usize = 4 * 1024 * 1024;
-const SSE_LIMIT: usize = 1024 * 1024;
+#[cfg(test)]
+use super::framing::{SSE_LIMIT, SseDecoder};
 const MAX_TOOL_CALLS: usize = 128;
 
 type Result<T> = std::result::Result<T, InferenceError>;
@@ -363,11 +364,9 @@ impl ProviderAdapter for OpenAiAdapter {
                 body.extend_from_slice(&chunk);
             }
             let value = super::framing::json(&body)?;
-            Ok(ProviderOutput::Complete(decode_complete_protocol(
-                &value,
-                None,
-                request.messages_options.is_some(),
-            )?))
+            Ok(ProviderOutput::Complete(Box::new(
+                decode_complete_protocol(&value, None, request.messages_options.is_some())?,
+            )))
         }
     }
 }
@@ -689,77 +688,6 @@ fn decode_shape(value: &Value, profile: Option<&str>, messages: bool) -> Result<
     })
 }
 
-/// Incremental byte framing: UTF-8 is decoded only after a complete line, so a
-/// codepoint, CRLF pair, or event may span any number of network chunks. The
-/// entire frame (including comments and ignored fields) has a hard byte bound.
-#[derive(Default)]
-pub(super) struct SseDecoder {
-    line: Vec<u8>,
-    data: Vec<u8>,
-    event_bytes: usize,
-    skip_lf: bool,
-    first_line: bool,
-}
-
-impl SseDecoder {
-    pub(super) fn new() -> Self {
-        Self {
-            first_line: true,
-            ..Self::default()
-        }
-    }
-
-    pub(super) fn push(&mut self, byte: u8) -> Result<Option<Vec<u8>>> {
-        if self.skip_lf {
-            self.skip_lf = false;
-            if byte == b'\n' {
-                return Ok(None);
-            }
-        }
-        self.event_bytes += 1;
-        if self.event_bytes > SSE_LIMIT {
-            return Err(InferenceError::InvalidUpstream);
-        }
-        if byte != b'\n' && byte != b'\r' {
-            if self.line.len() == SSE_LIMIT {
-                return Err(InferenceError::InvalidUpstream);
-            }
-            self.line.push(byte);
-            return Ok(None);
-        }
-        self.skip_lf = byte == b'\r';
-        let line = std::str::from_utf8(&self.line).map_err(|_| InferenceError::InvalidUpstream)?;
-        let line = if self.first_line {
-            line.strip_prefix('\u{feff}').unwrap_or(line)
-        } else {
-            line
-        };
-        self.first_line = false;
-        if line.is_empty() {
-            self.line.clear();
-            self.event_bytes = 0;
-            if self.data.is_empty() {
-                return Ok(None);
-            }
-            self.data.pop(); // SSE joins consecutive data fields with a newline.
-            return Ok(Some(std::mem::take(&mut self.data)));
-        }
-        if !line.starts_with(':') {
-            let (field, value) = line.split_once(':').unwrap_or((line, ""));
-            let value = value.strip_prefix(' ').unwrap_or(value);
-            if field == "data" {
-                if self.data.len() + value.len() + 1 > SSE_LIMIT {
-                    return Err(InferenceError::InvalidUpstream);
-                }
-                self.data.extend_from_slice(value.as_bytes());
-                self.data.push(b'\n');
-            }
-        }
-        self.line.clear();
-        Ok(None)
-    }
-}
-
 fn decode_stream(response: reqwest::Response, messages: bool) -> EventStream {
     decode_stream_profile(response, None, messages)
 }
@@ -770,17 +698,16 @@ pub(super) fn decode_stream_profile(
 ) -> EventStream {
     Box::pin(async_stream::try_stream! {
         let mut chunks = response.bytes_stream();
-        let mut decoder = SseDecoder::new();
+        let mut decoder = super::framing::SseDecoder::new();
         let mut state = StreamState::new(profile, messages);
         while let Some(chunk) = chunks.next().await {
             let chunk = chunk.map_err(transport_error)?;
-            for &byte in chunk.iter() {
-                if let Some(data) = decoder.push(byte)? {
-                    for event in state.decode(&data)? {
-                        let done = matches!(event, ChatEvent::Done);
-                        yield event;
-                        if done { return; }
-                    }
+            let mut rest = chunk.as_ref();
+            while let Some(data) = decoder.next_frame(&mut rest)? {
+                for event in state.decode(&data)? {
+                    let done = matches!(event, ChatEvent::Done);
+                    yield event;
+                    if done { return; }
                 }
             }
         }

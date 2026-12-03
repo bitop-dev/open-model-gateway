@@ -67,7 +67,7 @@ fn streamed(whole: &str, cuts: &[usize], event: impl Fn(&str) -> ChatEvent) -> O
         from = cut;
     }
     out.observe(&ChatEvent::Finish(FinishReason::Stop));
-    out.observe(&ChatEvent::Usage(Usage::default()));
+    out.observe(&ChatEvent::Usage(Box::default()));
     out.observe(&ChatEvent::Done);
     out
 }

@@ -228,7 +228,7 @@ impl Engine {
         telemetry: &mut RequestTelemetry,
         guard: &mut ExecutionGuard,
         span: AttemptSpan<'_>,
-        response: types::ChatResponse,
+        response: Box<types::ChatResponse>,
     ) -> Result<ProviderOutput, InferenceError> {
         let settled = settle_complete(telemetry, guard, span, response).await?;
         // Under a block rule the settled (and charged) response is decided
@@ -370,10 +370,6 @@ pub(super) struct RequestScope<'a> {
 
 /// How one attempt ended: failed with a failover allowed (the request's
 /// telemetry comes back for the next attempt), or with the request's result.
-#[expect(
-    clippy::large_enum_variant,
-    reason = "returned by value once per attempt, like the Result it wraps; boxing would allocate per request"
-)]
 pub(super) enum AttemptEnd {
     /// The attempt failed with this error and the next route may be tried.
     Failover(RequestTelemetry, InferenceError),
@@ -511,7 +507,7 @@ async fn settle_complete(
     telemetry: &mut RequestTelemetry,
     guard: &mut ExecutionGuard,
     span: AttemptSpan<'_>,
-    response: types::ChatResponse,
+    response: Box<types::ChatResponse>,
 ) -> Result<ProviderOutput, InferenceError> {
     if !valid_usage(response.usage) {
         return Err(settle_invalid_upstream(telemetry, guard, span).await);
@@ -630,8 +626,8 @@ fn track_stream(
                 Ok(ChatEvent::Delta { text, tool_calls }) => { guard.first_token(text.as_deref(), &tool_calls); Ok(ChatEvent::Delta { text, tool_calls }) }
                 Ok(ChatEvent::Finish(_)) if finished_choice => Err(InferenceError::InvalidUpstream),
                 Ok(ChatEvent::Finish(reason)) => { finished_choice = true; guard.telemetry.finish_reason = Some(reason.into()); Ok(ChatEvent::Finish(reason)) }
-                Ok(ChatEvent::Usage(usage)) if reported_usage || !valid_usage(usage) => Err(InferenceError::InvalidUpstream),
-                Ok(ChatEvent::Usage(usage)) => { reported_usage = true; guard.usage = usage; Ok(ChatEvent::Usage(usage)) }
+                Ok(ChatEvent::Usage(usage)) if reported_usage || !valid_usage(*usage) => Err(InferenceError::InvalidUpstream),
+                Ok(ChatEvent::Usage(usage)) => { reported_usage = true; guard.usage = *usage; Ok(ChatEvent::Usage(usage)) }
                 Ok(ChatEvent::Done) if !finished_choice => Err(InferenceError::InvalidUpstream),
                 other => other,
             };

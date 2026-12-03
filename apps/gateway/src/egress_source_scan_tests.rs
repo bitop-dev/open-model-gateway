@@ -505,7 +505,9 @@ const REALTIME_SOCKET: &str =
 /// whole by [`SOCKET_FUNCTIONS`]).
 fn socket_site(reason: &str) -> Option<&'static str> {
     match reason {
-        DB_BEGIN => Some("pool . begin_with ( \"BEGIN ISOLATION LEVEL READ COMMITTED\" )"),
+        DB_BEGIN => Some(
+            "Transaction : : begin ( conn , Some ( \"BEGIN ISOLATION LEVEL READ COMMITTED\" . into ( ) ) )",
+        ),
         HANDSHAKE_NONCE => Some("url . into_client_request ( )"),
         HEALTH_PROBE => Some("TcpStream : : connect_timeout ( & address , remaining ( ) ? )"),
         EGRESS_SOCKET => Some(
@@ -1855,7 +1857,7 @@ fn sanctioned_attributes_count_only_on_their_own_items() {
         );
     }
     let allow = format!("#[expect(clippy::disallowed_methods, reason = {DB_BEGIN:?})]");
-    let begin = "pool.begin_with(\"BEGIN ISOLATION LEVEL READ COMMITTED\")";
+    let begin = "Transaction::begin(conn, Some(\"BEGIN ISOLATION LEVEL READ COMMITTED\".into()))";
     assert!(finds(
         "db.rs",
         &format!("async fn start() {{ async move {{ {allow} let begin = {begin}; }}; }}")

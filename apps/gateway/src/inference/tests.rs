@@ -281,7 +281,7 @@ impl ProviderAdapter for Adapter {
         crate::inference::dispatch::started();
         let events = match self.mode {
             Mode::Complete => {
-                return Ok(ProviderOutput::Complete(ChatResponse {
+                return Ok(ProviderOutput::Complete(Box::new(ChatResponse {
                     messages_content: None,
                     reasoning: None,
                     content: Some("hello".into()),
@@ -293,7 +293,7 @@ impl ProviderAdapter for Adapter {
                         billing: None,
                         ..Default::default()
                     },
-                }));
+                })));
             }
             Mode::Error => return Err(InferenceError::UpstreamUnavailable),
             Mode::Throttled => return Err(InferenceError::Busy),
@@ -325,12 +325,12 @@ impl ProviderAdapter for Adapter {
                     tool_calls: vec![],
                 }),
                 Ok(ChatEvent::Finish(FinishReason::Stop)),
-                Ok(ChatEvent::Usage(Usage {
+                Ok(ChatEvent::Usage(Box::new(Usage {
                     input_tokens: Some(3),
                     output_tokens: Some(1),
                     billing: None,
                     ..Default::default()
-                })),
+                }))),
                 Ok(ChatEvent::Done),
             ],
             Mode::LateContent => vec![
@@ -347,12 +347,12 @@ impl ProviderAdapter for Adapter {
                     tool_calls: vec![],
                 }),
                 Ok(ChatEvent::Finish(FinishReason::Stop)),
-                Ok(ChatEvent::Usage(Usage {
+                Ok(ChatEvent::Usage(Box::new(Usage {
                     input_tokens: Some(3),
                     output_tokens: Some(1),
                     billing: None,
                     ..Default::default()
-                })),
+                }))),
                 Ok(ChatEvent::Done),
             ],
             Mode::ContentThenError => vec![

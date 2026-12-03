@@ -73,7 +73,7 @@ impl ProviderAdapter for RetryFixture {
         if !response.status().is_success() {
             return Err(InferenceError::UpstreamUnavailable);
         }
-        Ok(ProviderOutput::Complete(ChatResponse {
+        Ok(ProviderOutput::Complete(Box::new(ChatResponse {
             messages_content: None,
             reasoning: None,
             content: Some("recovered".into()),
@@ -84,7 +84,7 @@ impl ProviderAdapter for RetryFixture {
                 output_tokens: Some(4),
                 ..Default::default()
             },
-        }))
+        })))
     }
 }
 

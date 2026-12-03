@@ -273,7 +273,7 @@ impl State {
                     .as_ref()
                     .and_then(|t| t.prompt_router.as_ref()),
             );
-            result.push(ChatEvent::Usage(usage));
+            result.push(ChatEvent::Usage(Box::new(usage)));
         }
         Ok(())
     }

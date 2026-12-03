@@ -100,7 +100,7 @@ impl OutputLimits {
         // The pool size itself is validated where the pool is built.
         let connections = get("GATEWAY_DATABASE_MAX_CONNECTIONS")
             .and_then(|v| v.trim().parse::<usize>().ok())
-            .unwrap_or(10);
+            .unwrap_or(crate::db::DEFAULT_DATABASE_MAX_CONNECTIONS as usize);
         Ok(Self {
             max_output_bytes: max_output_bytes(&get)?,
             held_output_bytes: held,

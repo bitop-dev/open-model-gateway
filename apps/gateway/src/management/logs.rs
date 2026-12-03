@@ -267,18 +267,19 @@ pub(super) async fn workspace_scope(
     if p.workspace_id.is_some() {
         return Err(invalid());
     }
-    let mut tx = s.snapshot().await?;
-    let a = resources::workspace_access_snapshot(&mut tx, u, ws).await?;
-    resources::detail_access(&a)?;
-    Ok((
-        s.reporting(tx).await?,
-        LogScope {
-            platform: false,
-            workspace: Some(ws),
-            all: a.view_all_activity,
-            user: u.user_id,
-        },
-    ))
+    s.reporting_with(u, |tx, u| {
+        Box::pin(async move {
+            let a = resources::workspace_access_snapshot(tx, u, ws).await?;
+            resources::detail_access(&a)?;
+            Ok(LogScope {
+                platform: false,
+                workspace: Some(ws),
+                all: a.view_all_activity,
+                user: u.user_id,
+            })
+        })
+    })
+    .await
 }
 /// Platform scope: Admin/Auditor, Team/Project workspaces only.
 pub(super) async fn platform_scope(
@@ -286,17 +287,20 @@ pub(super) async fn platform_scope(
     u: &impl Actor,
     p: &LogQuery,
 ) -> Result<(Transaction<'static, Postgres>, LogScope), ApiError> {
-    let mut tx = s.snapshot().await?;
-    resources::platform_read_snapshot(&mut tx, u.user_id()).await?;
-    Ok((
-        s.reporting(tx).await?,
-        LogScope {
-            platform: true,
-            workspace: p.workspace_id,
-            all: true,
-            user: u.user_id(),
-        },
-    ))
+    let workspace = p.workspace_id;
+    s.reporting_with(u, |tx, u| {
+        Box::pin(async move {
+            resources::revalidate_admin_token_snapshot(tx, u).await?;
+            resources::platform_read_snapshot(tx, u.user_id()).await?;
+            Ok(LogScope {
+                platform: true,
+                workspace,
+                all: true,
+                user: u.user_id(),
+            })
+        })
+    })
+    .await
 }
 
 /// Tokens per second of a successful generation attempt: output tokens over

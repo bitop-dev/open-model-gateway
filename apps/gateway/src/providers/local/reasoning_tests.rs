@@ -132,7 +132,7 @@ async fn sglang_reasoning_trace_is_dropped_and_its_tokens_stay_in_output() {
         for event in &events {
             match event.as_ref().expect("stream must decode") {
                 ChatEvent::Delta { text: Some(t), .. } => text.push_str(t),
-                ChatEvent::Usage(u) => usage = Some(*u),
+                ChatEvent::Usage(u) => usage = Some(**u),
                 _ => {}
             }
         }

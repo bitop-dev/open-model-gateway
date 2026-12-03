@@ -296,7 +296,7 @@ async fn catalogs(
     Extension(u): Extension<ManagementPrincipal>,
     Query(p): Query<CatalogListQuery>,
 ) -> ApiResult {
-    let mut tx = resources::catalog_tx(&s, &u, false).await?;
+    let mut tx = resources::platform_read_tx(&s, &u).await?;
     let (l, o) = Page {
         limit: p.limit,
         offset: p.offset,
@@ -317,7 +317,7 @@ async fn catalog(
     Extension(u): Extension<ManagementPrincipal>,
     Path(id): Path<Uuid>,
 ) -> ApiResult {
-    let mut tx = resources::catalog_tx(&s, &u, false).await?;
+    let mut tx = resources::platform_read_tx(&s, &u).await?;
     // `own_choice` is the platform-assigned per-workspace override, not an owner-made choice.
     // Detail lists Team/Project workspaces with an override but only counts personal ones
     // (`personal_count`), so no personal workspace is listed here. This is not a secrecy rule:
@@ -451,7 +451,7 @@ async fn catalog_models(
     Path(id): Path<Uuid>,
     Query(p): Query<Page>,
 ) -> ApiResult {
-    let mut tx = resources::catalog_tx(&s, &u, false).await?;
+    let mut tx = resources::platform_read_tx(&s, &u).await?;
     validate_ids(&mut tx, &[id], "catalogs").await?;
     let (l, o) = p.bounds()?;
     let data:Vec<Value>=sqlx::query_scalar("SELECT jsonb_build_object('id',m.id,'public_name',m.public_name,'display_name',m.display_name,'description',m.description,'supported_protocols',m.supported_protocols,'enabled',m.enabled) FROM catalog_models c JOIN models m ON m.id=c.model_id WHERE c.catalog_id=$1 ORDER BY m.public_name,m.id LIMIT $2 OFFSET $3").bind(id).bind(l).bind(o).fetch_all(&mut *tx).await?;
@@ -542,8 +542,8 @@ async fn model_catalogs(
     Extension(u): Extension<ManagementPrincipal>,
     Path(id): Path<Uuid>,
 ) -> ApiResult {
-    let mut tx = resources::catalog_tx(&s, &u, false).await?;
-    model_exists(&mut tx, id).await?;
+    let mut tx = resources::platform_read_tx(&s, &u).await?;
+    model_exists(&mut tx, id, "").await?;
     let ids: Vec<Uuid> = sqlx::query_scalar(
         "SELECT catalog_id FROM catalog_models WHERE model_id=$1 ORDER BY catalog_id",
     )
@@ -560,15 +560,15 @@ async fn put_model_catalogs(
     Json(b): Json<CatalogIds>,
 ) -> ApiResult {
     let mut tx = resources::catalog_tx(&s, &u, true).await?;
-    model_exists(&mut tx, id).await?;
+    model_exists(&mut tx, id, " FOR SHARE").await?;
     replace_membership(&mut tx, &u, Membership::Model(id, b.catalog_ids)).await?;
     tx.commit().await?;
     Ok(ok())
 }
-async fn model_exists(tx: &mut Transaction<'_, Postgres>, id: Uuid) -> Result<(), ApiError> {
-    sqlx::query_scalar::<_, Uuid>("SELECT id FROM models WHERE id=$1 FOR SHARE")
+async fn model_exists(tx: &mut sqlx::PgConnection, id: Uuid, q: &str) -> Result<(), ApiError> {
+    sqlx::query_scalar::<_, Uuid>(&format!("SELECT id FROM models WHERE id=$1{q}"))
         .bind(id)
-        .fetch_optional(&mut **tx)
+        .fetch_optional(tx)
         .await?
         .ok_or_else(missing)?;
     Ok(())
@@ -583,7 +583,7 @@ async fn type_catalogs(
     Extension(u): Extension<ManagementPrincipal>,
     Path(kind): Path<String>,
 ) -> ApiResult {
-    let mut tx = resources::catalog_tx(&s, &u, false).await?;
+    let mut tx = resources::platform_read_tx(&s, &u).await?;
     if !kind_valid(&kind) {
         return Err(invalid());
     }
@@ -665,7 +665,7 @@ async fn catalog_defaults(
     State(s): State<Store>,
     Extension(u): Extension<ManagementPrincipal>,
 ) -> ApiResult {
-    let mut tx = resources::catalog_tx(&s, &u, false).await?;
+    let mut tx = resources::platform_read_tx(&s, &u).await?;
     let mut v = json!({});
     for kind in ["personal", "team", "project"] {
         v[kind] = json!(type_default_ids(&mut tx, kind).await?);
@@ -720,7 +720,7 @@ async fn workspace_catalogs(
     Extension(u): Extension<ManagementPrincipal>,
     Path(ws): Path<Uuid>,
 ) -> ApiResult {
-    let mut tx = resources::catalog_tx(&s, &u, false).await?;
+    let mut tx = resources::platform_read_tx(&s, &u).await?;
     // Administrative catalog settings contain no private keys or request details;
     // platform readers can still read them while the workspace is disabled.
     let kind: String = sqlx::query_scalar("SELECT kind FROM workspaces WHERE id=$1")

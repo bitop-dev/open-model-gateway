@@ -655,7 +655,7 @@ mod demo {
                 open_model_gateway::config::Environment::Development,
             )
             .unwrap(),
-            database_max_connections: 10,
+            database_max_connections: open_model_gateway::config::DEFAULT_DATABASE_MAX_CONNECTIONS,
             reporting_database_url: None,
             reporting_max_lag: std::time::Duration::from_secs(30),
             shutdown_drain: std::time::Duration::from_secs(5),

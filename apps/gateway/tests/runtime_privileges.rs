@@ -1018,8 +1018,10 @@ async fn read_snapshots_run_as_runtime(pool: &PgPool) {
         .unwrap();
     let store = open_model_gateway::store::Store::new(runtime)
         .with_reporting(Some(reporting), std::time::Duration::from_secs(30));
-    let authorized = store.snapshot().await.unwrap();
-    let mut tx = store.reporting(authorized).await.unwrap();
+    let (mut tx, ()) = store
+        .reporting_with(&(), |_tx, ()| Box::pin(async { Ok::<_, sqlx::Error>(()) }))
+        .await
+        .unwrap();
     let (name, role, read_only): (String, String, String) = sqlx::query_as(
         "SELECT current_setting('application_name'),current_user::text,current_setting('transaction_read_only')",
     )
@@ -2560,7 +2562,7 @@ mod jobs_fake {
         ) -> Result<ProviderOutput, InferenceError> {
             open_model_gateway::inference::dispatch::started();
             self.0.lock().unwrap().push("line");
-            Ok(ProviderOutput::Complete(answer()))
+            Ok(ProviderOutput::Complete(Box::new(answer())))
         }
         async fn create_video(
             &self,

@@ -194,3 +194,24 @@ async fn spike_baseline_from_rollups_equals_the_raw_scan(pool: PgPool) {
         }
     }
 }
+
+#[dbtest::test]
+async fn roll_hour_sets_bounded_statement_timeout(pool: PgPool) {
+    let f = fixture(pool.clone()).await;
+    sqlx::raw_sql(
+        "CREATE FUNCTION rollup_assert_timeout() RETURNS trigger LANGUAGE plpgsql AS $$ \
+         BEGIN \
+           IF current_setting('statement_timeout') = '0' THEN \
+             RAISE EXCEPTION 'roll_hour ran with unbounded statement_timeout'; \
+           END IF; \
+           RETURN NEW; \
+         END $$; \
+         CREATE TRIGGER rollup_assert_timeout BEFORE INSERT OR UPDATE ON usage_rollup_hours \
+         FOR EACH ROW EXECUTE FUNCTION rollup_assert_timeout();",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    let h = hour(&pool, 3).await;
+    roll_hour(&f.store, h, None).await.unwrap();
+}

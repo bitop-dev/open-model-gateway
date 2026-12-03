@@ -131,7 +131,7 @@ fn eligibility_sql() -> String {
     // Unbounded, every sweep would probe each live video output.
     let held = crate::legal_holds::file_held("f");
     format!(
-        "((f.committed_at IS NULL AND f.created_at < now()-interval '1 day') OR
+        "((f.committed_at IS NULL AND (f.created_at < now()-interval '1 day' OR f.expires_at <= now())) OR
           ((f.expires_at <= now() OR f.created_at + make_interval(days => {RETENTION_SQL}) <= now()
             OR (f.api_purpose='batch_output' AND f.committed_at < now()-interval '1 day'
                 AND NOT EXISTS(SELECT 1 FROM async_jobs j WHERE j.output_file_id=f.id)

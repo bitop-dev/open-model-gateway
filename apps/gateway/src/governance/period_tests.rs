@@ -62,6 +62,30 @@ fn periods_round_trip_and_lifetime_spans_all_admissions() {
     assert_eq!(start, UtcInstant::UNIX_EPOCH);
     assert_eq!(end, at(9999, 1, 1, 0, 0, 0));
 }
+
+#[tokio::test]
+async fn lock_gates_preserve_non_governance_headroom() {
+    for pool in [8u32, 10, 20, 32] {
+        let gates = LockGates::for_pool(pool);
+        let settlement = gates.settlement.available_permits();
+        let mut held = Vec::new();
+        let now = tokio::time::Instant::now();
+        while let Some(permit) = gates.admission.acquire(Uuid::new_v4(), now).await {
+            held.push(permit);
+        }
+        let admission = held.len();
+        let headroom = (pool as usize).saturating_sub(admission + settlement);
+        assert!(
+            headroom >= 3 && headroom * 10 >= (pool as usize) * 3,
+            "pool={pool} admission={admission} settlement={settlement} headroom={headroom}"
+        );
+    }
+    let default_pool = crate::db::DEFAULT_DATABASE_MAX_CONNECTIONS;
+    assert!(
+        default_pool >= 20,
+        "default pool {default_pool} must leave room for admission, settlement, UI, auth, and background loops"
+    );
+}
 #[cfg(feature = "integration-tests")]
 mod db {
     use super::*;
