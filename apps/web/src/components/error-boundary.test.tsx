@@ -54,4 +54,32 @@ describe("ErrorBoundary and router errorComponent", () => {
     await user.click(screen.getByRole("button", { name: "Try again" }));
     expect(await screen.findByText("Route recovered")).toBeTruthy();
   });
+
+  it("recovers from a failing route loader when the user clicks Try again", async () => {
+    const user = userEvent.setup();
+    vi.spyOn(console, "error").mockImplementation(() => {});
+    let attempts = 0;
+    const root = createRootRoute({ component: Outlet, errorComponent: DashboardError });
+    const child = createRoute({
+      getParentRoute: () => root,
+      path: "/chunk",
+      loader: () => {
+        attempts += 1;
+        if (attempts === 1) return Promise.reject(new Error("chunk failed"));
+        return Promise.resolve();
+      },
+      component: () => <p>Chunk loaded</p>,
+    });
+    const testRouter = createRouter({
+      routeTree: root.addChildren([child]),
+      defaultErrorComponent: DashboardError,
+      history: createMemoryHistory({ initialEntries: ["/chunk"] }),
+    });
+    await testRouter.load();
+    render(<RouterProvider router={testRouter} />);
+    expect(await screen.findByRole("heading", { name: "Something went wrong", level: 1 })).toBeTruthy();
+    await user.click(screen.getByRole("button", { name: "Try again" }));
+    expect(await screen.findByText("Chunk loaded")).toBeTruthy();
+    expect(attempts).toBe(2);
+  });
 });

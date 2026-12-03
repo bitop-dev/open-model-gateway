@@ -78,6 +78,19 @@ describe("scoped React Query invalidation", () => {
       `${API}/me/notifications`,
     ]));
 
+    const wsApprove = invalidationForWritePath(`${wsPath("ws1")}/access-requests/req-1/approve`);
+    expect(wsApprove.paths).toEqual(expect.arrayContaining([
+      `${wsPath("ws1")}/catalog`,
+      `${wsPath("ws1")}/available-models`,
+      `${wsPath("ws1")}/access`,
+      `${API}/me/models`,
+      `${wsPath("ws1")}/member-candidates`,
+      `${platformWorkspacePath("ws1")}/members`,
+      `${platformWorkspacePath("ws1")}/member-candidates`,
+      `${platformPath}/workspaces`,
+      `${platformPath}/users`,
+    ]));
+
     expect(invalidationForWritePath(`${API}/me/notifications/n1/read`).paths).toEqual([`${API}/me/notifications`]);
     expect(invalidationForWritePath(`${wsPath("ws1")}/members/u2`).paths).toEqual(expect.arrayContaining([
       `${wsPath("ws1")}/keys`,

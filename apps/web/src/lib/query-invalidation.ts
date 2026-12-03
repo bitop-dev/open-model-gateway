@@ -33,6 +33,7 @@ function decodeSegment(segment: string): string {
 /** Maps a mutated management API path to the affected query prefixes and whether `/me` (`["session"]`) can change. */
 export function invalidationForWritePath(rawPath: string): InvalidationTarget {
   const path = rawPath.split("?")[0];
+  if (!path.startsWith(`${API}/`)) return { paths: [], session: false };
   const segments = path.slice(`${API}/`.length).split("/").filter(Boolean);
   const [root, second, third, fourth] = segments;
 
@@ -44,9 +45,9 @@ export function invalidationForWritePath(rawPath: string): InvalidationTarget {
       case undefined:
         return { paths: [ws, `${platformPath}/workspaces`, `${platformPath}/overview`, `${platformPath}/key-safety`], session: true };
       case "keys":
-        return { paths: [`${ws}/keys`, `${ws}/key-issuance`, `${ws}/key-safety`, `${ws}/access`, `${platformPath}/key-safety`, `${API}/me/keys`], session: false };
+        return { paths: [`${ws}/keys`, `${ws}/key-issuance`, `${ws}/key-safety`, `${ws}/access`, `${platformPath}/key-safety`, `${API}/me/keys`, `${API}/me/access-reviews`, `${platformPath}/access-reviews`], session: false };
       case "service-accounts":
-        return { paths: [`${ws}/service-accounts`, `${ws}/keys`, `${ws}/key-issuance`, `${ws}/key-safety`, `${platformPath}/key-safety`, `${API}/me/keys`], session: false };
+        return { paths: [`${ws}/service-accounts`, `${ws}/keys`, `${ws}/key-issuance`, `${ws}/key-safety`, `${platformPath}/key-safety`, `${API}/me/keys`, `${API}/me/access-reviews`, `${platformPath}/access-reviews`], session: false };
       case "files":
         return { paths: [`${ws}/files`, `${ws}/policy`, `${pws}/policy`, `${ws}/usage`, `${platformPath}/usage`], session: false };
       case "batches":
@@ -73,7 +74,7 @@ export function invalidationForWritePath(rawPath: string): InvalidationTarget {
       case "invitations":
         return { paths: [`${ws}/members`, `${ws}/member-candidates`, `${ws}/invitations`, `${ws}/keys`, `${ws}/key-safety`, `${pws}/members`, `${pws}/member-candidates`, `${platformPath}/workspaces`, `${platformPath}/users`, `${platformPath}/key-safety`, `${API}/me/keys`], session: true };
       case "access-requests":
-        return { paths: [`${ws}/access-requests`, `${ws}/members`, `${ws}/models`, `${API}/me/access-requests`, `${API}/access-request-targets`, `${platformPath}/access-requests`, `${API}/me/notifications`], session: true };
+        return { paths: [`${ws}/access-requests`, `${ws}/members`, `${ws}/member-candidates`, `${pws}/members`, `${pws}/member-candidates`, `${platformPath}/workspaces`, `${platformPath}/users`, `${ws}/models`, `${ws}/catalog`, `${ws}/available-models`, `${ws}/access`, `${API}/me/models`, `${API}/me/access-requests`, `${API}/access-request-targets`, `${platformPath}/access-requests`, `${API}/me/notifications`], session: true };
       default:
         return { paths: [`${ws}/${third}`], session: false };
     }

@@ -136,7 +136,7 @@ export function AlertRulePage({ session, scope, workspace, id }: { session: Sess
     setBusy(true); setError(undefined);
     try {
       await api(creating ? rulesPath(scope) : rulePath(scope, id), { method: creating ? "POST" : "PUT", body: ruleBody(form, scope) });
-      await invalidateApiPaths(client, [scope.kind === "platform" ? `${platformPath}/alerts` : `${wsPath(scope.ws)}/alerts`]);
+      await invalidateApiPaths(client, [scope.kind === "platform" ? `${platformPath}/alerts` : `${wsPath(scope.ws)}/alerts`, notificationsPath]);
       toast.success(creating ? "Alert rule created" : "Alert rule saved"); leave();
     } catch (caught) { setError(caught); } finally { setBusy(false); }
   }
