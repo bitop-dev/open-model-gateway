@@ -393,7 +393,8 @@ test("a workspace rule withholds a response and the request page shows it", asyn
     await alex.page.goto(`/workspaces/${ws}/requests/${id}`);
     const decisions = alex.page.getByRole("table", { name: "Guardrail decisions" });
     await expect(decisions.getByText("Blocked")).toBeVisible();
-    await expect(decisions.getByText("Response")).toBeVisible();
+    await expect(decisions.getByText("Withheld the response")).toBeVisible();
+    await expect(decisions.getByRole("cell", { name: "Response", exact: true })).toBeVisible();
     await expectAccessible(alex.page, "request whose response was withheld");
   } finally {
     expect((await api(alex.page, "PUT", local, { expected: await built(alex.page, local, "local"), rules: [] })).status()).toBe(200);
