@@ -75,7 +75,8 @@ MAX_LIST_OBJECTS = 100_000
 MAX_LIST_KEY_BYTES = 1024
 MAX_LIST_KEY_TOTAL_BYTES = 16 << 20
 MAX_CONTINUATION_TOKEN_BYTES = 4096
-DECIMAL_UINT = re.compile(r"[0-9]+")
+DECIMAL_UINT = re.compile(r"[0-9]{1,20}")
+MAX_LIST_OBJECT_SIZE = (1 << 63) - 1
 
 
 def _parse_s3_xml(raw):
@@ -898,8 +899,11 @@ class S3:
                         raise BackupError("S3 list returned too many objects")
                     if not isinstance(size_text, str) or not DECIMAL_UINT.fullmatch(size_text):
                         raise BackupError("S3 list returned an unreadable response")
+                    size = int(size_text)
+                    if size > MAX_LIST_OBJECT_SIZE:
+                        raise BackupError("S3 list returned an unreadable response")
                     retained_key_bytes += key_bytes
-                    objects.append({"key": key, "size": int(size_text)})
+                    objects.append({"key": key, "size": size})
                 truncated = (root.findtext("{*}IsTruncated") or "").strip().lower() == "true"
                 token = root.findtext("{*}NextContinuationToken")
             except BackupError:

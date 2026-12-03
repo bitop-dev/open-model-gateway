@@ -806,13 +806,16 @@ class ObjectStoreTests(unittest.TestCase):
                 self.client.list("backups", "gw/", key_bytes_limit=20)
         self.assertIn("too many objects", str(raised.exception))
 
-        # Missing/empty <Key> and negative, underscore, signed, or non-ASCII <Size> are refused.
+        # Missing/empty <Key> and negative, underscore, signed, oversized, or non-ASCII <Size> are refused.
         for bad_entry in (
             b"<Contents><Size>1</Size></Contents>",
             b"<Contents><Key></Key><Size>1</Size></Contents>",
             b"<Contents><Key>gw/a</Key><Size>-42</Size></Contents>",
             b"<Contents><Key>gw/a</Key><Size>1_000</Size></Contents>",
             b"<Contents><Key>gw/a</Key><Size>+1</Size></Contents>",
+            f"<Contents><Key>gw/a</Key><Size>{1 << 63}</Size></Contents>".encode("ascii"),
+            f"<Contents><Key>gw/a</Key><Size>{'9' * 21}</Size></Contents>".encode("ascii"),
+            f"<Contents><Key>gw/a</Key><Size>{'9' * 4300}</Size></Contents>".encode("ascii"),
             "<Contents><Key>gw/a</Key><Size>\u0661\u0662\u0663</Size></Contents>".encode("utf-8"),
         ):
             bad_xml = (
