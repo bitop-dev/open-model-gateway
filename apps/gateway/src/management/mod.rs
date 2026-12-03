@@ -65,7 +65,7 @@ use crate::{
 /// transaction helpers use the user id for authority checks and the
 /// optional admin-token id for audit attribution. Route policy excludes
 /// admin tokens from browser-only handlers before extraction.
-pub(crate) trait Actor {
+pub(crate) trait Actor: Sync {
     fn user_id(&self) -> Uuid;
     fn token_id(&self) -> Option<Uuid> {
         None
@@ -414,10 +414,14 @@ async fn activity_tx(
     u: &BrowserPrincipal,
     ws: Uuid,
 ) -> Result<(Transaction<'static, Postgres>, resources::WorkspaceAccess), ApiError> {
-    let mut tx = s.snapshot().await?;
-    let a = resources::workspace_access_snapshot(&mut tx, u, ws).await?;
-    resources::detail_access(&a)?;
-    Ok((s.reporting(tx).await?, a))
+    s.reporting_with(u, |tx, u| {
+        Box::pin(async move {
+            let a = resources::workspace_access_snapshot(tx, u, ws).await?;
+            resources::detail_access(&a)?;
+            Ok(a)
+        })
+    })
+    .await
 }
 async fn executions(
     State(s): State<Store>,
@@ -462,4 +466,26 @@ async fn workspace_audit(
       END) FROM audit_events a WHERE a.workspace_id=$1 AND ($2 OR a.actor_user_id=$3) ORDER BY a.created_at DESC,a.id LIMIT $4 OFFSET $5").bind(ws).bind(a.view_all_activity).bind(u.user_id).bind(l).bind(o).bind(shared(&a.kind) && a.admin).fetch_all(&mut *tx).await?;
     tx.commit().await?;
     Ok(Json(json!({"data":data})))
+}
+
+/// Exclusive catalog write transaction targeting one or more users: acquires
+/// the exclusive catalog and installation locks, checks live admin role
+/// without an early User-scope lock, merges the targets' authority scopes
+/// (personal workspaces, users, key lineages) with any admin token's owner
+/// scope in one canonical `governance::locks::exclusive` call, and finishes
+/// token revalidation. Holding the exclusive catalog lock also serializes
+/// against shared-catalog handlers such as admin-token create/revoke so user
+/// row locks and token row locks never form an AB-BA cycle.
+pub(super) async fn catalog_user_write_tx<'a>(
+    s: &'a Store,
+    u: &impl Actor,
+    users: &[Uuid],
+) -> Result<Transaction<'a, Postgres>, ApiError> {
+    let mut tx = crate::db::begin(&s.pool).await?;
+    resources::catalog_lock(&mut tx, true).await?;
+    resources::installation_lock(&mut tx).await?;
+    resources::platform_write_role_only(&mut tx, u.user_id()).await?;
+    crate::lifecycle::lock_users_with(&mut tx, users, resources::owner_scope(u)).await?;
+    resources::revalidate_admin_token_locked(&mut tx, u).await?;
+    Ok(tx)
 }

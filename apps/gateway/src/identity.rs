@@ -513,16 +513,13 @@ impl IntoResponse for AuthError {
         private((self.0, Json(serde_json::json!({"error": message}))).into_response())
     }
 }
+/// The lower-cased email an IdP asserts: uses the shared email shape
+/// (`crate::text::email_valid`) so sign-in matches directory and SCIM rules.
+fn sign_in_email_valid(email: &str) -> bool {
+    crate::text::email_valid(email)
+}
 /// Storage failed while authenticating or signing in: the retryable 503 every
 /// other management storage failure answers (#439), never details. A failed
-/// The lower-cased email an IdP asserts: at most 320 characters, the bound every
-/// management email uses (#405), so a provisioned account can sign in.
-fn sign_in_email_valid(email: &str) -> bool {
-    !email.is_empty()
-        && crate::text::chars_at_most(email, 320)
-        && email.contains('@')
-        && !email.chars().any(|c| c.is_whitespace() || c.is_control())
-}
 /// OS RNG stays a 500 (`random_token`).
 fn internal(error: sqlx::Error) -> AuthError {
     // The sanitized management storage diagnostic: kind, SQLSTATE and object

@@ -422,8 +422,26 @@ pub(super) async fn resolve_identity_with(
                 tx.commit().await.map_err(internal)?;
                 return Err(AuthError(StatusCode::FORBIDDEN, None));
             }
+            // With SCIM enabled, filter SCIM-managed token groups before
+            // deciding re-entitlement so a stale token claim never creates an
+            // orphaned account or rebinds the identity before failing sync.
+            let effective = if scim {
+                let target: Uuid = sqlx::query_scalar(
+                    "SELECT id FROM users u WHERE lower(email)=$1 AND disabled_at IS NULL AND cleaned_at IS NULL AND oidc_link_allowed AND NOT EXISTS(SELECT 1 FROM oidc_identities WHERE user_id=u.id)",
+                )
+                .bind(&email)
+                .fetch_optional(&mut *tx)
+                .await
+                .map_err(internal)?
+                .unwrap_or(new_user);
+                crate::scim::effective_groups(&mut tx, target, groups)
+                    .await
+                    .map_err(internal)?
+            } else {
+                groups.to_vec()
+            };
             let reentitled: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM oidc_group_mappings WHERE issuer=$1 AND enabled AND target_kind='platform' AND group_value=ANY($2))")
-                .bind(issuer).bind(groups).fetch_one(&mut *tx).await.map_err(internal)?;
+                .bind(issuer).bind(&effective).fetch_one(&mut *tx).await.map_err(internal)?;
             if !reentitled {
                 tx.commit().await.map_err(internal)?;
                 return Err(AuthError(StatusCode::FORBIDDEN, None));

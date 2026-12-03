@@ -283,7 +283,7 @@ pub mod totals;
 /// Video admission: the route's options and video rate (#52).
 mod video;
 pub(crate) use admission::generation_bound;
-use admission::{LimitMode, enforce_limits, reservation_bounds};
+use admission::{EnvelopeTransfer, LimitMode, enforce_limits, reservation_bounds};
 pub use admission::{
     admit, admit_embeddings_for_deployment, admit_for_deployment, admit_generation,
     admit_video_for_deployment, admit_workload_for_deployment,

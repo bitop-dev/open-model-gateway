@@ -849,3 +849,103 @@ async fn reporting_releases_primary_connection_before_probing_replica(pool: PgPo
     primary.close().await;
     replica.close().await;
 }
+
+#[dbtest::test]
+async fn reporting_with_reauthorizes_after_mid_probe_revocation(pool: PgPool) {
+    let f = fixture(&pool).await;
+    let primary = sqlx::postgres::PgPoolOptions::new()
+        .max_connections(2)
+        .acquire_timeout(Duration::from_secs(5))
+        .connect_with((*pool.connect_options()).clone())
+        .await
+        .unwrap();
+    let replica = sqlx::postgres::PgPoolOptions::new()
+        .max_connections(1)
+        .acquire_timeout(Duration::from_millis(400))
+        .connect_with((*pool.connect_options()).clone())
+        .await
+        .unwrap();
+
+    // Mint a live admin token for Platform Admin, then hold the replica slot so
+    // `reporting_with` blocks probing the replica and falls back to the primary.
+    let mut mint_tx = crate::db::begin(&pool).await.unwrap();
+    crate::governance::locks::exclusive(
+        &mut mint_tx,
+        [crate::governance::locks::Scope::User(f.admin.user_id)],
+    )
+    .await
+    .unwrap();
+    let scopes = vec!["platform:read".to_owned()];
+    let token_id = crate::admin_tokens::create_admin_token(
+        &mut mint_tx,
+        f.admin.user_id,
+        "reauth-test",
+        &scopes,
+        1,
+        None,
+    )
+    .await
+    .unwrap()
+    .id;
+    mint_tx.commit().await.unwrap();
+    let principal = ManagementPrincipal::AdminToken(crate::identity::AdminTokenContext {
+        token_id,
+        owner_user_id: f.admin.user_id,
+        scopes,
+        ip_allowlist: None,
+        client_address: None,
+    });
+
+    let replica_holder = replica.acquire().await.unwrap();
+    let store =
+        Store::new(primary.clone()).with_reporting(Some(replica.clone()), Duration::from_secs(30));
+
+    let entered = std::sync::Arc::new(tokio::sync::Notify::new());
+    let entered_tx = entered.clone();
+    let reporting_store = store.clone();
+    let reporting_principal = principal.clone();
+    let task = tokio::spawn(async move {
+        let mut first = true;
+        reporting_store
+            .reporting_with(&reporting_principal, |tx, p| {
+                let notify = first.then(|| entered_tx.clone());
+                first = false;
+                Box::pin(async move {
+                    resources::revalidate_admin_token_snapshot(tx, p).await?;
+                    resources::platform_read_snapshot(tx, p.user_id()).await?;
+                    if let Some(n) = notify {
+                        n.notify_one();
+                    }
+                    Ok::<_, ApiError>(())
+                })
+            })
+            .await
+    });
+
+    // Wait until initial primary authorization passed, then revoke the token
+    // while `reporting_with` is waiting on the unreachable replica pool.
+    entered.notified().await;
+    let mut revoke_tx = crate::db::begin(&pool).await.unwrap();
+    assert!(
+        crate::admin_tokens::revoke_admin_token(&mut revoke_tx, token_id)
+            .await
+            .unwrap()
+    );
+    revoke_tx.commit().await.unwrap();
+
+    // Replica acquire times out and falls back to a fresh primary snapshot,
+    // which must re-run authorization and refuse the now-revoked token.
+    let err = match tokio::time::timeout(Duration::from_secs(5), task)
+        .await
+        .expect("reporting_with hung on fallback")
+        .unwrap()
+    {
+        Ok(_) => panic!("fallback snapshot must refuse token revoked during replica probe"),
+        Err(err) => err,
+    };
+    assert_eq!(err.0, StatusCode::FORBIDDEN);
+
+    drop(replica_holder);
+    primary.close().await;
+    replica.close().await;
+}
