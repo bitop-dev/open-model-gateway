@@ -230,6 +230,31 @@ class UnitTests(unittest.TestCase):
             self.assertIn("not found", result.stderr)
             self.assertEqual([p for p in Path(folder).iterdir() if p.suffix == ".dump"], [])
 
+    def test_backup_creates_files_atomically_with_0600_mode(self):
+        with tempfile.TemporaryDirectory() as folder:
+            out = Path(folder) / "out"
+            opens = []
+            real_open = os.open
+
+            def spy_open(path, flags, mode=0o777, *args, **kwargs):
+                if Path(path).parent == out:
+                    opens.append((Path(path), flags, mode))
+                return real_open(path, flags, mode, *args, **kwargs)
+
+            old_umask = os.umask(0)
+            try:
+                with mock.patch("os.open", side_effect=spy_open), \
+                     mock.patch.object(Path, "chmod", side_effect=AssertionError("chmod after open leaks a TOCTOU window")):
+                    manifest_path = backup.backup(FakePostgres(), out)
+            finally:
+                os.umask(old_umask)
+            manifest = json.loads(manifest_path.read_text())
+            dump = out / manifest["file"]
+            expected_flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL
+            self.assertEqual([(p, f, m) for p, f, m in opens], [(dump, expected_flags, 0o600), (manifest_path, expected_flags, 0o600)])
+            self.assertEqual(stat.S_IMODE(dump.stat().st_mode), 0o600)
+            self.assertEqual(stat.S_IMODE(manifest_path.stat().st_mode), 0o600)
+
 
 def age_identity(folder, name="identity.txt"):
     """A fresh age identity file and its public key. age is required, never skipped."""
@@ -385,6 +410,29 @@ class EncryptedBackupTests(unittest.TestCase):
             backup.backup(FakePostgres(payload=b"PGDMP" + b"x" * (2 << 20)), self.out, recipients=[bogus])
         self.assertIn("age could not encrypt", str(raised.exception))
         self.assertEqual(list(self.out.iterdir()), [])
+
+    def test_encrypted_backup_creates_files_atomically_with_0600_mode(self):
+        opens = []
+        real_open = os.open
+
+        def spy_open(path, flags, mode=0o777, *args, **kwargs):
+            if Path(path).parent == self.out:
+                opens.append((Path(path), flags, mode))
+            return real_open(path, flags, mode, *args, **kwargs)
+
+        old_umask = os.umask(0)
+        try:
+            with mock.patch("os.open", side_effect=spy_open), \
+                 mock.patch.object(Path, "chmod", side_effect=AssertionError("chmod after open leaks a TOCTOU window")):
+                manifest_path = backup.backup(FakePostgres(payload=b"PGDMP encrypted payload"), self.out, recipients=[self.recipient])
+        finally:
+            os.umask(old_umask)
+        manifest = json.loads(manifest_path.read_text())
+        archive = self.out / manifest["file"]
+        expected_flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL
+        self.assertEqual([(p, f, m) for p, f, m in opens], [(archive, expected_flags, 0o600), (manifest_path, expected_flags, 0o600)])
+        self.assertEqual(stat.S_IMODE(archive.stat().st_mode), 0o600)
+        self.assertEqual(stat.S_IMODE(manifest_path.stat().st_mode), 0o600)
 
 
 class FakeS3:
@@ -673,6 +721,113 @@ class ObjectStoreTests(unittest.TestCase):
             output = result.stdout + result.stderr
             for secret in (FakeS3.ACCESS, FakeS3.SECRET, "session-token-never-printed", self.s3.endpoint):
                 self.assertNotIn(secret, output)
+
+    def test_list_rejects_oversized_xml_response(self):
+        manifest_path = self.encrypted()
+        backup.upload(self.client, manifest_path, "backups", "gw/")
+        self.assertEqual(len(self.client.list("backups", "gw/")), 2)
+        with mock.patch.object(backup, "MAX_LIST_PAGE_BYTES", 64):
+            with self.assertRaises(backup.BackupError) as raised:
+                self.client.list("backups", "gw/")
+        self.assertIn("larger than expected", str(raised.exception))
+
+    def test_list_rejects_xml_dtd_object_cap_and_bad_continuation_tokens(self):
+        # XML DTD / entity expansion must be rejected before Expat expands it.
+        dtd = (
+            b'<?xml version="1.0"?>'
+            b'<!DOCTYPE l [<!ENTITY a "xxxxxxxxxx"><!ENTITY b "&a;&a;&a;">]>'
+            b'<ListBucketResult><IsTruncated>false</IsTruncated>'
+            b'<Contents><Key>&b;</Key><Size>1</Size></Contents></ListBucketResult>'
+        )
+        with self.assertRaises(backup.BackupError) as raised:
+            backup._parse_s3_xml(dtd)
+        self.assertIn("unreadable response", str(raised.exception))
+
+        # Total object cap across pages prevents unbounded memory growth.
+        manifest_path = self.encrypted()
+        backup.upload(self.client, manifest_path, "backups", "gw/")
+        with self.assertRaises(backup.BackupError) as raised:
+            self.client.list("backups", "gw/", object_limit=1)
+        self.assertIn("too many objects", str(raised.exception))
+
+        # Repeated continuation token breaks cycles immediately.
+        repeat_xml = (
+            b'<?xml version="1.0"?><ListBucketResult><IsTruncated>true</IsTruncated>'
+            b'<Contents><Key>gw/a</Key><Size>1</Size></Contents>'
+            b'<NextContinuationToken>same-token</NextContinuationToken></ListBucketResult>'
+        )
+        fake_conn = mock.MagicMock()
+        fake_resp = mock.MagicMock()
+        fake_resp.status = 200
+        with mock.patch.object(self.client, "_send", return_value=(fake_conn, fake_resp)), \
+             mock.patch.object(self.client, "_read", side_effect=lambda _r, _op, sink: sink(repeat_xml)):
+            with self.assertRaises(backup.BackupError) as raised:
+                self.client.list("backups", "gw/")
+        self.assertIn("repeated a continuation token", str(raised.exception))
+
+        # Oversized continuation token is rejected before being sent back.
+        huge_token = "t" * (backup.MAX_CONTINUATION_TOKEN_BYTES + 1)
+        huge_xml = (
+            f'<?xml version="1.0"?><ListBucketResult><IsTruncated>true</IsTruncated>'
+            f'<NextContinuationToken>{huge_token}</NextContinuationToken></ListBucketResult>'
+        ).encode()
+        with mock.patch.object(self.client, "_send", return_value=(fake_conn, fake_resp)), \
+             mock.patch.object(self.client, "_read", side_effect=lambda _r, _op, sink: sink(huge_xml)):
+            with self.assertRaises(backup.BackupError) as raised:
+                self.client.list("backups", "gw/")
+        self.assertIn("continuation token is larger", str(raised.exception))
+
+        # Per-key byte cap and cumulative retained key-byte cap prevent multi-page OOM.
+        oversized_key = "k" * (backup.MAX_LIST_KEY_BYTES + 1)
+        oversized_key_xml = (
+            f'<?xml version="1.0"?><ListBucketResult><IsTruncated>false</IsTruncated>'
+            f'<Contents><Key>{oversized_key}</Key><Size>1</Size></Contents></ListBucketResult>'
+        ).encode()
+        with mock.patch.object(self.client, "_send", return_value=(fake_conn, fake_resp)), \
+             mock.patch.object(self.client, "_read", side_effect=lambda _r, _op, sink: sink(oversized_key_xml)):
+            with self.assertRaises(backup.BackupError) as raised:
+                self.client.list("backups", "gw/")
+        self.assertIn("key larger than expected", str(raised.exception))
+
+        pages = iter([
+            (
+                b'<?xml version="1.0"?><ListBucketResult><IsTruncated>true</IsTruncated>'
+                b'<Contents><Key>gw/1234567890</Key><Size>1</Size></Contents>'
+                b'<NextContinuationToken>p2</NextContinuationToken></ListBucketResult>'
+            ),
+            (
+                b'<?xml version="1.0"?><ListBucketResult><IsTruncated>false</IsTruncated>'
+                b'<Contents><Key>gw/1234567890</Key><Size>1</Size></Contents></ListBucketResult>'
+            ),
+        ])
+        with mock.patch.object(self.client, "_send", return_value=(fake_conn, fake_resp)), \
+             mock.patch.object(self.client, "_read", side_effect=lambda _r, _op, sink: sink(next(pages))):
+            with self.assertRaises(backup.BackupError) as raised:
+                self.client.list("backups", "gw/", key_bytes_limit=20)
+        self.assertIn("too many objects", str(raised.exception))
+
+        # Missing/empty <Key> and negative, underscore, signed, oversized, or non-ASCII <Size> are refused.
+        for bad_entry in (
+            b"<Contents><Size>1</Size></Contents>",
+            b"<Contents><Key></Key><Size>1</Size></Contents>",
+            b"<Contents><Key>gw/a</Key><Size>-42</Size></Contents>",
+            b"<Contents><Key>gw/a</Key><Size>1_000</Size></Contents>",
+            b"<Contents><Key>gw/a</Key><Size>+1</Size></Contents>",
+            f"<Contents><Key>gw/a</Key><Size>{1 << 63}</Size></Contents>".encode("ascii"),
+            f"<Contents><Key>gw/a</Key><Size>{'9' * 21}</Size></Contents>".encode("ascii"),
+            f"<Contents><Key>gw/a</Key><Size>{'9' * 4300}</Size></Contents>".encode("ascii"),
+            "<Contents><Key>gw/a</Key><Size>\u0661\u0662\u0663</Size></Contents>".encode("utf-8"),
+        ):
+            bad_xml = (
+                b'<?xml version="1.0"?><ListBucketResult><IsTruncated>false</IsTruncated>'
+                + bad_entry
+                + b"</ListBucketResult>"
+            )
+            with mock.patch.object(self.client, "_send", return_value=(fake_conn, fake_resp)), \
+                 mock.patch.object(self.client, "_read", side_effect=lambda _r, _op, sink: sink(bad_xml)):
+                with self.assertRaises(backup.BackupError) as raised:
+                    self.client.list("backups", "gw/")
+            self.assertIn("unreadable response", str(raised.exception))
 
 
 @unittest.skipUnless(os.environ.get("BACKUP_TEST_DATABASE_URL"), "set BACKUP_TEST_DATABASE_URL to a disposable loopback server")

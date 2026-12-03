@@ -86,6 +86,7 @@ jobs:
           context: .
           platforms: ${{ matrix.platform }}
           outputs: type=oci,dest=${{ runner.temp }}/image.tar,oci-mediatypes=true
+          build-args: CARGO_BUILD_JOBS=4
           attests: type=sbom,generator=mirror.gcr.io/docker/buildkit-syft-scanner:stable-1@sha256:ae4f3b554449e7e25548e7d8ccc029d17357348e30c6e3df01b92bc93654d6a9
           provenance: mode=max
           labels: |
