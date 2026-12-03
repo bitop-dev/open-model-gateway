@@ -1,10 +1,10 @@
 /*
  * Workspace › Files: the gateway Files API store as the dashboard sees it
  * (GET /api/v1/workspaces/{ws}/files). Same files as `GET /v1/files`: batch
- * inputs and outputs, and user files (stored now; usable in requests later).
+ * inputs and outputs, and user files.
  * Contents are never shown in the page; downloads are opaque attachments.
  */
-import { ApiError, csrfCookie, wsPath } from "./api";
+import { ApiError, csrfCookie, trackRequest, wsPath } from "./api";
 
 export type FilePurpose = "batch" | "batch_output" | "user_data" | "vision" | "assistants" | "evals";
 export type GatewayFile = { id: string; filename: string; purpose: FilePurpose; bytes: number; content_type: string | null; created_at: string; expires_at: string | null; status: "processed"; mine: boolean; via_key: boolean };
@@ -55,14 +55,18 @@ export async function uploadFile(ws: string, purpose: FilePurpose, file: File, s
   const form = new FormData();
   form.append("purpose", purpose);
   form.append("file", file, file.name);
-  let response: Response;
-  try { response = await fetch(`${wsPath(ws)}/files/upload`, { method: "POST", headers: { Accept: "application/json", "X-CSRF-Token": csrf }, body: form, credentials: "same-origin", cache: "no-store", redirect: "error", signal }); }
-  catch (error) { if (signal?.aborted) throw error; throw new ApiError(0, "network_error", "Cannot reach the gateway. Check your connection and try again."); }
-  let body: unknown; try { body = await response.json(); } catch { body = undefined; }
-  if (response.status === 401) window.dispatchEvent(new Event("omg:unauthorized"));
-  if (!response.ok) {
-    const error = body && typeof body === "object" && "error" in body && body.error && typeof body.error === "object" ? body.error as Record<string, unknown> : {};
-    throw new ApiError(response.status, typeof error.code === "string" ? error.code : "request_failed", typeof error.message === "string" ? error.message : `Upload failed (${response.status}).`, typeof error.reason === "string" ? error.reason : undefined);
-  }
-  return body as GatewayFile;
+  const tracked = trackRequest(signal);
+  try {
+    let response: Response;
+    try { response = await fetch(`${wsPath(ws)}/files/upload`, { method: "POST", headers: { Accept: "application/json", "X-CSRF-Token": csrf }, body: form, credentials: "same-origin", cache: "no-store", redirect: "error", signal: tracked.signal }); }
+    catch (error) { if (tracked.signal.aborted) throw error; throw new ApiError(0, "network_error", "Cannot reach the gateway. Check your connection and try again."); }
+    let body: unknown; try { body = await response.json(); } catch { body = undefined; }
+    tracked.signal.throwIfAborted();
+    if (response.status === 401) window.dispatchEvent(new Event("omg:unauthorized"));
+    if (!response.ok) {
+      const error = body && typeof body === "object" && "error" in body && body.error && typeof body.error === "object" ? body.error as Record<string, unknown> : {};
+      throw new ApiError(response.status, typeof error.code === "string" ? error.code : "request_failed", typeof error.message === "string" ? error.message : `Upload failed (${response.status}).`, typeof error.reason === "string" ? error.reason : undefined);
+    }
+    return body as GatewayFile;
+  } finally { tracked.release(); }
 }

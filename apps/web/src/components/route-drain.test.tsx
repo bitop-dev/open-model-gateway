@@ -1,8 +1,19 @@
-import { describe, expect, it } from "vitest";
-import { markup } from "../lib/test-fixtures";
+// @vitest-environment jsdom
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { cleanup, render, screen, waitFor, within } from "@testing-library/react";
+import userEvent from "@testing-library/user-event";
+import { QueryClientProvider } from "@tanstack/react-query";
+import { abortRequests } from "../lib/api";
+import { markup, testClient } from "../lib/test-fixtures";
 import { drainEndDefault, drainRequestUntil, drainUntil, drainView, type Drain } from "../lib/governance";
 import { ConnectionDrainPanel, RouteDrain, connectionDrainPath, deploymentDrainPath } from "./route-drain";
 import { ActionProvider } from "./ui";
+
+beforeEach(() => {
+  document.cookie = "omg_csrf=test-csrf; Path=/";
+  vi.stubGlobal("ResizeObserver", class { observe() {} unobserve() {} disconnect() {} });
+});
+afterEach(() => { cleanup(); abortRequests(); vi.unstubAllGlobals(); vi.restoreAllMocks(); });
 
 const drain = (over: Partial<Drain> = {}): Drain => ({ reason: "Replacing the GPU node", until: null, state: "active", drained_at: "2026-11-26T10:00:00Z", drained_by: { id: "u1", label: "Operator One" }, ...over });
 
@@ -58,5 +69,23 @@ describe("drain sections", () => {
     expect(html).toContain("Draining it would take out 3 enabled routes on this connection.");
     expect(html).toContain("Drain connection…");
     expect(html).toContain("Clear ended drain");
+    // Both panels wrap their content in a Stack instead of an unspaced fragment.
+    expect(html).toMatch(/^<div[^>]*--flex-gap:/);
+    const routeHtml = markup(<ActionProvider><RouteDrain id="d1" name="Route" writable={false} /></ActionProvider>, [[deploymentDrainPath("d1"), { drain: null, connection: { id: "c1", name: "Primary", drain: null }, drained: false, as_of: "2026-11-26T10:00:41Z" }]]);
+    expect(routeHtml).toMatch(/^<div[^>]*--flex-gap:/);
+  });
+  it("opens a Clear ended drain confirmation dialog with matching title, copy, and button", async () => {
+    const path = connectionDrainPath("c1");
+    const fetch = vi.fn().mockImplementation((_url: string, init?: RequestInit) => Promise.resolve(init?.method === "DELETE" ? new Response(null, { status: 204 }) : Response.json({ drain: drain({ until: "2026-11-26T09:00:00Z", state: "ended" }), routes: 3, as_of: "2026-11-26T10:00:41Z" })));
+    vi.stubGlobal("fetch", fetch);
+    const user = userEvent.setup();
+    render(<QueryClientProvider client={testClient()}><ActionProvider><ConnectionDrainPanel id="c1" name="Primary" writable /></ActionProvider></QueryClientProvider>);
+    await user.click(await screen.findByRole("button", { name: "Clear ended drain" }));
+    const dialog = await screen.findByRole("dialog", { name: "Clear ended drain · Primary" });
+    expect(dialog.textContent).not.toContain("takes new requests again at once");
+    expect(dialog.textContent).toContain("already takes new requests");
+    const submit = within(dialog).getByRole("button", { name: "Clear ended drain" });
+    await user.click(submit);
+    await waitFor(() => expect(fetch.mock.calls.some(([p, i]) => p === path && (i as RequestInit | undefined)?.method === "DELETE")).toBe(true));
   });
 });

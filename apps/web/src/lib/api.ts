@@ -17,6 +17,13 @@ export function csrfCookie(cookie: string): string | undefined {
 }
 const requests = new Set<AbortController>();
 export function abortRequests() { for (const request of requests) request.abort(); requests.clear(); }
+/** Registers an in-flight request with `abortRequests()` so sign-out and 401/403 fences abort it. */
+export function trackRequest(external?: AbortSignal): { signal: AbortSignal; release: () => void } {
+  const controller = new AbortController();
+  requests.add(controller);
+  const signal = external ? AbortSignal.any([controller.signal, external]) : controller.signal;
+  return { signal, release: () => { requests.delete(controller); } };
+}
 export type RequestOptions = ({ body?: unknown; rawJson?: never } | { body?: never; /** Byte-preserving JSON evidence; sent directly, never parsed/stringified. */ rawJson: Blob }) & { method?: "GET" | "POST" | "PUT" | "PATCH" | "DELETE"; signal?: AbortSignal; /** Extra request headers (for example `If-Match`); never a way to set `Content-Type`, `Accept` or the CSRF header, which the client always controls itself. */ headers?: Record<string, string> };
 // Relative paths, browser Origin, exact CSRF cookie, no redirects or response cache.
 export async function api<T>(path: string, options: RequestOptions = {}): Promise<T> {
