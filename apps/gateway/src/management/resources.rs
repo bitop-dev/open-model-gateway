@@ -192,8 +192,9 @@ pub(crate) async fn platform_write(
 /// [`platform_write`]'s role check alone, with no admin-token revalidation
 /// and no lock: for the handful of exception call sites
 /// (governance/policies.rs `lock_scope`, catalogs.rs `change_model`,
-/// members.rs `manual_member`/`unset_member`) that must instead merge
-/// [`owner_scope`] into their own later `governance::locks::exclusive` call
+/// members.rs `manual_member`/`unset_member`, directory.rs `user_write_tx`)
+/// that must instead merge [`owner_scope`] into their own later
+/// `governance::locks::exclusive` call
 /// -- taking the owner's user-scope lock here, early, would be acquired
 /// before a Type/Workspace scope those sites lock afterward (violating the
 /// canonical Type<Workspace<User<Lineage order, `docs/governance.md`), or

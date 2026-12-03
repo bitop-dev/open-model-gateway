@@ -895,3 +895,156 @@ async fn a_key_remove_decision_needs_the_lineage_revoked(pool: PgPool) {
         .await;
     assert!(own.is_err());
 }
+
+#[dbtest::test]
+async fn platform_admin_cannot_probe_key_ownership_or_insert_bogus_assignment_via_assign(
+    pool: PgPool,
+) {
+    let f = fixture(&pool).await;
+    // Give the Platform Admin a key in the Team alongside another member's key
+    // and a service account key so we can compare every assign response.
+    member(&pool, f.team, f.admin.user_id, "member").await;
+    let admin_key = named_key(
+        &f,
+        &f.admin,
+        f.team,
+        json!({"name":"admin-own-key","expires_in_days":30}),
+    )
+    .await;
+    let (member_key, service_key) = team_keys(&f).await;
+
+    let (status, c) = start(
+        &f,
+        json!({"name":"Keys & Members","subjects":["workspace_keys","workspace_memberships"]}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{c}");
+    let admin_key_item = key_item(&pool, &c, admin_key).await;
+    let member_key_item = key_item(&pool, &c, member_key).await;
+    let service_key_item = key_item(&pool, &c, service_key).await;
+    let admin_membership_item: Uuid = sqlx::query_scalar(
+        "SELECT id FROM access_review_items \
+         WHERE campaign_id=$1 AND subject_kind='workspace_membership' AND user_id=$2",
+    )
+    .bind(id(&c))
+    .bind(f.admin.user_id)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+
+    // Open campaign: assigning any reviewer to a key item must return identical
+    // `access_review_reviewer_ineligible` whether the caller holds the key or not.
+    for item in [admin_key_item, member_key_item, service_key_item] {
+        for reviewer in [f.owner.user_id, f.admin.user_id] {
+            let (status, body) = call(
+                &f.s,
+                &f.admin,
+                "POST",
+                &format!("{REVIEWS}/{}/items/{item}/reviewer", id(&c)),
+                json!({"user_id": reviewer}),
+            )
+            .await;
+            assert_eq!(
+                (status, reason(&body)),
+                (
+                    StatusCode::CONFLICT,
+                    Some("access_review_reviewer_ineligible")
+                ),
+                "key item {item} must not leak ownership when assigning {reviewer}"
+            );
+        }
+    }
+
+    // Open campaign: clearing (`{"user_id": null}`) on any key item (including
+    // the caller's own key) returns the redacted item and inserts NO row into
+    // `access_review_assignments` and NO `access_review.reviewer_assigned` audit row.
+    for item in [admin_key_item, member_key_item, service_key_item] {
+        let (status, row) = call(
+            &f.s,
+            &f.admin,
+            "POST",
+            &format!("{REVIEWS}/{}/items/{item}/reviewer", id(&c)),
+            json!({"user_id": null}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "clear key item {item}: {row}");
+        assert!(row["key_name"].is_null() && row["user_id"].is_null() && row["email"].is_null());
+    }
+    let assignment_rows: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM access_review_assignments WHERE item_id = ANY($1)",
+    )
+    .bind([admin_key_item, member_key_item, service_key_item])
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        assignment_rows, 0,
+        "clearing a key item must never insert an assignment row"
+    );
+    let assignment_audits: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM audit_events \
+         WHERE action='access_review.reviewer_assigned' AND resource_id = ANY($1)",
+    )
+    .bind([admin_key_item, member_key_item, service_key_item])
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        assignment_audits, 0,
+        "clearing a key item must not emit an assignment audit event"
+    );
+
+    // Non-key own access on an open campaign is still refused with `access_review_own_access`.
+    let (status, body) = call(
+        &f.s,
+        &f.admin,
+        "POST",
+        &format!(
+            "{REVIEWS}/{}/items/{admin_membership_item}/reviewer",
+            id(&c)
+        ),
+        json!({"user_id": f.owner.user_id}),
+    )
+    .await;
+    assert_eq!(
+        (status, reason(&body)),
+        (StatusCode::CONFLICT, Some("access_review_own_access"))
+    );
+
+    // Closed campaign: every item (including the caller's own key and own
+    // membership, and both assign and clear) returns `access_review_closed`.
+    let (status, _) = call(
+        &f.s,
+        &f.admin,
+        "POST",
+        &format!("{REVIEWS}/{}/close", id(&c)),
+        Value::Null,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    for item in [
+        admin_key_item,
+        member_key_item,
+        service_key_item,
+        admin_membership_item,
+    ] {
+        for payload in [
+            json!({"user_id": f.owner.user_id}),
+            json!({"user_id": null}),
+        ] {
+            let (status, body) = call(
+                &f.s,
+                &f.admin,
+                "POST",
+                &format!("{REVIEWS}/{}/items/{item}/reviewer", id(&c)),
+                payload,
+            )
+            .await;
+            assert_eq!(
+                (status, reason(&body)),
+                (StatusCode::CONFLICT, Some("access_review_closed")),
+                "closed campaign must answer access_review_closed for {item}"
+            );
+        }
+    }
+}

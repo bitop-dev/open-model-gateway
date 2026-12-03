@@ -6,3 +6,13 @@
 pub(crate) fn chars_at_most(s: &str, max: usize) -> bool {
     s.chars().nth(max).is_none()
 }
+
+/// Email shape shared by sign-in, SCIM, directory management and bootstrap:
+/// at most 320 characters, one `@` with non-empty local and domain parts,
+/// and no whitespace or control characters.
+pub(crate) fn email_valid(s: &str) -> bool {
+    chars_at_most(s, 320)
+        && s.split('@').count() == 2
+        && s.split('@').all(|part| !part.is_empty())
+        && !s.chars().any(|c| c.is_whitespace() || c.is_control())
+}
