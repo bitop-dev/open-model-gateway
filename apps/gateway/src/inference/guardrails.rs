@@ -11,8 +11,7 @@
 //! `gateway_guardrail_decisions_total`; the text is dropped as soon as the
 //! decision is made. Scans that leave the async workers take bounded,
 //! per-workspace scan slots (`guardrails::limits`).
-use std::collections::HashMap;
-use std::sync::{Arc, LazyLock, Mutex};
+use std::sync::Arc;
 
 use uuid::Uuid;
 
@@ -37,10 +36,12 @@ pub(super) fn model_stage_busy_retries(workspace: uuid::Uuid) -> usize {
         .unwrap_or(0)
 }
 
+mod load;
 mod model_stage;
 use crate::guardrails::policy::{Workload, compose};
 use crate::guardrails::stored::{self, Heads};
 use crate::store::Store;
+use load::Load;
 pub use model_stage::DetectorParent;
 
 /// What the engine records for one request's decision.
@@ -67,49 +68,6 @@ pub struct GuardrailRecord<'a> {
 pub struct CachedPolicy {
     heads: Heads,
     policy: Arc<Policy>,
-}
-
-/// One compile per workspace at a time on this replica: concurrent misses
-/// wait for it instead of compiling copies.
-static LOADS: LazyLock<Mutex<HashMap<Uuid, Arc<tokio::sync::Mutex<()>>>>> =
-    LazyLock::new(Default::default);
-
-/// Holds a workspace's load lock; the map entry goes with its last holder or
-/// waiter (an entry a dropped waiter leaves behind goes with the workspace's
-/// next load).
-struct Load {
-    workspace: Uuid,
-    lock: Arc<tokio::sync::Mutex<()>>,
-    held: Option<tokio::sync::OwnedMutexGuard<()>>,
-}
-impl Load {
-    async fn enter(workspace: Uuid) -> Self {
-        let lock = {
-            let mut loads = LOADS
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            Arc::clone(loads.entry(workspace).or_default())
-        };
-        let mut load = Self {
-            workspace,
-            lock,
-            held: None,
-        };
-        load.held = Some(Arc::clone(&load.lock).lock_owned().await);
-        load
-    }
-}
-impl Drop for Load {
-    fn drop(&mut self) {
-        self.held = None;
-        let mut loads = LOADS
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        // Only the map and this holder: nobody else waits for it.
-        if Arc::strong_count(&self.lock) == 2 {
-            loads.remove(&self.workspace);
-        }
-    }
 }
 
 /// Inputs above this many bytes, and any input a custom pattern scans (its
@@ -474,45 +432,59 @@ impl super::Engine {
         tokio::time::timeout_at(deadline, async {
             let policy = self.repository.guardrails(principal.workspace_id).await?;
             let mut output = self.output_watch(&policy);
-            // Output held until it is checked (a block rule): its first
-            // chunk before any attempt is sent.
-            self.hold_output(output.as_mut(), principal, streamed)?;
-            if !policy.applies_to(Workload::Generation) {
-                return Ok((request, Unadmitted::new(None), output, false));
-            }
-            if self.per_key_bound {
-                throttled(principal)?;
-            }
-            let input = Some(crate::guardrails::enforce::chat_inspection(&request));
-            let mut decision = self
-                .decided(principal, &policy, Workload::Generation, input)
-                .await?;
-            let request = if decision.refusal.is_none() && decision.redact {
-                let (request, redaction) = self.redacted(principal, &policy, request).await?;
-                decision = decision.rewritten(&policy, redaction);
-                request
+            let (request, unadmitted, local) = if !policy.applies_to(Workload::Generation) {
+                self.hold_output(output.as_mut(), principal, streamed)?;
+                (request, Unadmitted::new(None), false)
             } else {
-                request
+                if self.per_key_bound {
+                    throttled(principal)?;
+                }
+                let input = if policy.has_patterns(Workload::Generation) {
+                    Some(crate::guardrails::enforce::chat_inspection(&request))
+                } else {
+                    Some(Inspection::uninspectable(
+                        crate::guardrails::enforce::chat_uninspectable(&request),
+                    ))
+                };
+                let mut decision = self
+                    .decided(principal, &policy, Workload::Generation, input)
+                    .await?;
+                let request = if decision.refusal.is_none() && decision.redact {
+                    let (request, redaction) = self.redacted(principal, &policy, request).await?;
+                    decision = decision.rewritten(&policy, redaction);
+                    request
+                } else {
+                    request
+                };
+                // The model rules decide on the request as it would be sent: a
+                // value a redact rule replaced never reaches a detector model
+                // either. A token count is never judged (`count_unjudged`).
+                let counting = operation == COUNT_OPERATION;
+                let local = counting && decision.count_unjudged(&policy, !request.has_images());
+                let texts = (!counting)
+                    .then(|| crate::guardrails::enforce::ModelTexts::of_chat(&policy, &request));
+                let stage = ModelStage {
+                    parent: request_id,
+                    workload: Workload::Generation,
+                    deadline,
+                };
+                let denial = self
+                    .model_stage(principal, &policy, stage, texts.as_ref(), &mut decision)
+                    .await;
+                // Output held until it is checked (a block rule): its first chunk
+                // is reserved only after input guardrails pass (so blocked inputs
+                // return their input refusal and judge calls do not hold output
+                // budget) and before `recorded` (so a full budget writes no
+                // redaction/monitor rows and does not trip the per-key throttle).
+                if decision.refusal.is_none() && denial.is_none() {
+                    self.hold_output(output.as_mut(), principal, streamed)?;
+                }
+                let unadmitted = self.recorded(principal, facts, decision).await?;
+                if let Some(denial) = denial {
+                    return Err(denial);
+                }
+                (request, unadmitted, local)
             };
-            // The model rules decide on the request as it would be sent: a
-            // value a redact rule replaced never reaches a detector model
-            // either. A token count is never judged (`count_unjudged`).
-            let counting = operation == COUNT_OPERATION;
-            let local = counting && decision.count_unjudged(&policy, !request.has_images());
-            let texts = (!counting)
-                .then(|| crate::guardrails::enforce::ModelTexts::of_chat(&policy, &request));
-            let stage = ModelStage {
-                parent: request_id,
-                workload: Workload::Generation,
-                deadline,
-            };
-            let denial = self
-                .model_stage(principal, &policy, stage, texts.as_ref(), &mut decision)
-                .await;
-            let unadmitted = self.recorded(principal, facts, decision).await?;
-            if let Some(denial) = denial {
-                return Err(denial);
-            }
             Ok((request, unadmitted, output, local))
         })
         .await
@@ -578,9 +550,12 @@ impl super::Engine {
     }
 
     /// The scan slots a policy's scans take: the local pool when a local
-    /// layer's writer chose custom patterns or personal data.
-    fn slots(policy: &crate::guardrails::enforce::Policy) -> &'static Arc<limits::ScanSlots> {
-        if policy.has_local_custom() || policy.has_local_personal() {
+    /// layer's writer chose custom patterns or personal data for `workload`.
+    fn slots(
+        policy: &crate::guardrails::enforce::Policy,
+        workload: Workload,
+    ) -> &'static Arc<limits::ScanSlots> {
+        if policy.has_local_for(workload) {
             &LOCAL_SCANS
         } else {
             &SHARED_SCANS
@@ -595,16 +570,25 @@ impl super::Engine {
         workload: Workload,
         input: Option<Inspection<'_>>,
     ) -> Result<Decision, InferenceError> {
+        // Without any runnable pattern rule for `workload`, `decide` only
+        // checks uninspectable attachments and unrunnable rules: never take
+        // scan slots or deep-clone text into `spawn_blocking`.
+        if !policy.has_patterns(workload) {
+            return Ok(policy.decide(workload, input.as_ref()));
+        }
         Ok(match input {
             // Off the async workers, in a bounded slot that moves into the
             // scan (held until the scan ends even when the request is
             // dropped). No slot in time: every rule is unavailable.
             Some(input)
                 if input.len() > LARGE_INPUT
-                    || policy.has_custom()
-                    || (policy.has_personal() && input.len() > PERSONAL_INLINE) =>
+                    || policy.has_custom_for(workload)
+                    || (policy.has_personal_for(workload) && input.len() > PERSONAL_INLINE) =>
             {
-                match Self::slots(policy).acquire(principal.workspace_id).await {
+                match Self::slots(policy, workload)
+                    .acquire(principal.workspace_id)
+                    .await
+                {
                     Ok(slot) => {
                         let owned = input.into_owned();
                         let policy = Arc::clone(policy);
@@ -631,7 +615,10 @@ impl super::Engine {
         request: super::types::ChatRequest,
     ) -> Result<(super::types::ChatRequest, Decision), InferenceError> {
         // No slot in time: refused as busy, like the decision's own scan.
-        let Ok(slot) = Self::slots(policy).acquire(principal.workspace_id).await else {
+        let Ok(slot) = Self::slots(policy, Workload::Generation)
+            .acquire(principal.workspace_id)
+            .await
+        else {
             crate::metrics::METRICS.guardrail_unscanned("no_slot");
             return Err(InferenceError::GuardrailUnavailable);
         };

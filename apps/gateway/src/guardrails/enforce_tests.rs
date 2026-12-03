@@ -952,3 +952,137 @@ fn personal_data_after_a_failed_candidate_is_blocked() {
         );
     }
 }
+
+#[test]
+fn chat_uninspectable_matches_chat_inspection_across_attachments() {
+    use crate::inference::types::{
+        ChatRequest, Content, DocumentInput, ImageInput, ImageType, Message, MessagesOptions,
+        Part as Piece, Role,
+    };
+    use serde_json::json;
+
+    let base = || ChatRequest {
+        messages_options: None,
+        model: "m".into(),
+        messages: vec![Message {
+            role: Role::User,
+            content: Some(Content::Text("hello".into())),
+            tool_calls: Vec::new(),
+            tool_call_id: None,
+            tool_result_is_error: false,
+        }],
+        tools: std::sync::Arc::new(Vec::new()),
+        tool_choice: None,
+        temperature: None,
+        max_output_tokens: None,
+        stream: false,
+    };
+
+    let cases: Vec<(&str, ChatRequest, bool)> = vec![
+        ("plain text", base(), false),
+        (
+            "canonical image",
+            {
+                let mut r = base();
+                r.messages[0].content = Some(Content::Parts(vec![Piece::Image(ImageInput::new(
+                    "data:image/png;base64,AA==".into(),
+                    ImageType::Png,
+                    None,
+                    2,
+                    None,
+                ))]));
+                r
+            },
+            true,
+        ),
+        (
+            "canonical document",
+            {
+                let mut r = base();
+                r.messages[0].content = Some(Content::Parts(vec![Piece::Document(
+                    DocumentInput::new(format!("{}AA==", DocumentInput::PREFIX), 2, 1),
+                )]));
+                r
+            },
+            true,
+        ),
+        (
+            "native text document",
+            {
+                let mut r = base();
+                r.messages_options = Some(std::sync::Arc::new(MessagesOptions {
+                    native_messages: vec![json!({
+                        "role": "user",
+                        "content": [{"type": "document", "source": {"type": "text", "data": "ok"}}]
+                    })],
+                    ..Default::default()
+                }));
+                r
+            },
+            false,
+        ),
+        (
+            "native base64 document",
+            {
+                let mut r = base();
+                r.messages_options = Some(std::sync::Arc::new(MessagesOptions {
+                    native_messages: vec![json!({
+                        "role": "user",
+                        "content": [{"type": "document", "source": {"type": "base64", "data": "AA=="}}]
+                    })],
+                    ..Default::default()
+                }));
+                r
+            },
+            true,
+        ),
+        (
+            "native tool_result image",
+            {
+                let mut r = base();
+                r.messages_options = Some(std::sync::Arc::new(MessagesOptions {
+                    native_messages: vec![json!({
+                        "role": "user",
+                        "content": [{"type": "tool_result", "content": [{"type": "image"}]}]
+                    })],
+                    ..Default::default()
+                }));
+                r
+            },
+            true,
+        ),
+        (
+            "native system image",
+            {
+                let mut r = base();
+                r.messages_options = Some(std::sync::Arc::new(MessagesOptions {
+                    system: Some(json!([{"type": "image"}])),
+                    ..Default::default()
+                }));
+                r
+            },
+            true,
+        ),
+        (
+            "native history_thinking audio",
+            {
+                let mut r = base();
+                r.messages_options = Some(std::sync::Arc::new(MessagesOptions {
+                    history_thinking: vec![json!({"type": "audio"})],
+                    ..Default::default()
+                }));
+                r
+            },
+            true,
+        ),
+    ];
+
+    for (name, req, expected) in cases {
+        assert_eq!(chat_uninspectable(&req), expected, "{name}");
+        assert_eq!(
+            chat_uninspectable(&req),
+            chat_inspection(&req).uninspectable,
+            "{name} must match chat_inspection"
+        );
+    }
+}

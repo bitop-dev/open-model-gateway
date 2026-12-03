@@ -1948,3 +1948,158 @@ async fn a_fail_open_release_hands_off_its_copy_at_the_deadline() {
         "once"
     );
 }
+
+/// A blocked input must refuse as `InputBlocked` even when the held-output
+/// budget is full: held-output budget is reserved only after input
+/// guardrails pass. A clean streamed request still refuses as `Unavailable`
+/// when the budget is full.
+#[tokio::test]
+async fn blocked_input_returns_input_blocked_when_held_output_is_full() {
+    use crate::guardrails::enforce::RefusalKind;
+    use crate::guardrails::policy::{
+        Category, Detector, DetectorKind, Entry, InputAction, Layer, OnError, OutputMode,
+        Protection, RedactScope, Rule, RuleSet, StoredRule, Uninspectable, Workload, compose,
+    };
+    let rule = Rule {
+        name: "R".into(),
+        protection: Protection::Custom,
+        detector: Detector {
+            kind: DetectorKind::Pattern,
+            categories: [Category::Custom].into_iter().collect(),
+            patterns: vec!["BLOCK-ME-[0-9]{4}".into()],
+            kinds: Default::default(),
+            reference: None,
+            scope: None,
+            rubric: None,
+        },
+        input_action: InputAction::Block,
+        redact_scope: RedactScope::UserText,
+        output_mode: OutputMode::Block,
+        threshold: None,
+        on_error: OnError::FailClosed,
+        timeout_ms: None,
+        workloads: [Workload::Generation].into_iter().collect(),
+        uninspectable: Uninspectable::Deny,
+    };
+    let set = RuleSet {
+        id: Uuid::now_v7(),
+        layer: Layer::TypeDefault,
+        revision: 1,
+        local_only: Some(false),
+        rules: vec![StoredRule {
+            id: Uuid::now_v7(),
+            entry: Entry::Rule(Box::new(rule)),
+        }],
+    };
+    let mut limits = EngineLimits::default();
+    limits.guardrail_output.held_output_bytes = crate::guardrails::limits::HELD_CHUNK;
+    let (engine, repository, _) = fixture(Mode::Stream, limits);
+    *repository.guardrails.lock().unwrap() = Arc::new(crate::guardrails::enforce::Policy::compile(
+        &compose(Some(&set), None),
+    ));
+    let p = principal();
+    let _held = engine
+        .held_output
+        .reserve(p.workspace_id)
+        .expect("single chunk available");
+
+    let mut blocked_req = request(true);
+    blocked_req.messages[0].content = Some(Content::Text("please BLOCK-ME-1234 now".into()));
+    let err = match engine.execute(p, blocked_req, Uuid::new_v4()).await {
+        Ok(_) => panic!("blocked input must be refused"),
+        Err(err) => err,
+    };
+    assert!(
+        matches!(
+            err,
+            InferenceError::Guardrail(r) if r.kind == RefusalKind::InputBlocked && !r.output
+        ),
+        "expected InputBlocked, got {err:?}"
+    );
+
+    let clean_req = request(true);
+    let err = match engine.execute(p, clean_req, Uuid::new_v4()).await {
+        Ok(_) => panic!("clean streamed request must fail when held output is full"),
+        Err(err) => err,
+    };
+    assert!(
+        matches!(
+            err,
+            InferenceError::Guardrail(r) if r.kind == RefusalKind::Unavailable && !r.output
+        ),
+        "expected Unavailable (held_full), got {err:?}"
+    );
+}
+
+#[tokio::test]
+async fn redact_plus_fail_closed_output_block_writes_no_rows_or_throttle_when_held_output_is_full()
+{
+    use crate::guardrails::enforce::RefusalKind;
+    use crate::guardrails::policy::{
+        Category, Detector, DetectorKind, Entry, InputAction, Kind, Layer, OnError, OutputMode,
+        Protection, RedactScope, Rule, RuleSet, StoredRule, Uninspectable, Workload, compose,
+    };
+    let rule = Rule {
+        name: "R".into(),
+        protection: Protection::PersonalData,
+        detector: Detector {
+            kind: DetectorKind::Pattern,
+            categories: [Category::PersonalData].into_iter().collect(),
+            patterns: Vec::new(),
+            kinds: [Kind::Email].into_iter().collect(),
+            reference: None,
+            scope: None,
+            rubric: None,
+        },
+        input_action: InputAction::Redact,
+        redact_scope: RedactScope::UserText,
+        output_mode: OutputMode::Block,
+        threshold: None,
+        on_error: OnError::FailClosed,
+        timeout_ms: None,
+        workloads: [Workload::Generation].into_iter().collect(),
+        uninspectable: Uninspectable::Deny,
+    };
+    let set = RuleSet {
+        id: Uuid::now_v7(),
+        layer: Layer::TypeDefault,
+        revision: 1,
+        local_only: Some(false),
+        rules: vec![StoredRule {
+            id: Uuid::now_v7(),
+            entry: Entry::Rule(Box::new(rule)),
+        }],
+    };
+    let mut limits = EngineLimits::default();
+    limits.guardrail_output.held_output_bytes = crate::guardrails::limits::HELD_CHUNK;
+    let (mut engine, repository, _) = fixture(Mode::Stream, limits);
+    engine.per_key_bound = true;
+    *repository.guardrails.lock().unwrap() = Arc::new(crate::guardrails::enforce::Policy::compile(
+        &compose(Some(&set), None),
+    ));
+    let p = principal();
+    let _held = engine
+        .held_output
+        .reserve(p.workspace_id)
+        .expect("single chunk available");
+
+    for attempt in 0..(crate::guardrails::limits::RECORDED_PER_MINUTE + 2) {
+        let mut req = request(true);
+        req.messages[0].content = Some(Content::Text("mail alice@acme-corp.io".into()));
+        let err = match engine.execute(p, req, Uuid::new_v4()).await {
+            Ok(_) => panic!("held_full request must be refused"),
+            Err(err) => err,
+        };
+        assert!(
+            matches!(
+                err,
+                InferenceError::Guardrail(r) if r.kind == RefusalKind::Unavailable && !r.output
+            ),
+            "attempt {attempt}: expected Unavailable (not throttled), got {err:?}"
+        );
+    }
+    assert!(
+        repository.guardrail_events.lock().unwrap().is_empty(),
+        "held_full refusal must not persist Action::Redacted rows"
+    );
+}

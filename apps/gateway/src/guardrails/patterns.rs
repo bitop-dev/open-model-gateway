@@ -96,6 +96,15 @@ pub fn compile(pattern: &str) -> Option<CustomRegex> {
 /// Compile one custom pattern within `limit`. The byte limit is checked
 /// before anything parses the pattern, so parsing is bounded too.
 pub fn compile_within(pattern: &str, limit: Limit) -> Option<CustomRegex> {
+    compile_within_with_reach(pattern, limit).map(|(regex, _)| regex)
+}
+
+/// Compile one custom pattern within `limit`, also returning its bounded
+/// maximum match length (`None` when unbounded) from the same HIR parse.
+pub(crate) fn compile_within_with_reach(
+    pattern: &str,
+    limit: Limit,
+) -> Option<(CustomRegex, Option<usize>)> {
     // PostgreSQL text cannot hold NUL, so such a pattern is never storable.
     if pattern.is_empty()
         || pattern.len() > super::policy::MAX_PATTERN_BYTES
@@ -103,6 +112,15 @@ pub fn compile_within(pattern: &str, limit: Limit) -> Option<CustomRegex> {
     {
         return None;
     }
+    let hir = parsed(pattern)?;
+    let props = hir.properties();
+    // A pattern that can match the empty string matches at every position:
+    // it finds nothing and costs a scan of every byte, so it is refused
+    // before compiling the full regex.
+    if props.minimum_len() == Some(0) {
+        return None;
+    }
+    let max_len = props.maximum_len();
     let regex = meta::Builder::new()
         .configure(
             meta::Config::new()
@@ -111,20 +129,9 @@ pub fn compile_within(pattern: &str, limit: Limit) -> Option<CustomRegex> {
                 .nfa_size_limit(Some(limit.program()))
                 .hybrid_cache_capacity(limit.dfa()),
         )
-        .syntax(syntax::Config::new().utf8(true).nest_limit(NEST_LIMIT))
-        .build(pattern)
+        .build_from_hir(&hir)
         .ok()?;
-    // A pattern that can match the empty string matches at every position:
-    // it finds nothing and costs a scan of every byte, so it is refused.
-    let empty = regex_syntax::ParserBuilder::new()
-        .nest_limit(NEST_LIMIT)
-        .build()
-        .parse(pattern)
-        .ok()?
-        .properties()
-        .minimum_len()
-        == Some(0);
-    (!empty).then_some(regex)
+    Some((regex, max_len))
 }
 
 /// The longest match a pattern can make, in bytes, when that is bounded
@@ -140,11 +147,11 @@ fn parsed(pattern: &str) -> Option<regex_syntax::hir::Hir> {
     if pattern.len() > super::policy::MAX_PATTERN_BYTES {
         return None;
     }
-    regex_syntax::ParserBuilder::new()
-        .nest_limit(NEST_LIMIT)
-        .build()
-        .parse(pattern)
-        .ok()
+    syntax::parse_with(
+        pattern,
+        &syntax::Config::new().utf8(true).nest_limit(NEST_LIMIT),
+    )
+    .ok()
 }
 
 /// Whether a pattern compiles within a local layer's limits.
@@ -212,5 +219,34 @@ mod tests {
             !valid(&format!("{}a{}", "(".repeat(70), ")".repeat(70))),
             "nesting"
         );
+    }
+
+    #[test]
+    fn zero_min_len_rejected_before_compile_and_single_parse_preserves_reach_and_bounds() {
+        use regex_automata::Input;
+
+        // Patterns that can match empty are rejected at HIR analysis even if
+        // their body would exceed NFA limits when compiled.
+        for empty in [r"(?:\w{1000}\w{1000})?", r"(?:\w{500})*", r"\w{1000}|"] {
+            assert!(compile_within_with_reach(empty, Limit::Local).is_none());
+            assert!(compile_within_with_reach(empty, Limit::Platform).is_none());
+        }
+
+        // Single-parse compile reports the same maximum length as `reach`.
+        for (pattern, expected_reach) in [
+            (r"ACME-[0-9]{4}", Some(9)),
+            (r"(?:foo|foobar)", Some(6)),
+            (r"ACME-[0-9]+", None),
+        ] {
+            let (re, max_len) = compile_within_with_reach(pattern, Limit::Local).unwrap();
+            assert_eq!(max_len, expected_reach, "{pattern}");
+            assert_eq!(reach(pattern), expected_reach, "{pattern}");
+            assert!(re.is_match(Input::new("ACME-1234 foo")));
+        }
+
+        // Compiled regex still honors true haystack bounds with `Input::span`.
+        let re = compile_within(r"secret$", Limit::Local).unwrap();
+        assert!(re.find(Input::new("secret tail").span(0..6)).is_none());
+        assert!(re.find(Input::new("tail secret").span(5..11)).is_some());
     }
 }

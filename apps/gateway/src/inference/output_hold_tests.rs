@@ -191,3 +191,83 @@ async fn a_pending_check_waits_for_a_place_until_its_deadline() {
         "a held check still enters"
     );
 }
+
+/// `gone_for` waits on `tokio::sync::Notify` without polling while the client
+/// stays connected, wakes immediately when `mark_left` is called, and handles
+/// a disconnect recorded before `gone_for` is first polled.
+#[tokio::test(start_paused = true)]
+async fn gone_for_wakes_on_notify_without_polling() {
+    use std::future::Future;
+    use std::pin::Pin;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::task::{Context, Poll};
+    use std::time::Duration;
+
+    struct CountPolls<F> {
+        inner: F,
+        polls: Arc<AtomicUsize>,
+    }
+    impl<F: Future + Unpin> Future for CountPolls<F> {
+        type Output = F::Output;
+        fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+            self.polls.fetch_add(1, Ordering::Relaxed);
+            Pin::new(&mut self.inner).poll(cx)
+        }
+    }
+
+    assert!(!Audience::default().is_watched());
+    assert!(!Audience::default().left());
+    assert!(!Audience::gone().is_watched());
+    assert!(Audience::gone().left());
+
+    let audience = Audience::watched();
+    assert!(audience.is_watched());
+    assert!(!audience.left());
+
+    let polls = Arc::new(AtomicUsize::new(0));
+    let watched = audience.clone();
+    let polls_task = Arc::clone(&polls);
+    let task = tokio::spawn(async move {
+        let fut = Box::pin(super::super::output_check::gone_for(
+            &watched,
+            Duration::from_secs(5),
+        ));
+        CountPolls {
+            inner: fut,
+            polls: polls_task,
+        }
+        .await;
+    });
+
+    // Advance 10 seconds while connected: no 40 Hz polling wakeups occur.
+    tokio::time::advance(Duration::from_secs(10)).await;
+    tokio::task::yield_now().await;
+    assert_eq!(polls.load(Ordering::Relaxed), 1, "parked on Notify only");
+    assert!(!task.is_finished());
+
+    // Client disconnects: wakes immediately and finishes after exact `bound`.
+    let disconnected_at = tokio::time::Instant::now();
+    audience.mark_left();
+    assert!(audience.left());
+    tokio::task::yield_now().await;
+    assert!(!task.is_finished());
+
+    tokio::time::advance(Duration::from_secs(5)).await;
+    task.await.unwrap();
+    assert_eq!(
+        tokio::time::Instant::now() - disconnected_at,
+        Duration::from_secs(5)
+    );
+    assert!(
+        polls.load(Ordering::Relaxed) <= 4,
+        "expected no timer polling, got {} polls",
+        polls.load(Ordering::Relaxed)
+    );
+
+    // Disconnect before `gone_for` is ever polled never misses the wakeup.
+    let already_left = Audience::watched();
+    already_left.mark_left();
+    let before = tokio::time::Instant::now();
+    super::super::output_check::gone_for(&already_left, Duration::from_secs(2)).await;
+    assert_eq!(tokio::time::Instant::now() - before, Duration::from_secs(2));
+}
