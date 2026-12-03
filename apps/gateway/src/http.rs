@@ -308,7 +308,7 @@ async fn admit_text_image_body(
         return next.run(Request::from_parts(parts, body)).await;
     }
     let body = axum::body::Body::new(read_deadline::ReadDeadline::with_limits(
-        axum::body::Body::new(http_body_util::Limited::new(body, TEXT_BODY_BYTES)),
+        body,
         read_deadline::ReadLimits::SMALL,
     ));
     match json_structure::measured(parts, body, TEXT_BODY_BYTES).await {
@@ -451,6 +451,8 @@ fn job_routes(store: &Store) -> Router<Store> {
     };
     let file_bytes = crate::filestore::upload::limits().body_bytes();
     let small = 2 * 1024 * 1024;
+    let small_cap =
+        |route: MethodRouter<Store>| cap(small, read_deadline::ReadLimits::SMALL, route);
     Router::new()
         .route(
             "/v1/videos",
@@ -464,20 +466,9 @@ fn job_routes(store: &Store) -> Router<Store> {
         )
         .route(
             "/v1/videos/{id}",
-            cap(
-                small,
-                read_deadline::ReadLimits::SMALL,
-                get(videos::retrieve).delete(videos::delete),
-            ),
+            small_cap(get(videos::retrieve).delete(videos::delete)),
         )
-        .route(
-            "/v1/videos/{id}/content",
-            cap(
-                small,
-                read_deadline::ReadLimits::SMALL,
-                get(videos::content),
-            ),
-        )
+        .route("/v1/videos/{id}/content", small_cap(get(videos::content)))
         // Gateway-owned Files API on the encrypted file store (docs/files-api.md).
         .route(
             "/v1/files",
@@ -489,40 +480,15 @@ fn job_routes(store: &Store) -> Router<Store> {
         )
         .route(
             "/v1/files/{id}",
-            cap(
-                small,
-                read_deadline::ReadLimits::SMALL,
-                get(files::retrieve).delete(files::delete),
-            ),
+            small_cap(get(files::retrieve).delete(files::delete)),
         )
-        .route(
-            "/v1/files/{id}/content",
-            cap(small, read_deadline::ReadLimits::SMALL, get(files::content)),
-        )
+        .route("/v1/files/{id}/content", small_cap(get(files::content)))
         .route(
             "/v1/batches",
-            cap(
-                small,
-                read_deadline::ReadLimits::SMALL,
-                json_post(batches::create, small, false).get(batches::list),
-            ),
+            small_cap(json_post(batches::create, small, false).get(batches::list)),
         )
-        .route(
-            "/v1/batches/{id}",
-            cap(
-                small,
-                read_deadline::ReadLimits::SMALL,
-                get(batches::retrieve),
-            ),
-        )
-        .route(
-            "/v1/batches/{id}/cancel",
-            cap(
-                small,
-                read_deadline::ReadLimits::SMALL,
-                post(batches::cancel),
-            ),
-        )
+        .route("/v1/batches/{id}", small_cap(get(batches::retrieve)))
+        .route("/v1/batches/{id}/cancel", small_cap(post(batches::cancel)))
         .route_layer(middleware::from_fn(client_labels))
         .route_layer(middleware::from_fn_with_state(store.clone(), authenticate))
 }
