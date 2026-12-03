@@ -6,6 +6,7 @@ use crate::{
 };
 use gateway_datetime_compat::{SignedDuration, UtcInstant};
 use sqlx::PgPool;
+use std::collections::BTreeMap;
 
 async fn deployment(pool: &PgPool, id: Uuid) -> Deployment {
     sqlx::query_as("SELECT d.id,p.provider,d.upstream_model,p.credential_ref,p.endpoint,p.region,m.supported_protocols FROM deployments d JOIN provider_connections p ON p.id=d.provider_connection_id JOIN models m ON m.id=d.model_id WHERE d.id=$1")
