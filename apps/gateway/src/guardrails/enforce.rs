@@ -13,7 +13,6 @@
 use std::cell::OnceCell;
 use std::collections::BTreeSet;
 
-use serde_json::Value;
 use uuid::Uuid;
 
 use super::detector::{Budget, DetectContext, Detector, Findings, Inspection, Part};
@@ -156,6 +155,34 @@ impl Policy {
     /// is not even collected).
     pub fn applies_to(&self, workload: Workload) -> bool {
         self.rules.iter().any(|r| r.workloads.contains(&workload))
+    }
+    /// Whether any runnable pattern rule applies to `workload` (otherwise
+    /// pattern inspection and scan slots are skipped).
+    pub fn has_patterns(&self, workload: Workload) -> bool {
+        self.rules
+            .iter()
+            .any(|r| r.workloads.contains(&workload) && r.detector.is_some())
+    }
+    /// Whether any runnable pattern rule for `workload` scans custom patterns.
+    pub fn has_custom_for(&self, workload: Workload) -> bool {
+        self.rules
+            .iter()
+            .any(|r| r.workloads.contains(&workload) && r.detector.is_some() && r.custom)
+    }
+    /// Whether any runnable pattern rule for `workload` looks for personal data.
+    pub fn has_personal_for(&self, workload: Workload) -> bool {
+        self.rules
+            .iter()
+            .any(|r| r.workloads.contains(&workload) && r.detector.is_some() && r.personal)
+    }
+    /// Whether a local layer's writer chose a runnable custom-pattern or
+    /// personal-data rule for `workload` (its scans use the local slots).
+    pub fn has_local_for(&self, workload: Workload) -> bool {
+        self.rules.iter().any(|r| {
+            r.workloads.contains(&workload)
+                && r.detector.is_some()
+                && (r.local_custom || r.local_personal)
+        })
     }
     /// Whether `rule` is one this release runs (not a later release's).
     pub fn runnable(&self, rule: Uuid) -> bool {
@@ -535,242 +562,15 @@ fn mark_refused(decision: &mut Decision) {
     }
 }
 
-/// The text a generation request sends upstream: every message (content,
-/// tool-call ids, names and arguments, raw and parsed), tool definitions, the
-/// forced tool's name, and the native Messages envelopes and options that
-/// replace or add to them on Anthropic routes (system, stop sequences,
-/// output schema, context management, thinking, task budget, cache controls,
-/// deferred tools, earlier thinking, `anthropic-beta` values). A value present in
-/// several forms counts once. Consecutive system messages, and a native
-/// message's text blocks, are also read joined, so text split across blocks
-/// is found, and so are a message's text parts. Images (image parts of
-/// Chat Completions and Responses messages, native image blocks), audio, and
-/// documents that are not plain text cannot be read: the request is
-/// uninspectable.
-pub fn chat_inspection(request: &ChatRequest) -> Inspection<'_> {
-    let mut input = Inspection::default();
-    let mut system = SystemTexts::default();
-    for m in &request.messages {
-        let part = match m.role {
-            Role::System | Role::Developer => Part::System,
-            Role::Tool => Part::ToolResult,
-            Role::User | Role::Assistant => Part::Content,
-        };
-        match &m.content {
-            Some(crate::inference::types::Content::Text(text)) => {
-                input.push(text, part);
-                if part == Part::System {
-                    system.push(text);
-                }
-            }
-            Some(crate::inference::types::Content::Parts(parts)) => {
-                // Text parts are read alone and joined (text split across
-                // parts is found); an image cannot be read, so the request is
-                // uninspectable. Nothing of an image is read, kept or shown.
-                let mut texts = Vec::new();
-                for p in parts {
-                    match p {
-                        crate::inference::types::Part::Text(text) => {
-                            input.push(text, part);
-                            texts.push(text.as_str());
-                            if part == Part::System {
-                                system.push(text);
-                            }
-                        }
-                        // The text on both sides of an image is still read
-                        // joined: a provider reads the parts in order.
-                        crate::inference::types::Part::Image(_)
-                        | crate::inference::types::Part::Document(_) => input.uninspectable = true,
-                    }
-                }
-                join(&mut input, &mut texts, part);
-            }
-            None => {}
-        }
-        system.message(part == Part::System, m.content.is_some(), &mut input);
-        if let Some(id) = &m.tool_call_id {
-            input.push(id, Part::ToolResult);
-        }
-        for call in &m.tool_calls {
-            input.push(&call.id, Part::ToolArguments);
-            input.push(&call.name, Part::ToolArguments);
-            input.push(&call.arguments, Part::ToolArguments);
-            // Adapters may decode the arguments: read every string decoded
-            // too (`json_strings`: duplicates kept, a lone surrogate read).
-            for decoded in super::json_strings::decoded_strings(&call.arguments) {
-                input.push_owned(decoded, Part::ToolArguments);
-            }
-        }
-    }
-    system.finish(&mut input);
-    for tool in request.tools.iter() {
-        input.push(&tool.name, Part::ToolDescription);
-        if let Some(d) = &tool.description {
-            input.push(d, Part::ToolDescription);
-        }
-        json(&tool.parameters, Part::ToolDescription, &mut input);
-    }
-    if let Some(crate::inference::types::ToolChoice::Function(name)) = &request.tool_choice {
-        input.push(name, Part::ToolDescription);
-    }
-    if let Some(options) = &request.messages_options {
-        for m in &options.native_messages {
-            message(m, &mut input);
-        }
-        for t in &options.native_tools {
-            json(t, Part::ToolDescription, &mut input);
-        }
-        if let Some(system) = &options.system {
-            content(system, Part::System, &mut input);
-        }
-        for t in &options.history_thinking {
-            block(t, Part::Content, &mut input);
-        }
-        for v in [
-            &options.output_config,
-            &options.context_management,
-            &options.thinking,
-            &options.task_budget,
-        ]
-        .into_iter()
-        .flatten()
-        {
-            json(v, Part::System, &mut input);
-        }
-        for v in options.cache_controls.iter().chain(&options.defer_loading) {
-            json(v, Part::System, &mut input);
-        }
-        // `anthropic-beta` values are client text forwarded as headers.
-        for beta in &options.beta_headers {
-            input.push(beta, Part::System);
-        }
-        for stop in options.stop_sequences.iter().flatten() {
-            input.push(stop, Part::System);
-        }
-    }
-    input
-}
-
-/// Push the joined texts of `pending` (two or more) and clear it.
-fn join<'a>(input: &mut Inspection<'a>, pending: &mut Vec<&'a str>, part: Part) {
-    if pending.len() > 1 {
-        input.push_owned(pending.concat(), part);
-    }
-    pending.clear();
-}
-
-/// The text of embedding inputs.
-pub fn texts_inspection<'a>(texts: impl IntoIterator<Item = &'a String>) -> Inspection<'a> {
-    let mut input = Inspection::default();
-    for t in texts {
-        input.push(t, Part::Content);
-    }
-    input
-}
-
-/// A native Messages message: `{role, content}`.
-fn message<'a>(m: &'a Value, input: &mut Inspection<'a>) {
-    // A mid-conversation system message (#931) is system text here too, as
-    // its canonical copy is: never user content a redact rule rewrites.
-    let part = if m["role"] == "system" {
-        Part::System
-    } else {
-        Part::Content
-    };
-    match m.get("content") {
-        Some(c) => content(c, part, input),
-        None => json(m, part, input),
-    }
-}
-
-/// Message or system content: a string, or blocks (whose texts are also
-/// read joined).
-fn content<'a>(c: &'a Value, part: Part, input: &mut Inspection<'a>) {
-    match c {
-        Value::String(s) => input.push(s, part),
-        Value::Array(blocks) => {
-            let mut texts = Vec::new();
-            for b in blocks {
-                if let Some(Value::String(t)) = b.get("text") {
-                    texts.push(t.as_str());
-                }
-                block(b, part, input);
-            }
-            join(input, &mut texts, part);
-        }
-        other => json(other, part, input),
-    }
-}
-
-/// One content block. Known shapes skip only what cannot be read (an
-/// encoded or remote source); any other value has every string read,
-/// signatures and redacted reasoning included (a client may send them).
-fn block<'a>(b: &'a Value, part: Part, input: &mut Inspection<'a>) {
-    let Some(map) = b.as_object() else {
-        return json(b, part, input);
-    };
-    match map.get("type").and_then(Value::as_str) {
-        Some("image" | "image_url" | "input_image" | "audio" | "input_audio" | "file") => {
-            input.uninspectable = true;
-        }
-        Some("document") => {
-            for (key, value) in map {
-                if key == "source" {
-                    source(value, part, input);
-                } else {
-                    json(value, part, input);
-                }
-            }
-        }
-        Some("tool_result") => {
-            for (key, value) in map {
-                if key == "content" {
-                    content(value, Part::ToolResult, input);
-                } else {
-                    json(value, Part::ToolResult, input);
-                }
-            }
-        }
-        _ => json(b, part, input),
-    }
-}
-
-/// A document's source: plain text or content blocks are read; anything
-/// else (base64, a URL, a file) cannot be.
-fn source<'a>(s: &'a Value, part: Part, input: &mut Inspection<'a>) {
-    match s.get("type").and_then(Value::as_str) {
-        Some("text") => match s.get("data") {
-            Some(Value::String(data)) => input.push(data, part),
-            _ => input.uninspectable = true,
-        },
-        Some("content") => match s.get("content") {
-            Some(c) => content(c, part, input),
-            None => input.uninspectable = true,
-        },
-        _ => input.uninspectable = true,
-    }
-}
-
-/// Every string of an arbitrary JSON value, object keys included.
-fn json<'a>(v: &'a Value, part: Part, input: &mut Inspection<'a>) {
-    match v {
-        Value::String(s) => input.push(s, part),
-        Value::Array(items) => items.iter().for_each(|i| json(i, part, input)),
-        Value::Object(map) => {
-            for (key, value) in map {
-                input.push(key, part);
-                json(value, part, input);
-            }
-        }
-        _ => {}
-    }
-}
-
+mod inspect;
+#[cfg(test)]
+use inspect::message;
+pub use inspect::{chat_inspection, chat_uninspectable, texts_inspection};
+use inspect::{chat_inspection_filtered, join};
 mod model_rules;
-mod system_texts;
-use system_texts::SystemTexts;
 mod output;
 mod stopping;
+mod system_texts;
 pub use stopping::{StopCheck, StopPart};
 mod refusal;
 pub use refusal::Action;

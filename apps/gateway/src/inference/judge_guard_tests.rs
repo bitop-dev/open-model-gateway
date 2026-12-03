@@ -726,3 +726,55 @@ async fn the_database_and_the_gateway_agree_on_a_rubric(pool: PgPool) {
         tx.rollback().await.unwrap();
     }
 }
+
+/// A workspace with only model rules (no pattern rules) must not acquire
+/// pattern scan slots even on inputs above `LARGE_INPUT`, while still
+/// enforcing `uninspectable: deny` for unreadable attachments.
+#[dbtest::test]
+async fn model_only_policy_skips_pattern_scan_slots_on_large_input(pool: PgPool) {
+    use crate::guardrails::limits::{SHARE, SHARED_SCANS};
+
+    let w = world(pool).await;
+    judge_rule(&w, "moderation", "block", "fail_closed", "0.5", false).await;
+    // Saturate the workspace's entire share of pattern scan slots.
+    let ws = w.f.principal.workspace_id;
+    let mut held = Vec::new();
+    for _ in 0..SHARE {
+        held.push(SHARED_SCANS.acquire(ws).await.unwrap());
+    }
+    // Over 64 KiB of history (above `LARGE_INPUT`) with small new content
+    // that fits the judge cap: must not touch `SHARED_SCANS`.
+    let big_history = "x".repeat(super::guardrails::LARGE_INPUT + 1024);
+    let (status, body, _) = chat(
+        &w,
+        json!([
+            {"role":"user","content":big_history},
+            {"role":"assistant","content":"noted"},
+            {"role":"user","content":"please summarize"}
+        ]),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(w.up.asked.lock().unwrap().len(), 1);
+    assert_eq!(w.up.chats.load(Ordering::SeqCst), 1);
+
+    // An image attachment under the same model-only `uninspectable: deny`
+    // policy is still refused without touching pattern scan slots.
+    sqlx::query("UPDATE deployments SET image_input=true")
+        .execute(&w.f.store.pool)
+        .await
+        .unwrap();
+    let (status, body, _) = chat(
+        &w,
+        json!([
+            {"role":"user","content":[
+                {"type":"text","text":big_history},
+                {"type":"image_url","image_url":{"url":super::guardrail_db_tests::PNG}}
+            ]}
+        ]),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    assert_eq!(body["error"]["code"], "guardrail_not_supported", "{body}");
+    drop(held);
+}

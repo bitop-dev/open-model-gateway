@@ -268,13 +268,16 @@ impl PatternDetector {
         patterns: &[String],
         limit: super::patterns::Limit,
     ) -> Option<Self> {
-        let custom = patterns
-            .iter()
-            .map(|p| super::patterns::compile_within(p, limit))
-            .collect::<Option<Vec<_>>>()?;
-        let reach = patterns.iter().try_fold(0, |longest, p| {
-            Some(super::patterns::reach(p)?.max(longest))
-        });
+        let mut custom = Vec::with_capacity(patterns.len());
+        let mut reach = Some(0usize);
+        for p in patterns {
+            let (regex, max_len) = super::patterns::compile_within_with_reach(p, limit)?;
+            custom.push(regex);
+            reach = match (reach, max_len) {
+                (Some(longest), Some(len)) => Some(longest.max(len)),
+                _ => None,
+            };
+        }
         Some(Self {
             categories: categories.to_vec(),
             secrets: categories.contains(&Category::Secret),

@@ -1089,3 +1089,29 @@ fn the_repository_source_and_docs_are_measured() {
     }
     eprintln!("{report}");
 }
+
+#[test]
+fn validator_parity_for_case_insensitive_domains_extensions_and_long_ibans() {
+    for text in [
+        "user@EXAMPLE.COM",
+        "ops@sub.Example.Org",
+        "x@service.TEST",
+        "x@host.INVALID",
+        "x@app.LOCALHOST",
+        "logo@2x.PNG",
+        "script@1.JS",
+        "078-05-1120",
+        "219-09-9999",
+    ] {
+        miss(Kind::Email, text);
+        miss(Kind::UsSsn, text);
+    }
+    hit(Kind::Email, "alice@myexample.com");
+    hit(Kind::Email, "ALICE@ACME.IO");
+    // Longest registered IBAN (RU33) and valid lowercase IBAN.
+    hit(Kind::Iban, "de89 3704 0044 0532 0130 00");
+    assert!(
+        valid::IBAN_LENGTHS.iter().all(|(_, len)| *len <= 34),
+        "all registered IBAN lengths fit the 34-byte stack buffer"
+    );
+}

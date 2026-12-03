@@ -75,3 +75,14 @@ fn no_depth_or_size_hides_an_escaped_value() {
     ));
     assert_eq!(super::decoded_strings(&padded), ["k", "sk-proj", "pad"]);
 }
+
+#[test]
+fn unicode_escape_requires_four_ascii_hex_digits() {
+    assert_eq!(super::decoded_strings(r#""\u004a\u004B\u0030""#), ["JK0"]);
+    for invalid in [r#""\u+041""#, r#""\u123""#, r#""\u123g""#, r#""\u00é1""#] {
+        assert!(
+            super::decoded_strings(invalid).is_empty(),
+            "invalid escape must not decode: {invalid}"
+        );
+    }
+}

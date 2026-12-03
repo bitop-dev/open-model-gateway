@@ -65,11 +65,18 @@ pub(crate) fn decoded_document(raw: &str) -> Option<String> {
 /// surrogate (which JavaScript and Python accept) is U+FFFD, so one odd
 /// escape never keeps the rest of the document from being read decoded.
 fn unescaped(body: &str) -> Option<String> {
+    if !body.as_bytes().contains(&b'\\') {
+        return Some(body.to_owned());
+    }
     let mut out = String::with_capacity(body.len());
     let mut chars = body.chars();
     let hex = |chars: &mut std::str::Chars<'_>| -> Option<u32> {
-        let digits: String = chars.by_ref().take(4).collect();
-        (digits.len() == 4).then(|| u32::from_str_radix(&digits, 16).ok())?
+        let mut value = 0u32;
+        for _ in 0..4 {
+            let digit = chars.next()?.to_digit(16)?;
+            value = (value << 4) | digit;
+        }
+        Some(value)
     };
     let mut pending: Option<u32> = None;
     while let Some(c) = chars.next() {

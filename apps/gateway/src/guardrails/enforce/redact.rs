@@ -16,6 +16,7 @@
 //! images and signed thinking blocks are left as they are. The value-to-
 //! number map lives in this call only; nothing found is kept.
 use std::collections::{HashMap, HashSet};
+use std::fmt::Write as _;
 use std::ops::Range;
 use std::sync::Arc;
 
@@ -35,6 +36,10 @@ enum Place {
         latest: bool,
     },
     ToolResult,
+}
+
+pub(super) fn covers_user(scope: RedactScope, latest: bool) -> bool {
+    covers(scope, Place::User { latest })
 }
 
 fn covers(scope: RedactScope, place: Place) -> bool {
@@ -60,12 +65,10 @@ fn label(category: Category, kind: Option<Kind>) -> &'static str {
 /// where it sits.
 type Located<'a> = ((usize, usize), &'a mut String, Place);
 
-/// The texts of the canonical messages a scope can cover, in conversation
-/// order: user text, and tool results.
-fn canonical(messages: &mut [Message]) -> Vec<Located<'_>> {
-    // The assistant's last reply before the last message with user text (a
-    // trailing prefill is no reply, and a message of tool results only, a
-    // `Tool` message here, carries none: as in the native form).
+/// Index of the assistant's last reply before the last canonical message with
+/// user text (a trailing prefill is no reply, and a `Tool` message carries
+/// none).
+pub(super) fn canonical_replied(messages: &[Message]) -> Option<usize> {
     let user_text = |m: &Message| {
         m.role == Role::User
             && match &m.content {
@@ -77,11 +80,17 @@ fn canonical(messages: &mut [Message]) -> Vec<Located<'_>> {
             }
     };
     let last_user = messages.iter().rposition(user_text);
-    let replied = last_user.and_then(|u| {
+    last_user.and_then(|u| {
         messages[..u]
             .iter()
             .rposition(|m| m.role == Role::Assistant)
-    });
+    })
+}
+
+/// The texts of the canonical messages a scope can cover, in conversation
+/// order: user text, and tool results.
+fn canonical(messages: &mut [Message]) -> Vec<Located<'_>> {
+    let replied = canonical_replied(messages);
     let mut out = Vec::new();
     for (i, m) in messages.iter_mut().enumerate() {
         let place = match m.role {
@@ -106,13 +115,9 @@ fn canonical(messages: &mut [Message]) -> Vec<Located<'_>> {
     out
 }
 
-/// The same texts in native Messages envelopes (Anthropic routes send
-/// these): a user message's string content and `text` blocks, and the
-/// content of its `tool_result` blocks. Message indices start at `first`,
-/// after the canonical ones.
-fn native(messages: &mut [Value], first: usize) -> Vec<Located<'_>> {
-    // As in the canonical form: the last message with user text (a string,
-    // or a text block, that is not empty), and the reply before it.
+/// Index of the assistant's last reply before the last native message with
+/// user text (a string or non-empty text block).
+pub(super) fn native_replied(messages: &[Value]) -> Option<usize> {
     let user_text = |m: &Value| {
         m["role"] == "user"
             && match &m["content"] {
@@ -124,8 +129,15 @@ fn native(messages: &mut [Value], first: usize) -> Vec<Located<'_>> {
             }
     };
     let last_user = messages.iter().rposition(user_text);
-    let replied =
-        last_user.and_then(|u| messages[..u].iter().rposition(|m| m["role"] == "assistant"));
+    last_user.and_then(|u| messages[..u].iter().rposition(|m| m["role"] == "assistant"))
+}
+
+/// The same texts in native Messages envelopes (Anthropic routes send
+/// these): a user message's string content and `text` blocks, and the
+/// content of its `tool_result` blocks. Message indices start at `first`,
+/// after the canonical ones.
+fn native(messages: &mut [Value], first: usize) -> Vec<Located<'_>> {
+    let replied = native_replied(messages);
     let mut out = Vec::new();
     for (i, m) in messages.iter_mut().enumerate() {
         if m["role"] != "user" {
@@ -187,17 +199,17 @@ type Replaced = HashMap<(Category, Option<Kind>), HashSet<String>>;
 /// The numbering of one request: per label, value -> number.
 #[derive(Default)]
 struct Numbers {
-    of: HashMap<(&'static str, String), usize>,
-    next: HashMap<&'static str, usize>,
+    of: HashMap<&'static str, HashMap<String, usize>>,
 }
 impl Numbers {
     fn of(&mut self, tag: &'static str, value: &str) -> usize {
-        let next = &mut self.next;
-        *self.of.entry((tag, value.to_owned())).or_insert_with(|| {
-            let n = next.entry(tag).or_insert(0);
-            *n += 1;
-            *n
-        })
+        let by_tag = self.of.entry(tag).or_default();
+        if let Some(&n) = by_tag.get(value) {
+            return n;
+        }
+        let n = by_tag.len() + 1;
+        by_tag.insert(value.to_owned(), n);
+        n
     }
 }
 
@@ -220,7 +232,14 @@ fn found<'r>(
     }
 }
 
-/// Rewrite one text for the rules whose scope covers `place`.
+/// Maximum rewrite passes on one text. An extra pass runs only when a
+/// replacement occurred, to catch neighbors whose boundary was previously
+/// glued to a replaced span; if non-token matches remain past this bound, the
+/// request is blocked fail-closed so nothing in scope leaks unredacted.
+const MAX_REWRITE_PASSES: usize = 4;
+
+/// Rewrite one text for the rules whose scope covers `place`. Returns `true`
+/// if at least one replacement was written.
 fn rewrite<'r>(
     text: &mut String,
     place: Place,
@@ -228,60 +247,103 @@ fn rewrite<'r>(
     budget: &Budget,
     numbers: &mut Numbers,
     replaced: &mut [Replaced],
-) -> Result<(), Stopped<'r>> {
-    let mut hits = Vec::new();
-    {
-        let mut input = Inspection::default();
-        input.push(text.as_str(), Part::Content);
-        for (i, &(r, detector)) in rules.iter().enumerate() {
-            if !covers(r.redact_scope, place) {
-                continue;
+) -> Result<bool, Stopped<'r>> {
+    let mut changed = false;
+    let mut tokens: Vec<Range<usize>> = Vec::new();
+    for pass in 0..=MAX_REWRITE_PASSES {
+        let mut hits = Vec::new();
+        {
+            let mut input = Inspection::default();
+            input.push(text.as_str(), Part::Content);
+            for (i, &(r, detector)) in rules.iter().enumerate() {
+                if !covers(r.redact_scope, place) {
+                    continue;
+                }
+                let found = found(r, detector.spans(&input, budget))?;
+                hits.extend(found.0.into_iter().map(|f| Hit {
+                    span: f.span,
+                    rule: i,
+                    category: f.category,
+                    kind: f.kind,
+                }));
             }
-            let found = found(r, detector.spans(&input, budget))?;
-            hits.extend(found.0.into_iter().map(|f| Hit {
-                span: f.span,
-                rule: i,
-                category: f.category,
-                kind: f.kind,
-            }));
         }
-    }
-    if hits.is_empty() {
-        return Ok(());
-    }
-    // Leftmost, then longest. Overlapping matches are replaced together, as
-    // one value with the label of the leftmost-longest: no part of either
-    // is left in clear.
-    hits.sort_by_key(|h| (h.span.start, std::cmp::Reverse(h.span.end)));
-    let mut out = String::with_capacity(text.len());
-    let mut end = 0;
-    let mut i = 0;
-    while i < hits.len() {
-        let first = &hits[i];
-        let mut span = first.span.clone();
-        let mut j = i + 1;
-        while j < hits.len() && hits[j].span.start < span.end {
-            span.end = span.end.max(hits[j].span.end);
-            j += 1;
+        if !tokens.is_empty() {
+            hits.retain(|h| {
+                !tokens
+                    .iter()
+                    .any(|t| t.start <= h.span.start && h.span.end <= t.end)
+            });
         }
-        let value = &text[span.clone()];
-        let tag = label(first.category, first.kind);
-        let n = numbers.of(tag, value);
-        // Every rule whose match is part of this value counts it.
-        for h in &hits[i..j] {
-            replaced[h.rule]
-                .entry((h.category, h.kind))
-                .or_default()
-                .insert(text[h.span.clone()].to_owned());
+        if hits.is_empty() {
+            return Ok(changed);
         }
-        out.push_str(&text[end..span.start]);
-        out.push_str(&format!("[REDACTED:{tag}_{n}]"));
-        end = span.end;
-        i = j;
+        // Leftmost, then longest. Overlapping matches are replaced together, as
+        // one value with the label of the leftmost-longest: no part of either
+        // is left in clear.
+        hits.sort_by_key(|h| (h.span.start, std::cmp::Reverse(h.span.end)));
+        let straddling = hits.iter().find(|h| {
+            tokens
+                .iter()
+                .any(|t| h.span.start < t.end && t.start < h.span.end)
+        });
+        if pass == MAX_REWRITE_PASSES || straddling.is_some() {
+            let first = straddling.unwrap_or(&hits[0]);
+            return Err(Stopped(
+                rules[first.rule].0,
+                first.category,
+                first.kind,
+                RefusalKind::InputBlocked,
+            ));
+        }
+        let mut out = String::with_capacity(text.len());
+        let mut next_tokens = Vec::with_capacity(tokens.len() + hits.len());
+        let mut ti = 0;
+        let mut end = 0;
+        let mut i = 0;
+        while i < hits.len() {
+            let first = &hits[i];
+            let mut span = first.span.clone();
+            let mut j = i + 1;
+            while j < hits.len() && hits[j].span.start < span.end {
+                span.end = span.end.max(hits[j].span.end);
+                j += 1;
+            }
+            while ti < tokens.len() && tokens[ti].end <= span.start {
+                let t = &tokens[ti];
+                let shift = out.len();
+                next_tokens.push((t.start - end + shift)..(t.end - end + shift));
+                ti += 1;
+            }
+            let value = &text[span.clone()];
+            let tag = label(first.category, first.kind);
+            let n = numbers.of(tag, value);
+            // Every rule whose match is part of this value counts it.
+            for h in &hits[i..j] {
+                replaced[h.rule]
+                    .entry((h.category, h.kind))
+                    .or_default()
+                    .insert(text[h.span.clone()].to_owned());
+            }
+            out.push_str(&text[end..span.start]);
+            let tok_start = out.len();
+            let _ = write!(out, "[REDACTED:{tag}_{n}]");
+            next_tokens.push(tok_start..out.len());
+            end = span.end;
+            i = j;
+        }
+        while ti < tokens.len() {
+            let t = &tokens[ti];
+            let shift = out.len();
+            next_tokens.push((t.start - end + shift)..(t.end - end + shift));
+            ti += 1;
+        }
+        out.push_str(&text[end..]);
+        *text = out;
+        tokens = next_tokens;
+        changed = true;
     }
-    out.push_str(&text[end..]);
-    *text = out;
-    Ok(())
+    Ok(changed)
 }
 
 impl Policy {
@@ -301,6 +363,9 @@ impl Policy {
             })
             .filter_map(|r| r.detector.as_deref().map(|d| (r, d)))
             .collect();
+        if rules.is_empty() {
+            return Decision::default();
+        }
         let mut decision = Decision::default();
         let mut numbers = Numbers::default();
         let mut replaced: Vec<Replaced> = vec![HashMap::new(); rules.len()];
@@ -317,13 +382,25 @@ impl Policy {
         // A value split across two parts of a message (as a provider reads
         // them, joined) cannot be replaced in place: the request is blocked
         // before anything is rewritten.
-        if let Err(stop) = crossing(&places, &rules, &budget) {
+        if let Err(stop) = crossing(&places, &rules, &budget, None) {
             return stopped(decision, stop);
         }
-        for (_, text, place) in &mut places {
-            if let Err(stop) = rewrite(text, *place, &rules, &budget, &mut numbers, &mut replaced) {
-                return stopped(decision, stop);
+        let mut modified_runs = HashSet::new();
+        for (run, text, place) in &mut places {
+            match rewrite(text, *place, &rules, &budget, &mut numbers, &mut replaced) {
+                Ok(true) => {
+                    modified_runs.insert(*run);
+                }
+                Ok(false) => {}
+                Err(stop) => return stopped(decision, stop),
             }
+        }
+        // Re-check multi-part runs whose text changed, in case replacing a
+        // span unmasked a boundary-adjacent value crossing two parts.
+        if !modified_runs.is_empty()
+            && let Err(stop) = crossing(&places, &rules, &budget, Some(&modified_runs))
+        {
+            return stopped(decision, stop);
         }
         drop(places);
         for ((r, _), by) in rules.iter().zip(&replaced) {
@@ -368,19 +445,37 @@ fn crossing<'r>(
     places: &[Located<'_>],
     rules: &[(&'r CompiledRule, &'r dyn Detector)],
     budget: &Budget,
+    only_runs: Option<&HashSet<(usize, usize)>>,
 ) -> Result<(), Stopped<'r>> {
+    // Group indices by run preserving conversation order: a native user
+    // message may interleave `tool_result` blocks between `text` blocks,
+    // making its `(at, 0)` entries non-contiguous in `places`.
+    let mut runs: Vec<((usize, usize), Vec<usize>)> = Vec::new();
+    let mut run_idx: HashMap<(usize, usize), usize> = HashMap::new();
+    for (idx, (run, _, _)) in places.iter().enumerate() {
+        if only_runs.is_some_and(|only| !only.contains(run)) {
+            continue;
+        }
+        if let Some(&pos) = run_idx.get(run) {
+            runs[pos].1.push(idx);
+        } else {
+            run_idx.insert(*run, runs.len());
+            runs.push((*run, vec![idx]));
+        }
+    }
+    runs.retain(|(_, indices)| indices.len() >= 2);
+    if runs.is_empty() {
+        return Ok(());
+    }
     for &(r, detector) in rules {
-        let mut i = 0;
-        while i < places.len() {
-            let run = places[i].0;
+        for (_, indices) in &runs {
             let mut joined = String::new();
             let mut ends = Vec::new();
-            while i < places.len() && places[i].0 == run {
-                if covers(r.redact_scope, places[i].2) {
-                    joined.push_str(&places[i].1[..]);
+            for &idx in indices {
+                if covers(r.redact_scope, places[idx].2) {
+                    joined.push_str(&places[idx].1[..]);
                     ends.push(joined.len());
                 }
-                i += 1;
             }
             if ends.len() < 2 {
                 continue;
@@ -398,37 +493,50 @@ fn crossing<'r>(
     Ok(())
 }
 
-/// What the rules still find in the rewritten request lies outside their
-/// scopes and is sent as it is: recorded as monitored.
+/// What the rules still find outside their scopes in the rewritten request
+/// is sent as it is and recorded as monitored. Text already covered and
+/// rewritten by a rule's scope is omitted rather than rescanned.
 fn remaining(
     rules: &[(&CompiledRule, &dyn Detector)],
     request: &ChatRequest,
     budget: &Budget,
     decision: &mut Decision,
 ) {
-    let input = chat_inspection(request);
-    let builtin: OnceCell<Findings> = OnceCell::new();
-    let personal = std::cell::RefCell::new(HashMap::new());
-    let ctx = DetectContext {
-        budget,
-        builtin: &builtin,
-        personal: &personal,
-    };
-    for &(r, detector) in rules {
-        let Ok(inspected) = detector.inspect(&ctx, &input) else {
-            failed(decision, r, r.first(), RefusalKind::DetectorFailed);
+    for scope in [
+        RedactScope::UserText,
+        RedactScope::LatestUserTurn,
+        RedactScope::All,
+    ] {
+        if !rules.iter().any(|(r, _)| r.redact_scope == scope) {
             continue;
-        };
-        if let Some(category) = inspected.spent {
-            failed(decision, r, category, RefusalKind::Unavailable);
         }
-        for (category, kind, count) in inspected.counts {
-            if count > 0 {
-                let count = u32::try_from(count).unwrap_or(u32::MAX).min(1_000_000);
-                decision.events.push(Event {
-                    kind,
-                    ..r.event(category, Action::Monitored, count)
-                });
+        let input = chat_inspection_filtered(request, Some(scope));
+        if input.is_empty() {
+            continue;
+        }
+        let builtin: OnceCell<Findings> = OnceCell::new();
+        let personal = std::cell::RefCell::new(HashMap::new());
+        let ctx = DetectContext {
+            budget,
+            builtin: &builtin,
+            personal: &personal,
+        };
+        for &(r, detector) in rules.iter().filter(|(r, _)| r.redact_scope == scope) {
+            let Ok(inspected) = detector.inspect(&ctx, &input) else {
+                failed(decision, r, r.first(), RefusalKind::DetectorFailed);
+                continue;
+            };
+            if let Some(category) = inspected.spent {
+                failed(decision, r, category, RefusalKind::Unavailable);
+            }
+            for (category, kind, count) in inspected.counts {
+                if count > 0 {
+                    let count = u32::try_from(count).unwrap_or(u32::MAX).min(1_000_000);
+                    decision.events.push(Event {
+                        kind,
+                        ..r.event(category, Action::Monitored, count)
+                    });
+                }
             }
         }
     }

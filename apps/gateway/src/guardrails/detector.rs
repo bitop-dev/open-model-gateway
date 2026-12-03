@@ -39,6 +39,15 @@ pub struct Inspection<'a> {
     seen: std::collections::HashMap<u64, Vec<usize>>,
 }
 impl<'a> Inspection<'a> {
+    /// An empty inspection carrying only whether the request holds parts no
+    /// detector can read (used when no pattern rules apply to the workload).
+    pub fn uninspectable(uninspectable: bool) -> Self {
+        Self {
+            segments: Vec::new(),
+            uninspectable,
+            seen: std::collections::HashMap::new(),
+        }
+    }
     fn fresh(&mut self, text: &str) -> bool {
         use std::hash::{BuildHasher, BuildHasherDefault};
         if text.is_empty() {
@@ -80,7 +89,9 @@ impl<'a> Inspection<'a> {
     pub fn is_empty(&self) -> bool {
         self.segments.is_empty()
     }
-    /// The same text, owned (to decide on the blocking pool).
+    /// The same text, owned (to decide on the blocking pool). The
+    /// deduplication map is dropped here since the owned inspection is only
+    /// read, never pushed to.
     pub fn into_owned(self) -> Inspection<'static> {
         Inspection {
             segments: self
@@ -92,7 +103,7 @@ impl<'a> Inspection<'a> {
                 })
                 .collect(),
             uninspectable: self.uninspectable,
-            seen: self.seen,
+            seen: std::collections::HashMap::new(),
         }
     }
 }
@@ -257,4 +268,27 @@ pub enum Spans {
     Spent,
     /// More occurrences than a scan keeps (`MAX_FINDINGS`).
     Capped,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn into_owned_preserves_segments_and_drops_seen_map() {
+        let mut input = Inspection::default();
+        input.push("alpha", Part::Content);
+        input.push("beta", Part::System);
+        input.push("alpha", Part::Content);
+        input.uninspectable = true;
+        assert_eq!(input.segments.len(), 2);
+        assert!(!input.seen.is_empty());
+
+        let owned = input.into_owned();
+        assert_eq!(owned.segments.len(), 2);
+        assert_eq!(owned.segments[0].text.as_ref(), "alpha");
+        assert_eq!(owned.segments[1].text.as_ref(), "beta");
+        assert!(owned.uninspectable);
+        assert!(owned.seen.is_empty());
+    }
 }
