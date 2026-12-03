@@ -93,6 +93,9 @@ spec:
             # A 512 MiB container: a quarter of the default image input buffer
             # (docs/operations.md "Image input memory").
             - {name: GATEWAY_IMAGE_INPUT_BUFFER_BYTES, value: "12582912"}
+            # Sized for Spark's 1 GiB single-instance CNPG demo database without
+            # PgBouncer, matching deploy/spark/replicas/values.yaml.
+            - {name: GATEWAY_DATABASE_MAX_CONNECTIONS, value: "8"}
           # The listener is loopback-only, so kubelet cannot probe it over the pod IP.
           startupProbe:
             exec: {command: [/usr/local/bin/open-model-gateway, healthcheck, --timeout, 3s]}
