@@ -91,24 +91,25 @@ fn wav(b: &[u8]) -> Option<u64> {
 
 /// Total length of leading ID3v2 tags, if any.
 ///
-/// Mirrors FFmpeg's `ff_id3v2_match`/`id3v2_parse` bounds: version major must
-/// be 2..=4, revision must not be 0xFF, and the 10-byte footer flag (0x10)
-/// applies only to ID3v2.4.
+/// Mirrors FFmpeg's `ff_id3v2_match`/`id3v2_parse` bounds and rejects header
+/// flags that cause stream-parser divergence (leading-tag footers, extended
+/// headers, v2.2 compression, and undefined flag bits).
 pub(super) fn id3_len(b: &[u8]) -> Option<usize> {
     let mut pos = 0usize;
     while b.get(pos..pos + 3) == Some(b"ID3") {
         let h = b.get(pos..pos + 10)?;
-        if !(2..=4).contains(&h[3]) || h[4] == 0xFF || h[6..10].iter().any(|x| x & 0x80 != 0) {
+        let allowed_flags = match h[3] {
+            2 => 0x80,
+            3 | 4 => 0xA0,
+            _ => return None,
+        };
+        if h[4] == 0xFF || h[5] & !allowed_flags != 0 || h[6..10].iter().any(|x| x & 0x80 != 0) {
             return None;
         }
         let size = h[6..10]
             .iter()
             .fold(0usize, |n, x| (n << 7) | usize::from(*x));
-        let footer = if h[3] == 4 && h[5] & 0x10 != 0 { 10 } else { 0 };
-        let next = pos
-            .checked_add(10)?
-            .checked_add(size)?
-            .checked_add(footer)?;
+        let next = pos.checked_add(10)?.checked_add(size)?;
         if next > b.len() {
             return None;
         }
@@ -178,6 +179,12 @@ const APE_ITEM_TYPE_BINARY: u32 = 0x2;
 const APE_ITEM_TYPE_RESERVED: u32 = 0x6;
 const APE_MAX_ITEMS: u32 = 65_536;
 const APE_MAX_TAG_BYTES: usize = 64 * 1024;
+
+fn has_mpeg_sync(bytes: &[u8]) -> bool {
+    bytes
+        .windows(2)
+        .any(|w| w[0] == 0xFF && w[1] & 0xE0 == 0xE0)
+}
 
 fn valid_ape_header(
     header: &[u8],
@@ -290,11 +297,7 @@ fn strip_ape_tag(b: &[u8], pos: usize, end: usize) -> Option<usize> {
         items_start
     };
     let tag_bytes = b.get(tag_start..end)?;
-    if tag_bytes.len() > APE_MAX_TAG_BYTES
-        || tag_bytes
-            .windows(2)
-            .any(|w| w[0] == 0xFF && w[1] & 0xE0 == 0xE0)
-    {
+    if tag_bytes.len() > APE_MAX_TAG_BYTES || has_mpeg_sync(tag_bytes) {
         return None;
     }
 
@@ -309,6 +312,9 @@ fn mp3(b: &[u8]) -> Option<u64> {
         return None;
     }
     if end - pos >= 128 && &b[end - 128..end - 125] == b"TAG" {
+        if has_mpeg_sync(&b[end - 128..end]) {
+            return None;
+        }
         end -= 128;
     }
     if end - pos >= 32 && &b[end - 32..end - 24] == b"APETAGEX" {

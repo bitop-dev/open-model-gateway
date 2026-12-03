@@ -287,6 +287,41 @@ fn duration_mp3_rejects_forged_and_malformed_ape_tags() {
         None
     );
 
+    // ID3v2.4 leading tag with footer + malformed extended header (0x50),
+    // v2.4 extended header (0x40), v2.2 compression (0x40), and reserved bits
+    // must fail closed to unknown duration.
+    let mut bad_id3_v4_ext_footer = b"ID3\x04\x00\x50\x00\x00\x00\x04\x00\x00\x00\x00".to_vec();
+    bad_id3_v4_ext_footer.extend_from_slice(b"3DI\x04\x00\x50\x00\x00\x00\x04");
+    bad_id3_v4_ext_footer.extend_from_slice(b"ID3\x04\x00\x00");
+    bad_id3_v4_ext_footer.extend_from_slice(&synchsafe(hidden.len()));
+    bad_id3_v4_ext_footer.extend_from_slice(&hidden);
+    bad_id3_v4_ext_footer.extend_from_slice(&mp3(38));
+    assert_eq!(
+        duration::measure(AudioFormat::Mp3, &bad_id3_v4_ext_footer),
+        None
+    );
+
+    for bad_header in [
+        *b"ID3\x04\x00\x40\x00\x00\x00\x00",
+        *b"ID3\x04\x00\x10\x00\x00\x00\x00",
+        *b"ID3\x04\x00\x01\x00\x00\x00\x00",
+        *b"ID3\x03\x00\x40\x00\x00\x00\x00",
+        *b"ID3\x02\x00\x40\x00\x00\x00\x00",
+        *b"ID3\x02\x00\x20\x00\x00\x00\x00",
+    ] {
+        let mut payload = bad_header.to_vec();
+        payload.extend_from_slice(&mp3(38));
+        assert_eq!(duration::measure(AudioFormat::Mp3, &payload), None);
+    }
+
+    // Trailing ID3v1 TAG containing MPEG sync bytes must fail closed.
+    let mut id3v1_with_sync = mp3(38);
+    let mut dirty_tag = [0u8; 128];
+    dirty_tag[..3].copy_from_slice(b"TAG");
+    dirty_tag[3..7].copy_from_slice(&[0xFF, 0xFB, 0x90, 0x00]);
+    id3v1_with_sync.extend_from_slice(&dirty_tag);
+    assert_eq!(duration::measure(AudioFormat::Mp3, &id3v1_with_sync), None);
+
     // Bad version values.
     for version in [0, 999, 1001, 1999, 2001, 3000, u32::MAX] {
         let mut bad = mp3(38);
