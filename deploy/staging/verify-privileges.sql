@@ -232,7 +232,7 @@ DO $$ DECLARE r record; t text; BEGIN
  IF (SELECT count(*) FROM pg_trigger WHERE tgname LIKE 'omg\_config\_%' AND tgenabled='O' AND NOT tgisinternal)<>32
   OR (SELECT count(*) FROM pg_trigger WHERE tgname LIKE 'config\_versions\_%' AND tgenabled='O' AND NOT tgisinternal)<>2 THEN RAISE EXCEPTION 'change notification triggers missing or disabled'; END IF;
  IF (SELECT array_agg(topic ORDER BY topic) FROM config_versions)<>ARRAY['access','catalog','guardrails','keys','policy','settings'] THEN RAISE EXCEPTION 'configuration topics changed'; END IF;
- -- Work leases (0029, 0108): seeded names, forward-only epochs, guards and term key present.
+ -- Work leases (0029, 0109): seeded names, forward-only epochs, guards and term key present.
  IF has_table_privilege('gateway_runtime','public.work_leases','INSERT,DELETE,TRUNCATE') OR has_column_privilege('gateway_runtime','public.work_leases','name','UPDATE') THEN RAISE EXCEPTION 'work leases creatable, removable or re-keyable'; END IF;
  IF NOT has_table_privilege('gateway_runtime','public.work_leases','SELECT') OR NOT has_column_privilege('gateway_runtime','public.work_leases','epoch','UPDATE') THEN RAISE EXCEPTION 'work leases not usable by runtime'; END IF;
  IF (SELECT count(*) FROM pg_trigger WHERE tgrelid='public.work_leases'::regclass AND tgname IN ('work_leases_forward','work_leases_no_truncate','work_leases_report_calendar') AND tgenabled='O' AND NOT tgisinternal)<>3 THEN RAISE EXCEPTION 'work lease guards missing or disabled'; END IF;

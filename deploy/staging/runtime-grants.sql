@@ -519,7 +519,7 @@ GRANT EXECUTE ON FUNCTION public.omg_scope_key(uuid),public.omg_type_key(text),
 -- updatable) and versions only move forward (trigger).
 GRANT SELECT,UPDATE(version,changed_at) ON public.config_versions TO gateway_runtime;
 GRANT EXECUTE ON FUNCTION public.omg_config_bump(text) TO gateway_runtime;
--- Work leases (0029, 0108): replicas take, renew, fence and release the seeded
+-- Work leases (0029, 0109): replicas take, renew, fence and release the seeded
 -- singleton-job leases through these helpers. FOR KEY SHARE fencing (mutually
 -- exclusive with term takeovers via work_leases_term_key, compatible with
 -- same-term expires_at renewals) and report management's FOR KEY SHARE calendar

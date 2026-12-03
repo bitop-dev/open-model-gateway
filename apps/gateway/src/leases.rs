@@ -1,4 +1,4 @@
-//! Work leases for singleton background jobs (migrations 0029 and 0108).
+//! Work leases for singleton background jobs (migrations 0029 and 0109).
 //!
 //! Every replica runs one [`Leases`] task that takes or renews each lease row
 //! every [`RENEW`] (term [`TTL`]). A job runs only on the replica whose term

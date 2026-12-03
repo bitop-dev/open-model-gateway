@@ -806,15 +806,15 @@ async fn strict_fencing_blocks_takeover_release_and_calendar_cutover_until_commi
     report_job.commit().await.unwrap();
 }
 
-/// Upgrading an existing database across migration 0108 installs
+/// Upgrading an existing database across migration 0109 installs
 /// `work_leases_term_key`, preserves live lease state, and decouples
 /// same-term renewal from in-flight fences.
 #[sqlx::test(migrations = false)]
-async fn work_lease_0108_upgrade_preserves_state_and_enables_nonblocking_renewal(pool: PgPool) {
+async fn work_lease_0109_upgrade_preserves_state_and_enables_nonblocking_renewal(pool: PgPool) {
     let all = &crate::store::MIGRATOR;
     sqlx::migrate::Migrator {
         migrations: std::borrow::Cow::Owned(
-            all.iter().filter(|m| m.version < 108).cloned().collect(),
+            all.iter().filter(|m| m.version < 109).cloned().collect(),
         ),
         ignore_missing: false,
         locking: true,
