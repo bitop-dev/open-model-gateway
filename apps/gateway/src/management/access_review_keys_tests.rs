@@ -950,7 +950,7 @@ async fn platform_admin_cannot_probe_key_ownership_or_insert_bogus_assignment_vi
                     StatusCode::CONFLICT,
                     Some("access_review_reviewer_ineligible")
                 ),
-                "key item {item} must not leak ownership when assigning {reviewer}"
+                "key item must not leak ownership when assigning a reviewer"
             );
         }
     }
@@ -967,7 +967,7 @@ async fn platform_admin_cannot_probe_key_ownership_or_insert_bogus_assignment_vi
             json!({"user_id": null}),
         )
         .await;
-        assert_eq!(status, StatusCode::OK, "clear key item {item}: {row}");
+        assert_eq!(status, StatusCode::OK, "clear key item must succeed");
         assert!(row["key_name"].is_null() && row["user_id"].is_null() && row["email"].is_null());
     }
     let assignment_rows: i64 = sqlx::query_scalar(
@@ -1043,7 +1043,7 @@ async fn platform_admin_cannot_probe_key_ownership_or_insert_bogus_assignment_vi
             assert_eq!(
                 (status, reason(&body)),
                 (StatusCode::CONFLICT, Some("access_review_closed")),
-                "closed campaign must answer access_review_closed for {item}"
+                "closed campaign must answer access_review_closed"
             );
         }
     }
