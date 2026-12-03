@@ -77,7 +77,7 @@ pub fn found(
         if !noul.is_finite() || !(0.0..=1.0).contains(noul) {
             return None;
         }
-        if *noul * 1000.0 >= f64::from(threshold) {
+        if *noul * 1000.0 + 1e-9 >= f64::from(threshold) {
             found.push(*c);
         }
     }
@@ -135,5 +135,48 @@ mod tests {
             found(&[("moderation", f64::NAN), ("personal_data", 0.1)]),
             None
         );
+    }
+
+    #[test]
+    fn exact_thousandth_probabilities_reach_their_threshold() {
+        let cats = [Category::Moderation];
+        for threshold in [145_u16, 290, 580] {
+            let p = f64::from(threshold) / 1000.0;
+            assert_eq!(
+                super::found(threshold, &cats, &answered(&[("moderation", p)])),
+                Some(vec![Category::Moderation]),
+                "exact threshold {threshold} (p={p})"
+            );
+            // Binary float representation error (1 ULP below exact decimal) still reaches threshold.
+            let one_ulp_below = f64::from_bits(p.to_bits() - 1);
+            assert_eq!(
+                super::found(
+                    threshold,
+                    &cats,
+                    &answered(&[("moderation", one_ulp_below)])
+                ),
+                Some(vec![Category::Moderation]),
+                "1-ULP rounding error at threshold {threshold}"
+            );
+            assert_eq!(
+                super::found(threshold, &cats, &answered(&[("moderation", p - 0.0001)])),
+                Some(vec![]),
+                "just below threshold {threshold}"
+            );
+        }
+        // `0.58 - 0.1` evaluates to `0.47999999999999998` in IEEE 754 f64.
+        assert_eq!(
+            super::found(480, &cats, &answered(&[("moderation", 0.58_f64 - 0.1_f64)])),
+            Some(vec![Category::Moderation]),
+            "IEEE 754 rounding error at 0.48"
+        );
+        for threshold in 0..=1000_u16 {
+            let p = f64::from(threshold) / 1000.0;
+            assert_eq!(
+                super::found(threshold, &cats, &answered(&[("moderation", p)])),
+                Some(vec![Category::Moderation]),
+                "threshold {threshold}"
+            );
+        }
     }
 }

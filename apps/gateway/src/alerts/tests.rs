@@ -2925,3 +2925,203 @@ async fn requests_refused_by_a_failing_detector_count_in_the_error_rate(pool: Pg
     // Three refused of four finished: over 50%.
     assert_eq!(evaluate(&s).await.fired, 1);
 }
+
+#[dbtest::test]
+async fn provider_conditions_batches_across_many_connections(pool: PgPool) {
+    let s = seed(pool).await;
+    let counted = crate::management::tests::batch_query_tests::CountingPool::connect(&s.pool).await;
+    let now = expiry_now(&s).await;
+
+    let add_conn_with_dep = |pool: PgPool, idx: usize| async move {
+        let conn = Uuid::new_v4();
+        let dep = Uuid::new_v4();
+        let model: Uuid = sqlx::query_scalar("SELECT id FROM models LIMIT 1")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        sqlx::query(
+            "INSERT INTO provider_connections(id,name,provider,credential_ref,enabled) \
+             VALUES($1,$2,'openai','env:TEST',true)",
+        )
+        .bind(conn)
+        .bind(format!("batch-conn-{idx}"))
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO deployments(id,model_id,provider_connection_id,upstream_model,enabled) \
+             VALUES($1,$2,$3,'gpt-test',true)",
+        )
+        .bind(dep)
+        .bind(model)
+        .bind(conn)
+        .execute(&pool)
+        .await
+        .unwrap();
+        (conn, dep)
+    };
+    let add_exec = |pool: PgPool,
+                    ws: Uuid,
+                    key: Uuid,
+                    dep: Uuid,
+                    state: &'static str,
+                    code: Option<&'static str>,
+                    secs_ago: i64| async move {
+        let eid = Uuid::new_v4();
+        let at = now - TimeDelta::seconds(secs_ago);
+        sqlx::query(
+            "INSERT INTO inference_executions(id,root_request_id,workspace_id,api_key_id,deployment_id,public_model,upstream_model,provider,streamed,state,error_code,started_at,completed_at) \
+             VALUES($1,$1,$2,$3,$4,'m','m','openai',false,$5,$6,$7,$7)",
+        )
+        .bind(eid)
+        .bind(ws)
+        .bind(key)
+        .bind(dep)
+        .bind(state)
+        .bind(code)
+        .bind(at)
+        .execute(&pool)
+        .await
+        .unwrap();
+    };
+
+    // Connection 1: 3 consecutive upstream failures (plus a client invalid_request in between that must neither count nor reset).
+    let (conn_consec, dep_consec) = add_conn_with_dep(s.pool.clone(), 1).await;
+    add_exec(
+        s.pool.clone(),
+        s.team,
+        s.key,
+        dep_consec,
+        "succeeded",
+        None,
+        40,
+    )
+    .await;
+    add_exec(
+        s.pool.clone(),
+        s.team,
+        s.key,
+        dep_consec,
+        "failed",
+        Some("upstream_unavailable"),
+        30,
+    )
+    .await;
+    add_exec(
+        s.pool.clone(),
+        s.team,
+        s.key,
+        dep_consec,
+        "failed",
+        Some("invalid_request"),
+        25,
+    )
+    .await;
+    add_exec(
+        s.pool.clone(),
+        s.team,
+        s.key,
+        dep_consec,
+        "failed",
+        Some("timeout_error"),
+        20,
+    )
+    .await;
+    add_exec(
+        s.pool.clone(),
+        s.team,
+        s.key,
+        dep_consec,
+        "failed",
+        Some("upstream_unavailable"),
+        10,
+    )
+    .await;
+
+    // Connection 2: fires by error rate (3/4 = 75% >= 50%) but NOT consecutive (latest succeeded).
+    let (conn_rate, dep_rate) = add_conn_with_dep(s.pool.clone(), 2).await;
+    for secs in [40, 30, 20] {
+        add_exec(
+            s.pool.clone(),
+            s.team,
+            s.key,
+            dep_rate,
+            "failed",
+            Some("upstream_unavailable"),
+            secs,
+        )
+        .await;
+    }
+    add_exec(
+        s.pool.clone(),
+        s.team,
+        s.key,
+        dep_rate,
+        "succeeded",
+        None,
+        10,
+    )
+    .await;
+
+    let provider_rule = Rule {
+        id: Uuid::new_v4(),
+        workspace_id: None,
+        kind: Kind::Provider.as_str().into(),
+        budget_layers: None,
+        thresholds: None,
+        spike_factor_percent: None,
+        min_spend_microusd: None,
+        window_minutes: Some(15),
+        error_rate_percent: Some(50),
+        min_requests: Some(4),
+        consecutive_failures: Some(3),
+        provider_connection_id: None,
+        spend_period: None,
+        spend_amount_microusd: None,
+        ceiling_requests_per_second: None,
+        ceiling_lock_wait_ms: None,
+    };
+
+    let mut tx = crate::db::begin(&counted.pool).await.unwrap();
+    counted.reset();
+    let conds_small = evaluate_rule(&mut tx, &provider_rule, now).await.unwrap();
+    let q_small = counted.queries();
+    tx.rollback().await.unwrap();
+
+    assert_eq!(q_small, 1, "provider_conditions must run in 1 SQL query");
+    assert_eq!(conds_small.len(), 2);
+    let c1 = conds_small
+        .iter()
+        .find(|c| c.connection_id == Some(conn_consec))
+        .unwrap();
+    assert_eq!(c1.details["consecutive_failures"], 3);
+    assert_eq!(c1.details["finished"], 4);
+    assert_eq!(c1.details["failed"], 3);
+    let c2 = conds_small
+        .iter()
+        .find(|c| c.connection_id == Some(conn_rate))
+        .unwrap();
+    assert_eq!(c2.details["consecutive_failures"], Value::Null);
+    assert_eq!(c2.details["finished"], 4);
+    assert_eq!(c2.details["failed"], 3);
+
+    // Add 13 more enabled connections (healthy or idle) and verify exact same 1-query execution.
+    for i in 3..=15 {
+        let (_, dep) = add_conn_with_dep(s.pool.clone(), i).await;
+        if i % 2 == 0 {
+            add_exec(s.pool.clone(), s.team, s.key, dep, "succeeded", None, 15).await;
+        }
+    }
+
+    let mut tx = crate::db::begin(&counted.pool).await.unwrap();
+    counted.reset();
+    let conds_big = evaluate_rule(&mut tx, &provider_rule, now).await.unwrap();
+    let q_big = counted.queries();
+    tx.rollback().await.unwrap();
+
+    assert_eq!(
+        q_big, 1,
+        "provider_conditions must stay 1 SQL query with 15+ connections"
+    );
+    assert_eq!(conds_big.len(), 2);
+}

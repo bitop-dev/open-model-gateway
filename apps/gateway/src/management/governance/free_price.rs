@@ -269,9 +269,23 @@ async fn audit(
     }
     // Actor-owned exports include the actor's audit rows. Keep even those
     // rows aggregate-only: no private execution/key identity in any audit field.
-    for (workspace, count) in counts {
-        sqlx::query("INSERT INTO audit_events(id,workspace_id,actor_user_id,action,resource_type,resource_id,metadata) VALUES(gen_random_uuid(),$1,$2,'usage.free_price_resolved','workspace',$1,$3)")
-            .bind(workspace).bind(actor).bind(json!({"reason":reason,"resolved_count":count.to_string()})).execute(&mut **tx).await?;
+    if !counts.is_empty() {
+        let mut ws_ids = Vec::with_capacity(counts.len());
+        let mut metas = Vec::with_capacity(counts.len());
+        for (workspace, count) in counts {
+            ws_ids.push(workspace);
+            metas.push(json!({"reason":reason,"resolved_count":count.to_string()}));
+        }
+        sqlx::query(
+            "INSERT INTO audit_events(id,workspace_id,actor_user_id,action,resource_type,resource_id,metadata) \
+             SELECT gen_random_uuid(),ws,$2,'usage.free_price_resolved','workspace',ws,meta \
+             FROM unnest($1::uuid[],$3::jsonb[]) AS t(ws,meta)",
+        )
+        .bind(&ws_ids)
+        .bind(actor)
+        .bind(&metas)
+        .execute(&mut **tx)
+        .await?;
     }
     Ok(())
 }

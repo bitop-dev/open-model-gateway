@@ -324,19 +324,23 @@ pub(crate) fn residency_admits(
     Ok(required.is_none_or(|r| r == route) && planned.is_none_or(|p| p == route))
 }
 
-/// [`residency_admits`] for a path that sends without an admission (a
-/// provider token count): the route's and its model's residency read under
-/// the shared catalog lock, as admission reads them. An unknown route is not
-/// admitted.
+/// [`residency_admits`] plus liveness (`d.enabled AND p.enabled`) and drain
+/// (`routing::drain::ROUTE_DRAINED`) for a path that sends without an
+/// admission (a provider token count): read under the shared catalog lock, as
+/// admission reads them. Returns `Ok(())` when the route may serve the count,
+/// `Err(ModelUnavailable)` when it is missing, disabled or violates residency,
+/// and `Err(RouteDrained(_))` when it is drained.
 pub async fn route_residency_admits(
     store: &Store,
     deployment: Uuid,
     planned: Option<&str>,
-) -> Result<bool, InferenceError> {
+) -> Result<(), InferenceError> {
     let mut tx = crate::db::begin(&store.pool).await.map_err(begin_storage)?;
     catalog_lock(&mut tx).await?;
     let row = sqlx::query(&format!(
-        "SELECT {} AS required_residency,{} AS route_residency FROM deployments d JOIN models m ON m.id=d.model_id WHERE d.id=$1",
+        "SELECT {} AS drained,{} AS drain_retry_after,{} AS required_residency,{} AS route_residency FROM deployments d JOIN provider_connections p ON p.id=d.provider_connection_id JOIN models m ON m.id=d.model_id WHERE d.id=$1 AND d.enabled AND p.enabled",
+        crate::routing::drain::ROUTE_DRAINED,
+        crate::routing::drain::DRAIN_RETRY_AFTER.as_str(),
         crate::routing::REQUIRED_RESIDENCY,
         crate::routing::ROUTE_RESIDENCY,
     ))
@@ -344,14 +348,24 @@ pub async fn route_residency_admits(
     .fetch_optional(&mut *tx)
     .await
     .map_err(storage)?;
-    let admits = match row {
-        Some(row) => residency_admits(&row, planned)?,
-        None => false,
+    let outcome = match row {
+        Some(row) => {
+            if !residency_admits(&row, planned)? {
+                Err(InferenceError::ModelUnavailable)
+            } else if sqlx::Row::try_get::<bool, _>(&row, "drained").map_err(storage)? {
+                let retry = sqlx::Row::try_get::<Option<i32>, _>(&row, "drain_retry_after")
+                    .map_err(storage)?;
+                Err(InferenceError::RouteDrained(retry.map(i32::unsigned_abs)))
+            } else {
+                Ok(())
+            }
+        }
+        None => Err(InferenceError::ModelUnavailable),
     };
     // Nothing was written: ending the transaction only releases the shared
     // catalog lock.
     tx.rollback().await.map_err(storage)?;
-    Ok(admits)
+    outcome
 }
 
 #[allow(clippy::too_many_arguments)]

@@ -8,7 +8,7 @@ import { useLocation, useNavigate } from "@tanstack/react-router";
 import { abortRequests, api, ApiError, API, type AuthConfig, type Session, type Workspace } from "../lib/api";
 import { canView, type DashboardSearch } from "../lib/permissions";
 import { dashboardHref, parseDashboardLocation } from "../lib/locations";
-import { clearRememberedPortals, landingSearch, rememberPortal, rememberWorkspace, resolveDashboardSearch, isAdminPage } from "../lib/navigation";
+import { clearRememberedPortals, landingSearch, resolveDashboardSearch, isAdminPage } from "../lib/navigation";
 import { inWorkspacePortal } from "../lib/permissions";
 import { HomePortal } from "./home-portal";
 import { Requests } from "./requests";
@@ -162,6 +162,11 @@ declare module "@tanstack/history" {
 }
 type AccessState = { navigation: string | undefined; phase: "ready" | "checking" | "denied" | "ended"; automaticUsed: boolean };
 const nonSession = (query: { queryKey: readonly unknown[] }) => query.queryKey[0] !== "session";
+/** Removes remembered portal/workspace pointers from both storages when a session ends. */
+function clearPortalStorage() {
+  try { clearRememberedPortals(window.localStorage); } catch { /* Storage is optional. */ }
+  try { clearRememberedPortals(window.sessionStorage); } catch { /* Storage is optional. */ }
+}
 export function Home() {
   const location = useLocation(), routerNavigate = useNavigate(), client = useQueryClient(), [ended, setEnded] = useState(false), [logoutError, setLogoutError] = useState<unknown>(), [loggingOut, setLoggingOut] = useState(false), [confirmLogout, setConfirmLogout] = useState(false), mounted = useRef(true);
   const navigation = location.state.__TSR_key;
@@ -198,7 +203,7 @@ export function Home() {
       if (access.current.phase === "ended") return;
       const next: AccessState = { ...access.current, phase: "ended" };
       access.current = next;
-      abortRequests(); void client.cancelQueries(); client.clear();
+      abortRequests(); void client.cancelQueries(); client.clear(); clearPortalStorage();
       // Batch the render so every event listener can fence its live controls
       // before React unmounts them; the authority/cache fences above are immediate.
       setAccessView(next); setConfirmLogout(false); setEnded(true);
@@ -242,7 +247,7 @@ export function Home() {
   }, [client, session.refetch]);
   useEffect(() => { if (session.error instanceof ApiError && [401, 403].includes(session.error.status)) {
     access.current = { ...access.current, phase: "ended" };
-    abortRequests(); void client.cancelQueries(); client.clear(); setEnded(true); if (session.error.status === 403) setLogoutError(session.error);
+    abortRequests(); void client.cancelQueries(); client.clear(); clearPortalStorage(); setEnded(true); if (session.error.status === 403) setLogoutError(session.error);
   } }, [session.error, client]);
   useEffect(() => { if (identity.current && authorization && identity.current !== authorization) {
     const staleScope = (q: { queryKey: readonly unknown[] }) => q.queryKey[0] === "api" && q.queryKey[1] !== authorization;
@@ -257,12 +262,11 @@ export function Home() {
     // The Workspace portal follows membership: platform staff manage other teams and projects from Admin.
     if (unavailableWorkspace) { navigate(restore, true, true); return; }
     if (isAdminPage(search.page ?? "overview") && !current.capabilities.platform_read) { navigate(restore, true); return; }
-    rememberPortal(window.localStorage, current, search); rememberWorkspace(window.localStorage, current, search);
   }, [session.data, location.pathname, location.search]);
   useEffect(() => { const heading = document.querySelector<HTMLElement>("#main h1"); if (heading) { heading.tabIndex = -1; heading.focus({ preventScroll: true }); } }, [location.pathname]);
-  const logout = async (confirmed = false) => { if (loggingOut) return; if (!confirmed && document.querySelector('[data-dirty="true"]')) { setConfirmLogout(true); return; } setConfirmLogout(false); setLoggingOut(true); setLogoutError(undefined); const current = session.data;
+  const logout = async (confirmed = false) => { if (loggingOut) return; if (!confirmed && document.querySelector('[data-dirty="true"]')) { setConfirmLogout(true); return; } setConfirmLogout(false); setLoggingOut(true); setLogoutError(undefined);
     access.current = { ...access.current, phase: "ended" };
-    abortRequests(); await client.cancelQueries(); client.clear(); setEnded(true); if (current) { clearRememberedPortals(window.localStorage); try { clearRememberedPortals(window.sessionStorage); } catch { /* Storage is optional. */ } }
+    abortRequests(); await client.cancelQueries(); client.clear(); clearPortalStorage(); setEnded(true);
     try { await api(`${API}/auth/logout`, { method: "POST" }); try { window.sessionStorage.setItem(SIGNED_OUT, "1"); } catch { /* Storage is optional. */ } if (mounted.current) window.location.assign("/"); } catch (error) { if (mounted.current) { setLogoutError(error); setLoggingOut(false); } }
   };
   const callbackDenied = query.get("auth_error") === "access_denied" || new URLSearchParams(window.location.search).get("auth_error") === "access_denied";

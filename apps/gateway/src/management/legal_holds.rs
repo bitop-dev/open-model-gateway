@@ -72,8 +72,14 @@ async fn place(
     Extension(u): Extension<ManagementPrincipal>,
     Json(b): Json<PlaceHold>,
 ) -> Result<(StatusCode, Json<Value>), ApiError> {
-    // Authority before anything about the request.
-    let mut tx = resources::catalog_tx(&s, &u, true).await?;
+    // Authority before anything about the request; user holds take the same
+    // user-lifecycle locks up front so any admin token's owner scope merges in
+    // canonical Workspace < User < Lineage order and serializes with cleanup.
+    let mut tx = if let (Some(user), None) = (b.user_id, b.workspace_id) {
+        super::catalog_user_write_tx(&s, &u, &[user]).await?
+    } else {
+        resources::catalog_tx(&s, &u, true).await?
+    };
     if !reference_valid(&b.reference) {
         return Err(ApiError(
             StatusCode::BAD_REQUEST,
@@ -82,9 +88,6 @@ async fn place(
     }
     let (kind, target) = match (b.user_id, b.workspace_id) {
         (Some(user), None) => {
-            // The same locks departed-user cleanup takes: the two serialize,
-            // so a hold placed now is seen by any cleanup that follows.
-            crate::lifecycle::lock_users(&mut tx, &[user]).await?;
             let cleaned: bool = sqlx::query_scalar(
                 "SELECT cleaned_at IS NOT NULL FROM users WHERE id=$1 FOR UPDATE",
             )
@@ -185,19 +188,6 @@ async fn release(
     .await?;
     tx.commit().await?;
     Ok(ok())
-}
-
-/// Active holds on a user (user detail; a count only).
-pub(super) async fn active_for_user(
-    tx: &mut Transaction<'_, Postgres>,
-    user: Uuid,
-) -> Result<i64, ApiError> {
-    Ok(sqlx::query_scalar(
-        "SELECT count(*) FROM legal_holds WHERE user_id=$1 AND released_at IS NULL",
-    )
-    .bind(user)
-    .fetch_one(&mut **tx)
-    .await?)
 }
 
 #[cfg(test)]

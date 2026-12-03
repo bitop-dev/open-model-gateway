@@ -191,6 +191,20 @@ describe("Key page", () => {
     expect(html).toContain("Members see only their own keys.");
     expect(client.getQueryCache().getAll().map(q => String(q.queryKey[2])).filter(p => p.includes("someone-elses"))).toEqual([`${ws}/keys/someone-elses`]);
   });
+  it("formats 64-bit daily micro-USD values in the key spending chart without float rounding", () => {
+    const huge: KeyStats = {
+      ...stats,
+      // 9007199254744999 micro-USD rounds to 9007199254745000 in IEEE-754 double ($...75 instead of $...74).
+      daily: [{ date: "2026-10-08", spend_microusd: "9007199254744999", held_microusd: "0", requests: "1", unresolved_attempts: "0" }],
+    };
+    const client = seedKeys();
+    client.setQueryData(["api", undefined, `${ws}/keys/key2`], keys[1]);
+    client.setQueryData(["api", undefined, `${ws}/keys/key2/stats`], huge);
+    const html = markup(nav({ page: "key-detail", ws: "team", record: "key2" }, <KeyDetail session={session} workspace={team} id="key2" />), [], client);
+    expect(html).toContain("$9,007,199,254.74");
+    expect(html).not.toContain("$9,007,199,254.75");
+    expect(html).not.toContain("data-missing");
+  });
 });
 describe("Effective access", () => {
   it("explains why a model is unavailable in plain words, per layer", () => {

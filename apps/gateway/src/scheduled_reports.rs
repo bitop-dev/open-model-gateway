@@ -201,7 +201,7 @@ async fn set_cursor(
 /// refuses the older binary before it chooses a pending period.
 pub(crate) async fn lock_calendar(tx: &mut Transaction<'_, Postgres>) -> Result<(), sqlx::Error> {
     let bundle: String = sqlx::query_scalar(
-        "SELECT report_tzdb FROM work_leases WHERE name='report_scheduler' FOR SHARE",
+        "SELECT report_tzdb FROM work_leases WHERE name='report_scheduler' FOR KEY SHARE",
     )
     .fetch_one(&mut **tx)
     .await?;

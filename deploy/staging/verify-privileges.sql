@@ -232,10 +232,11 @@ DO $$ DECLARE r record; t text; BEGIN
  IF (SELECT count(*) FROM pg_trigger WHERE tgname LIKE 'omg\_config\_%' AND tgenabled='O' AND NOT tgisinternal)<>32
   OR (SELECT count(*) FROM pg_trigger WHERE tgname LIKE 'config\_versions\_%' AND tgenabled='O' AND NOT tgisinternal)<>2 THEN RAISE EXCEPTION 'change notification triggers missing or disabled'; END IF;
  IF (SELECT array_agg(topic ORDER BY topic) FROM config_versions)<>ARRAY['access','catalog','guardrails','keys','policy','settings'] THEN RAISE EXCEPTION 'configuration topics changed'; END IF;
- -- Work leases (0029): seeded names, forward-only epochs, guards present.
+ -- Work leases (0029, 0109): seeded names, forward-only epochs, guards and term key present.
  IF has_table_privilege('gateway_runtime','public.work_leases','INSERT,DELETE,TRUNCATE') OR has_column_privilege('gateway_runtime','public.work_leases','name','UPDATE') THEN RAISE EXCEPTION 'work leases creatable, removable or re-keyable'; END IF;
  IF NOT has_table_privilege('gateway_runtime','public.work_leases','SELECT') OR NOT has_column_privilege('gateway_runtime','public.work_leases','epoch','UPDATE') THEN RAISE EXCEPTION 'work leases not usable by runtime'; END IF;
  IF (SELECT count(*) FROM pg_trigger WHERE tgrelid='public.work_leases'::regclass AND tgname IN ('work_leases_forward','work_leases_no_truncate','work_leases_report_calendar') AND tgenabled='O' AND NOT tgisinternal)<>3 THEN RAISE EXCEPTION 'work lease guards missing or disabled'; END IF;
+ IF NOT EXISTS(SELECT FROM pg_constraint WHERE conrelid='public.work_leases'::regclass AND conname='work_leases_term_key' AND contype='u' AND convalidated) THEN RAISE EXCEPTION 'work lease term key constraint missing'; END IF;
  -- History partitions (0030/0031): reached only through the parents; every
  -- partition guarded against TRUNCATE; no default partition; the runtime may
  -- only ask for canonical future months (one-argument SECURITY DEFINER form).
@@ -1404,6 +1405,15 @@ BEGIN
  BEGIN INSERT INTO guardrail_events(id,root_request_id,workspace_id,api_key_id,operation,model,stage,rule_set_id,rule_id,revision,layer,detector_kind,category,action,count,refuses)
   VALUES(gen_random_uuid(),gen_random_uuid(),personal,k,'chat_completions','probe-model','input',gen_random_uuid(),gen_random_uuid(),1,'type_default','pattern','secret','blocked',1,true);
   RAISE EXCEPTION 'guardrail event names another workspace''s key'; EXCEPTION WHEN foreign_key_violation THEN NULL; END;
+ -- #960 (0108): optional client-supplied session and app labels on guardrail decisions.
+ INSERT INTO guardrail_events(id,root_request_id,workspace_id,api_key_id,operation,model,stage,rule_set_id,rule_id,revision,layer,detector_kind,category,action,count,refused,refuses,client_session_id,client_app)
+  VALUES(gen_random_uuid(),gen_random_uuid(),ws,k,'chat_completions','probe-model','input',gen_random_uuid(),gen_random_uuid(),1,'type_default','pattern','secret','blocked',1,true,true,'probe session','Probe app');
+ BEGIN INSERT INTO guardrail_events(id,root_request_id,workspace_id,api_key_id,operation,model,stage,rule_set_id,rule_id,revision,layer,detector_kind,category,action,count,refuses,client_session_id)
+  VALUES(gen_random_uuid(),gen_random_uuid(),ws,k,'chat_completions','probe-model','input',gen_random_uuid(),gen_random_uuid(),1,'type_default','pattern','secret','blocked',1,true,' padded');
+  RAISE EXCEPTION 'guardrail event session label constraint absent'; EXCEPTION WHEN check_violation THEN NULL; END;
+ BEGIN INSERT INTO guardrail_events(id,root_request_id,workspace_id,api_key_id,operation,model,stage,rule_set_id,rule_id,revision,layer,detector_kind,category,action,count,refuses,client_app)
+  VALUES(gen_random_uuid(),gen_random_uuid(),ws,k,'chat_completions','probe-model','input',gen_random_uuid(),gen_random_uuid(),1,'type_default','pattern','secret','blocked',1,true,' padded');
+  RAISE EXCEPTION 'guardrail event app label constraint absent'; EXCEPTION WHEN check_violation THEN NULL; END;
  SET CONSTRAINTS ALL IMMEDIATE;
  IF (SELECT bool_or((versions_before->>topic)::bigint+1<>version) FROM config_versions) THEN RAISE EXCEPTION 'configuration versions not bumped once per transaction'; END IF;
  BEGIN UPDATE config_versions SET version=0 WHERE topic='keys'; RAISE EXCEPTION 'configuration version rollback allowed'; EXCEPTION WHEN check_violation THEN NULL; END;

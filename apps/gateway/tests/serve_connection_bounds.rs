@@ -254,3 +254,91 @@ async fn at_the_cap_liveness_is_still_answered_on_the_metrics_listener(pool: PgP
     let mut operations = TcpStream::connect(&serve.metrics).await.unwrap();
     assert_eq!(live(&mut operations).await, "http/1.1 200 ok");
 }
+
+/// A partial second request head pipelined in the same TCP write as the
+/// first request is bounded by `HEADER`, not `IDLE`.
+#[sqlx::test(migrations = "./enterprise_migrations")]
+async fn pipelined_partial_second_head_closes_at_header_timeout(pool: PgPool) {
+    let serve = Serve::start(&pool).await;
+    let mut stream = serve.connect().await;
+    stream
+        .write_all(b"GET /health/live HTTP/1.1\r\nHost: gateway\r\n\r\nGET /health/li")
+        .await
+        .unwrap();
+    assert_eq!(response(&mut stream).await, "http/1.1 200 ok");
+    let waited = closed_after(&mut stream).await;
+    assert!(
+        waited >= HEADER - Duration::from_millis(200) && waited < IDLE - Duration::from_millis(400),
+        "closed after {waited:?} (expected ~{HEADER:?}, below idle {IDLE:?})"
+    );
+}
+
+/// Authenticated slow-body requests (text inference and multipart file
+/// uploads) cannot pin the listener's connection slots forever: each times
+/// out with `408` and closes so readiness recovers.
+#[sqlx::test(migrations = "./enterprise_migrations")]
+async fn stalled_authenticated_bodies_time_out_and_free_connection_slots(pool: PgPool) {
+    let store = open_model_gateway::store::Store::new(pool.clone());
+    let keys = open_model_gateway::bootstrap::seed(
+        &store,
+        open_model_gateway::config::Environment::Development,
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    let token = keys.personal_key.token;
+    let serve = Serve::start(&pool).await;
+    let mut held = Vec::new();
+    for i in 0..CAP {
+        let mut stream = serve.connect().await;
+        let wire = if i == 0 {
+            format!(
+                "POST /v1/files HTTP/1.1\r\n\
+                 Host: gateway\r\n\
+                 Authorization: Bearer {token}\r\n\
+                 Content-Type: multipart/form-data; boundary=b\r\n\
+                 Content-Length: 100\r\n\r\n\
+                 --b\r\n"
+            )
+        } else {
+            format!(
+                "POST /v1/chat/completions HTTP/1.1\r\n\
+                 Host: gateway\r\n\
+                 Authorization: Bearer {token}\r\n\
+                 Content-Type: application/json\r\n\
+                 Content-Length: 10\r\n\r\n"
+            )
+        };
+        stream.write_all(wire.as_bytes()).await.unwrap();
+        held.push(stream);
+    }
+    // Wait briefly so all CAP slots are occupied, then confirm /health/ready
+    // is refused 503 at the connection cap.
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let mut probe = serve.connect().await;
+    probe
+        .write_all(b"GET /health/ready HTTP/1.1\r\nHost: gateway\r\n\r\n")
+        .await
+        .unwrap();
+    assert_eq!(
+        response(&mut probe).await,
+        "http/1.1 503 service unavailable"
+    );
+    // Every stalled body must receive 408 Request Timeout and close cleanly.
+    for (i, mut stream) in held.into_iter().enumerate() {
+        let status = response(&mut stream).await;
+        assert_eq!(status, "http/1.1 408 request timeout", "slot {i}");
+        let mut rest = Vec::new();
+        let closed = tokio::time::timeout(Duration::from_secs(3), stream.read_to_end(&mut rest))
+            .await
+            .expect("connection closes after 408");
+        assert!(closed.is_ok() || rest.is_empty(), "slot {i}: {closed:?}");
+    }
+    // All slots are free: /health/ready returns 200 OK again.
+    let mut ready = serve.connect().await;
+    ready
+        .write_all(b"GET /health/ready HTTP/1.1\r\nHost: gateway\r\n\r\n")
+        .await
+        .unwrap();
+    assert_eq!(response(&mut ready).await, "http/1.1 200 ok");
+}

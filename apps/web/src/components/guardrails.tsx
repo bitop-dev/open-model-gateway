@@ -227,7 +227,7 @@ export function LayerEditor({ title, description, set, writable: may, save, loca
   /** Platform layers: who an edit or removal affects. */ reach?: Reach;
   /** Platform rule ids to names, for a loosening refusal. */ names?: Record<string, string>;
   /** Who the layer's rules apply to ("every Team workspace"), for the dialog's warning. */ audience?: string;
-  /** Platform layers: a new rule may be a System One rule (#843). */ models?: boolean;
+  /** Platform layers: a new rule may be a System One or model judge rule (#843, #844). */ models?: boolean;
 }) {
   const ask = useAction(), entries = set?.rules ?? [], all = () => entries.map(toInput);
   // A layer holding a rule this dashboard can't write back is read-only here: any save would drop or change that rule.
@@ -238,17 +238,31 @@ export function LayerEditor({ title, description, set, writable: may, save, loca
   const write = <T,>(run: () => Promise<T>) => guardrailWrite(run, { ...own, ...names });
   const add = () => ask({ title: `Add a rule to ${title.toLowerCase()}`, description: reach?.change, fields: ruleFields(undefined, others(), ["off", "monitor", "redact", "block"], audience, models && !localOnly), submitLabel: "Add rule", successNotice: "Rule added.", run: (v, signal) => write(() => save([...all(), ruleInput(v)], signal)) });
   const edit = (rule: StoredRule) => ask({ title: `Edit ${rule.name}`, description: reach?.change, fields: ruleFields(rule, others(rule.id), rule.input.action === "off" ? ["off", "monitor", "redact", "block"] : ["monitor", "redact", "block"], audience, models), submitLabel: "Save rule", successNotice: "Rule saved.", run: (v, signal) => write(() => save(entries.map(e => e.id === rule.id ? ruleInput(v, toInput(rule)) : toInput(e)), signal)) });
-  const remove = (e: Entry) => ask({ title: isTightening(e) ? "Remove this tightening?" : `Remove ${(e as StoredRule).name}?`, description: isTightening(e) ? "The platform rule runs as the platform set it." : `Requests are no longer checked by this rule.${reach ? ` ${reach.remove}` : ""}`, danger: true, submitLabel: "Remove", successNotice: "Rule removed.", run: (_, signal) => write(() => save(entries.filter(x => x.id !== e.id).map(toInput), signal)) });
+  const remove = (e: Entry) => ask({ title: isTightening(e) ? (names?.[e.tightens] ? `Remove tightening of “${names[e.tightens]}”?` : "Remove this tightening?") : `Remove ${(e as StoredRule).name}?`, description: isTightening(e) ? "The platform rule runs as the platform set it." : `Requests are no longer checked by this rule.${reach ? ` ${reach.remove}` : ""}`, danger: true, submitLabel: "Remove", successNotice: "Rule removed.", run: (_, signal) => write(() => save(entries.filter(x => x.id !== e.id).map(toInput), signal)) });
   // A layer that holds a model rule can't keep text inside: the server refuses that (403) until the rule is removed.
-  const sendsOut = entries.some(e => !isTightening(e) && isModelRule(e));
-  const local = () => ask({ title: "Keep text inside the gateway?", description: `When on, no rule of this layer or of a workspace's own rules may send text out of the gateway to be checked. Pattern rules check text inside the gateway.${sendsOut && !localOnly ? " This layer holds a System One rule, which sends the text it reads to its detector model: remove it before turning this on." : ""}${reach ? ` ${reach.change}` : ""}`, fields: [{ name: "local_only", label: "Keep text inside the gateway", type: "switch", value: String(!!localOnly) }], submitLabel: "Save", run: (v, signal) => write(() => onLocalOnly!(v.local_only === "true", signal)) });
+  const hasSystemOne = entries.some(e => !isTightening(e) && e.detector.kind === "systemone");
+  const hasJudge = entries.some(e => !isTightening(e) && e.detector.kind === "llm_judge");
+  const sendsOutNote = !localOnly && (hasSystemOne || hasJudge)
+    ? hasSystemOne && hasJudge
+      ? " This layer holds System One and model judge rules, which send the text they read to their detector models: remove them before turning this on."
+      : ` This layer holds a ${hasJudge ? "model judge" : "System One"} rule, which sends the text it reads to its detector model: remove it before turning this on.`
+    : "";
+  const local = () => ask({ title: "Keep text inside the gateway?", description: `When on, no rule of this layer or of a workspace's own rules may send text out of the gateway to be checked. Pattern rules check text inside the gateway.${sendsOutNote}${reach ? ` ${reach.change}` : ""}`, fields: [{ name: "local_only", label: "Keep text inside the gateway", type: "switch", value: String(!!localOnly) }], submitLabel: "Save", run: (v, signal) => write(() => onLocalOnly!(v.local_only === "true", signal)) });
   return <Card title={title} titleAs="h2" description={description} flush={entries.length > 0 && !(may && held.length)}
     actions={writable && <Inline gap={2}>{onLocalOnly && <Button size="sm" variant="ghost" onClick={local}>Text stays inside: {localOnly ? "On" : "Off"}</Button>}<Button size="sm" variant="secondary" onClick={add}>Add rule</Button></Inline>}>
-    {may && held.length > 0 && <Alert tone="warning" title="Read-only here">{`This layer holds ${list(held.map(r => `“${(r as StoredRule).name}”`))}, which this release can't write back (a model judge rule, or a System One rule naming personal-data kinds): saving the layer would drop or change it, so it can't be edited here.`}</Alert>}
+    {may && held.length > 0 && <Alert tone="warning" title="Read-only here">{`This layer holds ${list(held.map(r => `“${(r as StoredRule).name}”`))}, which this release can't write back (a model rule naming personal-data kinds): saving the layer would drop or change it, so it can't be edited here.`}</Alert>}
     {entries.length === 0 ? <EmptyState size="compact" icon={<ShieldCheck />} title={empty ?? "No rules."} description={writable ? "Add a rule to check requests." : undefined} /> :
-      <Table caption={title} stack columns={["Rule", "On input", ...(writable ? [""] : [])]}>{entries.map(e => isTightening(e)
-        ? <Tr key={e.id}><Td><span className={s.primary}>{marks?.has(e.id) ? "Tightening that no longer applies in full" : "Tightens a platform rule"}</span><span className={s.secondary}>{marks?.get(e.id) ?? tighteningSentence(e)}</span></Td><Td><ActionBadge action={e.input?.action} /></Td>{writable && <Td><Button size="sm" variant="ghost" aria-label="Remove tightening" onClick={() => remove(e)}>Remove</Button></Td>}</Tr>
-        : <Tr key={e.id}><Td><span className={s.primary}>{e.name}</span><span className={s.secondary}>{isModelRule(e) ? "System One" : looksForLabels[looksFor(e)]} · {inspectionSentence(e)}</span></Td><Td><ActionBadge action={e.input.action} /></Td>{writable && <Td><Inline gap={1}><Button size="sm" variant="ghost" aria-label={`Edit ${e.name}`} onClick={() => edit(e)}>Edit</Button><Button size="sm" variant="ghost" aria-label={`Remove ${e.name}`} onClick={() => remove(e)}>Remove</Button></Inline></Td>}</Tr>)}
+      <Table caption={title} stack columns={["Rule", "On input", ...(writable ? [""] : [])]}>{entries.map(e => {
+        if (isTightening(e)) {
+          const target = names?.[e.tightens];
+          const heading = marks?.has(e.id)
+            ? (target ? `Tightening of “${target}” that no longer applies in full` : "Tightening that no longer applies in full")
+            : (target ? `Tightens “${target}”` : "Tightens a platform rule");
+          return <Tr key={e.id}><Td><span className={s.primary}>{heading}</span><span className={s.secondary}>{marks?.get(e.id) ?? tighteningSentence(e)}</span></Td><Td><ActionBadge action={e.input?.action} /></Td>{writable && <Td><Button size="sm" variant="ghost" aria-label={target ? `Remove tightening of ${target}` : "Remove tightening"} onClick={() => remove(e)}>Remove</Button></Td>}</Tr>;
+        }
+        const detectorKind = e.detector.kind === "llm_judge" ? "Model judge" : isModelRule(e) ? "System One" : looksForLabels[looksFor(e)];
+        return <Tr key={e.id}><Td><span className={s.primary}>{e.name}</span><span className={s.secondary}>{detectorKind} · {inspectionSentence(e)}</span></Td><Td><ActionBadge action={e.input.action} /></Td>{writable && <Td><Inline gap={1}><Button size="sm" variant="ghost" aria-label={`Edit ${e.name}`} onClick={() => edit(e)}>Edit</Button><Button size="sm" variant="ghost" aria-label={`Remove ${e.name}`} onClick={() => remove(e)}>Remove</Button></Inline></Td>}</Tr>;
+      })}
       </Table>}
   </Card>;
 }

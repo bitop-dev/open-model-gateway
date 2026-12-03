@@ -7,7 +7,7 @@
  * Privacy is the server's: workspace admins (and a personal workspace's
  * owner) see every file; other members see files they uploaded themselves.
  */
-import { useId, useRef, useState } from "react";
+import { useEffect, useId, useRef, useState } from "react";
 import { FileText, Upload } from "lucide-react";
 import { useQueryClient } from "@tanstack/react-query";
 import { api, type Session, type Workspace } from "../lib/api";
@@ -74,23 +74,44 @@ export function FilesPage({ workspace }: Scope) {
 
 /** Purpose and file; the upload streams to the gateway, which stores it encrypted. */
 function UploadDialog({ workspace, purposes, maxBytes, onClose }: { workspace: Workspace; purposes: typeof filePurposes; maxBytes: number; onClose: () => void }) {
-  const client = useQueryClient(), id = useId(), controller = useRef<AbortController | undefined>(undefined);
+  const client = useQueryClient(), id = useId(), controller = useRef<AbortController | undefined>(undefined), mounted = useRef(true);
   const [purpose, setPurpose] = useState<FilePurpose>(purposes[0]?.value ?? "batch"), [file, setFile] = useState<File>();
   const [busy, setBusy] = useState(false), [error, setError] = useState<string>(), [submitted, setSubmitted] = useState(false);
+  useEffect(() => {
+    mounted.current = true;
+    const abort = () => { controller.current?.abort(); };
+    window.addEventListener("omg:unauthorized", abort);
+    window.addEventListener("omg:access-refresh", abort);
+    return () => {
+      mounted.current = false;
+      window.removeEventListener("omg:unauthorized", abort);
+      window.removeEventListener("omg:access-refresh", abort);
+      controller.current?.abort();
+    };
+  }, []);
   const tooLarge = !!file && file.size > maxBytes, fileError = submitted && !file ? "Choose a file." : tooLarge ? `Larger than the ${bytesText(maxBytes)} limit.` : undefined;
   async function submit(event: React.FormEvent) {
     event.preventDefault(); setSubmitted(true);
     if (!file || tooLarge || busy) return;
     const request = new AbortController(); controller.current = request; setBusy(true); setError(undefined);
-    try { await uploadFile(workspace.id, purpose, file, request.signal); await client.invalidateQueries({ queryKey: ["api"] }); toast.success("File uploaded", file.name); onClose(); }
-    catch (caught) { if (!request.signal.aborted) setError(uploadErrorText(caught)); }
-    finally { setBusy(false); }
+    try {
+      await uploadFile(workspace.id, purpose, file, request.signal);
+      if (!mounted.current || request.signal.aborted) return;
+      await client.invalidateQueries({ queryKey: ["api"] });
+      if (!mounted.current || request.signal.aborted) return;
+      toast.success("File uploaded", file.name);
+      onClose();
+    } catch (caught) {
+      if (mounted.current && !request.signal.aborted && !(caught instanceof DOMException && caught.name === "AbortError")) setError(uploadErrorText(caught));
+    } finally {
+      if (mounted.current) setBusy(false);
+    }
   }
   const close = () => { controller.current?.abort(); onClose(); };
   return <Dialog open title="Upload file" onOpenChange={open => { if (!open) close(); }}
     footer={<><Button variant="secondary" onClick={close}>Cancel</Button><Button type="submit" form={id} loading={busy}>Upload</Button></>}>
     <form id={id} noValidate onSubmit={event => void submit(event)} aria-busy={busy}><Stack gap={4}>
-      <Field label="Purpose" description={purpose === "batch" ? "JSONL, one request per line." : purpose === "batch_output" ? undefined : "Stored now; using files in requests is coming."}>
+      <Field label="Purpose" description={purpose === "batch" ? "JSONL, one request per line." : purpose === "batch_output" ? undefined : purpose === "evals" ? "Stored encrypted in this workspace's file store." : "Referenced by file_id in model requests (images, PDFs or UTF-8 text)."}>
         <NativeSelect value={purpose} disabled={busy} onChange={event => setPurpose(event.target.value as FilePurpose)}>{purposes.map(p => <option key={p.value} value={p.value}>{p.label}</option>)}</NativeSelect>
       </Field>
       <Field label="File" error={fileError} description={`Up to ${bytesText(maxBytes)}.`}>

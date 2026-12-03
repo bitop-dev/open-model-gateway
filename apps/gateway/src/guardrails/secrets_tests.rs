@@ -383,6 +383,52 @@ fn a_match_hidden_by_a_window_edge_is_still_found_and_counted_once() {
 }
 
 #[test]
+fn end_anchors_do_not_false_positive_at_extend_slice_end() {
+    // A run longer than WINDOW + EXTEND ending in 'b' never matches `a+$` or `a+\z`.
+    let long_a = format!("{}b", "a".repeat(20_000));
+    assert!(
+        spans(&custom(r"a+$"), &long_a).is_empty(),
+        "a+$ false positive"
+    );
+    assert!(
+        spans(&custom(r"a+\z"), &long_a).is_empty(),
+        "a+\\z false positive"
+    );
+    // Alternation: `a+$|a` must take the real branch `a`, never a fake `a+$` at EXTEND.
+    let alt = spans(&custom(r"a+$|a"), &long_a);
+    assert!(!alt.is_empty());
+    assert!(
+        alt.iter().all(|s| s == "a"),
+        "got {:?}",
+        &alt[..alt.len().min(3)]
+    );
+
+    // `secret` at both the WINDOW cut (4096) and the EXTEND cut (4090 + 8192 = 12282),
+    // followed by a trailing byte so neither is at the real end of text.
+    let two_cuts = format!("{}secret{}secretz", "x".repeat(4090), "y".repeat(8186));
+    assert!(
+        spans(&custom(r"secret$"), &two_cuts).is_empty(),
+        "secret$ false positive at EXTEND"
+    );
+    assert!(
+        spans(&custom(r"secret\z"), &two_cuts).is_empty(),
+        "secret\\z false positive at EXTEND"
+    );
+
+    // When `secret` IS at the true end of text, it still matches once.
+    let real_end = format!("{}secret{}secret", "x".repeat(4090), "y".repeat(8186));
+    assert_eq!(spans(&custom(r"secret$"), &real_end), ["secret"]);
+    assert_eq!(spans(&custom(r"secret\z"), &real_end), ["secret"]);
+
+    // Word boundary `\b` at EXTEND cut must see the following word character.
+    let wb_extend = format!("{}secret{}secretz", "x".repeat(4090), "y".repeat(8186));
+    assert!(
+        spans(&custom(r"secret\b"), &wb_extend).is_empty(),
+        "secret\\b false positive at EXTEND"
+    );
+}
+
+#[test]
 fn windows_neither_lose_long_values_nor_invent_boundaries() {
     let text = format!("{}password=hunter2{}", "x ".repeat(1498), "A".repeat(1200));
     let found = spans(&custom(r"(?i)password\s*[:=]\s*\S+"), &text);
