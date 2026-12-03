@@ -734,8 +734,24 @@ async fn update_user_and_revoke_role_via_admin_token_respect_canonical_scope_loc
         StatusCode::OK
     );
 
+    // Placing a user legal hold via an admin token (target key < admin key,
+    // target owns a personal workspace) must acquire Workspace < User < Lineage
+    // in canonical order without tripping `omg.scope_lock_audit='on'`.
+    let (_, gov_token) = mint_with_secret(&pool, f.admin.user_id, &["governance:write"]).await;
+    assert_eq!(
+        bearer_json(
+            &app,
+            "POST",
+            "/api/v1/platform/legal-holds",
+            &gov_token,
+            Some(json!({"user_id": target, "reference": "CASE-959"})),
+        )
+        .await,
+        StatusCode::CREATED
+    );
+
     // Revoking target's only role deactivates the user and revokes their API key
-    // under `omg.scope_lock_audit='on'` with shared catalog lock.
+    // under `omg.scope_lock_audit='on'` while holding the exclusive catalog lock.
     assert_eq!(
         bearer_json(
             &app,

@@ -618,29 +618,13 @@ struct UserUpdate {
     disabled: Option<bool>,
     oidc_link_allowed: Option<bool>,
 }
-/// Platform-admin write transaction targeting one user: takes the installation
-/// lock and checks live admin role without an early User-scope lock, then
-/// merges the target's authority scopes (personal workspace, user, key
-/// lineages) with any admin token's owner scope in one canonical
-/// `governance::locks::exclusive` call before finishing token revalidation.
-async fn user_write_tx<'a>(
-    s: &'a Store,
-    u: &impl Actor,
-    target: Uuid,
-) -> Result<Transaction<'a, Postgres>, ApiError> {
-    let mut tx = resources::installation_tx(s).await?;
-    resources::platform_write_role_only(&mut tx, u.user_id()).await?;
-    crate::lifecycle::lock_users_with(&mut tx, &[target], resources::owner_scope(u)).await?;
-    resources::revalidate_admin_token_locked(&mut tx, u).await?;
-    Ok(tx)
-}
 async fn update_user(
     State(s): State<Store>,
     Extension(u): Extension<ManagementPrincipal>,
     Path(id): Path<Uuid>,
     Json(b): Json<UserUpdate>,
 ) -> ApiResult {
-    let mut tx = user_write_tx(&s, &u, id).await?;
+    let mut tx = super::catalog_user_write_tx(&s, &u, &[id]).await?;
     // Prior state, so the audit records only what this request changed.
     let (was_disabled, link_allowed) = sqlx::query_as::<_, (bool, bool)>(
         "SELECT disabled_at IS NOT NULL,oidc_link_allowed FROM users WHERE id=$1 AND cleaned_at IS NULL FOR UPDATE",
@@ -752,7 +736,7 @@ async fn remove_personal_data(
     Extension(u): Extension<ManagementPrincipal>,
     Path(id): Path<Uuid>,
 ) -> ApiResult {
-    let mut tx = user_write_tx(&s, &u, id).await?;
+    let mut tx = super::catalog_user_write_tx(&s, &u, &[id]).await?;
     let (suspended, cleaned): (bool, bool) = sqlx::query_as(
         "SELECT disabled_at IS NOT NULL,cleaned_at IS NOT NULL FROM users WHERE id=$1 FOR UPDATE",
     )
@@ -847,7 +831,7 @@ async fn revoke_role(
     Extension(u): Extension<ManagementPrincipal>,
     Path((id, role)): Path<(Uuid, String)>,
 ) -> ApiResult {
-    let mut tx = user_write_tx(&s, &u, id).await?;
+    let mut tx = super::catalog_user_write_tx(&s, &u, &[id]).await?;
     if !platform_role_valid(&role) {
         return Err(invalid());
     }
