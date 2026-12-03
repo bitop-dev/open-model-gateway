@@ -521,7 +521,7 @@ GRANT EXECUTE ON FUNCTION public.omg_config_bump(text) TO gateway_runtime;
 -- Work leases (0029, 0108): replicas take, renew, fence and release the seeded
 -- singleton-job leases through these helpers. FOR KEY SHARE fencing (mutually
 -- exclusive with term takeovers via work_leases_term_key, compatible with
--- same-term expires_at renewals) and report management's FOR SHARE calendar
+-- same-term expires_at renewals) and report management's FOR KEY SHARE calendar
 -- check need an UPDATE column. The bundle pin is migration-owned. Lease names
 -- are seeded and never created, renamed or removed at runtime; epochs only
 -- move forward (trigger).

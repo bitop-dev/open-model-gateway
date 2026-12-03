@@ -556,7 +556,6 @@ async fn an_excluded_lease_goes_to_a_replica_that_can_do_the_work(pool: PgPool) 
 /// Same-term lease renewal must never block on the holder's own in-flight
 /// `omg_lease_fence` transactions (both READ COMMITTED and REPEATABLE READ).
 #[dbtest::test]
-#[allow(clippy::disallowed_methods)] // Explicit tx isolation for fence lock tests.
 async fn a_long_fenced_job_does_not_block_its_holders_lease_renewal(pool: PgPool) {
     let leases = Leases::with_ttl(Duration::from_secs(10));
     assert_eq!(leases.renew_once(&pool).await, Lease::ALL.len());
@@ -617,10 +616,15 @@ async fn a_long_fenced_job_does_not_block_its_holders_lease_renewal(pool: PgPool
 /// remaining leases in `Lease::ALL`, and its lock wait must terminate cleanly
 /// within PostgreSQL's `lock_timeout` rather than hitting the 5s client timeout.
 #[dbtest::test]
-#[allow(clippy::disallowed_methods)] // Dedicated tx held open across concurrent renewal.
 async fn a_blocked_lease_takeover_does_not_stall_other_leases_and_bounds_lock_wait(pool: PgPool) {
     let replicas = holders(2);
-    let store1 = replica(&pool).await;
+    // Size like a real replica pool (>= 8 connections) so pool-scaled renewal
+    // concurrency runs > 1 in-flight acquire while leaving headroom.
+    let pool1 = sqlx::postgres::PgPoolOptions::new()
+        .max_connections(8)
+        .connect_with((*pool.connect_options()).clone())
+        .await
+        .unwrap();
     assert_eq!(replicas[0].renew_once(&pool).await, Lease::ALL.len());
     // `Alerts` is first in `Lease::ALL`: a serial loop would stall all 10
     // following leases behind it.
@@ -636,9 +640,9 @@ async fn a_blocked_lease_takeover_does_not_stall_other_leases_and_bounds_lock_wa
     wait_db_until(&pool, max_expires).await;
 
     let other = replicas[1].clone();
-    let pool1 = store1.pool.clone();
+    let renew_pool = pool1.clone();
     let started = Instant::now();
-    let takeover = tokio::spawn(async move { other.renew_once(&pool1).await });
+    let takeover = tokio::spawn(async move { other.renew_once(&renew_pool).await });
 
     // While `Alerts` is still blocked on `job`, every other lease must already
     // be acquired by replica 1 without waiting for `Alerts`'s lock_timeout.
@@ -688,7 +692,7 @@ async fn a_blocked_lease_takeover_does_not_stall_other_leases_and_bounds_lock_wa
     // Once the old job commits, replica 1 takes over `Alerts` cleanly and the
     // stale fence is refused.
     job.commit().await.unwrap();
-    assert_eq!(replicas[1].renew_once(&store1.pool).await, Lease::ALL.len());
+    assert_eq!(replicas[1].renew_once(&pool1).await, Lease::ALL.len());
     assert_eq!(
         replicas[1].held(Lease::Alerts).unwrap().epoch,
         alerts_fence.epoch + 1
@@ -701,7 +705,6 @@ async fn a_blocked_lease_takeover_does_not_stall_other_leases_and_bounds_lock_wa
 /// Strict fencing safety holds for REPEATABLE READ jobs, graceful release
 /// during an in-flight job, direct SQL term updates, and report calendar cutover.
 #[dbtest::test]
-#[allow(clippy::disallowed_methods)] // Explicit transactions for lock ordering checks.
 async fn strict_fencing_blocks_takeover_release_and_calendar_cutover_until_commit(pool: PgPool) {
     let replicas = holders(2);
     assert_eq!(replicas[0].renew_once(&pool).await, Lease::ALL.len());
@@ -807,7 +810,6 @@ async fn strict_fencing_blocks_takeover_release_and_calendar_cutover_until_commi
 /// `work_leases_term_key`, preserves live lease state, and decouples
 /// same-term renewal from in-flight fences.
 #[sqlx::test(migrations = false)]
-#[allow(clippy::disallowed_methods)] // Dedicated tx held open across renewal after upgrade.
 async fn work_lease_0108_upgrade_preserves_state_and_enables_nonblocking_renewal(pool: PgPool) {
     let all = &crate::store::MIGRATOR;
     sqlx::migrate::Migrator {

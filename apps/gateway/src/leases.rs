@@ -250,6 +250,8 @@ impl Leases {
     async fn renew(&self, pool: &PgPool, stopping: impl Fn() -> bool) -> usize {
         use futures::stream::{FuturesUnordered, StreamExt};
 
+        let concurrency =
+            (pool.options().get_max_connections() as usize / 4).clamp(1, RENEW_CONCURRENCY);
         let mut pending = Lease::ALL
             .into_iter()
             .filter(|l| !self.excluded.contains(l));
@@ -257,7 +259,7 @@ impl Leases {
         let mut held = 0;
 
         loop {
-            while in_flight.len() < RENEW_CONCURRENCY && !stopping() {
+            while in_flight.len() < concurrency && !stopping() {
                 let Some(lease) = pending.next() else {
                     break;
                 };
@@ -373,8 +375,8 @@ pub struct Renewal {
 }
 
 impl Renewal {
-    /// Stop renewing: no further acquire is sent, and the one in flight, if
-    /// any, is waited for (each is bounded by its own timeout) and its term
+    /// Stop renewing: no further acquire is sent, and those in flight, if
+    /// any, are waited for (each is bounded by its own timeout) and its term
     /// recorded. Only then may [`Leases::release_all`] run. Were the task
     /// dropped mid-acquire instead, the statement it already sent could
     /// still run at the server after the release, on another connection,

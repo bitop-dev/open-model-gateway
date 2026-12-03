@@ -68,3 +68,24 @@ BEGIN
   RAISE EXCEPTION 'work lease % term % is no longer held', lease, term USING ERRCODE = '55006';
  END IF;
 END $$;
+
+-- Align report cursor writes with `omg_lease_fence`: FOR KEY SHARE still blocks
+-- calendar-pin cutovers (`report_tzdb` is in `work_leases_term_key`), without
+-- conflicting with same-term `expires_at` renewals on `report_scheduler`.
+CREATE OR REPLACE FUNCTION public.omg_report_set_cursor(schedule uuid, revision bigint, bundle text,
+ due_at timestamptz, period_end timestamptz, delivered_end timestamptz)
+RETURNS void LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, public, pg_temp AS $$
+DECLARE required_bundle text;
+BEGIN
+ SELECT report_tzdb INTO STRICT required_bundle FROM public.work_leases
+  WHERE name = 'report_scheduler' FOR KEY SHARE;
+ IF required_bundle IS DISTINCT FROM bundle THEN
+  RAISE EXCEPTION 'report calendar bundle mismatch' USING ERRCODE = '55006';
+ END IF;
+ UPDATE public.report_schedules s SET next_run_at = due_at, next_period_end = period_end,
+  last_period_end = coalesce(delivered_end, s.last_period_end), cursor_tzdb = required_bundle
+ WHERE s.id = schedule AND s.configuration_revision = revision AND s.deleted_at IS NULL;
+ IF NOT FOUND THEN
+  RAISE EXCEPTION 'report configuration changed' USING ERRCODE = '55006';
+ END IF;
+END $$;
