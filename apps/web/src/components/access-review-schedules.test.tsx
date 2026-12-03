@@ -60,6 +60,16 @@ describe("Review schedules: wording (#481)", () => {
     expect(utcDate("2026-12-01T00:00:00Z")).toBe("1 Dec 2026 UTC");
     expect(utcDate("2028-02-29T23:59:59Z")).toBe("29 Feb 2028 UTC");
   });
+  it("handles invalid dates and out-of-range months without throwing or printing undefined", () => {
+    for (const bad of ["not-a-date", "", "2026-99-99", "2026-02-30", "2026-02-29T00:00:00Z"]) {
+      expect(utcDate(bad)).toBe(bad);
+    }
+    for (const badMonth of [0, -1, 13, Number.NaN, 1.5]) {
+      expect(cadenceText({ cadence: "quarterly", start_day: 15, start_month: badMonth })).toBe("Quarterly on day 15");
+      expect(cadenceText({ cadence: "yearly", start_day: 15, start_month: badMonth })).toBe("Yearly on day 15");
+      expect(cadenceText({ cadence: "yearly", start_day: 31, start_month: badMonth })).toBe("Yearly on day 31 (or the month's last day)");
+    }
+  });
   it("says what the last run did, with the reason of a skip", () => {
     expect(lastRunText(null)).toBe("Not run yet");
     expect(lastRunText(schedule.last_run)).toBe("Started a review");

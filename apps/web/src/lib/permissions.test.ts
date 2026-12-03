@@ -25,6 +25,12 @@ describe("live enterprise capability presentation", () => {
   it("keeps profile and invitation acceptance independent of memberships", () => { expect(canView("profile", session)).toBe(true); expect(canView("accept-invitation", session)).toBe(true); expect(canView("overview", session)).toBe(false); });
   it("separates local policy, pricing and reconciliation writes", () => { expect(permissions(session, member)).toMatchObject({ managePolicy: false, managePricing: false, reconcileCosts: false }); expect(permissions(session, team).managePolicy).toBe(true); expect(permissions(admin, team).reconcileCosts).toBe(true); expect(permissions(admin).reconcileCosts).toBe(false); });
   it("drops organization, secret and unknown URL state", () => { expect(dashboardSearch({ org: "removed", ws: "team", page: "keys", token: "secret" })).toEqual({ ws: "team", page: "keys" }); expect(dashboardSearch({ ws: {}, page: "unknown" })).toEqual({ ws: undefined, page: undefined }); });
+  it("keeps real calendar dates in URL search and drops impossible ones", () => {
+    expect(dashboardSearch({ range: "custom", start_date: "2026-01-01", end_date: "2028-02-29" })).toMatchObject({ range: "custom", start_date: "2026-01-01", end_date: "2028-02-29" });
+    for (const bad of ["2026-99-99", "2026-02-30", "2026-02-29", "2026-04-31", "2026-00-10", "2026-13-01", "0000-01-01", "not-a-date"]) {
+      expect(dashboardSearch({ start_date: bad, end_date: bad })).toEqual({ ws: undefined, page: undefined });
+    }
+  });
 });
 
 /** Every tab a ResourcePage/RecordPage can open must survive `validateSearch`, or `?tab=` silently falls back (Admin › Users › Activity). */

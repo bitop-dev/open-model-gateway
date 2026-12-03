@@ -17,7 +17,7 @@ import { useSelectedName, useServerOptions, withSelected } from "../components/s
 import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { ListTree, MessagesSquare, RefreshCw } from "lucide-react";
 import { platformPath, wsPath, type Grant, type Model, type Workspace } from "../lib/api";
-import type { DashboardSearch, RangePreset } from "../lib/permissions";
+import { isRealUtcDate, type DashboardSearch, type RangePreset } from "../lib/permissions";
 import { activeFilterCount, attemptFilters, guardrailActionLabels, guardrailFilterOptions, compactDateTime, countText, finishReasonLabel, finishReasonTone, finishReasons, jobStateTone, jobText, latencyText, logPaths, logTab, logsSearch, rangeLabels, rateText, requestFilters, requestQuery, requestStatuses, requestStatusLabel, requestStatusTone, requestTarget, servedModel, servedModelText, sessionTarget, tokensText, tpsText, ttftText, utcDate, validSessionId, workloadText, type GenerationPage, type GenerationRow, type LogMetrics, type LogTab, type LogsScope, type RequestFilters, type RequestPage, type RequestRow, type SessionPage, type SessionRow } from "../lib/requests";
 import { formatMicroUsd, formatUsd } from "../lib/governance";
 import { Money } from "../components/templates/money";
@@ -267,12 +267,21 @@ export function LogMetricsTiles({ scope, query, enabled, onRefetch }: { scope: L
   </StatTileGrid>;
 }
 
+/** Shift a real YYYY-MM-DD UTC date by whole days, returning undefined for invalid or out-of-range dates. */
+function shiftUtcDay(iso: string | undefined, deltaDays: number): string | undefined {
+  if (!isRealUtcDate(iso)) return undefined;
+  const ms = Date.parse(`${iso}T00:00:00Z`) + deltaDays * 86_400_000;
+  if (!Number.isFinite(ms)) return undefined;
+  const next = utcDate(ms);
+  return isRealUtcDate(next) ? next : undefined;
+}
+
 /** Period presets (UTC days) or custom dates; the end date is shown inclusive and sent exclusive. */
 export function PeriodControl({ filters, onChange }: { filters: RequestFilters; onChange: (patch: Pick<DashboardSearch, "range" | "start_date" | "end_date">) => void }) {
   const value = filters.range ?? "30d";
-  const inclusiveEnd = filters.end_date ? utcDate(Date.parse(`${filters.end_date}T00:00:00Z`) - 86_400_000) : "";
+  const inclusiveEnd = shiftUtcDay(filters.end_date, -1) ?? "";
   const today = utcDate(Date.now());
-  const setDates = (start: string, endInclusive: string) => onChange({ range: "custom", start_date: start || undefined, end_date: endInclusive ? utcDate(Date.parse(`${endInclusive}T00:00:00Z`) + 86_400_000) : undefined });
+  const setDates = (start: string, endInclusive: string) => onChange({ range: "custom", start_date: isRealUtcDate(start) ? start : undefined, end_date: shiftUtcDay(endInclusive, 1) });
   return <>
     <ToolbarField label="Period"><NativeSelect size="sm" value={value} onChange={event => { const v = event.target.value as RangePreset; if (v === "custom") setDates(filters.start_date ?? utcDate(Date.now() - 6 * 86_400_000), inclusiveEnd || today); else onChange({ range: v === "30d" ? undefined : v, start_date: undefined, end_date: undefined }); }}>
       {(Object.keys(rangeLabels) as (keyof typeof rangeLabels)[]).map(r => <option key={r} value={r}>{rangeLabels[r]} (UTC)</option>)}

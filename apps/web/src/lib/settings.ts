@@ -137,6 +137,12 @@ export function daysError(value: string, min: number, max: number, label: string
   const n = Number(value.trim());
   return n < min || n > max ? `Enter ${min}–${max} days.` : undefined;
 }
+/** TCP port number in 1..=65535 (ASCII digits only; rejects signs, decimals, whitespace and out-of-range values). */
+export function portError(value: string): string | undefined {
+  if (!/^\d{1,5}$/.test(value)) return "Enter a port from 1 to 65535.";
+  const n = Number(value);
+  return n < 1 || n > 65535 ? "Enter a port from 1 to 65535." : undefined;
+}
 export const isLoopback = (host: string) => /^(localhost|127(?:\.\d{1,3}){3}|\[?::1\]?)$/i.test(host.trim());
 export function hostError(value: string): string | undefined {
   const v = value.trim();
@@ -152,7 +158,7 @@ export const emailDraft = (e: EmailSettings): EmailDraft => ({ host: e.host ?? "
 export function emailErrors(d: EmailDraft): Partial<Record<keyof EmailDraft, string>> {
   const out: Partial<Record<keyof EmailDraft, string>> = {};
   const host = hostError(d.host); if (host) out.host = host;
-  const port = daysError(d.port, 1, 65535, "the port"); if (port) out.port = "Enter a port from 1 to 65535.";
+  const port = portError(d.port); if (port) out.port = port;
   if (!host && d.tls === "none" && !isLoopback(d.host)) out.tls = "Unencrypted delivery only works with a relay on this machine (localhost). Choose STARTTLS or implicit TLS.";
   const user = d.username.trim(), ref = d.password_ref.trim();
   if (user && !ref) out.password_ref = "Enter the password reference for this username.";

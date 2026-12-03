@@ -18,8 +18,11 @@ export async function downloadExport(path: string, filename: string, signal?: Ab
   if (response.status === 429) throw new ApiError(429, "rate_limited", "You can export 3 times an hour. Try again later.");
   if (!response.ok) {
     // Keep the server's short explanation (a bad range, busy) when it sent one.
-    const message = await response.json().then((b: { error?: string }) => typeof b?.error === "string" ? b.error : undefined, () => undefined);
-    throw new ApiError(response.status, "export_failed", message ?? `Export failed (${response.status}).`);
+    const body = await response.json().catch(() => undefined) as { error?: string | { code?: unknown; message?: unknown } } | undefined;
+    const err = body?.error;
+    const message = typeof err === "string" ? err : err && typeof err === "object" && typeof err.message === "string" ? err.message : undefined;
+    const code = err && typeof err === "object" && typeof err.code === "string" && err.code.trim() ? err.code : "export_failed";
+    throw new ApiError(response.status, code, message?.trim() ? message : `Export failed (${response.status}).`);
   }
   const length = Number(response.headers.get("content-length") ?? "0");
   if (length > MAX_BYTES) { await response.body?.cancel(); throw new Error("The export is larger than 64 MiB. Choose a shorter range."); }

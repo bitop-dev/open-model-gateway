@@ -6,6 +6,7 @@
  * schedules; Platform Auditors read them.
  */
 import { platformPath } from "./api";
+import { isRealUtcDate } from "./permissions";
 import type { ReviewSubject } from "./access-reviews";
 
 export type Cadence = "monthly" | "quarterly" | "yearly";
@@ -26,14 +27,26 @@ export const schedulePath = (id: string) => `${schedulesPath}/${encodeURICompone
 
 export const cadenceLabels: Record<Cadence, string> = { monthly: "Monthly", quarterly: "Quarterly", yearly: "Yearly" };
 export const monthNames = ["January", "February", "March", "April", "May", "June", "July", "August", "September", "October", "November", "December"] as const;
-const quarterMonths = (start: number) => [0, 3, 6, 9].map(i => monthNames[(start - 1 + i) % 12]!.slice(0, 3)).join(", ");
+const validMonth = (month: number | null | undefined): number | undefined =>
+  typeof month === "number" && Number.isInteger(month) && month >= 1 && month <= 12 ? month : undefined;
+const quarterMonths = (start: number) => {
+  const month = validMonth(start);
+  if (month === undefined) return undefined;
+  return [0, 3, 6, 9].map(i => monthNames[(month - 1 + i) % 12]!.slice(0, 3)).join(", ");
+};
 
 /** "Monthly on day 1", "Quarterly on day 31 of Feb, May, Aug, Nov", "Yearly on 15 November", in UTC. */
 export function cadenceText(s: Pick<ReviewSchedule, "cadence" | "start_day" | "start_month">): string {
-  const day = s.start_day, month = s.start_month ?? 1;
-  const text = s.cadence === "monthly" ? `Monthly on day ${day}`
-    : s.cadence === "quarterly" ? `Quarterly on day ${day} of ${quarterMonths(month)}`
-    : `Yearly on ${day} ${monthNames[month - 1]}`;
+  const day = s.start_day, month = validMonth(s.start_month ?? 1);
+  let text: string;
+  if (s.cadence === "monthly") text = `Monthly on day ${day}`;
+  else if (s.cadence === "quarterly") {
+    const months = month !== undefined ? quarterMonths(month) : undefined;
+    text = months ? `Quarterly on day ${day} of ${months}` : `Quarterly on day ${day}`;
+  } else {
+    const monthName = month !== undefined ? monthNames[month - 1] : undefined;
+    text = monthName ? `Yearly on ${day} ${monthName}` : `Yearly on day ${day}`;
+  }
   return day > 28 ? `${text} (or the month's last day)` : text;
 }
 
@@ -49,10 +62,15 @@ export function lastRunText(run: ScheduleRun | null): string {
   return run.outcome === "started" ? "Started a review" : `Skipped: ${skipReasonLabels[run.reason ?? "empty"]}`;
 }
 
-/** A period start or run time as its UTC date ("1 Dec 2026 UTC"): periods are defined in UTC, so the viewer's time zone never moves the day. */
+/** A period start or run time as its UTC date ("1 Dec 2026 UTC"): periods are defined in UTC, so the viewer's time zone never moves the day. Invalid values are returned as given. */
 export function utcDate(iso: string): string {
+  const datePrefix = /^(\d{4}-\d{2}-\d{2})(?:$|[T\s])/.exec(iso)?.[1];
+  if (datePrefix && !isRealUtcDate(datePrefix)) return iso;
   const d = new Date(iso);
-  return `${d.getUTCDate()} ${monthNames[d.getUTCMonth()]!.slice(0, 3)} ${d.getUTCFullYear()} UTC`;
+  if (!Number.isFinite(d.getTime())) return iso;
+  const month = monthNames[d.getUTCMonth()];
+  if (!month) return iso;
+  return `${d.getUTCDate()} ${month.slice(0, 3)} ${d.getUTCFullYear()} UTC`;
 }
 
 /** At most 100 characters (Unicode code points, as the server counts), not blank, no control characters (C0, DEL or C1), as the server checks. */

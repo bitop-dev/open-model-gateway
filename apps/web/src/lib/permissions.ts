@@ -71,6 +71,12 @@ export const rangePresets = ["today", "7d", "30d", "90d", "month", "custom"] as 
 export type RangePreset = typeof rangePresets[number];
 export const dashboardTabs = ["provider-reconciliation", "scheduled-reports", "alerts", "rules", "history", "webhooks", "overview", "members", "invitations", "models", "policy", "audit", "service-accounts", "settings", "deployments", "pricing", "routing", "limits", "catalogs", "model-access", "groups", "roles", "general", "effective", "local", "inherited", "installation", "personal", "team", "project", "costs", "keys", "routes", "availability", "workspaces", "explore", "records", "chart", "holds", "activity", "defaults", "requests", "generations", "sessions", "batches", "access", "access-requests", "discover", "mine", "guardrails", "detectors", "drain"] as const;
 export const identifier = (value: unknown) => typeof value === "string" && /^[a-zA-Z0-9][a-zA-Z0-9._~-]{0,127}$/.test(value) ? value : undefined;
+/** True only for a real Gregorian calendar date in YYYY-MM-DD (0001-01-01..9999-12-31), rejecting rolled-over dates such as 2026-02-30. */
+export function isRealUtcDate(value: unknown): value is string {
+  if (typeof value !== "string" || !/^\d{4}-\d{2}-\d{2}$/.test(value) || value < "0001-01-01") return false;
+  const d = new Date(`${value}T00:00:00Z`);
+  return Number.isFinite(d.getTime()) && d.toISOString().slice(0, 10) === value;
+}
 export function dashboardSearch(search: Record<string, unknown>): DashboardSearch {
   const result: DashboardSearch = { ws: identifier(search.ws), page: typeof search.page === "string" && pages.includes(search.page as Page) ? search.page as Page : undefined };
   for (const key of ["run", "record", "workspace_id", "cost_center_id", "actor_user_id", "service_account_id", "connection", "key_id", "model_id", "cursor"] as const) { const value = identifier(search[key]); if (value) result[key] = value; }
@@ -109,7 +115,7 @@ export function dashboardSearch(search: Record<string, unknown>): DashboardSearc
   if (search.scope === "workspace" || search.scope === "keys") result.scope = search.scope;
   if (search.view === "effective" || search.view === "local" || search.view === "inherited") result.view = search.view;
   if (search.kind === "personal" || search.kind === "team" || search.kind === "project") result.kind = search.kind;
-  for (const key of ["start_date", "end_date"] as const) if (typeof search[key] === "string" && /^\d{4}-\d{2}-\d{2}$/.test(search[key])) result[key] = search[key];
+  for (const key of ["start_date", "end_date"] as const) if (isRealUtcDate(search[key])) result[key] = search[key];
   if (search.compare === "none" || search.compare === "previous_period") result.compare = search.compare;
   if (["pending", "unknown", "settled", "missing"].includes(String(search.accounting_status))) result.accounting_status = search.accounting_status as DashboardSearch["accounting_status"];
   const offset = typeof search.offset === "number" ? search.offset : typeof search.offset === "string" && /^\d{1,7}$/.test(search.offset) ? Number(search.offset) : undefined;
