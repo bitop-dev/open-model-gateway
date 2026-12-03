@@ -111,18 +111,21 @@ spec:
             {{- include "omg.env.listenDatabase" . | nindent 12 }}
             {{- include "omg.env.reportingDatabase" . | nindent 12 }}
             {{- if .Values.secrets.oidc.enabled }}
+            {{- $oidcSecret := required "secrets.oidc.existingSecret is required when secrets.oidc.enabled is true" .Values.secrets.oidc.existingSecret }}
             - name: GATEWAY_OIDC_ISSUER
               valueFrom:
                 secretKeyRef:
-                  name: {{ .Values.secrets.oidc.existingSecret }}
-                  key: {{ .Values.secrets.oidc.issuerKey }}
+                  name: {{ $oidcSecret }}
+                  key: {{ required "secrets.oidc.issuerKey is required when secrets.oidc.enabled is true" .Values.secrets.oidc.issuerKey }}
             - name: GATEWAY_OIDC_CLIENT_ID
               valueFrom:
                 secretKeyRef:
-                  name: {{ .Values.secrets.oidc.existingSecret }}
-                  key: {{ .Values.secrets.oidc.clientIdKey }}
+                  name: {{ $oidcSecret }}
+                  key: {{ required "secrets.oidc.clientIdKey is required when secrets.oidc.enabled is true" .Values.secrets.oidc.clientIdKey }}
+            {{- with .Values.secrets.oidc.clientSecretKey }}
             - name: GATEWAY_OIDC_CLIENT_SECRET_FILE
-              value: /var/run/omg-secrets/oidc/{{ .Values.secrets.oidc.clientSecretKey }}
+              value: /var/run/omg-secrets/oidc/{{ . }}
+            {{- end }}
             {{- end }}
             {{- if .Values.secrets.oidc.ca.enabled }}
             - name: GATEWAY_OIDC_CA_FILE
@@ -137,11 +140,23 @@ spec:
               value: /var/run/omg-secrets/anthropic/{{ .Values.secrets.providers.anthropicApiKey.key }}
             {{- end }}
             {{- if .Values.secrets.fileStore.enabled }}
-            - name: {{ .Values.secrets.fileStore.encryptionKeysEnvVar }}
+            {{- $fileKeysSecret := required "secrets.fileStore.existingSecret is required when secrets.fileStore.enabled is true" .Values.secrets.fileStore.existingSecret }}
+            {{- $fileKeysVar := required "secrets.fileStore.encryptionKeysEnvVar is required when secrets.fileStore.enabled is true" .Values.secrets.fileStore.encryptionKeysEnvVar }}
+            {{- if eq $fileKeysVar "GATEWAY_FILE_ENCRYPTION_KEYS_ENV" }}
+            {{- fail "secrets.fileStore.encryptionKeysEnvVar must name the secret-bearing target variable (for example GATEWAY_FILE_ENCRYPTION_KEYS), not GATEWAY_FILE_ENCRYPTION_KEYS_ENV itself" }}
+            {{- end }}
+            {{- if not (regexMatch "^[A-Z_][A-Z0-9_]{0,127}$" $fileKeysVar) }}
+            {{- fail (printf "secrets.fileStore.encryptionKeysEnvVar must match [A-Z_][A-Z0-9_]{0,127}, got %q" $fileKeysVar) }}
+            {{- end }}
+            # GATEWAY_FILE_ENCRYPTION_KEYS_ENV names the environment variable
+            # holding the key ring; the keys themselves come from secretKeyRef.
+            - name: GATEWAY_FILE_ENCRYPTION_KEYS_ENV
+              value: {{ $fileKeysVar | quote }}
+            - name: {{ $fileKeysVar }}
               valueFrom:
                 secretKeyRef:
-                  name: {{ .Values.secrets.fileStore.existingSecret }}
-                  key: {{ .Values.secrets.fileStore.encryptionKeysKey }}
+                  name: {{ $fileKeysSecret }}
+                  key: {{ required "secrets.fileStore.encryptionKeysKey is required when secrets.fileStore.enabled is true" .Values.secrets.fileStore.encryptionKeysKey }}
             {{- end }}
             {{- range .Values.gateway.extraEnv }}
             - {{ toYaml . | nindent 14 }}
@@ -170,7 +185,7 @@ spec:
           volumeMounts:
             - name: tmp
               mountPath: /tmp
-            {{- if .Values.secrets.oidc.enabled }}
+            {{- if and .Values.secrets.oidc.enabled .Values.secrets.oidc.clientSecretKey }}
             - name: oidc-secret
               mountPath: /var/run/omg-secrets/oidc
               readOnly: true
@@ -193,11 +208,13 @@ spec:
       volumes:
         - name: tmp
           emptyDir:
+            medium: Memory
             sizeLimit: {{ .Values.gateway.tmpSizeLimit }}
-        {{- if .Values.secrets.oidc.enabled }}
+        {{- if and .Values.secrets.oidc.enabled .Values.secrets.oidc.clientSecretKey }}
         - name: oidc-secret
           secret:
             secretName: {{ .Values.secrets.oidc.existingSecret }}
+            defaultMode: 0400
             items:
               - key: {{ .Values.secrets.oidc.clientSecretKey }}
                 path: {{ .Values.secrets.oidc.clientSecretKey }}
@@ -214,6 +231,7 @@ spec:
           {{- if .secretName }}
           secret:
             secretName: {{ .secretName }}
+            defaultMode: 0400
           {{- else }}
           configMap:
             name: {{ .configMapName }}
@@ -226,7 +244,8 @@ spec:
         {{- if .Values.secrets.providers.openaiApiKey.enabled }}
         - name: openai-secret
           secret:
-            secretName: {{ .Values.secrets.providers.openaiApiKey.existingSecret }}
+            secretName: {{ required "secrets.providers.openaiApiKey.existingSecret is required when secrets.providers.openaiApiKey.enabled is true" .Values.secrets.providers.openaiApiKey.existingSecret }}
+            defaultMode: 0400
             items:
               - key: {{ .Values.secrets.providers.openaiApiKey.key }}
                 path: {{ .Values.secrets.providers.openaiApiKey.key }}
@@ -234,7 +253,8 @@ spec:
         {{- if .Values.secrets.providers.anthropicApiKey.enabled }}
         - name: anthropic-secret
           secret:
-            secretName: {{ .Values.secrets.providers.anthropicApiKey.existingSecret }}
+            secretName: {{ required "secrets.providers.anthropicApiKey.existingSecret is required when secrets.providers.anthropicApiKey.enabled is true" .Values.secrets.providers.anthropicApiKey.existingSecret }}
+            defaultMode: 0400
             items:
               - key: {{ .Values.secrets.providers.anthropicApiKey.key }}
                 path: {{ .Values.secrets.providers.anthropicApiKey.key }}

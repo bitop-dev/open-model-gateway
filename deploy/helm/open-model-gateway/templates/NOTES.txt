@@ -15,7 +15,7 @@ Open Model Gateway ({{ .Chart.Name }}-{{ .Chart.Version }}, appVersion {{ .Chart
 {{- end }}
 
 {{- if .Values.cnpg.cluster.enabled }}
-4. A CNPG Cluster ({{ include "omg.cnpg.clusterName" . }}) and Pooler ({{ include "omg.cnpg.poolerName" . }}) were rendered.
+4. A CNPG Cluster ({{ include "omg.cnpg.clusterName" . }}){{ if .Values.cnpg.pooler.enabled }} and Pooler ({{ include "omg.cnpg.poolerName" . }}){{ end }} were rendered.
    Pre-create their role Secrets (kubernetes.io/basic-auth, keys username/password)
    referenced at cnpg.cluster.roles.migrator.existingSecret and .runtime.existingSecret
    before installing, or the Cluster/Pooler templates fail with a clear `required` error.

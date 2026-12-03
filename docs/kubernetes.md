@@ -16,7 +16,7 @@ the acceptance in [verification](verification.md) and your own cluster hardening
 
 ## Prerequisites
 
-- Kubernetes 1.29+ (validated against 1.36 schemas and a live CNPG 1.30.1 webhook; see
+- Kubernetes 1.30+ (uses `lifecycle.preStop.sleep`, default-enabled in Kubernetes 1.30; validated against 1.36 schemas and a live CNPG 1.30.1 webhook; see
   [Validation](#validation) below).
 - An ingress controller if `ingress.enabled=true` (bitop-talos uses Traefik,
   `ingressClassName: traefik-internal`; adjust `ingress.className` for yours).
@@ -66,10 +66,10 @@ fast with a `required()` error if a needed reference is missing, instead of sile
 | Direct LISTEN connection | `secrets.database.listen.existingSecret` | one key named by `urlKey` |
 | Optional reporting replica | `secrets.database.reporting.existingSecret` (when `secrets.database.reporting.enabled`) | one key named by `urlKey` |
 | Migrator (separate from runtime) | `secrets.migrator.existingSecret` | one key named by `urlKey` |
-| OIDC | `secrets.oidc.existingSecret` | `GATEWAY_OIDC_ISSUER`, `GATEWAY_OIDC_CLIENT_ID`, `GATEWAY_OIDC_CLIENT_SECRET` (mounted as a file; the binary reads `_FILE`) |
+| OIDC | `secrets.oidc.existingSecret` | `GATEWAY_OIDC_ISSUER`, `GATEWAY_OIDC_CLIENT_ID`, and optionally `GATEWAY_OIDC_CLIENT_SECRET` (mounted as a file; leave `clientSecretKey: ""` for public PKCE clients) |
 | OIDC issuer's private CA (optional) | `secrets.oidc.ca` (`enabled`, exactly one of `secretName` or `configMapName`, and `key`, default `ca.crt`) | a PEM bundle of root certificates, mounted read-only at `/var/run/omg-secrets/oidc-ca/<key>` as `GATEWAY_OIDC_CA_FILE` ([identity](identity.md#issuers-on-a-private-ca)); read at startup, so roll the pods after changing it |
 | Provider keys | `secrets.providers.openaiApiKey`/`anthropicApiKey` | `OPENAI_API_KEY` / `ANTHROPIC_API_KEY` (mounted as files) |
-| File-store encryption keys | `secrets.fileStore.existingSecret` | key named by `encryptionKeysKey`, `kid:base64key[,kid:base64key…]` |
+| File-store encryption keys | `secrets.fileStore.existingSecret` | `GATEWAY_FILE_ENCRYPTION_KEYS_ENV` is set to `encryptionKeysEnvVar` (default `GATEWAY_FILE_ENCRYPTION_KEYS`), which receives the Secret key `encryptionKeysKey` (`kid:base64key[,kid:base64key…]`) via `secretKeyRef` |
 | CNPG roles (CNPG mode only) | `cnpg.cluster.roles.migrator.existingSecret`, `.runtime.existingSecret` | `kubernetes.io/basic-auth` Secrets (`username`, `password`); CNPG consumes them directly via `bootstrap.initdb.secret` and `managed.roles[].passwordSecret` |
 
 Other provider credentials not covered by the four built-in `_FILE` names use `gateway.extraEnvFrom`
@@ -92,20 +92,28 @@ Other provider credentials not covered by the four built-in `_FILE` names use `g
 
   ```sh
   kubectl create secret generic gateway-migrator-role --type=kubernetes.io/basic-auth \
-    --from-literal=username=gateway_migrator --from-literal=password="$(openssl rand -base64 32)"
+    --from-literal=username=gateway_migrator --from-literal=password="$(openssl rand -hex 32)"
   kubectl create secret generic gateway-runtime-role --type=kubernetes.io/basic-auth \
-    --from-literal=username=gateway_runtime --from-literal=password="$(openssl rand -base64 32)"
+    --from-literal=username=gateway_runtime --from-literal=password="$(openssl rand -hex 32)"
   ```
 
   The chart then builds full `postgres://` URLs in-pod with Kubernetes' own `$(VAR)` dependent
   environment variable substitution (one `secretKeyRef` per username/password, then a literal
-  value referencing them): the gateway Deployment's pooled `DATABASE_URL` targets the Pooler
-  service, `GATEWAY_LISTEN_DATABASE_URL` and the optional `GATEWAY_REPORTING_DATABASE_URL` target
+  value referencing them): the gateway Deployment's runtime `DATABASE_URL` targets the Pooler
+  service when `cnpg.pooler.enabled=true` (or the Cluster's `-rw` service directly when the Pooler
+  is disabled), `GATEWAY_LISTEN_DATABASE_URL` and the optional `GATEWAY_REPORTING_DATABASE_URL` target
   the Cluster's own `-rw`/`-ro` services directly (never the pooler — LISTEN needs a session,
   `docs/operations.md`), and the migration Job's `DATABASE_URL` targets `-rw` as the migrator role.
-  No chart template ever writes a password into rendered YAML. CNPG's default password generator
-  is alnum-only, so no URL-encoding is attempted; if you supply a password with `: / @ ?` characters
-  in a pre-created Secret, URL-encode it yourself first.
+  No chart template ever writes a password into rendered YAML. Because the same Secret value is
+  used literally by CNPG to configure the PostgreSQL role and interpolated unencoded into
+  `postgres://$(USER):$(PASS)@host:5432/db`, passwords in CNPG role Secrets must contain only
+  URL-safe unreserved characters (for example hex from `openssl rand -hex 32`, avoiding
+  `: / @ ? # % [ ]` and whitespace); do not percent-encode them in the Secret, as CNPG would
+  store the `%` escape literally while the client URL parser would decode it. CloudNativePG
+  enables TLS with an operator-managed CA on both PostgreSQL instances and the Pooler by default;
+  leaving `cnpg.cluster.sslMode` empty uses the client driver default (`prefer`), `require`
+  enforces encrypted transport without CA verification, and `verify-ca`/`verify-full` require
+  mounting CNPG's cluster CA certificate.
 
 ### Production durability policy (#391)
 
@@ -280,7 +288,7 @@ in sync.
 Two layers decide where gateway pods may connect, and they should agree:
 
 - **The gateway** ([outbound connections](operations.md#outbound-connections)) refuses metadata, link-local and reserved addresses, allows loopback only in development and private networks only from `GATEWAY_EGRESS_PRIVATE_ALLOW`. Set it with `gateway.env`, for example `GATEWAY_EGRESS_PRIVATE_ALLOW: "10.42.0.0/16"` for an in-cluster IdP or S3 store. The SMTP relay must also be on `gateway.smtpHostAllowlist`.
-- **The NetworkPolicy** default-denies, then allows DNS, the database, TCP 443 and `networkPolicy.egress.extraEgress`. By default 443 goes anywhere, because plain NetworkPolicy can't name hosts (FQDN rules need Cilium or Calico Enterprise). Narrow it:
+- **The NetworkPolicy** default-denies, then allows DNS, the database, TCP 443 and `networkPolicy.egress.extraEgress` (and renders a separate least-privilege policy for migration Job pods allowing DNS and direct PostgreSQL egress only, with all ingress denied). By default TCP 443 is restricted with `ipBlock` to public IPv4 and IPv6 addresses (excluding RFC 1918, CGNAT, link-local/metadata, loopback, IPv6 ULA and IPv4-mapped IPv6), so TCP 443 never opens cluster-internal pods or the Kubernetes API server. Narrow or customize it:
 
   ```yaml
   networkPolicy:
@@ -288,8 +296,9 @@ Two layers decide where gateway pods may connect, and they should agree:
       # Either: 443 only to these networks (your providers' ranges, an egress
       # proxy, the in-cluster IdP) ...
       # httpsCidrs: ["203.0.113.0/24"]
-      # ... or: 443 anywhere except these (public addresses only, as the
-      # gateway's own policy). Not both.
+      # ... or: customize 443 exclusions per address family (only families with
+      # listed exclusions are emitted, so IPv4-only exclusions keep IPv6 closed).
+      # Not allowed together with httpsCidrs.
       httpsExceptCidrs: ["10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "100.64.0.0/10", "fc00::/7"]
       # SMTP isn't opened by default (587/465/25): add your relay.
       extraEgress:
@@ -555,7 +564,8 @@ passes, and don't rely on point-in-time recovery across the switch. To be able t
 chain during the transition, point the new mode at a different `destinationPath`.
 
 **NetworkPolicy:** this chart's `NetworkPolicy` templates (`networkPolicy.enabled`) govern only the
-gateway Deployment's own pods (`app.kubernetes.io/component: gateway`); they do not select CNPG's
+gateway Deployment's pods (`app.kubernetes.io/component: gateway`) and the migration Job's pods
+(`app.kubernetes.io/component: migrate`, DNS and database egress only); they do not select CNPG's
 instance pods (`cnpg.io/cluster: <name>`) at all, in either backup mode. If your namespace runs a
 default-deny `NetworkPolicy`, add your own rule allowing egress from the CNPG instance pods
 (`podSelector: {matchLabels: {cnpg.io/cluster: <release>-db}}`) to the object store's namespace and

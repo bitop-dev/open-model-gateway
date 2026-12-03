@@ -245,15 +245,18 @@ networkPolicy:
       fromPodLabels: {}
   egress:
     dns: true
-    # Allowed outbound 443 (OIDC issuer, provider APIs, S3).
+    # Allowed outbound 443 (OIDC issuer, provider APIs, S3). When both
+    # httpsCidrs and httpsExceptCidrs are empty, the chart restricts 443 with
+    # ipBlock to public IPv4/IPv6 ranges (excluding RFC 1918, CGNAT,
+    # link-local/metadata, loopback, IPv6 ULA and IPv4-mapped IPv6) so TCP 443
+    # never opens cluster-internal pods or the Kubernetes API server.
     allowHttpsEgress: true
-    # Destinations 443 may reach. Empty: any (the default). For example the
-    # provider ranges you use, or your egress proxy.
+    # Explicit destinations 443 may reach (for example provider ranges or an
+    # egress proxy). Overrides the default public-only ipBlock exclusions.
     httpsCidrs: []
     # With httpsCidrs empty: 443 anywhere except these, per address family.
-    # For example the private ranges, so 443 reaches public addresses only, as
-    # the gateway's own policy does: ["10.0.0.0/8", "172.16.0.0/12",
-    # "192.168.0.0/16", "100.64.0.0/10", "fc00::/7"]. Not allowed together
+    # Only address families that list at least one exception are emitted, so
+    # IPv4-only exclusions never leave IPv6 ::/0 open. Not allowed together
     # with httpsCidrs.
     httpsExceptCidrs: []
     # Further rules, for example SMTP to your relay:
@@ -318,6 +321,8 @@ secrets:
     existingSecret: ""
     clientIdKey: GATEWAY_OIDC_CLIENT_ID
     issuerKey: GATEWAY_OIDC_ISSUER
+    # Optional: leave empty ("" or null) for public PKCE OIDC clients that do
+    # not use a client secret.
     clientSecretKey: GATEWAY_OIDC_CLIENT_SECRET
     # The issuer's private CA (GATEWAY_OIDC_CA_FILE, #826): a PEM bundle of
     # extra root certificates for the OIDC client only (added to the public
@@ -343,7 +348,10 @@ secrets:
   fileStore:
     enabled: false
     existingSecret: ""
-    encryptionKeysEnvVar: GATEWAY_FILE_ENCRYPTION_KEYS_ENV
+    # Name of the secret-bearing environment variable injected via secretKeyRef
+    # and pointed to by GATEWAY_FILE_ENCRYPTION_KEYS_ENV (must match
+    # [A-Z_][A-Z0-9_]{0,127} and must not be GATEWAY_FILE_ENCRYPTION_KEYS_ENV).
+    encryptionKeysEnvVar: GATEWAY_FILE_ENCRYPTION_KEYS
     encryptionKeysKey: GATEWAY_FILE_ENCRYPTION_KEYS
 
 # --- Migration Job (plain Job on first install, pre-upgrade hook after). Disabled by default;
@@ -360,6 +368,9 @@ migrations:
     limits:
       cpu: "1"
       memory: 512Mi
+  # Falls back to gateway.nodeSelector / gateway.tolerations when empty.
+  nodeSelector: {}
+  tolerations: []
 
 # --- CloudNativePG Cluster + Pooler (optional). Set cnpg.cluster.enabled to
 # deploy a dedicated database for this release; otherwise point
@@ -396,12 +407,20 @@ cnpg:
     # preserving CNPG operational roles. Never replayed on existing clusters;
     # see docs/postgresql-ha.md#existing-cnpg-cluster-acl-remediation-315.
     database: gateway
-    # Connection string suffix, e.g. "disable" or "require"; empty uses the
-    # driver default. CNPG does not enable TLS on the client port by default.
+    # Connection string sslmode suffix, e.g. "require", "verify-ca",
+    # "verify-full" or "disable". CloudNativePG enables TLS with an
+    # operator-managed CA on both PostgreSQL instances and the Pooler by
+    # default; empty uses the client driver default ("prefer", which negotiates
+    # TLS without CA verification). "verify-ca"/"verify-full" additionally
+    # require mounting CNPG's cluster CA certificate.
     sslMode: ""
     # Database roles, each backed by an operator-created basic-auth Secret
     # (keys `username`/`password`; CNPG never generates these for this chart).
-    # `migrator.existingSecret` becomes the initdb owner via
+    # Passwords are used literally by CNPG to configure the PostgreSQL role and
+    # interpolated unencoded into postgres://$(USER):$(PASS)@host:5432/db, so
+    # use URL-safe unreserved characters only (e.g. `openssl rand -hex 32`;
+    # avoid `: / @ ? # % [ ]` and whitespace, and do not percent-encode in the
+    # Secret). `migrator.existingSecret` becomes the initdb owner via
     # `bootstrap.initdb.secret`; `runtime.existingSecret` becomes a CNPG
     # managed role via `managed.roles[].passwordSecret`, granted only the
     # privileges in deploy/staging/runtime-grants.sql (run by the migration

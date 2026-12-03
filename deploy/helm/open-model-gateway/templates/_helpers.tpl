@@ -144,13 +144,19 @@ postgres://$({{ $prefix }}_USERNAME):$({{ $prefix }}_PASSWORD)@{{ $host }}:5432/
 
 {{/*
 Env entries for the gateway Deployment's runtime DATABASE_URL
-(pooled traffic through the CNPG Pooler, or an external existingSecret key).
+(pooled traffic through the CNPG Pooler when enabled, direct to the CNPG
+primary -rw service when the Pooler is disabled, or an external existingSecret
+key).
 */}}
 {{- define "omg.env.runtimeDatabase" -}}
 {{- if .Values.cnpg.cluster.enabled -}}
+{{- $host := include "omg.cnpg.poolerName" . -}}
+{{- if not .Values.cnpg.pooler.enabled -}}
+{{- $host = printf "%s-rw" (include "omg.cnpg.clusterName" .) -}}
+{{- end -}}
 {{ include "omg.cnpg.roleCredEnv" (dict "role" .Values.cnpg.cluster.roles.runtime "prefix" "OMG_DB_RUNTIME") }}
 - name: DATABASE_URL
-  value: {{ include "omg.cnpg.url" (dict "prefix" "OMG_DB_RUNTIME" "host" (include "omg.cnpg.poolerName" .) "db" .Values.cnpg.cluster.database "sslmode" .Values.cnpg.cluster.sslMode) | quote }}
+  value: {{ include "omg.cnpg.url" (dict "prefix" "OMG_DB_RUNTIME" "host" $host "db" .Values.cnpg.cluster.database "sslmode" .Values.cnpg.cluster.sslMode) | quote }}
 {{- else -}}
 - name: DATABASE_URL
   valueFrom:

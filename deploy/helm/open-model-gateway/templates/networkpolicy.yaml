@@ -71,19 +71,22 @@ spec:
         - { protocol: TCP, port: 53 }
     {{- end }}
     {{- if .Values.cnpg.cluster.enabled }}
-    # Direct to the CNPG Cluster (LISTEN, reporting replica) and the Pooler.
+    # Direct to the CNPG Cluster (LISTEN, reporting replica, and runtime when
+    # the Pooler is disabled) and, when enabled, the Pooler.
     - to:
         - podSelector:
             matchLabels:
               cnpg.io/cluster: {{ include "omg.cnpg.clusterName" . }}
       ports:
         - { protocol: TCP, port: 5432 }
+    {{- if .Values.cnpg.pooler.enabled }}
     - to:
         - podSelector:
             matchLabels:
               cnpg.io/poolerName: {{ include "omg.cnpg.poolerName" . }}
       ports:
         - { protocol: TCP, port: 5432 }
+    {{- end }}
     {{- else }}
     # External database/pooler: no in-cluster pod selector is known, so
     # 5432/6432 stay open installation-wide; tighten with extraEgress below
@@ -95,10 +98,13 @@ spec:
     {{- end }}
     {{- if .Values.networkPolicy.egress.allowHttpsEgress }}
     # OIDC issuer, provider APIs and S3-compatible file stores on 443. The
-    # gateway's own egress policy (GATEWAY_EGRESS_PRIVATE_ALLOW, #33) already
-    # refuses metadata, link-local and unlisted private addresses; httpsCidrs
-    # narrows the network layer to match (FQDN rules need Cilium/Calico
-    # Enterprise). SMTP (587/465/25) is not opened here: use extraEgress.
+    # gateway's own egress policy (GATEWAY_EGRESS_PRIVATE_ALLOW, #33) refuses
+    # metadata, link-local and unlisted private addresses; by default this rule
+    # applies the same public-only ipBlock boundary so TCP 443 never opens
+    # cluster-internal pods or the Kubernetes API server. Use httpsCidrs for
+    # explicit destinations, httpsExceptCidrs to customize exclusions per
+    # address family, or extraEgress for in-cluster services. SMTP
+    # (587/465/25) is not opened here: use extraEgress.
     {{- $cidrs := .Values.networkPolicy.egress.httpsCidrs | default list }}
     {{- $except := .Values.networkPolicy.egress.httpsExceptCidrs | default list }}
     {{- if and $cidrs $except }}
@@ -106,35 +112,77 @@ spec:
     {{- end }}
     - ports:
         - { protocol: TCP, port: 443 }
-      {{- if $cidrs }}
       to:
+        {{- if $cidrs }}
         {{- range $cidrs }}
         - ipBlock:
             cidr: {{ . | quote }}
         {{- end }}
-      {{- else if $except }}
-      # Anywhere except these, per address family.
-      to:
+        {{- else }}
+        {{- $effectiveExcept := $except }}
+        {{- if not $effectiveExcept }}
+        {{- $effectiveExcept = list "10.0.0.0/8" "172.16.0.0/12" "192.168.0.0/16" "100.64.0.0/10" "169.254.0.0/16" "127.0.0.0/8" "fc00::/7" "fe80::/10" "::1/128" "::ffff:0:0/96" }}
+        {{- end }}
+        # Emit an address family only when exceptions are declared for it so
+        # IPv4-only exclusions never leave IPv6 ::/0 wide open (and vice versa).
         {{- range (list "0.0.0.0/0" "::/0") }}
         {{- $all := . }}
+        {{- $matching := list }}
+        {{- range $effectiveExcept }}
+        {{- if eq (contains ":" .) (contains ":" $all) }}
+        {{- $matching = append $matching . }}
+        {{- end }}
+        {{- end }}
+        {{- with $matching }}
         - ipBlock:
             cidr: {{ $all | quote }}
-            {{- $matching := list }}
-            {{- range $except }}
-            {{- if eq (contains ":" .) (contains ":" $all) }}
-            {{- $matching = append $matching . }}
-            {{- end }}
-            {{- end }}
-            {{- with $matching }}
             except:
               {{- range . }}
               - {{ . | quote }}
               {{- end }}
-            {{- end }}
         {{- end }}
-      {{- end }}
+        {{- end }}
+        {{- end }}
     {{- end }}
     {{- range .Values.networkPolicy.egress.extraEgress }}
     - {{ toYaml . | nindent 6 }}
+    {{- end }}
+---
+# Least-privilege policy for migration Job pods: deny all ingress and allow
+# egress only to DNS and the PostgreSQL primary (never the Pooler or 443).
+# Always rendered when networkPolicy.enabled=true so pre-upgrade hook Jobs
+# already have egress coverage before the upgraded release resources apply.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: {{ include "omg.fullname" . }}-migrate
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "omg.labels" . | nindent 4 }}
+spec:
+  podSelector:
+    matchLabels:
+      {{- include "omg.selectorLabels" . | nindent 6 }}
+      app.kubernetes.io/component: migrate
+  policyTypes: [Ingress, Egress]
+  egress:
+    {{- if .Values.networkPolicy.egress.dns }}
+    - to:
+        - namespaceSelector: {}
+      ports:
+        - { protocol: UDP, port: 53 }
+        - { protocol: TCP, port: 53 }
+    {{- end }}
+    {{- if .Values.cnpg.cluster.enabled }}
+    - to:
+        - podSelector:
+            matchLabels:
+              cnpg.io/cluster: {{ include "omg.cnpg.clusterName" . }}
+      ports:
+        - { protocol: TCP, port: 5432 }
+    {{- else }}
+    - ports:
+        - { protocol: TCP, port: 5432 }
+        - { protocol: TCP, port: 6432 }
     {{- end }}
 {{- end }}

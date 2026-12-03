@@ -109,6 +109,9 @@ spec:
       parameters:
         barmanObjectName: {{ include "omg.cnpg.backupObjectStoreName" . }}
   {{- else if eq $backup.method "barmanObjectStore" }}
+  {{- if not (dig "destinationPath" "" ($backup.barmanObjectStore | default dict)) }}
+  {{- fail "cnpg.cluster.backup.barmanObjectStore.destinationPath is required when cnpg.cluster.backup.method is \"barmanObjectStore\"" }}
+  {{- end }}
   backup:
     barmanObjectStore:
       {{- toYaml $backup.barmanObjectStore | nindent 6 }}
