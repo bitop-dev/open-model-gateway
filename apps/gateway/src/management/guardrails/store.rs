@@ -98,69 +98,67 @@ pub(super) async fn store(
             (id, 1)
         }
     };
-    for (position, r) in rules.iter().enumerate() {
-        let q = sqlx::query("INSERT INTO guardrail_rules(id,rule_set_id,position,tightens_rule_id,name,protection,detector_kind,detector_ref,categories,input_action,redact_scope,output_mode,threshold,on_error,timeout_ms,workloads,uninspectable,patterns,kinds,rubric,detector_scope) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13::numeric/1000,$14,$15,$16,$17,$18,$19,$20,$21)")
-            .bind(r.id)
-            .bind(id)
-            .bind(i16::try_from(position).map_err(|_| invalid())?);
-        let q = match &r.entry {
-            Entry::Tightens(target, t) => q
-                .bind(Some(*target))
-                .bind(None::<String>)
-                .bind(None::<String>)
-                .bind(None::<String>)
-                .bind(None::<String>)
-                .bind(None::<Vec<String>>)
-                .bind(t.input_action.map(|a| a.as_str()))
-                .bind(None::<String>)
-                .bind(t.output_mode.map(|m| m.as_str()))
-                .bind(t.threshold.map(i32::from))
-                .bind(t.on_error.map(|o| o.as_str()))
-                .bind(None::<i32>)
-                .bind(None::<Vec<String>>)
-                .bind(t.uninspectable.map(|u| u.as_str()))
-                .bind(Vec::<String>::new())
-                .bind(Vec::<String>::new())
-                .bind(None::<String>)
-                .bind(t.scope.map(|s| s.as_str())),
-            Entry::Rule(rule) => q
-                .bind(None::<Uuid>)
-                .bind(&rule.name)
-                .bind(rule.protection.as_str())
-                .bind(rule.detector.kind.as_str())
-                .bind(rule.detector.reference.as_deref())
-                .bind(
-                    rule.detector
-                        .categories
-                        .iter()
-                        .map(|c| c.as_str().to_owned())
-                        .collect::<Vec<_>>(),
-                )
-                .bind(Some(rule.input_action.as_str()))
-                .bind(Some(rule.redact_scope.as_str()))
-                .bind(Some(rule.output_mode.as_str()))
-                .bind(rule.threshold.map(i32::from))
-                .bind(Some(rule.on_error.as_str()))
-                .bind(rule.timeout_ms.map(|t| t as i32))
-                .bind(Some(
-                    rule.workloads
-                        .iter()
-                        .map(|w| w.as_str().to_owned())
-                        .collect::<Vec<_>>(),
-                ))
-                .bind(Some(rule.uninspectable.as_str()))
-                .bind(&rule.detector.patterns)
-                .bind(
-                    rule.detector
-                        .kinds
-                        .iter()
-                        .map(|k| k.as_str().to_owned())
-                        .collect::<Vec<_>>(),
-                )
-                .bind(rule.detector.rubric.as_deref())
-                .bind(rule.detector.scope.map(|s| s.as_str())),
-        };
-        q.execute(&mut **tx).await?;
+    if !rules.is_empty() {
+        let mut rows = Vec::with_capacity(rules.len());
+        for (position, r) in rules.iter().enumerate() {
+            let pos = i16::try_from(position).map_err(|_| invalid())?;
+            let row = match &r.entry {
+                Entry::Tightens(target, t) => json!({
+                    "id": r.id,
+                    "position": pos,
+                    "tightens_rule_id": target,
+                    "name": Value::Null,
+                    "protection": Value::Null,
+                    "detector_kind": Value::Null,
+                    "detector_ref": Value::Null,
+                    "categories": Value::Null,
+                    "input_action": t.input_action.map(|a| a.as_str()),
+                    "redact_scope": Value::Null,
+                    "output_mode": t.output_mode.map(|m| m.as_str()),
+                    "threshold": t.threshold.map(i32::from),
+                    "on_error": t.on_error.map(|o| o.as_str()),
+                    "timeout_ms": Value::Null,
+                    "workloads": Value::Null,
+                    "uninspectable": t.uninspectable.map(|u| u.as_str()),
+                    "patterns": Vec::<String>::new(),
+                    "kinds": Vec::<String>::new(),
+                    "rubric": Value::Null,
+                    "detector_scope": t.scope.map(|s| s.as_str()),
+                }),
+                Entry::Rule(rule) => json!({
+                    "id": r.id,
+                    "position": pos,
+                    "tightens_rule_id": Value::Null,
+                    "name": &rule.name,
+                    "protection": rule.protection.as_str(),
+                    "detector_kind": rule.detector.kind.as_str(),
+                    "detector_ref": rule.detector.reference.as_deref(),
+                    "categories": rule.detector.categories.iter().map(|c| c.as_str()).collect::<Vec<_>>(),
+                    "input_action": rule.input_action.as_str(),
+                    "redact_scope": rule.redact_scope.as_str(),
+                    "output_mode": rule.output_mode.as_str(),
+                    "threshold": rule.threshold.map(i32::from),
+                    "on_error": rule.on_error.as_str(),
+                    "timeout_ms": rule.timeout_ms.map(|t| t as i32),
+                    "workloads": rule.workloads.iter().map(|w| w.as_str()).collect::<Vec<_>>(),
+                    "uninspectable": rule.uninspectable.as_str(),
+                    "patterns": &rule.detector.patterns,
+                    "kinds": rule.detector.kinds.iter().map(|k| k.as_str()).collect::<Vec<_>>(),
+                    "rubric": rule.detector.rubric.as_deref(),
+                    "detector_scope": rule.detector.scope.map(|s| s.as_str()),
+                }),
+            };
+            rows.push(row);
+        }
+        sqlx::query(
+            "INSERT INTO guardrail_rules(id,rule_set_id,position,tightens_rule_id,name,protection,detector_kind,detector_ref,categories,input_action,redact_scope,output_mode,threshold,on_error,timeout_ms,workloads,uninspectable,patterns,kinds,rubric,detector_scope) \
+             SELECT r.id,$1,r.position,r.tightens_rule_id,r.name,r.protection,r.detector_kind,r.detector_ref,r.categories,r.input_action,r.redact_scope,r.output_mode,r.threshold::numeric/1000,r.on_error,r.timeout_ms,r.workloads,r.uninspectable,r.patterns,r.kinds,r.rubric,r.detector_scope \
+             FROM jsonb_to_recordset($2) AS r(id uuid,position smallint,tightens_rule_id uuid,name text,protection text,detector_kind text,detector_ref text,categories text[],input_action text,redact_scope text,output_mode text,threshold integer,on_error text,timeout_ms integer,workloads text[],uninspectable text,patterns text[],kinds text[],rubric text,detector_scope text)",
+        )
+        .bind(id)
+        .bind(Value::Array(rows))
+        .execute(&mut **tx)
+        .await?;
     }
     Ok((id, revision))
 }

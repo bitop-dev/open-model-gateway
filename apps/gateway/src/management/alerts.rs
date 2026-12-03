@@ -640,8 +640,8 @@ async fn platform_events(
     Extension(u): Extension<ManagementPrincipal>,
     Query(q): Query<EventQuery>,
 ) -> ApiResult {
-    let mut tx = platform_tx(&s, &u, false).await?;
-    let admin = resources::platform_role(&mut tx, u.user_id()).await? == "admin";
+    let mut tx = resources::installation_tx(&s).await?;
+    let admin = resources::platform_read_role(&mut tx, &u).await? == "admin";
     let mut out = events(
         &mut tx,
         &q,
