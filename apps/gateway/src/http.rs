@@ -620,14 +620,7 @@ fn credential(headers: &HeaderMap, protocol: Protocol) -> Option<&str> {
         return None;
     }
     if let Some(value) = headers.get(header::AUTHORIZATION) {
-        let (scheme, token) = value.to_str().ok()?.split_once(' ')?;
-        if !scheme.eq_ignore_ascii_case("bearer")
-            || token.is_empty()
-            || token.bytes().any(|b| b.is_ascii_whitespace())
-        {
-            return None;
-        }
-        return Some(token);
+        return crate::auth::parse_bearer(value);
     }
     if matches!(protocol, Protocol::Anthropic) {
         return headers.get("x-api-key")?.to_str().ok();

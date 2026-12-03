@@ -171,17 +171,10 @@ pub(crate) fn router(state: ScimState) -> Router<Store> {
 // Authentication, errors and response framing
 
 fn authorized(headers: &HeaderMap, expected: &[u8; 32]) -> bool {
-    let mut values = headers.get_all(header::AUTHORIZATION).iter();
-    let (Some(value), None) = (values.next(), values.next()) else {
+    let Some(token) = crate::auth::single_bearer(headers) else {
         return false;
     };
-    let Ok(value) = value.to_str() else {
-        return false;
-    };
-    let Some((scheme, token)) = value.split_once(' ') else {
-        return false;
-    };
-    if !scheme.eq_ignore_ascii_case("bearer") || token.is_empty() || token.len() > 1024 {
+    if token.len() > 1024 {
         return false;
     }
     bool::from(Sha256::digest(token.as_bytes()).as_slice().ct_eq(expected))

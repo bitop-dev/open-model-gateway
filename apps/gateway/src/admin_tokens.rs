@@ -42,9 +42,8 @@ pub const MAX_EXPIRES_IN_DAYS: i32 = 90;
 const LAST_USE_EVERY_SECONDS: i64 = 5 * 60;
 
 const PREFIX: &str = "omg_admin_";
-const UUID_HEX_LEN: usize = 32;
-const SECRET_HEX_LEN: usize = 64;
-const TOKEN_LEN: usize = PREFIX.len() + UUID_HEX_LEN + 1 + SECRET_HEX_LEN;
+#[cfg(test)]
+const TOKEN_LEN: usize = crate::auth::prefixed_token_len(PREFIX);
 
 fn digest(token: &str) -> [u8; 32] {
     Sha256::digest(token.as_bytes()).into()
@@ -54,20 +53,7 @@ fn digest(token: &str) -> [u8; 32] {
 /// exact length, exact separator position, every id/secret byte an ASCII
 /// hex digit, and a valid UUID. Anything else is rejected with no query.
 fn token_id(token: &str) -> Option<Uuid> {
-    if token.len() != TOKEN_LEN {
-        return None;
-    }
-    let (id, secret) = token.strip_prefix(PREFIX)?.split_once('.')?;
-    if id.len() != UUID_HEX_LEN
-        || secret.len() != SECRET_HEX_LEN
-        || !id
-            .bytes()
-            .chain(secret.bytes())
-            .all(|b| b.is_ascii_hexdigit())
-    {
-        return None;
-    }
-    Uuid::parse_str(id).ok()
+    crate::auth::parse_prefixed_token_id(token, PREFIX)
 }
 
 /// Whether `token` has the exact `omg_admin_<32-hex>.<64-hex>` syntax required

@@ -3,7 +3,7 @@ use std::{sync::Arc, time::Duration};
 
 use async_trait::async_trait;
 use futures_util::StreamExt;
-use reqwest::{StatusCode, header};
+use reqwest::header;
 use serde_json::{Map, Value, json};
 
 use super::error_envelope::empty;
@@ -16,9 +16,11 @@ use crate::jobs::types::{
 
 const BASE: &str = "https://api.openai.com/v1";
 #[cfg(test)]
-const BODY_LIMIT: usize = 4 * 1024 * 1024;
-#[cfg(test)]
-use super::framing::{SSE_LIMIT, SseDecoder};
+use super::framing::{BODY_LIMIT, SSE_LIMIT, SseDecoder};
+use super::framing::{
+    bearer_header, body_limit, check_sse, nonempty as nonempty_string, status as check_status,
+    string,
+};
 const MAX_TOOL_CALLS: usize = 128;
 
 type Result<T> = std::result::Result<T, InferenceError>;
@@ -275,9 +277,7 @@ impl ProviderAdapter for OpenAiAdapter {
             return Err(InferenceError::Configuration);
         }
         let secret = self.resolver.resolve(&target.credential_ref)?;
-        let mut auth = header::HeaderValue::from_str(&format!("Bearer {}", secret.expose()))
-            .map_err(|_| InferenceError::Configuration)?;
-        auth.set_sensitive(true);
+        let auth = bearer_header(&secret)?;
         let response = self
             .client
             .post(format!("{}/embeddings", self.base))
@@ -308,10 +308,7 @@ impl ProviderAdapter for OpenAiAdapter {
             return Err(InferenceError::Configuration);
         }
         let secret = self.resolver.resolve(&target.credential_ref)?;
-        let mut authorization =
-            header::HeaderValue::from_str(&format!("Bearer {}", secret.expose()))
-                .map_err(|_| InferenceError::Configuration)?;
-        authorization.set_sensitive(true);
+        let authorization = bearer_header(&secret)?;
         let response = self
             .client
             .post(format!("{}/chat/completions", self.base))
@@ -331,39 +328,13 @@ impl ProviderAdapter for OpenAiAdapter {
             response
         };
         if request.stream {
-            let is_sse = response
-                .headers()
-                .get(header::CONTENT_TYPE)
-                .and_then(|v| v.to_str().ok())
-                .is_some_and(|v| {
-                    v.split(';')
-                        .next()
-                        .is_some_and(|v| v.trim().eq_ignore_ascii_case("text/event-stream"))
-                });
-            if !is_sse {
-                return Err(InferenceError::InvalidUpstream);
-            }
+            check_sse(&response)?;
             Ok(ProviderOutput::Stream(decode_stream(
                 response,
                 request.messages_options.is_some(),
             )))
         } else {
-            if response
-                .content_length()
-                .is_some_and(|n| n > request.response_limit() as u64)
-            {
-                return Err(InferenceError::InvalidUpstream);
-            }
-            let mut body = Vec::new();
-            let mut chunks = response.bytes_stream();
-            while let Some(chunk) = chunks.next().await {
-                let chunk = chunk.map_err(transport_error)?;
-                if chunk.len() > request.response_limit().saturating_sub(body.len()) {
-                    return Err(InferenceError::InvalidUpstream);
-                }
-                body.extend_from_slice(&chunk);
-            }
-            let value = super::framing::json(&body)?;
+            let value = body_limit(response, request.response_limit()).await?;
             Ok(ProviderOutput::Complete(Box::new(
                 decode_complete_protocol(&value, None, request.messages_options.is_some())?,
             )))
@@ -372,16 +343,7 @@ impl ProviderAdapter for OpenAiAdapter {
 }
 
 fn transport_error(error: reqwest::Error) -> InferenceError {
-    crate::egress::UpstreamClient::Openai.lost_before_response(&error);
-    if error.is_timeout() {
-        InferenceError::Timeout
-    } else {
-        InferenceError::UpstreamUnavailable
-    }
-}
-
-fn check_status(status: StatusCode) -> Result<()> {
-    super::framing::status(status)
+    super::framing::send_error(crate::egress::UpstreamClient::Openai)(error)
 }
 
 pub(super) use chat_controls::{encode_chat, json_schema_format};
@@ -473,18 +435,6 @@ fn object(value: &Value) -> Result<&Map<String, Value>> {
 
 fn array(value: &Value) -> Result<&Vec<Value>> {
     value.as_array().ok_or(InferenceError::InvalidUpstream)
-}
-
-fn string(value: &Value) -> Result<&str> {
-    value.as_str().ok_or(InferenceError::InvalidUpstream)
-}
-
-fn nonempty_string(value: &Value) -> Result<String> {
-    let value = string(value)?;
-    if value.is_empty() {
-        return Err(InferenceError::InvalidUpstream);
-    }
-    Ok(value.to_owned())
 }
 
 fn optional_string(value: &Value) -> Result<Option<String>> {

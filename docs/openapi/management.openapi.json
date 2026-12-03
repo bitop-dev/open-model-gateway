@@ -97178,7 +97178,7 @@
     },
     "management": {
       "authentication": "exclusive credential family; duplicate/mixed-header refusal and live session/token checks (401); unsafe browser Origin/CSRF (403); bearer per-IP/replica/per-token throttles before policy (429); authentication storage (503, #439)",
-      "authorization": "live role, token policy/scope/IP and workspace/key boundary; storage/audit refusal (503); readiness (501 only if Scope is not token-ready)",
+      "authorization": "live role, token policy/scope/IP and workspace/key boundary; storage/audit refusal (503)",
       "body_limit": "413 text/plain before handler extraction; upload routers use their own caps"
     },
     "public": {

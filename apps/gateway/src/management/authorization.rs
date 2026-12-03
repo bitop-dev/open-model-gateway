@@ -188,199 +188,6 @@ async fn database_access(
     }
 }
 
-/// Exact methods and route templates whose handlers accept admin tokens.
-/// An authorized admin-token request to an unlisted route returns an
-/// audited 501 before handler dispatch.
-pub(super) const TOKEN_READY_ROUTES: &[(&str, &str)] = &[
-    ("GET", "/api/v1/platform/providers"),
-    ("POST", "/api/v1/platform/providers"),
-    ("GET", "/api/v1/platform/providers/{id}"),
-    ("PATCH", "/api/v1/platform/providers/{id}"),
-    ("DELETE", "/api/v1/platform/providers/{id}"),
-    ("GET", "/api/v1/platform/models"),
-    ("POST", "/api/v1/platform/models"),
-    ("GET", "/api/v1/platform/models/{id}"),
-    ("PATCH", "/api/v1/platform/models/{id}"),
-    ("DELETE", "/api/v1/platform/models/{id}"),
-    ("GET", "/api/v1/platform/deployments"),
-    ("POST", "/api/v1/platform/deployments"),
-    ("GET", "/api/v1/platform/deployments/{id}"),
-    ("PATCH", "/api/v1/platform/deployments/{id}"),
-    ("DELETE", "/api/v1/platform/deployments/{id}"),
-    ("GET", "/api/v1/platform/audit"),
-    ("GET", "/api/v1/platform/server-policy"),
-    ("GET", "/api/v1/workspaces/{ws}"),
-    ("GET", "/api/v1/platform/workspaces"),
-    ("POST", "/api/v1/platform/workspaces"),
-    ("GET", "/api/v1/platform/workspaces/{ws}"),
-    ("PATCH", "/api/v1/platform/workspaces/{ws}"),
-    ("GET", "/api/v1/platform/users"),
-    ("POST", "/api/v1/platform/users"),
-    ("GET", "/api/v1/platform/users/{user}"),
-    ("PATCH", "/api/v1/platform/users/{user}"),
-    ("POST", "/api/v1/platform/users/{user}/roles"),
-    ("POST", "/api/v1/platform/users/{user}/remove-personal-data"),
-    ("DELETE", "/api/v1/platform/users/{user}/roles/{role}"),
-    ("GET", "/api/v1/platform/oidc/group-mappings"),
-    ("POST", "/api/v1/platform/oidc/group-mappings"),
-    ("PATCH", "/api/v1/platform/oidc/group-mappings/{id}"),
-    ("DELETE", "/api/v1/platform/oidc/group-mappings/{id}"),
-    ("GET", "/api/v1/platform/cost-centers"),
-    ("POST", "/api/v1/platform/cost-centers"),
-    ("GET", "/api/v1/platform/cost-centers/{id}"),
-    ("PATCH", "/api/v1/platform/cost-centers/{id}"),
-    ("DELETE", "/api/v1/platform/cost-centers/{id}"),
-    ("GET", "/api/v1/platform/settings/general"),
-    ("PUT", "/api/v1/platform/settings/general"),
-    ("GET", "/api/v1/platform/settings/privacy"),
-    ("PUT", "/api/v1/platform/settings/privacy"),
-    ("GET", "/api/v1/platform/settings/email"),
-    ("PUT", "/api/v1/platform/settings/email"),
-    ("POST", "/api/v1/platform/settings/email/test"),
-    ("GET", "/api/v1/platform/settings/sign-in"),
-    ("GET", "/api/v1/platform/settings/storage"),
-    ("PUT", "/api/v1/platform/settings/storage"),
-    ("POST", "/api/v1/platform/settings/storage/test"),
-    ("PUT", "/api/v1/platform/settings/general/logo"),
-    ("DELETE", "/api/v1/platform/settings/general/logo"),
-    ("GET", "/api/v1/platform/settings/audit-export"),
-    ("POST", "/api/v1/platform/settings/audit-export/test"),
-    ("GET", "/api/v1/platform/legal-holds"),
-    ("POST", "/api/v1/platform/legal-holds"),
-    ("POST", "/api/v1/platform/legal-holds/{hold}/release"),
-    (
-        "PUT",
-        "/api/v1/platform/deployments/{deployment}/batch-scheduling",
-    ),
-    (
-        "GET",
-        "/api/v1/platform/deployments/{deployment}/batch-scheduling",
-    ),
-    ("GET", "/api/v1/platform/installation/policy"),
-    ("PUT", "/api/v1/platform/installation/policy"),
-    ("GET", "/api/v1/platform/workspace-types/{kind}/policy"),
-    ("PUT", "/api/v1/platform/workspace-types/{kind}/policy"),
-    ("GET", "/api/v1/platform/workspaces/{ws}/policy"),
-    ("PUT", "/api/v1/platform/workspaces/{ws}/policy"),
-    ("DELETE", "/api/v1/platform/workspaces/{ws}/policy"),
-    ("GET", "/api/v1/platform/guardrails/detectors"),
-    ("GET", "/api/v1/platform/workspace-types/{kind}/guardrails"),
-    ("PUT", "/api/v1/platform/workspace-types/{kind}/guardrails"),
-    ("GET", "/api/v1/platform/workspaces/{ws}/guardrails"),
-    ("PUT", "/api/v1/platform/workspaces/{ws}/guardrails"),
-    ("DELETE", "/api/v1/platform/workspaces/{ws}/guardrails"),
-    ("GET", "/api/v1/workspaces/{ws}/access"),
-    ("GET", "/api/v1/workspaces/{ws}/cost-report"),
-    ("GET", "/api/v1/workspaces/{ws}/cost-summary"),
-    ("GET", "/api/v1/workspaces/{ws}/costs"),
-    ("GET", "/api/v1/workspaces/{ws}/usage-export"),
-    (
-        "POST",
-        "/api/v1/workspaces/{ws}/costs/{execution}/reconcile",
-    ),
-    (
-        "POST",
-        "/api/v1/workspaces/{ws}/costs/{execution}/realtime-responses/{sequence}/reconcile",
-    ),
-    (
-        "POST",
-        "/api/v1/workspaces/{ws}/costs/{execution}/realtime-session/reconcile",
-    ),
-    ("GET", "/api/v1/platform/cost-report"),
-    ("GET", "/api/v1/platform/holds"),
-    ("GET", "/api/v1/platform/deployments/{deployment}/prices"),
-    ("POST", "/api/v1/platform/deployments/{deployment}/prices"),
-    (
-        "GET",
-        "/api/v1/platform/deployments/{deployment}/price-suggestion",
-    ),
-    ("GET", "/api/v1/platform/models/{model}/routing"),
-    ("PUT", "/api/v1/platform/models/{model}/routing"),
-    ("GET", "/api/v1/platform/deployments/{deployment}/routing"),
-    ("PUT", "/api/v1/platform/deployments/{deployment}/routing"),
-    ("GET", "/api/v1/platform/deployments/{deployment}/drain"),
-    ("PUT", "/api/v1/platform/deployments/{deployment}/drain"),
-    ("DELETE", "/api/v1/platform/deployments/{deployment}/drain"),
-    ("GET", "/api/v1/platform/providers/{id}/drain"),
-    ("PUT", "/api/v1/platform/providers/{id}/drain"),
-    ("DELETE", "/api/v1/platform/providers/{id}/drain"),
-    ("GET", "/api/v1/platform/catalogs"),
-    ("POST", "/api/v1/platform/catalogs"),
-    ("GET", "/api/v1/platform/catalogs/{id}"),
-    ("PATCH", "/api/v1/platform/catalogs/{id}"),
-    ("DELETE", "/api/v1/platform/catalogs/{id}"),
-    ("GET", "/api/v1/platform/catalogs/{id}/models"),
-    ("PUT", "/api/v1/platform/catalogs/{id}/models"),
-    ("GET", "/api/v1/platform/models/{id}/catalogs"),
-    ("PUT", "/api/v1/platform/models/{id}/catalogs"),
-    ("GET", "/api/v1/platform/workspace-types/{kind}/catalogs"),
-    ("PUT", "/api/v1/platform/workspace-types/{kind}/catalogs"),
-    ("GET", "/api/v1/platform/catalog-defaults"),
-    ("PUT", "/api/v1/platform/catalog-defaults"),
-    ("GET", "/api/v1/platform/workspaces/{ws}/catalogs"),
-    ("PUT", "/api/v1/platform/workspaces/{ws}/catalogs"),
-    ("DELETE", "/api/v1/platform/workspaces/{ws}/catalogs"),
-    ("GET", "/api/v1/workspaces/{ws}/available-models"),
-    ("GET", "/api/v1/workspaces/{ws}/models"),
-    ("POST", "/api/v1/platform/workspaces/{ws}/models"),
-    ("DELETE", "/api/v1/platform/workspaces/{ws}/models/{model}"),
-    ("GET", "/api/v1/platform/models/compare"),
-    ("GET", "/api/v1/platform/usage/overview"),
-    ("GET", "/api/v1/platform/usage/storage"),
-    ("GET", "/api/v1/platform/usage/explore"),
-    ("GET", "/api/v1/platform/workspaces/{ws}/member-candidates"),
-    ("GET", "/api/v1/platform/workspaces/{ws}/members"),
-    ("POST", "/api/v1/platform/workspaces/{ws}/members"),
-    ("DELETE", "/api/v1/platform/workspaces/{ws}/members/{user}"),
-    ("GET", "/api/v1/platform/users/{user}/export"),
-    ("GET", "/api/v1/platform/key-safety"),
-    ("GET", "/api/v1/platform/logs/requests"),
-    ("GET", "/api/v1/platform/logs/requests/{root}"),
-    ("GET", "/api/v1/platform/logs/generations"),
-    ("GET", "/api/v1/platform/logs/sessions"),
-    ("GET", "/api/v1/platform/logs/sessions/{ws}/{session}"),
-    ("GET", "/api/v1/platform/logs/metrics"),
-    ("POST", "/api/v1/platform/model-setup"),
-    ("GET", "/api/v1/platform/overview"),
-    ("GET", "/api/v1/workspaces/{ws}/catalog"),
-    ("GET", "/api/v1/workspaces/{ws}/policy"),
-    ("GET", "/api/v1/workspaces/{ws}/guardrails"),
-    ("GET", "/api/v1/workspaces/{ws}/members"),
-    ("GET", "/api/v1/workspaces/{ws}/usage/overview"),
-    ("GET", "/api/v1/workspaces/{ws}/usage/explore"),
-    ("GET", "/api/v1/workspaces/{ws}/alerts/rules"),
-    ("GET", "/api/v1/workspaces/{ws}/alerts/rules/{id}"),
-    ("GET", "/api/v1/workspaces/{ws}/alerts/events"),
-    ("GET", "/api/v1/platform/alerts/rules"),
-    ("POST", "/api/v1/platform/alerts/rules"),
-    ("GET", "/api/v1/platform/alerts/rules/{id}"),
-    ("PUT", "/api/v1/platform/alerts/rules/{id}"),
-    ("DELETE", "/api/v1/platform/alerts/rules/{id}"),
-    ("GET", "/api/v1/platform/alerts/events"),
-    ("GET", "/api/v1/platform/alerts/webhooks"),
-    ("POST", "/api/v1/platform/alerts/webhooks"),
-    ("GET", "/api/v1/platform/alerts/webhooks/{id}"),
-    ("PATCH", "/api/v1/platform/alerts/webhooks/{id}"),
-    ("DELETE", "/api/v1/platform/alerts/webhooks/{id}"),
-    ("POST", "/api/v1/platform/alerts/webhooks/{id}/test"),
-    ("GET", "/api/v1/platform/alerts/webhooks/{id}/deliveries"),
-    ("POST", "/api/v1/platform/users/{user}/sessions/revoke"),
-    ("GET", "/api/v1/platform/batches"),
-];
-fn token_ready(method: &str, path: &str) -> bool {
-    let exact = |m: &str| {
-        TOKEN_READY_ROUTES
-            .iter()
-            .any(|(rm, rp)| *rm == m && *rp == path)
-    };
-    // Mirror route_policy::find's own HEAD->GET fallback: the
-    // Access/TokenPolicy lookup above already treats an undeclared HEAD as
-    // its route's declared GET, so a GET-only entry here must answer ready
-    // for HEAD too, or every token-readable GET route wrongly 501s on HEAD
-    // even though it was just admitted as "allowed".
-    exact(method) || (method == "HEAD" && exact("GET"))
-}
-
 /// Everything an `admin_token_attempts` row (start or completion) needs,
 /// bundled so [`record_attempt`] takes one argument per *kind* of fact
 /// rather than one per column.
@@ -431,8 +238,7 @@ fn audit_unavailable() -> ApiError {
 /// replaces an otherwise-successful response with 503 rather than let an
 /// unaudited attempt go out silently. A `BrowserPrincipal` is never
 /// manufactured: the handler extension inserted below (only when the route
-/// is admitted and token-ready) is `ManagementPrincipal::AdminToken`.
-#[cfg_attr(not(test), expect(clippy::cognitive_complexity, reason = "#499"))]
+/// is admitted) is `ManagementPrincipal::AdminToken`.
 async fn handle_admin_token(
     s: Store,
     context: AdminTokenContext,
@@ -507,14 +313,8 @@ async fn handle_admin_token(
         crate::management::log_storage_error(&error);
         return audit_unavailable().into_response();
     }
-    let ready = allowed && token_ready(method.as_str(), &template);
     let mut response = match early_response {
         Some(early) => early,
-        None if !ready => ApiError(
-            StatusCode::NOT_IMPLEMENTED,
-            "This route does not yet accept admin API tokens",
-        )
-        .into_response(),
         None => {
             if let Err(error) = s
                 .touch_admin_token_use(context.token_id, context.client_address)
@@ -531,7 +331,7 @@ async fn handle_admin_token(
     let status = response.status().as_u16();
     if let Err(error) = record_attempt(&s.pool, "completion", &attempt, Some(status)).await {
         crate::management::log_storage_error(&error);
-        response = if ready {
+        response = if allowed {
             // Dispatch has already returned, so a write may have committed even
             // though its completion record failed. Never claim it was not processed.
             ApiError(
@@ -540,7 +340,7 @@ async fn handle_admin_token(
             )
             .into_response()
         } else {
-            // A denied or unready request never reached its handler.
+            // A denied or failed-preflight request never reached its handler.
             audit_unavailable().into_response()
         };
     }
@@ -633,40 +433,4 @@ async fn key_param(
         .iter()
         .find(|(n, _)| *n == "key")
         .and_then(|(_, value)| Uuid::parse_str(value).ok())
-}
-
-#[cfg(test)]
-mod ready_set_tests {
-    use super::*;
-    use crate::route_policy::ROUTES;
-
-    /// TOKEN_READY_ROUTES must declare exactly the Scope-policy route
-    /// inventory in `route_policy::ROUTES`: no route missing (silently
-    /// 501-forever) and no stale/extra entry left behind. This is a static
-    /// equality over the *declared* method/path pairs only -- neither side
-    /// of this comparison ever contains a "HEAD" entry (routes are
-    /// declared as GET; HEAD is [`token_ready`]'s own runtime fallback), so
-    /// this test by construction cannot exercise, and could not have
-    /// caught, finding 1's missing-HEAD-fallback bug. That is what
-    /// `authz_admin_token_tests::head_on_a_get_only_ready_route_succeeds_with_a_correct_completion`
-    /// (a real HEAD request through the real router) proves instead; this
-    /// test only guards the inventory mapping itself.
-    #[test]
-    fn ready_set_matches_the_scope_route_inventory_exactly() {
-        let mut expected: Vec<(&str, &str)> = ROUTES
-            .iter()
-            .filter(|r| matches!(r.token_policy, TokenPolicy::Scope(_)))
-            .flat_map(|r| r.methods.split_whitespace().map(move |m| (m, r.path)))
-            .collect();
-        expected.sort_unstable();
-        expected.dedup();
-        let mut actual: Vec<(&str, &str)> = TOKEN_READY_ROUTES.to_vec();
-        actual.sort_unstable();
-        actual.dedup();
-        assert_eq!(
-            actual, expected,
-            "TOKEN_READY_ROUTES must declare exactly the Scope-policy route \
-             inventory, with no missing and no extra entry"
-        );
-    }
 }

@@ -30,6 +30,14 @@ pub(crate) fn send_error(
         transport(error)
     }
 }
+pub(super) fn bearer_header(
+    secret: &super::secrets::Secret,
+) -> Result<reqwest::header::HeaderValue> {
+    let mut auth = reqwest::header::HeaderValue::from_str(&format!("Bearer {}", secret.expose()))
+        .map_err(|_| InferenceError::Configuration)?;
+    auth.set_sensitive(true);
+    Ok(auth)
+}
 pub(super) fn status(status: reqwest::StatusCode) -> Result<()> {
     if status.is_success() {
         return Ok(());
@@ -55,7 +63,7 @@ pub(super) async fn body(response: reqwest::Response) -> Result<Value> {
 pub(super) async fn body_limit(response: reqwest::Response, limit: usize) -> Result<Value> {
     json(&body_bytes(response, limit).await?)
 }
-async fn body_bytes(response: reqwest::Response, limit: usize) -> Result<Vec<u8>> {
+pub(super) async fn body_bytes(response: reqwest::Response, limit: usize) -> Result<Vec<u8>> {
     if response.content_length().is_some_and(|n| n > limit as u64) {
         return Err(InferenceError::InvalidUpstream);
     }

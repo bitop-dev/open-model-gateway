@@ -1,18 +1,11 @@
 //! The OTLP log-record body of one delivery (the protobuf JSON mapping).
 use super::*;
+use crate::otlp::{audit_resource_attributes, int_attribute, string_attribute};
 
 /// Nanoseconds since the Unix epoch as a decimal string (the protobuf JSON
 /// mapping of a 64-bit integer); `0` (unknown) outside its range.
 fn unix_nanos(at: gateway_datetime_compat::UtcInstant) -> String {
     at.timestamp_nanos_opt().unwrap_or(0).to_string()
-}
-
-fn string_attribute(key: &str, value: &str) -> Value {
-    json!({"key": key, "value": {"stringValue": value}})
-}
-
-fn int_attribute(key: &str, value: i64) -> Value {
-    json!({"key": key, "value": {"intValue": value.to_string()}})
 }
 
 /// One INFO LogRecord.
@@ -94,10 +87,7 @@ pub(super) fn otlp_body(
     };
     let count = records.len();
     let body = json!({"resourceLogs": [{
-        "resource": {"attributes": [
-            string_attribute("service.name", APP_NAME),
-            string_attribute("omg.installation_id", &installation.to_string()),
-        ]},
+        "resource": {"attributes": audit_resource_attributes(*installation)},
         "scopeLogs": [{
             "scope": {"name": OTLP_SCOPE, "version": SCHEMA},
             "logRecords": records,

@@ -219,7 +219,7 @@ fn envelope_resource_matches_metrics_shared_helper_and_scope_is_omg_ops() {
         resource["attributes"],
         crate::otlp::resource_attributes(
             crate::config::Environment::Development,
-            uuid::Uuid::nil(),
+            Some(uuid::Uuid::nil()),
             env!("CARGO_PKG_VERSION")
         )
     );

@@ -78,23 +78,6 @@ pub(super) fn verify_csrf(
     Ok(())
 }
 
-/// A `Bearer` credential's token, from exactly one `Authorization` header
-/// (the caller has already refused more than one). Strict: case-insensitive
-/// `Bearer` scheme only, a non-empty token with no internal whitespace --
-/// the same shape `http.rs`'s own `credential()` enforces for inference
-/// keys, with no `x-api-key` fallback (management never accepts that header).
-fn bearer_credential(headers: &HeaderMap) -> Option<&str> {
-    let value = headers.get(header::AUTHORIZATION)?.to_str().ok()?;
-    let (scheme, token) = value.split_once(' ')?;
-    if !scheme.eq_ignore_ascii_case("bearer")
-        || token.is_empty()
-        || token.bytes().any(|b| b.is_ascii_whitespace())
-    {
-        return None;
-    }
-    Some(token)
-}
-
 /// An inference key's exact shape (`omg_<32-hex>.<64-hex>`, 101 characters)
 /// with the admin-token prefix excluded. Checked before any database access
 /// so a well-formed inference key presented to a management route is
@@ -189,7 +172,7 @@ async fn authenticate_admin_token_request(
     // access to protect here, and reserving the limiters' budget for
     // well-formed admin tokens keeps a flood of garbage bearer credentials
     // from starving genuine admin-token traffic.
-    let Some(token) = bearer_credential(headers) else {
+    let Some(token) = crate::auth::single_bearer(headers) else {
         return pre_auth_fail("malformed_credential");
     };
     if looks_like_inference_key(token) {
