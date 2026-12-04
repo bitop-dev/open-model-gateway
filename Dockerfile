@@ -14,7 +14,7 @@ RUN npm run build:web
 # compiler also supports edition 2024; do not use the manifest MSRV blindly when
 # updating Cargo.lock. Bookworm sets the build's glibc baseline; compatibility
 # with the supported Debian 13 runtime must pass native build/runtime gates.
-FROM mirror.gcr.io/library/rust:1.100.0-bookworm@sha256:75d26c23c24cc6ea1cdabf0714a6bff8fd7bf3248716043fd7ae86dac7f41b94 AS build
+FROM mirror.gcr.io/library/rust:1.100.1-bookworm@sha256:49b7b30d7c9511319995d1d5f6ad7a1859588064d6d8cb67dac487c548d71d86 AS build
 WORKDIR /build
 COPY Cargo.toml Cargo.lock ./
 COPY apps/gateway/ apps/gateway/
