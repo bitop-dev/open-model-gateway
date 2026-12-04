@@ -6,7 +6,11 @@ The project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html). 
 
 ## [Unreleased]
 
-Changes after v0.24.0: [unreleased notes](docs/releases/unreleased.md).
+Changes after v0.25.0: [unreleased notes](docs/releases/unreleased.md).
+
+## [0.25.0]
+
+Dashboard UI/UX polish, exact unit-price catalog reporting, Admin Settings consolidation, quick-view sheets, and developer quickstart snippets (#1010). `GET /api/v1/platform/models` and `GET /api/v1/workspaces/{ws}/catalog` now report additive exact `min_unit_price` (`meter`, `microusd_per_batch`, `batch`) so image, audio, video, and rerank models display exact unit rates instead of `$0.00 /M` or generic placeholders; `GET /api/v1/platform/users` excludes disabled workspaces from `shared_workspace_count` so Admin Users matches Admin Overview; Admin Settings consolidates 9 sidebar links into 4 hubs (`General`, `Limits & guardrails`, `Data & audit`, `Alerts & email`) with role-filtered sibling sub-navigation and adds a side-by-side `Compare all` (`?tab=compare`) Personal/Team/Project defaults matrix; Logs and API Keys gain live-reconciled `Sheet` quick-view panels (vendored from Bitop UI); Workspace Model Detail and API Keys gain protocol-aware copyable `QuickstartSnippet` (`cURL`, `Python`, `TypeScript`) code blocks; Admin Overview surfaces firing alerts and unready models; Workspace and Admin toolbars, tables, breadcrumbs, and badges are tightened across desktop and mobile viewports. Also stabilizes two test timing flakes (#1007, #1009). No new database migrations or runtime-grant changes (schema remains at **0109**). [Notes](docs/releases/v0.25.0.md).
 
 ## [0.24.0]
 
@@ -150,7 +154,8 @@ Alerts, key safety, model compare, SCIM, JWKS refresh, metrics and backup toolin
 
 The single-enterprise rebuild: Team, Project and personal workspaces, OIDC platform roles, catalogs, multimodal workloads across five provider families, immutable micro-USD accounting, logs and Admin settings. Migrations `0001` to `0010`. Notes: [`docs/releases/v0.1.0.md`](docs/releases/v0.1.0.md).
 
-[Unreleased]: https://github.com/bitop-dev/open-model-gateway/compare/v0.24.0...HEAD
+[Unreleased]: https://github.com/bitop-dev/open-model-gateway/compare/v0.25.0...HEAD
+[0.25.0]: https://github.com/bitop-dev/open-model-gateway/compare/v0.24.0...v0.25.0
 [0.24.0]: https://github.com/bitop-dev/open-model-gateway/compare/v0.23.0...v0.24.0
 [0.23.0]: https://github.com/bitop-dev/open-model-gateway/compare/v0.22.0...v0.23.0
 [0.22.0]: https://github.com/bitop-dev/open-model-gateway/compare/v0.21.0...v0.22.0
