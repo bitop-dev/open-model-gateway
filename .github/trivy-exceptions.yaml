@@ -8,10 +8,10 @@ vulnerabilities:
   - id: CVE-2026-107494
     purls:
       - pkg:deb/debian/libssl3t64@3.5.9-1~deb13u1
-    expired_at: "2026-12-17"
+    expired_at: 2026-12-17
     statement: "Issue #1017. Owner-approved temporary exception while gcr.io/distroless/cc-debian13:nonroot awaits rebuild with libssl3t64 3.5.10-1~deb13u1; gateway uses rustls/aws-lc-rs and HTTP/1, not OpenSSL or QUIC."
   - id: CVE-2026-124709
     purls:
       - pkg:deb/debian/libssl3t64@3.5.9-1~deb13u1
-    expired_at: "2026-12-17"
+    expired_at: 2026-12-17
     statement: "Issue #1017. Owner-approved temporary exception while gcr.io/distroless/cc-debian13:nonroot awaits rebuild with libssl3t64 3.5.10-1~deb13u1; gateway uses rustls/aws-lc-rs and HTTP/1, not OpenSSL or QUIC."
