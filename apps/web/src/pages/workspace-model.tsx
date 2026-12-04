@@ -27,7 +27,7 @@ import { DescriptionList } from "../components/ui/description-list/description-l
 import { EmptyState } from "../components/ui/empty-state/empty-state";
 import { PageHeader } from "../components/templates/page-header";
 import { LabIcon, TitleWithIcon } from "../components/provider-icon";
-import { EligibilityBadge, NotServingBadge, notServingNote, workspaceModelSearch } from "./model-catalog";
+import { EligibilityBadge, formatHeadlineUnit, NotServingBadge, notServingNote, workspaceModelSearch } from "./model-catalog";
 import type { Scope } from "./workspace";
 import s from "./shared.module.css";
 import m from "./models.module.css";
@@ -53,7 +53,8 @@ export function WorkspaceModelPage({ workspace, id }: Scope & { id: string }) {
   const several = Number(model.routes) > 1, off = notServing(model);
   const meter = HEADLINE_METERS[model.workload]?.[0];
   const perUnitLabel = meter ? `Priced per ${unitText(meter, defaultBatch(meter))}` : "Priced per unit";
-  const unpricedUnit = model.priced_routes !== undefined && Number(model.priced_routes) === 0 && !off;
+  const unitPrice = formatHeadlineUnit(model.min_unit_price);
+  const unpricedUnit = !unitPrice && model.priced_routes !== undefined && Number(model.priced_routes) === 0 && !off;
   // Each fact once: badges in the header, numbers in the tiles, the few remaining facts in Overview.
   // The API name is the subtitle only when it differs from the title. Prices are estimates (tile tooltip), not invoices.
   const estimate = several ? "cheapest route" : "estimate", unpriced = "Not priced yet";
@@ -65,7 +66,7 @@ export function WorkspaceModelPage({ workspace, id }: Scope & { id: string }) {
     <StatTileGrid columns={hasOutput ? 3 : 2} label="Model summary">
       <StatTile label="Type" value={workloadModalities[model.workload] ?? workloadLabels[model.workload] ?? model.workload} hint={model.protocols.map(protocolLabel).join(" · ")} />
       {tokens ? <StatTile label="Input price" value={input ?? null} hint={input ? <span title="Configured estimate, not a provider invoice">per M input tokens · {estimate}</span> : unpriced} />
-        : <StatTile label="Pricing" value={off ? "—" : unpricedUnit ? null : perUnitLabel} hint={off ? "No enabled route" : unpricedUnit ? unpriced : "Unit-priced estimate"} />}
+        : <StatTile label={unitPrice && !off ? "Unit price" : "Pricing"} value={off ? "—" : unitPrice?.amount ?? (unpricedUnit ? null : perUnitLabel)} hint={off ? "No enabled route" : unitPrice ? <span title="Configured estimate, not a provider invoice">per {unitPrice.unit} · {estimate}</span> : unpricedUnit ? unpriced : "Unit-priced estimate"} />}
       {hasOutput && <StatTile label="Output price" value={output ?? null} hint={output ? <span title="Configured estimate, not a provider invoice">per M output tokens · {estimate}</span> : unpriced} />}
     </StatTileGrid>
     <Card title="Overview" titleAs="h2"><DescriptionList dividers items={[

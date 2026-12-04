@@ -238,6 +238,12 @@
         "src/components/ui/select/select.tsx": "cbed92f84715c61d25c6a9e630c08fe6af95651c81c36b6286efa805552ee0e1"
       }
     },
+    "sheet": {
+      "files": {
+        "src/components/ui/sheet/sheet.module.css": "1cb53d0bb35c5c42fa606ed6a55b371de70255b33fbbe3597151350dd4199c55",
+        "src/components/ui/sheet/sheet.tsx": "6891a323d3c0a329a6f2c4e71404c014a1b60c9081dacf4033a523670f42f2b9"
+      }
+    },
     "skeleton": {
       "files": {
         "src/components/ui/skeleton/skeleton.module.css": "8e3a26c5514c0f4ca76ce51f6d5c0b67ebc545806a93a010f1e7460e2451f24d",

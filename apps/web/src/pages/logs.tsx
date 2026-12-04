@@ -15,7 +15,7 @@
  */
 import { useSelectedName, useServerOptions, withSelected } from "../components/server-options";
 import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
-import { ListTree, MessagesSquare, RefreshCw } from "lucide-react";
+import { ListTree, MessagesSquare, PanelRightOpen, RefreshCw } from "lucide-react";
 import { platformPath, wsPath, type Grant, type Model, type Workspace } from "../lib/api";
 import { isRealUtcDate, type DashboardSearch, type RangePreset } from "../lib/permissions";
 import { activeFilterCount, attemptFilters, guardrailActionLabels, guardrailFilterOptions, compactDateTime, countText, finishReasonLabel, finishReasonTone, finishReasons, jobStateTone, jobText, latencyText, logPaths, logTab, logsSearch, rangeLabels, rateText, requestFilters, requestQuery, requestStatuses, requestStatusLabel, requestStatusTone, requestTarget, servedModel, servedModelText, sessionTarget, tokensText, tpsText, ttftText, utcDate, validSessionId, workloadText, type GenerationPage, type GenerationRow, type LogMetrics, type LogTab, type LogsScope, type RequestFilters, type RequestPage, type RequestRow, type SessionPage, type SessionRow } from "../lib/requests";
@@ -28,7 +28,8 @@ import { Button, Heading, Stack, useApi, useChoices } from "../components/ui";
 import { ResourceLink, useDashboardNavigation } from "../components/navigation-link";
 import { DateControl } from "../components/date-control";
 import { IconCell, LabIcon, ProviderIcon } from "../components/provider-icon";
-import { CopyId } from "../components/templates/copy-id";
+import { CopyId, shortId } from "../components/templates/copy-id";
+import { DetailTime } from "../components/templates/when";
 import { UpstreamModel } from "../components/templates/upstream-model";
 import { InfoBanner } from "../components/templates/notices";
 import { FilterToolbar, ToolbarField, type ToolbarChip, type ToolbarFacet } from "../components/templates/filter-toolbar";
@@ -39,8 +40,10 @@ import { ColumnChooser, DensityToggle, ViewDataTable, chooserColumns, tableViewF
 import { StatusBadge } from "../components/ui/badge/badge";
 import { IconButton } from "../components/ui/button/button";
 import type { DataTableColumn } from "../components/ui/data-table/data-table";
+import { DescriptionList, type DescriptionEntry } from "../components/ui/description-list/description-list";
 import { EmptyState } from "../components/ui/empty-state/empty-state";
 import { Input, NativeSelect } from "../components/ui/input/input";
+import { Sheet, SheetClose } from "../components/ui/sheet/sheet";
 import { BatchesPanel } from "./batches";
 import s from "./shared.module.css";
 import rq from "./requests.module.css";
@@ -203,20 +206,74 @@ function emptyText(scope: LogsScope, what: string, filtered: boolean) {
   return { title: `No ${what} yet.`, description: own ? `${what[0]!.toUpperCase()}${what.slice(1)} you make with your keys in this workspace appear here.` : `${what[0]!.toUpperCase()}${what.slice(1)} made with this workspace's keys appear here.` };
 }
 
+/** Side-sheet summary for one request row so users can inspect telemetry without leaving the filtered table. */
+function RequestQuickViewSheet({ row, returnFocus, scope, filters, view, onClose }: { row?: RequestRow; returnFocus: HTMLButtonElement | null; scope: LogsScope; filters: RequestFilters; view: View; onClose: () => void }) {
+  const navigated = useRef(false);
+  useEffect(() => { if (row) navigated.current = false; }, [row?.root_request_id]);
+  const followLink = () => { navigated.current = true; onClose(); };
+  const onHold = row?.held_microusd && /^\d+$/.test(row.held_microusd) && BigInt(row.held_microusd) > 0n ? row.held_microusd : null;
+  const sessionWs = scope.kind === "workspace" ? scope.workspace.id : row?.workspace?.id;
+  const items: DescriptionEntry[] = row ? [
+    { label: "Request ID", value: <CopyId value={row.root_request_id} label="request ID" /> },
+    { label: "Started", value: <DetailTime value={row.started_at} fallback={row.started_at} /> },
+    { label: "Model", value: servedModel(row) ? `${row.model} → ${servedModelText(servedModel(row))}` : row.model },
+    ...(scope.kind === "platform" && row.workspace ? [{ label: "Workspace", value: `${row.workspace.name} (${row.workspace.kind})` }] : []),
+    { label: "Key", value: row.app ? `${row.key.name} · ${row.app}` : row.key.name },
+    { label: "Tokens", value: tokensText(row.input_tokens, row.output_tokens, row.workload_kind) },
+    ...(row.cached_input_tokens != null ? [{ label: "Cached input", value: countText(row.cached_input_tokens) }] : []),
+    ...(row.reasoning_tokens != null ? [{ label: "Reasoning", value: countText(row.reasoning_tokens) }] : []),
+    { label: "Cost", value: row.cost_microusd !== null ? <Money value={row.cost_microusd} /> : onHold ? `Unknown · ${formatUsd(onHold)} on hold` : "Unknown" },
+    { label: "Latency", value: latencyText(row.latency_ms) },
+    ...(row.time_to_first_token_ms != null ? [{ label: "First token", value: latencyText(row.time_to_first_token_ms) }] : []),
+    ...(row.tokens_per_second ? [{ label: "Speed", value: tpsText(row.tokens_per_second) }] : []),
+    { label: "Attempts", value: row.attempts > 1 ? `${row.attempts} (${row.attempts - 1} fallback${row.attempts > 2 ? "s" : ""})` : countText(row.attempts) },
+    { label: "Streamed", value: row.streamed ? "Yes" : "No" },
+    { label: "Type", value: workloadText(row.workload_kind) },
+    ...(row.job ? [{ label: "Job", value: <StatusBadge tone={jobStateTone(row.job.state)} size="sm">{jobText(row.job)}</StatusBadge> }] : []),
+    ...(row.session_id ? [{ label: "Session", value: sessionWs ? <ResourceLink search={sessionTarget(scope, row.session_id, sessionWs, filters)} onClick={followLink}><code className={s.mono}>{row.session_id}</code></ResourceLink> : <code className={s.mono}>{row.session_id}</code> }] : []),
+    ...(row.cost_center ? [{ label: "Cost center", value: `${row.cost_center.name} · ${row.cost_center.code}` }] : []),
+  ] : [];
+  return <Sheet open={!!row} onOpenChange={open => { if (!open) onClose(); }} side="right" size="lg" initialFocus="title"
+    finalFocus={() => navigated.current ? false : returnFocus?.isConnected ? returnFocus : true}
+    title={row ? row.model : "Request"}
+    description={row ? `Request ${shortId(row.root_request_id)} · ${compactDateTime(row.started_at).full}` : ""}
+    footer={row ? <><SheetClose>Close</SheetClose><Button render={<ResourceLink search={requestTarget(scope, row.root_request_id, filters, view)} />} onClick={followLink}>Open full page</Button></> : undefined}>
+    {row && <Stack gap={4}>
+      <span className={s.badges}>
+        <StatusBadge tone={requestStatusTone(row.status)} size="sm">{requestStatusLabel(row.status)}</StatusBadge>
+        {row.finish_reason && <FinishBadge reason={row.finish_reason} />}
+        {row.attempts > 1 && <StatusBadge tone="warning" size="sm">{row.attempts - 1} fallback{row.attempts > 2 ? "s" : ""}</StatusBadge>}
+        {row.guardrail && row.status !== "blocked" && <span className={s.secondary}>Guardrails: {row.guardrail.actions.map(a => guardrailActionLabels[a] ?? a).join(", ")}</span>}
+      </span>
+      <DescriptionList dividers items={items} />
+      <p className={s.note}>Metadata only: prompts and responses are never stored. Open the full page for the per-attempt timeline and failover details.</p>
+    </Stack>}
+  </Sheet>;
+}
+
 /** The Requests table (also used on a session's page, fixed to that session). */
 export function RequestsTable({ scope, search, filters, query, enabled, narrow, go, filtered, tools, caption = "Requests" }: TableProps & { caption?: string }) {
   const view = logView(search, "requests", narrow, scope.kind === "platform"), viewSearch = { cols: search.cols, density: search.density }, filterKey = JSON.stringify(filters);
+  const scopeKey = scope.kind === "platform" ? "platform" : scope.workspace.id;
+  const [preview, setPreview] = useState<{ id: string; trigger: HTMLButtonElement | null }>();
+  // Clear quick-view selection when changing workspace/portal scope so a previous scope's row never lingers.
+  useEffect(() => { setPreview(undefined); }, [scopeKey]);
   const q = new URLSearchParams(query); q.set("limit", "50"); if (search.cursor) q.set("cursor", search.cursor);
   const page = useApi<RequestPage>(`${logPaths(scope).requests}?${q}`, enabled);
   const latestPage = useRef(page); latestPage.current = page;
   const columns = useMemo(() => requestColumns(scope, filters, viewSearch), [scope.kind, filterKey, search.cols, search.density]); // eslint-disable-line react-hooks/exhaustive-deps
   const rows = page.data?.data ?? [], cursor = useCursorPaging(search, filterKey, go, page.data?.next_cursor, rows.length);
+  const previewRow = preview ? rows.find(r => r.root_request_id === preview.id) : undefined;
   useEffect(() => tools(chooserColumns(columns), view, () => latestPage.current.refetch()), [columns, JSON.stringify(view)]); // eslint-disable-line react-hooks/exhaustive-deps
   const empty = emptyText(scope, "requests", filtered);
-  return <ViewDataTable<RequestRow> caption={caption} className={rq.requests} stack columns={columns} data={rows} getRowId={r => r.root_request_id} manual
-    view={view} onViewChange={next => go(logViewSearch(next, "requests", narrow, scope.kind === "platform"))} hideViewControls
-    loading={page.isFetching} error={page.error} onRetry={() => void page.refetch()}
-    empty={<EmptyState size="compact" icon={<ListTree />} title={empty.title} description={empty.description} />} cursor={cursor} />;
+  return <>
+    <ViewDataTable<RequestRow> caption={caption} className={rq.requests} stack columns={columns} data={rows} getRowId={r => r.root_request_id} manual
+      view={view} onViewChange={next => go(logViewSearch(next, "requests", narrow, scope.kind === "platform"))} hideViewControls
+      rowActions={r => <IconButton size="sm" variant="ghost" icon={<PanelRightOpen aria-hidden />} label={`Quick view request ${r.root_request_id.slice(0, 8)}`} onClick={e => setPreview({ id: r.root_request_id, trigger: e.currentTarget })} />}
+      loading={page.isFetching} error={page.error} onRetry={() => void page.refetch()}
+      empty={<EmptyState size="compact" icon={<ListTree />} title={empty.title} description={empty.description} />} cursor={cursor} />
+    <RequestQuickViewSheet row={previewRow} returnFocus={preview?.trigger ?? null} scope={scope} filters={filters} view={viewSearch} onClose={() => setPreview(undefined)} />
+  </>;
 }
 function GenerationsTable({ scope, search, filters, query, enabled, narrow, go, filtered, tools }: TableProps) {
   const view = logView(search, "generations", narrow), viewSearch = { cols: search.cols, density: search.density }, filterKey = JSON.stringify(filters);

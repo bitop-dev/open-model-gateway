@@ -3,9 +3,14 @@
 
 /* A small native select keeps room for its chevron: Bitop's small control padding
    otherwise wins over the select's end padding, so long labels ("Last 30 days (UTC)")
-   ran under the chevron. (A local override until Bitop's input styles are refreshed.) */
+   ran under the chevron. Align the chevron inset and color with Base UI Select. */
 select[data-size="sm"][data-size] {
   padding-inline-end: 2rem;
+}
+
+select[data-size] + svg {
+  inset-inline-end: var(--space-2);
+  color: var(--color-text-subtle);
 }
 
 /* A heading that receives focus on navigation (tabindex="-1", for screen readers)

@@ -21,6 +21,21 @@ export const navigation = [
   { page: "settings-general", label: "General", icon: SlidersHorizontal, group: "Settings" }, { page: "policies", label: "Defaults & limits", icon: Gauge, group: "Settings" }, { page: "settings-privacy", label: "Data & privacy", icon: ShieldCheck, group: "Settings" }, { page: "guardrails", label: "Guardrails", icon: Shield, group: "Settings" }, { page: "settings-email", label: "Email", icon: Mail, group: "Settings" }, { page: "settings-alerts", label: "Alerts", icon: BellRing, group: "Settings" }, { page: "settings-audit-export", label: "Audit export", icon: ScrollText, group: "Settings" }, { page: "settings-sign-in", label: "Sign-in", icon: LogIn, group: "Settings" }, { page: "admin-tokens", label: "Admin API tokens", icon: KeySquare, group: "Settings" },
 ] satisfies { page: Page; label: string; icon: typeof Settings; group: string }[];
 export type NavItem = typeof navigation[number];
+/**
+ * Admin › Settings hubs: the 9 canonical settings pages group into 4 sidebar hubs.
+ * All 9 pages stay in `navigation` for JumpSearch, breadcrumbs and capability checks;
+ * the sidebar shows one entry per hub and each settings page renders its sibling hub links.
+ */
+export const settingsHubs: { page: Page; label: string; icon: typeof Settings; pages: Page[] }[] = [
+  { page: "settings-general", label: "General", icon: SlidersHorizontal, pages: ["settings-general", "settings-sign-in", "admin-tokens"] },
+  { page: "policies", label: "Limits & guardrails", icon: Gauge, pages: ["policies", "guardrails"] },
+  { page: "settings-privacy", label: "Data & audit", icon: ShieldCheck, pages: ["settings-privacy", "settings-audit-export"] },
+  { page: "settings-alerts", label: "Alerts & email", icon: BellRing, pages: ["settings-alerts", "settings-email"] },
+];
+export function settingsHubFor(page: Page) {
+  const target = navParents[page] ?? page;
+  return settingsHubs.find(hub => hub.pages.includes(target));
+}
 export function pageScope(page: Page): "platform" | "workspace" { return platformPages.has(page) ? "platform" : "workspace"; }
 export const isAdminPage = (page: Page) => platformPages.has(page);
 export function adminGroups(_page: Page) { return ["", "People", "Models", "Usage & spend", "Records", "Settings"]; }

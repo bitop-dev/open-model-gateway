@@ -24,6 +24,13 @@ fn min_rate(meter: &str, legacy: &str) -> String {
         rate(meter, legacy)
     )
 }
+/// Cheapest headline unit-meter price line across matching routes' latest v3 prices for non-token workloads.
+/// Prefers default (non-variant) lines over variant-specific lines; compares exact numeric micro-USD per unit.
+fn min_unit_price(route_filter: &str) -> String {
+    format!(
+        "(SELECT jsonb_build_object('meter',l->>'meter','microusd_per_batch',l->>'microusd_per_batch','batch',(l->>'batch')::numeric::bigint) FROM deployments d JOIN LATERAL (SELECT * FROM deployment_prices x WHERE x.deployment_id=d.id ORDER BY x.created_at DESC,x.id DESC LIMIT 1) dp ON true CROSS JOIN LATERAL jsonb_array_elements(COALESCE(dp.price_lines,'[]'::jsonb)) l WHERE d.model_id=m.id AND {route_filter} AND dp.pricing_version=3 AND l->>'meter'=CASE WHEN ({WORKLOAD})='images' THEN 'output_images' WHEN ({WORKLOAD})='audio_transcriptions' THEN 'input_audio_seconds_ms' WHEN ({WORKLOAD})='audio_speech' THEN 'input_characters' WHEN ({WORKLOAD})='rerank' THEN 'search_units' WHEN ({WORKLOAD})='videos' THEN 'output_video_seconds_ms' ELSE NULL END AND l->>'microusd_per_batch' IS NOT NULL AND l->>'min_prompt_tokens' IS NULL AND l->>'batch' IS NOT NULL AND (l->>'batch')::numeric>0 ORDER BY (l->>'variant' IS NOT NULL) ASC,((l->>'microusd_per_batch')::numeric/(l->>'batch')::numeric) ASC,(l->>'batch')::numeric::bigint ASC LIMIT 1)"
+    )
+}
 /// Data policy of a connection (`p`), with `$cfg` the configured OpenRouter setting.
 const ROUTE_POLICY: &str = "CASE WHEN p.provider='openrouter' THEN $cfg ELSE 'unknown' END";
 fn workload_valid(t: &str) -> bool {
@@ -163,6 +170,7 @@ fn platform_model_filters() -> String {
 /// JSON (readiness counts, connections, prices) is built only for those rows.
 pub(super) fn platform_models_sql(sort: PlatformModelSort) -> String {
     let min_input = min_rate("input_tokens", "input_microusd_per_million");
+    let min_unit = min_unit_price(ENABLED_ROUTE);
     let order = match sort {
         PlatformModelSort::Name => "m.public_name,m.id".to_owned(),
         PlatformModelSort::Newest => "m.created_at DESC,m.id".to_owned(),
@@ -170,7 +178,7 @@ pub(super) fn platform_models_sql(sort: PlatformModelSort) -> String {
     };
     let filters = platform_model_filters();
     format!(
-        "WITH page AS MATERIALIZED (SELECT m.id,row_number() OVER (ORDER BY {order}) n FROM models m WHERE {filters} AND ($8::text IS NULL OR {WORKLOAD}=$8) AND ($11::uuid IS NULL OR NOT EXISTS(SELECT 1 FROM catalog_models cm WHERE cm.catalog_id=$11 AND cm.model_id=m.id)) AND ($12::uuid IS NULL OR NOT EXISTS(SELECT 1 FROM workspace_model_grants g WHERE g.workspace_id=$12 AND g.model_id=m.id AND g.source='direct')) ORDER BY n LIMIT $9 OFFSET $10) SELECT {} || jsonb_build_object('workload',{WORKLOAD},'min_input_microusd_per_million',({min_input}),'created_at',m.created_at) FROM page JOIN models m ON m.id=page.id ORDER BY page.n",
+        "WITH page AS MATERIALIZED (SELECT m.id,row_number() OVER (ORDER BY {order}) n FROM models m WHERE {filters} AND ($8::text IS NULL OR {WORKLOAD}=$8) AND ($11::uuid IS NULL OR NOT EXISTS(SELECT 1 FROM catalog_models cm WHERE cm.catalog_id=$11 AND cm.model_id=m.id)) AND ($12::uuid IS NULL OR NOT EXISTS(SELECT 1 FROM workspace_model_grants g WHERE g.workspace_id=$12 AND g.model_id=m.id AND g.source='direct')) ORDER BY n LIMIT $9 OFFSET $10) SELECT {} || jsonb_build_object('workload',{WORKLOAD},'min_input_microusd_per_million',({min_input}),'min_unit_price',({min_unit}),'created_at',m.created_at) FROM page JOIN models m ON m.id=page.id ORDER BY page.n",
         model_json()
     )
 }
@@ -373,10 +381,12 @@ pub(super) fn workspace_catalog_sql(sort: PlatformModelSort) -> String {
     // Routes that can serve: enabled, and on a connection profile that serves
     // one of the model's protocols (members see Not serving otherwise).
     let serving = &*resources::SERVING_ROUTE;
+    let min_unit = min_unit_price(serving);
     format!(
-        "WITH page AS MATERIALIZED (SELECT m.id,row_number() OVER (ORDER BY {order}) n FROM models m CROSS JOIN workspaces w WHERE w.id=$1 AND m.enabled AND ({eligible} OR workspace_model_allowed(w.id,m.id)) AND ($2::text IS NULL OR strpos(lower(m.public_name),lower($2))>0 OR strpos(lower(m.display_name),lower($2))>0) AND ($3::text IS NULL OR {WORKLOAD}=$3) ORDER BY n LIMIT $4 OFFSET $5) SELECT jsonb_build_object('model_id',m.id,'public_name',m.public_name,'display_name',m.display_name,'description',m.description,'protocols',m.supported_protocols,'workload',{WORKLOAD},'eligibility',CASE WHEN workspace_model_allowed(w.id,m.id) AND EXISTS(SELECT 1 FROM workspace_model_grants g WHERE g.workspace_id=w.id AND g.model_id=m.id AND g.source='direct') THEN 'direct' WHEN workspace_model_allowed(w.id,m.id) THEN 'selected' ELSE 'available_from_catalog' END,'reason',CASE WHEN workspace_model_allowed(w.id,m.id) AND EXISTS(SELECT 1 FROM workspace_model_grants g WHERE g.workspace_id=w.id AND g.model_id=m.id AND g.source='direct') THEN 'Assigned to this workspace by a Platform Admin' WHEN workspace_model_allowed(w.id,m.id) THEN 'Added to this workspace from an available catalog' ELSE 'In a catalog available to this workspace; not added yet' END,'min_input_microusd_per_million',{},'min_output_microusd_per_million',{},'routes',(SELECT count(*) FROM deployments d WHERE d.model_id=m.id AND {serving}),'priced_routes',(SELECT count(*) FROM deployments d WHERE d.model_id=m.id AND {serving} AND {PRICED_ROUTE}),'created_at',m.created_at) FROM page JOIN models m ON m.id=page.id CROSS JOIN workspaces w WHERE w.id=$1 ORDER BY page.n",
+        "WITH page AS MATERIALIZED (SELECT m.id,row_number() OVER (ORDER BY {order}) n FROM models m CROSS JOIN workspaces w WHERE w.id=$1 AND m.enabled AND ({eligible} OR workspace_model_allowed(w.id,m.id)) AND ($2::text IS NULL OR strpos(lower(m.public_name),lower($2))>0 OR strpos(lower(m.display_name),lower($2))>0) AND ($3::text IS NULL OR {WORKLOAD}=$3) ORDER BY n LIMIT $4 OFFSET $5) SELECT jsonb_build_object('model_id',m.id,'public_name',m.public_name,'display_name',m.display_name,'description',m.description,'protocols',m.supported_protocols,'workload',{WORKLOAD},'eligibility',CASE WHEN workspace_model_allowed(w.id,m.id) AND EXISTS(SELECT 1 FROM workspace_model_grants g WHERE g.workspace_id=w.id AND g.model_id=m.id AND g.source='direct') THEN 'direct' WHEN workspace_model_allowed(w.id,m.id) THEN 'selected' ELSE 'available_from_catalog' END,'reason',CASE WHEN workspace_model_allowed(w.id,m.id) AND EXISTS(SELECT 1 FROM workspace_model_grants g WHERE g.workspace_id=w.id AND g.model_id=m.id AND g.source='direct') THEN 'Assigned to this workspace by a Platform Admin' WHEN workspace_model_allowed(w.id,m.id) THEN 'Added to this workspace from an available catalog' ELSE 'In a catalog available to this workspace; not added yet' END,'min_input_microusd_per_million',{},'min_output_microusd_per_million',{},'min_unit_price',{},'routes',(SELECT count(*) FROM deployments d WHERE d.model_id=m.id AND {serving}),'priced_routes',(SELECT count(*) FROM deployments d WHERE d.model_id=m.id AND {serving} AND {PRICED_ROUTE}),'created_at',m.created_at) FROM page JOIN models m ON m.id=page.id CROSS JOIN workspaces w WHERE w.id=$1 ORDER BY page.n",
         min_input,
-        min_rate("output_tokens", "output_microusd_per_million")
+        min_rate("output_tokens", "output_microusd_per_million"),
+        min_unit
     )
 }
 

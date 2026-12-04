@@ -218,4 +218,17 @@ describe("Workspace Models (eligible catalog)", () => {
     const table = markup(<DashboardNavigationProvider search={{ page: "grants", ws: "team", sort: "newest", layout: "table" }} navigate={() => {}}><WorkspaceModels session={session} workspace={team} /></DashboardNavigationProvider>, [], c);
     expect(table).toContain(">Added<");
   });
+  it("shows exact unit prices when min_unit_price is present and falls back to per-unit labels otherwise", () => {
+    const imgPriced = { model_id: "img1", public_name: "company/flux", display_name: "Flux", description: null, protocols: ["images"], workload: "images", eligibility: "selected", reason: "Added", min_input_microusd_per_million: null, min_output_microusd_per_million: null, min_unit_price: { meter: "output_images", microusd_per_batch: "41000", batch: 1 }, routes: 1, priced_routes: 1 };
+    const sttPriced = { model_id: "stt1", public_name: "company/whisper", display_name: "Whisper", description: null, protocols: ["audio_transcriptions"], workload: "audio_transcriptions", eligibility: "selected", reason: "Added", min_input_microusd_per_million: null, min_output_microusd_per_million: null, min_unit_price: { meter: "input_audio_seconds_ms", microusd_per_batch: "6000", batch: 60_000 }, routes: 1, priced_routes: 1 };
+    const imgFallback = { model_id: "img2", public_name: "company/img-legacy", display_name: "Legacy Img", description: null, protocols: ["images"], workload: "images", eligibility: "selected", reason: "Added", min_input_microusd_per_million: null, min_output_microusd_per_million: null, min_unit_price: null, routes: 1, priced_routes: 1 };
+    const c = testClient();
+    c.setQueryData(["api", undefined, "/api/v1/workspaces/team/catalog", "choices"], [imgPriced, sttPriced, imgFallback]);
+    c.setQueryData(["api", undefined, "/api/v1/workspaces/team/models", "choices"], []);
+    const html = markup(<DashboardNavigationProvider search={{ page: "grants", ws: "team" }} navigate={() => {}}><WorkspaceModels session={session} workspace={team} /></DashboardNavigationProvider>, [], c);
+    const plain = new DOMParser().parseFromString(html, "text/html").body.textContent ?? "";
+    expect(plain).toContain("$0.041 / image");
+    expect(plain).toContain("$0.006 / min");
+    expect(plain).toContain("Priced per image");
+  });
 });

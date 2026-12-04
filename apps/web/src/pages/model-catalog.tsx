@@ -24,8 +24,8 @@ import { api, platformPath, wsPath, type Collection, type Grant, type Provider, 
 import { myAccessRequestsPath, newIdempotencyKey, reasonError, type AccessRequest } from "../lib/access-requests";
 import type { DashboardSearch } from "../lib/permissions";
 import { permissions } from "../lib/permissions";
-import { catalogSorts, catalogTypeTabs, eligibilityLabels, readinessLabels, readinessText, filterCatalog, modelReadiness, notServingReason, modelWorkload, protocolLabel, retiredWorkloads, sortCatalog, typeCounts, type CatalogFilters, type CatalogModel, type CatalogSort, type Eligibility, type Readiness, type WorkspaceCatalogModel } from "../lib/model-setup";
-import { HEADLINE_METERS, compareDecimal, defaultBatch, formatDecimalMicroUsd, unitText, usdPerMillionFilter, usdToMicroUsd, workloadLabels } from "../lib/pricing";
+import { catalogSorts, catalogTypeTabs, eligibilityLabels, readinessLabels, readinessText, filterCatalog, modelReadiness, notServingReason, modelWorkload, protocolLabel, retiredWorkloads, sortCatalog, typeCounts, type CatalogFilters, type CatalogModel, type CatalogSort, type Eligibility, type HeadlineUnitPrice, type Readiness, type WorkspaceCatalogModel } from "../lib/model-setup";
+import { HEADLINE_METERS, METER_SPECS, compareDecimal, defaultBatch, formatDecimalMicroUsd, unitText, usdPerMillionFilter, usdToMicroUsd, workloadLabels } from "../lib/pricing";
 import type { WorkloadKind } from "../lib/governance";
 import { ResourceLink, useDashboardNavigation } from "../components/navigation-link";
 import { IconCell, LabIcon, ProviderIcon } from "../components/provider-icon";
@@ -102,25 +102,36 @@ const perUnit = (workload: WorkloadKind) => { const meter = HEADLINE_METERS[work
 function UnknownPrice({ workload }: { workload?: WorkloadKind }) { return <TooltipText content={workload && !tokenInput.has(workload) ? "No price published · cost is recorded as unknown, not free" : "Input price unknown · not free"} className={m.unknown}>Unpriced</TooltipText>; }
 /** Enabled routes with a price; undefined when not reported (older gateways). */
 const pricedCount = (v: number | string | undefined) => v === undefined || v === null || !/^\d+$/.test(String(v)) ? undefined : Number(v);
+/** Exact formatted unit price (e.g. "$0.041" and "image") from `min_unit_price`, or undefined when absent. */
+export function formatHeadlineUnit(unitPrice?: HeadlineUnitPrice | null): { amount: string; unit: string } | undefined {
+  if (!unitPrice || !(unitPrice.meter in METER_SPECS)) return undefined;
+  const amount = formatDecimalMicroUsd(unitPrice.microusd_per_batch);
+  if (!amount || !Number.isInteger(unitPrice.batch) || unitPrice.batch < 1) return undefined;
+  return { amount, unit: unitText(unitPrice.meter, unitPrice.batch) };
+}
 /**
  * "From $0.10 / M input tokens"; unknown stays unknown (amber) for token-priced workloads. A unit-priced workload
- * (images, audio…) reads "Priced per image" only when a route has a price (`pricedRoutes` > 0); with none it is
- * "Unpriced", never a price summary or $0/M. Table cells.
+ * (images, audio…) shows "$0.041 / image" when reported, or "Priced per image" on older gateways when a route has a
+ * price (`pricedRoutes` > 0); with none it is "Unpriced", never $0/M. Table cells.
  */
-export function InputPriceSummary({ value, workload, from = false, pricedRoutes }: { value: string | null | undefined; workload: WorkloadKind; from?: boolean; pricedRoutes?: number }) {
+export function InputPriceSummary({ value, unitPrice, workload, from = false, pricedRoutes }: { value: string | null | undefined; unitPrice?: HeadlineUnitPrice | null; workload: WorkloadKind; from?: boolean; pricedRoutes?: number }) {
+  const unit = !tokenInput.has(workload) ? formatHeadlineUnit(unitPrice) : undefined;
+  if (unit) return <span title="Configured estimate, not a provider invoice">{from ? "From " : ""}{unit.amount}<span className={s.muted}> / {unit.unit}</span></span>;
   const text = formatDecimalMicroUsd(value);
   if (text && (tokenInput.has(workload) || isPositiveRate(value))) return <span>{from ? "From " : ""}{text}<span className={s.muted}> / M input tokens</span></span>;
   if (tokenInput.has(workload)) return <span className={m.unknown}>Input price unknown · not free</span>;
   if (pricedRoutes === 0) return <UnknownPrice workload={workload} />;
   return <span className={s.muted}>{perUnit(workload)}</span>;
 }
-/** One line for list rows: "$0.10 in · $0.40 out /M", "Priced per image", or "Unpriced". */
-function PriceSummary({ input, output, workload, from = false, noRoutes = false, pricedRoutes }: { input: string | null | undefined; output?: string | null; workload: WorkloadKind; from?: boolean; /** No enabled route: nothing can be priced yet, so not "Unpriced" (which the Pricing filter means as an enabled route without a price). */ noRoutes?: boolean; /** Enabled routes with a price (undefined: not reported). 0 makes a unit-priced workload "Unpriced". */ pricedRoutes?: number }) {
+/** One line for list rows: "$0.10 in · $0.40 out /M", "$0.041 / image", "Priced per image", or "Unpriced". */
+function PriceSummary({ input, output, unitPrice, workload, from = false, noRoutes = false, pricedRoutes }: { input: string | null | undefined; output?: string | null; unitPrice?: HeadlineUnitPrice | null; workload: WorkloadKind; from?: boolean; /** No enabled route: nothing can be priced yet, so not "Unpriced" (which the Pricing filter means as an enabled route without a price). */ noRoutes?: boolean; /** Enabled routes with a price (undefined: not reported). 0 makes a unit-priced workload "Unpriced". */ pricedRoutes?: number }) {
   const isToken = tokenInput.has(workload);
+  const unit = !isToken ? formatHeadlineUnit(unitPrice) : undefined;
   const i = formatDecimalMicroUsd(input);
   const showToken = !!i && (isToken || isPositiveRate(input));
   const o = workload === "generation" || (workload !== "embeddings" && isPositiveRate(output)) ? formatDecimalMicroUsd(output) : null;
-  if (!showToken && noRoutes) return <TooltipText content="No enabled route, so no price yet" className={s.muted}>—</TooltipText>;
+  if (!unit && !showToken && noRoutes) return <TooltipText content="No enabled route, so no price yet" className={s.muted}>—</TooltipText>;
+  if (unit) return <span className={m.price} title={`${from ? "From " : ""}${unit.amount} per ${unit.unit} (configured estimate)`}>{from ? "From " : ""}{unit.amount}<span className={s.muted}> / {unit.unit}</span></span>;
   // "/M" keeps the row's price on one line (the full unit is the tooltip).
   if (showToken) return <span className={m.price} title={`${from ? "From " : ""}${i}${o ? ` in · ${o} out` : workload === "embeddings" ? "" : " in"} per 1M tokens`}>{from ? "From " : ""}{i}{o ? <> in · {o} out</> : workload === "embeddings" ? null : " in"}<span className={s.muted}> /M</span></span>;
   if (isToken || pricedRoutes === 0) return <UnknownPrice workload={workload} />;
@@ -259,7 +270,7 @@ function AdminListRow({ model, policy, profiles, select }: { model: AdminRow; po
     <span className={m.rowName}>{select ? select(model.id, model.display_name || model.public_name, <ModelName display={model.display_name} api={model.public_name} search={detail} />) : <ModelName display={model.display_name} api={model.public_name} search={detail} />}</span>
     <span className={m.rowType}><BitopBadge size="sm" variant="outline">{workloadLabels[model.workload]}</BitopBadge></span>
     <span className={m.rowStatus}><HintBadge tone={status.tone} hint={status.hint}>{status.label}</HintBadge></span>
-    <span className={m.rowPrice}><PriceSummary input={model.min_input_microusd_per_million} workload={model.workload} from={(r?.enabled_routes ?? 0) > 1} noRoutes={r?.enabled_routes === 0} pricedRoutes={r?.priced_enabled_routes} />{!!unpriced && (r?.priced_enabled_routes ?? 0) > 0 && <> <TooltipText content={`${unpriced} enabled route${unpriced === 1 ? " has" : "s have"} no price; its cost is recorded as unknown`} className={m.unknown}>· Unpriced</TooltipText></>}</span>
+    <span className={m.rowPrice}><PriceSummary input={model.min_input_microusd_per_million} unitPrice={model.min_unit_price} workload={model.workload} from={(r?.enabled_routes ?? 0) > 1} noRoutes={r?.enabled_routes === 0} pricedRoutes={r?.priced_enabled_routes} />{!!unpriced && (r?.priced_enabled_routes ?? 0) > 0 && <> <TooltipText content={`${unpriced} enabled route${unpriced === 1 ? " has" : "s have"} no price; its cost is recorded as unknown`} className={m.unknown}>· Unpriced</TooltipText></>}</span>
     <span className={m.rowSource}>{!r ? <span className={m.unknown}>Unknown</span> : !lead ? <span className={s.muted}>No routes</span> : <IconCell icon={profile ? <ProviderIcon profile={profile} size="sm" /> : null}><span className={m.sourceWrap} title={conns.map(c => c.name).join(", ")}><ResourceLink search={{ page: "provider-detail", record: lead.id }}>{lead.name}</ResourceLink>{conns.length > 1 && <span className={s.muted}> +{conns.length - 1}</span>}</span></IconCell>}</span>
     <span className={m.rowActions}><ActionMenu label={`Actions for ${model.display_name}`} actions={[{ label: "View details", render: <ResourceLink search={detail} /> }, copyIdAction(model.public_name, "Copy API name")]} /></span>
   </li>;
@@ -271,7 +282,7 @@ function adminColumns({ policy, profiles, prices, pricesLoading, select }: { pol
   return [
     { id: "model", header: "Model", rowHeader: true, hideable: false, sortable: true, accessor: r => r.display_name, cell: r => select ? select(r.id, r.display_name || r.public_name, name(r)) : name(r) },
     { id: "type", header: "Type", sortable: true, accessor: r => workloadLabels[r.workload] },
-    { id: "price", header: "Price", label: "Price", sortable: true, accessor: r => r.min_input_microusd_per_million ?? "", sortFn: (a, b) => compareDecimal(a.min_input_microusd_per_million, b.min_input_microusd_per_million), cell: r => pricesLoading ? <span className={s.muted}>Loading…</span> : prices ? <ModelHeadlinePrice routes={prices.get(r.id)} workload={r.workload} /> : <InputPriceSummary value={r.min_input_microusd_per_million} workload={r.workload} pricedRoutes={r.readiness?.enabled_routes ? r.readiness.priced_enabled_routes : undefined} /> },
+    { id: "price", header: "Price", label: "Price", sortable: true, accessor: r => r.min_input_microusd_per_million ?? "", sortFn: (a, b) => compareDecimal(a.min_input_microusd_per_million, b.min_input_microusd_per_million), cell: r => pricesLoading ? <span className={s.muted}>Loading…</span> : prices ? <ModelHeadlinePrice routes={prices.get(r.id)} workload={r.workload} /> : <InputPriceSummary value={r.min_input_microusd_per_million} unitPrice={r.min_unit_price} workload={r.workload} pricedRoutes={r.readiness?.enabled_routes ? r.readiness.priced_enabled_routes : undefined} /> },
     { id: "pricing", header: "Priced routes", label: "Priced routes", accessor: r => unpricedRoutes(r) ?? -1, sortable: true, cell: r => r.readiness ? <><span>{r.readiness.priced_enabled_routes} of {r.readiness.enabled_routes} enabled</span>{isUnpricedModel(r) && <span className={s.badges}><UnpricedBadge model={r} /></span>}</> : <span className={m.unknown}>Unknown</span> },
     { id: "connections", header: "Connections", cell: r => <ConnectionNames model={r} profiles={profiles} /> },
     { id: "routes", header: "Routes", numeric: true, accessor: r => r.readiness?.enabled_routes ?? -1, sortable: true, cell: r => r.readiness ? `${r.readiness.enabled_routes} / ${r.readiness.routes}` : <span className={m.unknown}>Unknown</span> },
@@ -354,18 +365,19 @@ function WorkspaceListRow({ model, ws, actions, select }: { model: WorkspaceRow;
     <span className={m.rowName}>{select ? select(model.model_id, model.display_name || model.public_name, name) : name}</span>
     <span className={m.rowType}><BitopBadge size="sm" variant="outline">{workloadLabels[model.workload] ?? model.workload}</BitopBadge></span>
     <span className={m.rowStatus}>{off ? <NotServingBadge hint={notServingNote} /> : <span className={s.muted}>{readinessText.ready}</span>}</span>
-    <span className={m.rowPrice}><PriceSummary input={model.min_input_microusd_per_million} output={model.min_output_microusd_per_million} workload={model.workload} from={Number(model.routes) > 1} noRoutes={off} pricedRoutes={pricedCount(model.priced_routes)} /></span>
+    <span className={m.rowPrice}><PriceSummary input={model.min_input_microusd_per_million} output={model.min_output_microusd_per_million} unitPrice={model.min_unit_price} workload={model.workload} from={Number(model.routes) > 1} noRoutes={off} pricedRoutes={pricedCount(model.priced_routes)} /></span>
     <span className={m.rowSource}><EligibilityBadge eligibility={model.eligibility} hint={model.reason} /></span>
     <span className={m.rowActions}>{actions}</span>
   </li>;
 }
 function WorkspacePrices({ model }: { model: WorkspaceRow }) {
+  const unit = !tokenInput.has(model.workload) ? formatHeadlineUnit(model.min_unit_price) : undefined;
   const showToken = !!formatDecimalMicroUsd(model.min_input_microusd_per_million) && (tokenInput.has(model.workload) || isPositiveRate(model.min_input_microusd_per_million));
   const showOutput = model.workload === "generation" || (model.workload !== "embeddings" && isPositiveRate(model.min_output_microusd_per_million));
   const output = showOutput ? formatDecimalMicroUsd(model.min_output_microusd_per_million) : null;
-  // Not serving and no token price: nothing can be priced yet, so "—" (as List view), not "unknown · not free".
-  if (notServing(model) && !showToken) return <TooltipText content="No enabled route, so no price yet" className={s.muted}>—</TooltipText>;
-  return <><InputPriceSummary value={model.min_input_microusd_per_million} workload={model.workload} from={Number(model.routes) > 1} pricedRoutes={pricedCount(model.priced_routes)} />{output && <span> · {output}<span className={s.muted}> / M output tokens</span></span>}</>;
+  // Not serving and no price: nothing can be priced yet, so "—" (as List view), not "unknown · not free".
+  if (notServing(model) && !unit && !showToken) return <TooltipText content="No enabled route, so no price yet" className={s.muted}>—</TooltipText>;
+  return <><InputPriceSummary value={model.min_input_microusd_per_million} unitPrice={model.min_unit_price} workload={model.workload} from={Number(model.routes) > 1} pricedRoutes={pricedCount(model.priced_routes)} />{!unit && output && <span> · {output}<span className={s.muted}> / M output tokens</span></span>}</>;
 }
 const workspaceColumnIds = ["type", "price", "protocols", "eligibility", "created"];
 function workspaceColumns(ws: string, select?: Select): DataTableColumn<WorkspaceRow>[] {

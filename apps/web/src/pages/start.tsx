@@ -8,6 +8,7 @@ import { setupSteps, type SetupStepId } from "../lib/model-setup";
 import { ResourceLink } from "../components/navigation-link";
 import { Checklist } from "../components/templates/checklist";
 import { Alert, Button, ErrorNotice, Heading, Inline, Stack, StatCard, useApi } from "../components/ui";
+import { eventsPath, type AlertEvent } from "../lib/alerts";
 import { usagePeriod, usageQuery, type UsageOverview } from "../lib/usage";
 import s from "./shared.module.css";
 
@@ -32,6 +33,7 @@ export const setupVisible = (choice: SetupChoice, allDone: boolean) => choice ==
 
 export function PlatformOverview({ session }: { session: Session }) {
   const overview = useApi<PlatformOverviewData>(`${platformPath}/overview`, session.capabilities.platform_read);
+  const firing = useApi<{ data: AlertEvent[]; has_more: boolean }>(`${eventsPath({ kind: "platform" })}?status=firing&limit=5`, session.capabilities.platform_read);
   const [choice, setChoice] = useState<SetupChoice>(() => readChoice(session.user.id));
   if (!session.capabilities.platform_read) return <Heading title="Access not available" />;
   const writable = session.capabilities.platform_write;
@@ -46,9 +48,18 @@ export function PlatformOverview({ session }: { session: Session }) {
     : <Button variant="secondary" render={<ResourceLink search={{ page: "model-new" }} />}><Plus aria-hidden />Add model</Button>
     : undefined;
   const unreadyModels = overview.data ? Math.max(0, overview.data.setup.models - overview.data.setup.ready_models) : 0;
+  const firingEvents = firing.data?.data ?? [];
+  const firingCountLabel = firing.data?.has_more ? `${firingEvents.length}+ alerts firing` : `${firingEvents.length} alert${firingEvents.length === 1 ? "" : "s"} firing`;
+  const firingTone = firingEvents.some(e => e.severity === "critical") ? "danger" as const : "warning" as const;
   return <Stack gap={6} className={s.page}>
     <Heading title="Overview" description={writable ? "Setup and platform usage." : "Setup and platform usage. Read-only."} actions={primary} />
     {overview.isPending ? <p role="status">Loading platform overview…</p> : overview.isError ? <ErrorNotice error={overview.error} retry={() => void overview.refetch()} /> : <>
+      {firingEvents.length > 0 && <Alert tone={firingTone} title={firingCountLabel}>
+        <Inline gap={3} align="center" wrap>
+          <span>{firingEvents[0]!.summary}{firingEvents.length > 1 ? ` (+${firingEvents.length - 1}${firing.data?.has_more ? "+" : ""} more)` : firing.data?.has_more ? " (+more)" : ""}</span>
+          <Button size="sm" variant="secondary" render={<ResourceLink search={{ page: "settings-alerts", tab: "history" }} />}>View alerts</Button>
+        </Inline>
+      </Alert>}
       {visible ? <Checklist title={allDone ? "Setup complete" : "Set up this install"} description={allDone ? undefined : "Checked against the current configuration."} onDismiss={() => remember("hidden")} dismissLabel="Hide setup checklist" actionVariant="secondary"
           steps={steps.map(step => ({ ...step, action: writable ? { label: stepActions[step.id].label, render: <ResourceLink search={stepActions[step.id].search} /> } : undefined }))} />
         : <p className={`${s.note} ${s.iconLine}`}>{allDone ? "Setup complete." : `Setup: ${doneCount} of ${required.length} done.`} <Button size="sm" variant="ghost" onClick={() => remember("shown")}>Show setup checklist</Button></p>}

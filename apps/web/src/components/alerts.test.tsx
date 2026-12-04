@@ -41,7 +41,8 @@ describe("Admin › Settings › Alerts", () => {
     serve();
     const { client } = await mount("/admin/settings/alerts");
     await screen.findByRole("heading", { name: "Alerts", level: 1 });
-    expect(within(screen.getByRole("navigation", { name: "Main" })).getByRole("link", { name: "Alerts" }).getAttribute("href")).toBe("/admin/settings/alerts");
+    expect(within(screen.getByRole("navigation", { name: "Main" })).getByRole("link", { name: "Alerts & email" }).getAttribute("href")).toBe("/admin/settings/alerts");
+    expect(within(screen.getByRole("navigation", { name: "Settings section" })).getByRole("link", { name: "Alerts" }).getAttribute("href")).toBe("/admin/settings/alerts");
     expect(await screen.findByText("50/80/100% of Type default, Workspace budgets")).toBeTruthy();
     expect(screen.getByText("Firing · 1")).toBeTruthy();
     expect(screen.getAllByRole("link", { name: /New rule/ })[0]!.getAttribute("href")).toBe("/admin/alerts/new");
@@ -229,5 +230,21 @@ describe("Workspace Settings › Alerts", () => {
     expect(screen.queryByRole("link", { name: /New rule/ })).toBeNull();
     second.client.clear();
     expect(team.capabilities.manage_policy).toBe(true);
+  });
+});
+
+describe("Admin Overview firing alerts", () => {
+  it("shows a firing alerts callout linking to Alert history when alerts are firing", async () => {
+    serve(admin, path => {
+      if (path === "/api/v1/platform/overview") return { setup: { connections: 1, enabled_connections: 1, models: 1, ready_models: 1, enabled_routes: 1, priced_enabled_routes: 1, catalogs: 1, type_defaults: { personal: 1, team: 1, project: 1 }, entitled_users: 2, oidc_mappings: 1 }, glance: { entitled_users: 2, teams: 1, projects: 1, ready_models: 1, attempts_7d: "10", known_cost_7d_microusd: "50000" } };
+      if (path.startsWith("/api/v1/platform/alerts/events?status=firing")) return { data: [notification], has_more: false };
+      if (path.startsWith("/api/v1/platform/usage/overview")) return { tiles: { requests: { attempts: "10" }, spend: { value: "50000" } } };
+      return undefined;
+    });
+    const { client } = await mount("/admin");
+    expect(await screen.findByText("1 alert firing")).toBeTruthy();
+    expect(screen.getByText(notification.summary)).toBeTruthy();
+    expect(screen.getByRole("link", { name: "View alerts" }).getAttribute("href")).toBe("/admin/settings/alerts?tab=history");
+    client.clear();
   });
 });

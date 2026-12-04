@@ -22,11 +22,21 @@ fn management_openapi_slice3_privacy_and_money_controls() {
     // SQL min rates remain integer micro-USD strings: validated token meters
     // always use batches of exactly one million, including pricing v3.
     let catalog_schema = json!({"$ref":"#/components/schemas/SetupWorkspaceCatalogModel"});
-    let row = json!({"model_id":uuid::Uuid::nil(),"public_name":"contract","display_name":"Contract","description":null,"protocols":["chat_completions"],"workload":"generation","eligibility":"direct","reason":"Assigned","min_input_microusd_per_million":"9007199254740993","min_output_microusd_per_million":null,"routes":1,"priced_routes":1,"created_at":"2026-10-28T00:00:00Z"});
+    let row = json!({"model_id":uuid::Uuid::nil(),"public_name":"contract","display_name":"Contract","description":null,"protocols":["chat_completions"],"workload":"generation","eligibility":"direct","reason":"Assigned","min_input_microusd_per_million":"9007199254740993","min_output_microusd_per_million":null,"min_unit_price":null,"routes":1,"priced_routes":1,"created_at":"2026-10-28T00:00:00Z"});
     validate_value(artifact(), &catalog_schema, &row).unwrap();
+    let mut unit_row = row.clone();
+    unit_row["min_unit_price"] =
+        json!({"meter":"output_images","microusd_per_batch":"41000","batch":1});
+    validate_value(artifact(), &catalog_schema, &unit_row).unwrap();
     for invalid in [json!(1.5), json!("1.5")] {
         let mut bad = row.clone();
-        bad["min_input_microusd_per_million"] = invalid;
+        bad["min_input_microusd_per_million"] = invalid.clone();
         assert!(validate_value(artifact(), &catalog_schema, &bad).is_err());
+        let mut bad_unit = unit_row.clone();
+        bad_unit["min_unit_price"]["microusd_per_batch"] = invalid;
+        assert!(validate_value(artifact(), &catalog_schema, &bad_unit).is_err());
     }
+    let mut bad_batch = unit_row.clone();
+    bad_batch["min_unit_price"]["batch"] = json!(0);
+    assert!(validate_value(artifact(), &catalog_schema, &bad_batch).is_err());
 }

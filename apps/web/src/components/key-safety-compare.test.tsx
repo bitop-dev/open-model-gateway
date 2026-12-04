@@ -1,12 +1,12 @@
 // @vitest-environment jsdom
 import { afterEach, describe, expect, it } from "vitest";
-import { cleanup, render, screen } from "@testing-library/react";
+import { cleanup, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { QueryClientProvider } from "@tanstack/react-query";
 import type { ReactNode } from "react";
 import { DashboardNavigationProvider } from "./navigation-link";
 import { ActionProvider } from "./ui";
-import { KeySafetyPage } from "../pages/key-safety";
+import { KeyRiskBadge, KeySafetyPage } from "../pages/key-safety";
 import { Keys } from "../pages/workspace";
 import { KeyDetail } from "../pages/key-detail";
 import { ModelComparePage } from "../pages/model-compare";
@@ -107,5 +107,34 @@ describe("Model compare", () => {
     expect((screen.getByRole("button", { name: "Compare" }) as HTMLButtonElement).disabled).toBe(true);
     await user.click(screen.getByRole("checkbox", { name: "Compare Other" }));
     expect(screen.getByRole("link", { name: "Compare" }).getAttribute("href")).toBe("/workspaces/team/models/compare?ids=model%2Cother");
+  });
+});
+
+describe("API key quick-view sheet and quiet low-risk badge", () => {
+  it("renders low risk with outline styling and no dot, while high risk keeps the soft dotted badge", () => {
+    const lowHtml = markup(<KeyRiskBadge row={{ key: { id: "k2", workspace: { id: "team", name: "Product", kind: "team" }, holder: "member", created_at: "2026-01-01T00:00:00Z", expires_at: null, last_used_at: null, model_restricted: false }, severity: "low", findings: [{ code: "unused", severity: "low", days: 40 }] }} />);
+    const highHtml = markup(<KeyRiskBadge row={{ key: { id: "k1", workspace: { id: "team", name: "Product", kind: "team" }, holder: "member", created_at: "2026-01-01T00:00:00Z", expires_at: null, last_used_at: null, model_restricted: false }, severity: "high", findings: [{ code: "no_limits", severity: "high" }] }} />);
+    expect(lowHtml).toContain("Low risk");
+    expect(lowHtml).toContain('data-variant="outline"');
+    expect(highHtml).toContain("High risk");
+    expect(highHtml).toContain('data-variant="soft"');
+  });
+  it("opens the key quick-view sheet from the row action menu", async () => {
+    const user = userEvent.setup();
+    const keyRow: KeyRow = { id: "k-quick", name: "Build runner", issued_to_user_id: session.user.id, service_account_id: null, model_ids: null, created_at: "2026-01-01T00:00:00Z", expires_at: "2027-01-01T00:00:00Z", last_used_at: null, disabled_at: null, revoked_at: null, usage: { used_microusd: "500000", limit_microusd: "5000000", period: "month", window_start: "2026-10-01T00:00:00Z", window_end: "2026-11-01T00:00:00Z", unresolved_usage: false } };
+    const c = testClient();
+    c.setQueryData(["api", undefined, `${ws}/keys`, "choices"], [keyRow]);
+    c.setQueryData(["api", undefined, `${ws}/models`, "choices"], [grant]);
+    c.setQueryData(["api", undefined, `${ws}/service-accounts`, "choices"], []);
+    c.setQueryData(["api", undefined, `${ws}/key-issuance`], {});
+    c.setQueryData(["api", undefined, `${ws}/key-safety`], { scope: "workspace", summary: { keys: 1, flagged: 0, high: 0, medium: 0, low: 0 }, personal: null, truncated: false, thresholds, data: [] });
+    render(<QueryClientProvider client={c}><ActionProvider><DashboardNavigationProvider search={{ page: "keys", ws: "team" }} navigate={() => {}}><Keys session={session} workspace={team} /></DashboardNavigationProvider></ActionProvider></QueryClientProvider>);
+    await user.click(screen.getByRole("button", { name: "Actions for Build runner" }));
+    await user.click(await screen.findByRole("menuitem", { name: "Quick view" }));
+    const dialog = await screen.findByRole("dialog", { name: "Build runner" });
+    expect(dialog.textContent).toContain("$0.50 of $5.00");
+    expect(within(dialog).getByRole("link", { name: "Open full key page" }).getAttribute("href")).toBe("/workspaces/team/keys/k-quick");
+    await user.click(within(dialog).getAllByRole("button", { name: "Close" })[0]!);
+    await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
   });
 });

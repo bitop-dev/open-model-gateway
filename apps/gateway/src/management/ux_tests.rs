@@ -1012,3 +1012,88 @@ async fn model_catalog_filters_route_detail_and_workspace_catalog(pool: PgPool) 
         StatusCode::FORBIDDEN
     );
 }
+
+#[dbtest::test]
+async fn model_catalog_reports_exact_min_unit_price(pool: PgPool) {
+    let f = fixture(&pool).await;
+    let img_a = route(&pool, "cat-img", "openrouter").await;
+    let img_b = sqlx::query_scalar::<_, Uuid>(
+        "INSERT INTO deployments(id,model_id,provider_connection_id,upstream_model,enabled) SELECT $1,d.model_id,d.provider_connection_id,'img-cheap',true FROM deployments d WHERE d.id=$2 RETURNING id",
+    )
+    .bind(Uuid::new_v4())
+    .bind(img_a.deployment)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    enable(&pool, &img_a).await;
+    sqlx::query(
+        "UPDATE models SET supported_protocols=ARRAY['images'] WHERE public_name='cat-img'",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    // Route A has a base image price (50,000) and a cheaper variant (20,000); base lines win.
+    sqlx::query("INSERT INTO deployment_prices(id,deployment_id,input_token_limit,output_token_limit,pricing_version,price_lines,max_units) VALUES($1,$2,100,10,3,$3,'{\"output_images\":\"1\"}')")
+        .bind(Uuid::new_v4())
+        .bind(img_a.deployment)
+        .bind(json!([
+            {"meter":"output_images","microusd_per_batch":"50000","batch":1,"unit_label":"/image","sku_label":"Image"},
+            {"meter":"output_images","microusd_per_batch":"20000","batch":1,"unit_label":"/image","sku_label":"Image","variant":"512"}
+        ]))
+        .execute(&pool)
+        .await
+        .unwrap();
+    // Route B has a cheaper base image price (41,000), which becomes the headline unit price.
+    sqlx::query("INSERT INTO deployment_prices(id,deployment_id,input_token_limit,output_token_limit,pricing_version,price_lines,max_units) VALUES($1,$2,100,10,3,$3,'{\"output_images\":\"1\"}')")
+        .bind(Uuid::new_v4())
+        .bind(img_b)
+        .bind(json!([
+            {"meter":"output_images","microusd_per_batch":"41000","batch":1,"unit_label":"/image","sku_label":"Image"}
+        ]))
+        .execute(&pool)
+        .await
+        .unwrap();
+    let tok = route(&pool, "cat-tok", "openai").await;
+    enable(&pool, &tok).await;
+    sqlx::query("INSERT INTO deployment_prices(id,deployment_id,input_microusd_per_million,output_microusd_per_million,input_token_limit,output_token_limit,pricing_version) VALUES($1,$2,1000000,2000000,100,10,1)")
+        .bind(Uuid::new_v4())
+        .bind(tok.deployment)
+        .execute(&pool)
+        .await
+        .unwrap();
+    let (status, plat) = get(&f, &f.auditor, "/api/v1/platform/models?sort=name").await;
+    assert_eq!(status, StatusCode::OK, "{plat}");
+    let rows = plat["data"].as_array().unwrap();
+    let img = rows.iter().find(|m| m["public_name"] == "cat-img").unwrap();
+    let chat = rows.iter().find(|m| m["public_name"] == "cat-tok").unwrap();
+    assert_eq!(
+        img["min_unit_price"],
+        json!({"meter":"output_images","microusd_per_batch":"41000","batch":1})
+    );
+    assert!(chat["min_unit_price"].is_null());
+    let img_id = model_id(&pool, "cat-img").await;
+    let tok_id = model_id(&pool, "cat-tok").await;
+    direct(&pool, f.team, img_id).await;
+    direct(&pool, f.team, tok_id).await;
+    let (status, ws) = get(
+        &f,
+        &f.member,
+        &format!("/api/v1/workspaces/{}/catalog", f.team),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{ws}");
+    let ws_rows = ws["data"].as_array().unwrap();
+    let ws_img = ws_rows
+        .iter()
+        .find(|m| m["public_name"] == "cat-img")
+        .unwrap();
+    let ws_chat = ws_rows
+        .iter()
+        .find(|m| m["public_name"] == "cat-tok")
+        .unwrap();
+    assert_eq!(
+        ws_img["min_unit_price"],
+        json!({"meter":"output_images","microusd_per_batch":"41000","batch":1})
+    );
+    assert!(ws_chat["min_unit_price"].is_null());
+}
