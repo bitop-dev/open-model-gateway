@@ -46,8 +46,8 @@ export function HomePortal({ session, notice }: { session: Session; notice?: Rea
     <PageHeader title={welcomeTitle(session)} description="Your workspaces, models, keys and usage." />
     {notice}
     <YourWorkspaces session={session} />
-    <ModelsYouCanUse session={session} catalogs={catalogs} />
     <YourUsage session={session} />
+    <ModelsYouCanUse session={session} catalogs={catalogs} />
     <YourKeys session={session} catalogs={catalogs} />
   </Stack>;
 }
@@ -92,7 +92,7 @@ function ModelsYouCanUse({ session, catalogs }: { session: Session; catalogs: Ca
         <ul className={h.grid} aria-label="Models you can use">{models.slice(0, 6).map(m => <li key={m.model_id}>
           <ResourceLink className={h.tile} search={{ page: "workspace-model", ws: m.workspaces[0]!.id, record: m.model_id }}>
             <IconCell icon={<LabIcon model={[m.public_name, m.display_name]} />}><span className={h.tileName}>{m.display_name || m.public_name}</span><span className={h.tileMeta}>{m.public_name}</span></IconCell>
-            <span className={h.tileBadges}>{m.workspaces.slice(0, 2).map(w => <Badge key={w.id} size="sm" variant="outline">{w.name}</Badge>)}{m.workspace_count > 2 && <Badge size="sm" variant="outline">+{m.workspace_count - 2}</Badge>}</span>
+            {(workspaces.length > 1 || m.workspace_count > 1) && <span className={h.tileBadges}>{m.workspaces.slice(0, 2).map(w => <Badge key={w.id} size="sm" variant="outline">{w.name}</Badge>)}{m.workspace_count > 2 && <Badge size="sm" variant="outline">+{m.workspace_count - 2}</Badge>}</span>}
           </ResourceLink>
         </li>)}</ul>}
       {(more > 0 || notServingCount > 0) && <p className={h.footLine}>

@@ -6,10 +6,10 @@ import { CopyField } from "./ui/copy-field/copy-field";
 
 export { inferenceEndpoint } from "../lib/inference-url";
 
-export function InferenceBaseField() {
+export function InferenceBaseField({ onModelPage = false }: { onModelPage?: boolean } = {}) {
   const base = useInferenceBaseUrl();
   return <Stack gap={3}>
-    <CopyField label="OpenAI-compatible base URL" value={base} description="Use this base URL with your API key in an OpenAI-compatible SDK. See a model's page for its supported endpoints." />
+    <CopyField label="OpenAI-compatible base URL" value={base} description={onModelPage ? "Use this base URL with your API key in an OpenAI-compatible SDK with the endpoints below." : "Use this base URL with your API key in an OpenAI-compatible SDK. See a model's page for its supported endpoints."} />
     <CopyField label="Anthropic SDK base URL" value={anthropicBaseUrl(base)} description="The Anthropic SDK appends /v1/messages, so its base omits only the final /v1. Use your API key and a model that supports Messages." />
   </Stack>;
 }

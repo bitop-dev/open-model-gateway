@@ -27,6 +27,7 @@ import { LimitsTable } from "../../components/scope-limits";
 import { Card } from "../../components/ui/card/card";
 import { StickySaveBar } from "../../components/templates/sticky-save-bar";
 import { toast } from "../../components/ui/toast/toast";
+import st from "./settings.module.css";
 import s from "../shared.module.css";
 
 export const limitScopes = [
@@ -83,7 +84,7 @@ function ScopeTab({ scope, writable, onDirtyChange }: { scope: typeof limitScope
   }
   if (q.isError) return <ErrorNotice error={q.error} retry={() => void q.refetch()} />;
   if (!form || !errors) return <p role="status">Loading limits…</p>;
-  return <Stack gap={6}>
+  return <Stack gap={6} className={st.form}>
     {error !== undefined && <ErrorNotice error={error} />}
     <Card title={scope.label} description={scope.description} flush>
       <LimitsTable caption={`${scope.label} limits`} scopeLabel={scope.label} draft={form} onChange={setEdits} editing={writable} busy={busy} errors={errors} emptyText="No limit" placeholder={() => "No limit"} storage />

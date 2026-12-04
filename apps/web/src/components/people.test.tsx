@@ -34,7 +34,8 @@ describe("Grounded-style people pages", () => {
   it("lists users with avatars, badges and filters but no visible identifiers", () => {
     const html = markup(<PlatformUsers session={admin} />, [["/api/v1/platform/users?limit=50&offset=0", { data: [alex, suspended], has_more: false }]]), visible = text(html);
     expect(html).toContain('data-shape="circle"');
-    for (const label of ["Platform user", "User · group", "Active", "Suspended", "Platform auditor", "Never", "Platform role", "No role", "Platform auditor", "Rows 1–2 of 2", "Columns"]) expect(visible).toContain(label);
+    for (const label of ["Platform user", "User · group", "Active", "Suspended", "Platform auditor", "Never", "Platform role", "Rows 1–2 of 2", "Columns"]) expect(visible).toContain(label);
+    expect(html).toContain("All roles");
     expect(visible).not.toContain("Admin · manual"); // revoked grants are not current provenance
     expect(visible).not.toContain("No entitlement");
     expect(visible).not.toContain(uid);

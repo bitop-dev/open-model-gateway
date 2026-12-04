@@ -68,13 +68,14 @@
   white-space: normal;
 }
 
-/* Admin mode: static context block where the team switcher sits in workspace mode. */
+/* Admin mode: compact non-interactive context caption under the portal switch (distinct from the workspace switcher button). */
 .adminHeader {
   display: flex;
   align-items: center;
   gap: var(--space-2);
-  min-height: 2.5rem;
   padding: var(--space-1) var(--space-2);
+  border-top: 1px solid var(--color-border-muted);
+  margin-top: var(--space-1);
 }
 
 .adminHeaderIcon {
@@ -82,12 +83,9 @@
   flex: none;
   align-items: center;
   justify-content: center;
-  width: 1.5rem;
-  height: 1.5rem;
-  border-radius: var(--radius-2);
-  background-color: var(--color-primary-subtle);
-  /* The tint's own text colour: --color-primary is under 3:1 on it in dark. */
-  color: var(--color-primary-subtle-text);
+  width: 1.25rem;
+  height: 1.25rem;
+  color: var(--color-text-muted);
 
   & svg {
     width: 0.875rem;
@@ -103,14 +101,13 @@
 }
 
 .adminHeaderName {
-  color: var(--color-text);
-  font-size: var(--font-size-md);
+  color: var(--color-text-muted);
+  font-size: var(--font-size-xs);
   font-weight: var(--font-weight-medium);
 }
 
 .adminHeaderDescription {
-  color: var(--color-text-muted);
-  font-size: var(--font-size-xs);
+  display: none;
 }
 
 /* An instance logo (UI_LOGO_URL) keeps its aspect ratio inside the brand tile. */

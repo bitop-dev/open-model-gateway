@@ -176,6 +176,14 @@
 .chartScroll {
   overflow-x: auto;
   min-width: 0;
+
+  /* Cap bar width on sparse date ranges so 1-3 active days don't render wide blocks. */
+  & [data-layout="overlap"] > div > [data-tone],
+  & [data-layout="stack"] > div > [data-tone] {
+    width: 100%;
+    max-width: 3.5rem;
+    margin-inline: auto;
+  }
 }
 
 /* Admin's workspace scope in the filter toolbar: as wide as a select facet. */

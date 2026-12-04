@@ -82,13 +82,13 @@ export function PlatformUsers({ session }: { session: Session }) {
     { id: "grants", header: "Grants", defaultHiddenNarrow: true, cell: u => <GrantBadges grants={u.role_grants ? activeGrants(u.role_grants) : undefined} empty={u.role_grants ? undefined : "Unknown source"} /> }, // Revoking a grant happens on the user's page, with confirmation.
     { id: "status", header: "Status", cell: u => <UserStatusBadge user={u} /> },
     { id: "shared", header: "Teams & projects", numeric: true, defaultHiddenNarrow: true, cell: u => u.shared_workspace_count ?? <span className={s.muted}>—</span> },
-    { id: "last-sign-in", header: "Last sign-in", cell: u => u.last_sign_in_at ? <DateTime value={u.last_sign_in_at} /> : <span className={s.muted}>{u.last_sign_in_at === null ? "Never" : "—"}</span> },
+    { id: "last-sign-in", header: "Last sign-in", cell: u => u.last_sign_in_at ? <span className={s.nowrap}><DateTime value={u.last_sign_in_at} /></span> : <span className={s.muted}>{u.last_sign_in_at === null ? "Never" : "—"}</span> },
     { id: "created", header: "Added", defaultHidden: true, cell: u => <DateTime value={u.created_at} /> },
   ];
   return <Stack gap={6} className={s.page}>
     <Heading title="Users" description="Everyone who can use this gateway. Roles come from SSO groups or manual grants." actions={provision} />
     <DirectoryTable<DirectoryUser> path={`${platformPath}/users`} label="Users" storageKey="platform-users" search={{ placeholder: "Name or email" }} rowKey={u => u.id} rowLabel={userName} columns={columns}
-      facets={[{ id: "role", label: "Platform role", options: [{ value: "none", label: "No role" }, { value: "user", label: "Platform user" }, { value: "auditor", label: "Platform auditor" }, { value: "admin", label: "Platform admin" }] }, { id: "status", label: "Status", options: [{ value: "active", label: "Active" }, { value: "suspended", label: "Suspended" }] }]}
+      facets={[{ id: "role", label: "Platform role", type: "select", placeholder: "All roles", options: [{ value: "none", label: "No role" }, { value: "user", label: "Platform user" }, { value: "auditor", label: "Platform auditor" }, { value: "admin", label: "Platform admin" }] }, { id: "status", label: "Status", options: [{ value: "active", label: "Active" }, { value: "suspended", label: "Suspended" }] }]}
       rowActions={u => [{ label: "Open", render: <ResourceLink search={{ page: "user-detail", record: u.id }} /> }, copyIdAction(u.id)]}
       empty={{ icon: <Users />, title: "No users yet.", filtered: "No users match.", description: "Add a user, or map an SSO group to a role.", action: provision || undefined }} />
   </Stack>;

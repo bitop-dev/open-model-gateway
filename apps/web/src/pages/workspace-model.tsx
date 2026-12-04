@@ -8,9 +8,10 @@
  */
 import { FileQuestion } from "lucide-react";
 import { inferenceEndpoint, InferenceBaseField, InferenceEndpointField } from "../components/inference-base-url";
+import { QuickstartSnippet } from "../components/quickstart-snippet";
 import { wsPath } from "../lib/api";
 import { protocolEndpoints, protocolLabel, workloadModalities, type WorkspaceCatalogModel } from "../lib/model-setup";
-import { formatDecimalMicroUsd, workloadLabels } from "../lib/pricing";
+import { HEADLINE_METERS, defaultBatch, formatDecimalMicroUsd, unitText, workloadLabels } from "../lib/pricing";
 import { notServing } from "../lib/home";
 import type { DashboardSearch } from "../lib/permissions";
 import { Button, DateTime, ErrorNotice, Stack, useChoices, useInferenceBaseUrl } from "../components/ui";
@@ -48,8 +49,12 @@ export function WorkspaceModelPage({ workspace, id }: Scope & { id: string }) {
   const target = (row?: WorkspaceCatalogModel) => row ? { label: row.display_name, render: <ResourceLink search={workspaceModelSearch(workspace.id, row.model_id)} /> } : null;
   const input = formatDecimalMicroUsd(model.min_input_microusd_per_million), output = formatDecimalMicroUsd(model.min_output_microusd_per_million);
   const tokens = model.workload === "generation" || model.workload === "embeddings" || model.workload === "systemone";
+  const hasOutput = model.workload === "generation";
   const several = Number(model.routes) > 1, off = notServing(model);
-  // Each fact once (ui-principles 2): badges in the header, numbers in the tiles, the few remaining facts in Overview.
+  const meter = HEADLINE_METERS[model.workload]?.[0];
+  const perUnitLabel = meter ? `Priced per ${unitText(meter, defaultBatch(meter))}` : "Priced per unit";
+  const unpricedUnit = model.priced_routes !== undefined && Number(model.priced_routes) === 0 && !off;
+  // Each fact once: badges in the header, numbers in the tiles, the few remaining facts in Overview.
   // The API name is the subtitle only when it differs from the title. Prices are estimates (tile tooltip), not invoices.
   const estimate = several ? "cheapest route" : "estimate", unpriced = "Not priced yet";
   const subtitle = [model.public_name !== model.display_name ? <code key="api" className={s.mono}>{model.public_name}</code> : null, model.description || null].filter(Boolean);
@@ -57,10 +62,11 @@ export function WorkspaceModelPage({ workspace, id }: Scope & { id: string }) {
     <PageHeader title={<TitleWithIcon icon={<LabIcon model={[model.public_name, model.display_name]} size="xl" />}>{model.display_name}</TitleWithIcon>} meta={<><EligibilityBadge eligibility={model.eligibility} hint={model.reason} />{off && <NotServingBadge hint={notServingNote} />}</>} breadcrumbs={<BackLink {...back} />}
       description={subtitle.length ? <>{subtitle.map((part, i) => <span key={i}>{i ? " · " : ""}{part}</span>)}</> : undefined}
       actions={<PrevNext noun="model" position={{ index, total: rows.length }} prev={target(rows[index - 1])} next={target(rows[index + 1])} />} />
-    <StatTileGrid columns={3} label="Model summary">
+    <StatTileGrid columns={hasOutput ? 3 : 2} label="Model summary">
       <StatTile label="Type" value={workloadModalities[model.workload] ?? workloadLabels[model.workload] ?? model.workload} hint={model.protocols.map(protocolLabel).join(" · ")} />
-      <StatTile label="Input price" value={tokens ? input ?? null : "Not token-priced"} hint={tokens ? input ? <span title="Configured estimate, not a provider invoice">per M input tokens · {estimate}</span> : unpriced : model.priced_routes !== undefined && Number(model.priced_routes) === 0 && !off ? unpriced : "Priced per unit"} />
-      <StatTile label="Output price" value={model.workload === "generation" ? output ?? null : "Not applicable"} hint={model.workload === "generation" ? output ? <span title="Configured estimate, not a provider invoice">per M output tokens · {estimate}</span> : unpriced : undefined} />
+      {tokens ? <StatTile label="Input price" value={input ?? null} hint={input ? <span title="Configured estimate, not a provider invoice">per M input tokens · {estimate}</span> : unpriced} />
+        : <StatTile label="Pricing" value={off ? "—" : unpricedUnit ? null : perUnitLabel} hint={off ? "No enabled route" : unpricedUnit ? unpriced : "Unit-priced estimate"} />}
+      {hasOutput && <StatTile label="Output price" value={output ?? null} hint={output ? <span title="Configured estimate, not a provider invoice">per M output tokens · {estimate}</span> : unpriced} />}
     </StatTileGrid>
     <Card title="Overview" titleAs="h2"><DescriptionList dividers items={[
       { label: "API model name", value: <CopyId value={model.public_name} label="API model name" head={200} tail={0} /> },
@@ -70,8 +76,10 @@ export function WorkspaceModelPage({ workspace, id }: Scope & { id: string }) {
       ...(model.created_at ? [{ label: "Created", value: <DateTime value={model.created_at} /> }] : []),
     ]} /></Card>
     <Card title="How to call it" titleAs="h2" description="Use an API key from this workspace.">
-      <InferenceBaseField />
-      <Stack gap={5}>{model.protocols.map(p => { const e = protocolEndpoints[p]; if (!e) return null;
+      <Stack gap={5}>
+        <QuickstartSnippet model={model.public_name} protocols={model.protocols} />
+        <InferenceBaseField onModelPage />
+        {model.protocols.map(p => { const e = protocolEndpoints[p]; if (!e) return null;
         return <section key={p} className={m.endpoint} aria-label={protocolLabel(p)}>
           <h3 className={m.endpointLine}><Badge size="sm" variant="outline">{e.method}</Badge><span>{protocolLabel(p)}</span></h3>
           <InferenceEndpointField protocol={p} base={base} />
@@ -81,7 +89,8 @@ export function WorkspaceModelPage({ workspace, id }: Scope & { id: string }) {
             { label: "Key parameters", value: <ul className={s.plainList}>{e.params.map(x => <li key={x.name}><code className={m.code}>{inferenceEndpoint(x.name, base)}</code>{x.required ? " (required)" : ""} · {x.name === "model" ? <code className={m.code}>{model.public_name}</code> : x.note}</li>)}</ul> },
             { label: "Not supported", value: <span title="Anything not listed is refused, never silently dropped.">{e.unsupported}</span> },
           ]} />
-        </section>; })}</Stack>
+        </section>; })}
+      </Stack>
     </Card>
     <Card title="Usage" titleAs="h2">
       <div className={m.inlineActions}>

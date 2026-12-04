@@ -65,7 +65,7 @@ function CostCell({ cost, held }: { cost: string | null; held: string | null }) 
   const onHold = held && /^\d+$/.test(held) && BigInt(held) > 0n ? held : null;
   return <span className={rq.costCell} title={onHold ? `Unknown · ${formatMicroUsd(onHold)} on hold` : "Unknown"}><span>Unknown</span>{onHold && <span className={s.secondary}>{formatUsd(onHold)} on hold</span>}</span>;
 }
-const FinishBadge = ({ reason }: { reason: string | null | undefined }) => reason == null ? <span className={s.secondary}>None</span> : <StatusBadge tone={finishReasonTone(reason)} size="sm">{finishReasonLabel(reason)}</StatusBadge>;
+const FinishBadge = ({ reason }: { reason: string | null | undefined }) => reason == null ? <span className={s.secondary}>None</span> : reason === "stop" ? <span className={s.muted}>{finishReasonLabel(reason)}</span> : <StatusBadge tone={finishReasonTone(reason)} size="sm">{finishReasonLabel(reason)}</StatusBadge>;
 /** Time to first token; a request that wasn't streamed has none ("—", the reason in the tooltip), not a repeated phrase in every row. */
 const TtftCell = ({ ms, streamed }: { ms: number | null | undefined; streamed: boolean }) => ms == null && !streamed ? <span className={s.secondary} title="Not streamed">—</span> : <>{ttftText(ms, streamed)}</>;
 const optionalCount = (v: string | null | undefined) => v == null ? "Unknown" : countText(v);
@@ -262,7 +262,7 @@ export function LogMetricsTiles({ scope, query, enabled, onRefetch }: { scope: L
     <StatTile label="Requests" value={value(d ? countText(d.requests) : null)} hint={d ? `${countText(d.failed)} failed · ${countText(d.completed)} finished` : m.isError ? "Couldn't load the summary" : undefined} />
     <StatTile label="Error rate" value={value(d?.error_rate == null ? d?.completed === "0" ? "—" : null : rateText(d.error_rate))} hint={d?.error_rate == null ? "No finished requests" : "Failed ÷ finished"} />
     <StatTile label="Latency" value={value(d?.latency_p50_ms == null ? d?.completed === "0" ? "—" : null : latencyText(d.latency_p50_ms))} hint={d?.latency_p95_ms == null ? "Median" : `Median · p95 ${latencyText(d.latency_p95_ms)}`} />
-    <StatTile label="Time to first token" value={value(d?.avg_time_to_first_token_ms == null ? noStreamed : latencyText(d.avg_time_to_first_token_ms))} hint={d ? d.ttft_requests === "0" ? "No streamed requests" : `Average · ${countText(d.ttft_requests)} streamed` : undefined} />
+    <StatTile label="First token" value={value(d?.avg_time_to_first_token_ms == null ? noStreamed : latencyText(d.avg_time_to_first_token_ms))} hint={<span title="Average time to first token (TTFT)">{d ? d.ttft_requests === "0" ? "No streamed requests" : `Avg TTFT · ${countText(d.ttft_requests)} streamed` : "Average TTFT"}</span>} />
     <StatTile label="Speed" value={value(d?.tokens_per_second == null ? noRequests : tpsText(d.tokens_per_second))} hint={<span title="Output tokens per second after the first token">Output tokens/s</span>} />
   </StatTileGrid>;
 }
@@ -369,7 +369,7 @@ export function LogsPage({ scope }: { scope: LogsScope }) {
         <FilterToolbar search={{ label: "Search by request ID (at least 4 characters)", placeholder: "Request ID", value: search.q ?? "", onChange: next => go({ q: next || undefined, cursor: undefined }) }}
           start={<PeriodControl filters={filters} onChange={patch => go({ ...patch, cursor: undefined })} />} extraActive={periodActive} extraChips={chips}
           moreStart={<SessionField value={filters.session_id} onChange={session_id => go({ session_id, cursor: undefined })} />} moreStartActive={filters.session_id ? 1 : 0}
-          facets={facets} values={facetValues} onChange={onFacets} more={["key_id", "workspace_id", "finish_reason", "streamed", "guardrail"]}
+          facets={facets} values={facetValues} onChange={onFacets} more={["key_id", "workspace_id", "finish_reason", "streamed", "guardrail", "workload"]}
           end={tools && <><IconButton icon={<RefreshCw aria-hidden />} label="Refresh" loading={refreshing} disabled={!!filterError} onClick={() => void refresh()} /><ColumnChooser columns={tools.columns} hidden={tools.view.hidden} onHiddenChange={hidden => go(logViewSearch({ ...tools.view, hidden }, tab, narrow, platform))} defaultHidden={defaults} /><DensityToggle value={tools.view.density} onChange={density => go(logViewSearch({ ...tools.view, density }, tab, narrow))} /></>} />
         {filterError && <InfoBanner tone="warning" title="Filters not applied">{filterError}</InfoBanner>}
         {tab === "requests" ? <RequestsTable {...props} /> : tab === "generations" ? <GenerationsTable {...props} /> : <SessionsTable {...props} />}

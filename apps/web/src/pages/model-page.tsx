@@ -349,7 +349,7 @@ export function ProtocolsPanel({ protocols, routes }: { protocols: ModelProtocol
   const base = useInferenceBaseUrl();
   const workload = workloadOf(protocols), siblings = protocolOptions.filter(o => workloadOf([o.value]) === workload && !protocols.includes(o.value));
   return <div className={m.protocols}>
-    <InferenceBaseField />
+    <InferenceBaseField onModelPage />
     {protocols.map(p => { const e = protocolEndpoints[p], serving = routes.filter(r => r.enabled && r.detail?.connection_enabled !== false), able = serving.filter(r => r.detail?.provider && protocolProfiles[p].includes(r.detail.provider)), unknown = serving.filter(r => !r.detail?.provider);
       return <section key={p} className={m.endpoint} aria-label={protocolLabel(p)}>
         <h3 className={m.endpointLine}><BitopBadge size="sm" variant="outline">{e.method}</BitopBadge><span>{protocolLabel(p)}</span></h3>

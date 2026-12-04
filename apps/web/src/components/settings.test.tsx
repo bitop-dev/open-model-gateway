@@ -139,7 +139,7 @@ describe("Admin › Settings", () => {
     expect(await screen.findByText("https://login.example.com")).toBeTruthy();
     expect(document.querySelector("main")!.innerHTML).toContain("https://gateway.example.com/api/v1/auth/callback");
     expect(document.querySelector("main")!.textContent).not.toMatch(/secret value/i);
-    expect(screen.getByRole("link", { name: /SSO groups/ }).getAttribute("href")).toBe("/admin/sso-groups");
+    expect(within(screen.getByRole("main")).getByRole("link", { name: /SSO groups/ }).getAttribute("href")).toBe("/admin/sso-groups");
     expect(screen.getByText("3")).toBeTruthy();
     // Older servers without SCIM/JWKS fields: provisioning shows as off.
     expect(screen.getByRole("heading", { name: "Provisioning (SCIM)" })).toBeTruthy();

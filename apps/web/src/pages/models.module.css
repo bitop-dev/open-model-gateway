@@ -27,9 +27,9 @@
 
 .row {
   display: grid;
-  grid-template-columns: minmax(0, 2.2fr) 9.5rem 8.5rem minmax(0, 1.5fr) minmax(0, 1.3fr) 4.5rem;
+  grid-template-columns: minmax(0, 2.3fr) 8.25rem 6.75rem minmax(11rem, 1.55fr) minmax(0, 1.15fr) minmax(3.5rem, auto);
   align-items: center;
-  gap: var(--space-4);
+  gap: var(--space-3);
   min-height: 3.75rem;
   padding: var(--space-2) var(--space-4);
   font-size: var(--font-size-sm);
@@ -39,9 +39,9 @@
   }
 }
 
-/* Admin rows: the connection column gets more room than the price (long connection names wrap, not truncate). */
+/* Admin rows: the connection column gets room for provider logos and names without clipping prices. */
 .adminRow {
-  grid-template-columns: minmax(0, 2fr) 9.5rem 8.5rem minmax(0, 1.3fr) minmax(0, 1.7fr) 4.5rem;
+  grid-template-columns: minmax(0, 2.2fr) 8.25rem 7.25rem minmax(8.5rem, 1.25fr) minmax(0, 1.5fr) minmax(3.5rem, auto);
 }
 
 .rowName,
@@ -64,14 +64,45 @@
   font-weight: var(--font-weight-medium);
 }
 
+.rowIdLine {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-1);
+  max-width: 100%;
+  min-width: 0;
+}
+
 .rowId {
   display: block;
+  min-width: 0;
   overflow: hidden;
   font-family: var(--font-family-mono);
   font-size: var(--font-size-xs);
   text-overflow: ellipsis;
   white-space: nowrap;
   color: var(--color-text-muted);
+}
+
+/* Subtle copy button next to the model API name; stays >=24px and visible on touch devices. */
+.rowCopy {
+  flex: none;
+  width: 1.5rem;
+  height: 1.5rem;
+  min-height: 0;
+  padding: 0;
+  opacity: 0.65;
+  transition: opacity var(--motion-duration-fast) var(--motion-ease-out);
+
+  .row:hover &,
+  .row:focus-within &,
+  &:focus-visible,
+  &[data-state="copied"] {
+    opacity: 1;
+  }
+
+  @media (hover: none) {
+    opacity: 1;
+  }
 }
 
 .rowType,
@@ -135,7 +166,7 @@
   min-width: 0;
 
   & > section {
-    scroll-margin-top: var(--space-6);
+    scroll-margin-top: var(--space-12);
   }
 }
 

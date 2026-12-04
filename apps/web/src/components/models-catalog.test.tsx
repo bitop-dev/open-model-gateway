@@ -155,7 +155,15 @@ describe("Workspace Models (eligible catalog)", () => {
     expect(html).not.toMatch(/Routes|Connection|Routing policy/); // admin-only sections stay in Admin
     expect(html).toMatch(/Previous model|Next model/);
     const embed = page("direct");
-    expect(embed).toContain("Not applicable"); expect(embed).toContain("/v1/embeddings");
+    expect(embed).not.toContain("Output price"); expect(embed).toContain("/v1/embeddings");
+    const image = (() => {
+      const c = testClient();
+      c.setQueryData(["api", undefined, `/api/v1/workspaces/${team.id}/catalog`, "choices"], [{ ...catalog[0]!, model_id: "img", public_name: "flux-3-image", display_name: "FLUX 3 Image", protocols: ["images"], workload: "images", min_input_microusd_per_million: "0", min_output_microusd_per_million: "0", routes: 1, priced_routes: 1 }]);
+      return markup(<DashboardNavigationProvider search={{ page: "workspace-model", ws: team.id, record: "img" }} navigate={() => {}}><WorkspaceModelPage session={session} workspace={member} id="img" /></DashboardNavigationProvider>, [], c);
+    })();
+    expect(image).toContain("Priced per image");
+    expect(image).not.toContain("Not token-priced");
+    expect(image).not.toContain("Not applicable");
     const missing = page("nope");
     expect(missing).toContain("Model not found"); expect(missing).toContain("doesn&#x27;t exist or you can&#x27;t see it");
   });

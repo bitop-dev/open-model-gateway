@@ -25,12 +25,13 @@ import { myAccessRequestsPath, newIdempotencyKey, reasonError, type AccessReques
 import type { DashboardSearch } from "../lib/permissions";
 import { permissions } from "../lib/permissions";
 import { catalogSorts, catalogTypeTabs, eligibilityLabels, readinessLabels, readinessText, filterCatalog, modelReadiness, notServingReason, modelWorkload, protocolLabel, retiredWorkloads, sortCatalog, typeCounts, type CatalogFilters, type CatalogModel, type CatalogSort, type Eligibility, type Readiness, type WorkspaceCatalogModel } from "../lib/model-setup";
-import { HEADLINE_METERS, compareDecimal, formatDecimalMicroUsd, unitText, usdPerMillionFilter, usdToMicroUsd, workloadLabels } from "../lib/pricing";
+import { HEADLINE_METERS, compareDecimal, defaultBatch, formatDecimalMicroUsd, unitText, usdPerMillionFilter, usdToMicroUsd, workloadLabels } from "../lib/pricing";
 import type { WorkloadKind } from "../lib/governance";
 import { ResourceLink, useDashboardNavigation } from "../components/navigation-link";
 import { IconCell, LabIcon, ProviderIcon } from "../components/provider-icon";
 import { Button, DateTime, ErrorNotice, Heading, Stack, Status, useAction, useApiScope, useChoices } from "../components/ui";
 import { copyIdAction } from "../components/people";
+import { CopyButton } from "../components/ui/copy-button/copy-button";
 import { Badge as BitopBadge } from "../components/ui/badge/badge";
 import { EmptyState } from "../components/ui/empty-state/empty-state";
 import { TooltipText } from "../components/ui/tooltip/tooltip";
@@ -95,7 +96,8 @@ function useCatalogSearch(page: DashboardSearch["page"]) {
 // Shared pieces
 // ---------------------------------------------------------------------------
 const tokenInput = new Set<WorkloadKind>(["generation", "embeddings", "systemone"]);
-const perUnit = (workload: WorkloadKind) => { const meter = HEADLINE_METERS[workload][0]; return `Priced per ${unitText(meter, meter === "input_audio_seconds_ms" ? 60000 : meter === "input_characters" ? 1000000 : 1)}`; };
+const isPositiveRate = (v: string | null | undefined) => v != null && /[1-9]/.test(v);
+const perUnit = (workload: WorkloadKind) => { const meter = HEADLINE_METERS[workload][0]; return `Priced per ${unitText(meter, defaultBatch(meter))}`; };
 /** Unknown stays unknown (amber, never $0): a short "Unpriced" with the full meaning as its tooltip. */
 function UnknownPrice({ workload }: { workload?: WorkloadKind }) { return <TooltipText content={workload && !tokenInput.has(workload) ? "No price published · cost is recorded as unknown, not free" : "Input price unknown · not free"} className={m.unknown}>Unpriced</TooltipText>; }
 /** Enabled routes with a price; undefined when not reported (older gateways). */
@@ -103,22 +105,25 @@ const pricedCount = (v: number | string | undefined) => v === undefined || v ===
 /**
  * "From $0.10 / M input tokens"; unknown stays unknown (amber) for token-priced workloads. A unit-priced workload
  * (images, audio…) reads "Priced per image" only when a route has a price (`pricedRoutes` > 0); with none it is
- * "Unpriced", never a price summary. Table cells.
+ * "Unpriced", never a price summary or $0/M. Table cells.
  */
 export function InputPriceSummary({ value, workload, from = false, pricedRoutes }: { value: string | null | undefined; workload: WorkloadKind; from?: boolean; pricedRoutes?: number }) {
   const text = formatDecimalMicroUsd(value);
-  if (text) return <span>{from ? "From " : ""}{text}<span className={s.muted}> / M input tokens</span></span>;
+  if (text && (tokenInput.has(workload) || isPositiveRate(value))) return <span>{from ? "From " : ""}{text}<span className={s.muted}> / M input tokens</span></span>;
   if (tokenInput.has(workload)) return <span className={m.unknown}>Input price unknown · not free</span>;
   if (pricedRoutes === 0) return <UnknownPrice workload={workload} />;
   return <span className={s.muted}>{perUnit(workload)}</span>;
 }
-/** One line for list rows: "$0.10 in · $0.40 out / 1M tokens", "From $0.02 / 1M tokens" or "Unpriced". */
+/** One line for list rows: "$0.10 in · $0.40 out /M", "Priced per image", or "Unpriced". */
 function PriceSummary({ input, output, workload, from = false, noRoutes = false, pricedRoutes }: { input: string | null | undefined; output?: string | null; workload: WorkloadKind; from?: boolean; /** No enabled route: nothing can be priced yet, so not "Unpriced" (which the Pricing filter means as an enabled route without a price). */ noRoutes?: boolean; /** Enabled routes with a price (undefined: not reported). 0 makes a unit-priced workload "Unpriced". */ pricedRoutes?: number }) {
-  const i = formatDecimalMicroUsd(input), o = workload === "embeddings" ? null : formatDecimalMicroUsd(output);
-  if (!i && noRoutes) return <TooltipText content="No enabled route, so no price yet" className={s.muted}>—</TooltipText>;
-  // "/M" keeps the row's price on one line at 1440 (the full unit is the tooltip).
-  if (i) return <span className={m.price} title={`${from ? "From " : ""}${i}${o ? ` in · ${o} out` : workload === "embeddings" ? "" : " in"} per 1M tokens`}>{from ? "From " : ""}{i}{o ? <> in · {o} out</> : workload === "embeddings" ? null : " in"}<span className={s.muted}> /M</span></span>;
-  if (tokenInput.has(workload) || pricedRoutes === 0) return <UnknownPrice workload={workload} />;
+  const isToken = tokenInput.has(workload);
+  const i = formatDecimalMicroUsd(input);
+  const showToken = !!i && (isToken || isPositiveRate(input));
+  const o = workload === "generation" || (workload !== "embeddings" && isPositiveRate(output)) ? formatDecimalMicroUsd(output) : null;
+  if (!showToken && noRoutes) return <TooltipText content="No enabled route, so no price yet" className={s.muted}>—</TooltipText>;
+  // "/M" keeps the row's price on one line (the full unit is the tooltip).
+  if (showToken) return <span className={m.price} title={`${from ? "From " : ""}${i}${o ? ` in · ${o} out` : workload === "embeddings" ? "" : " in"} per 1M tokens`}>{from ? "From " : ""}{i}{o ? <> in · {o} out</> : workload === "embeddings" ? null : " in"}<span className={s.muted}> /M</span></span>;
+  if (isToken || pricedRoutes === 0) return <UnknownPrice workload={workload} />;
   return <span className={s.muted}>{perUnit(workload)}</span>;
 }
 /** "14 models" / "3 of 14 models" after the type tabs; never shown while loading or after a load error (no fabricated zero). */
@@ -164,9 +169,11 @@ function useCompareSelection() {
   return { picked, select, clear: () => setPicked([]) };
 }
 const readinessOptions: { value: Readiness["state"]; label: string }[] = (["ready", "needs_setup", "needs_attention", "not_serving", "retired", "unknown"] as const).map(value => ({ value, label: readinessText[value] }));
-/** The model's icon, display name and (when different) its mono API name: the first cell of every row. */
+/** The model's icon, display name and (when different) its mono API name with an inline copy button. */
 function ModelName({ display, api, search }: { display: string; api: string; search: DashboardSearch }) {
-  return <IconCell icon={<LabIcon model={[api, display]} />}><ResourceLink className={m.rowLink} search={search}>{display || api}</ResourceLink>{display && display !== api && <code className={m.rowId}>{api}</code>}</IconCell>;
+  const copy = <CopyButton value={api} label={`${display || api} API name`} size="sm" className={m.rowCopy} />;
+  if (!display || display === api) return <IconCell icon={<LabIcon model={[api, display]} />}><span className={m.rowIdLine}><ResourceLink className={m.rowLink} search={search}>{api}</ResourceLink>{copy}</span></IconCell>;
+  return <IconCell icon={<LabIcon model={[api, display]} />}><ResourceLink className={m.rowLink} search={search}>{display}</ResourceLink><span className={m.rowIdLine}><code className={m.rowId} title={api}>{api}</code>{copy}</span></IconCell>;
 }
 
 // ---------------------------------------------------------------------------
@@ -178,8 +185,8 @@ export const unpricedRoutes = (m: Pick<CatalogModel, "readiness">) => m.readines
 export const isUnpricedModel = (m: Pick<CatalogModel, "readiness">) => (unpricedRoutes(m) ?? 0) > 0;
 /** "Unpriced" next to a model with an enabled route that has no price. */
 export function UnpricedBadge({ model }: { model: Pick<CatalogModel, "readiness"> }) { const n = unpricedRoutes(model); return n ? <BitopBadge size="sm" tone="warning" dot title={`${n} enabled route${n === 1 ? " has" : "s have"} no price; cost is recorded as unknown`}>Unpriced</BitopBadge> : null; }
-/** Least-used facets: behind "More filters" so the row fits one line at 1440px. */
-export const adminMoreFacets = ["pricing", "policy", "readiness", "enabled", "deprecated"];
+/** Least-used facets: behind "More filters" so the toolbar stays on one row at 1280px. */
+export const adminMoreFacets = ["price", "pricing", "policy", "readiness", "enabled", "deprecated"];
 /** One status per row: Disabled, else Ready / Needs setup / Needs attention / Not serving; the reasons are its tooltip. */
 export function adminStatus(model: CatalogModel, policy?: ServerPolicy): { label: string; tone: "success" | "warning" | "neutral"; hint?: string } {
   if (!model.enabled) return { label: "Disabled", tone: "neutral", hint: "Turned off. Requests are refused." };
@@ -319,7 +326,7 @@ export function WorkspaceModels({ session, workspace }: { session: Session; work
   const actions = (r: WorkspaceRow) => canRequest && r.eligibility === "available_from_catalog" ? (requested.has(r.model_id) ? <Button size="sm" variant="secondary" disabled>Requested</Button> : <Button size="sm" variant="secondary" disabled={mine.isPending} onClick={() => request(r)}>Request</Button>) : !canSelect ? null : r.eligibility === "available_from_catalog" ? <Button size="sm" variant="secondary" onClick={() => select(r)}>Add</Button> : r.selection?.catalog_granted ? <ActionMenu label={`Actions for ${r.display_name}`} actions={[{ label: "Remove from workspace…", danger: true, onSelect: () => remove(r) }]} /> : null;
   const eligibilities = ["selected", "direct", "available_from_catalog"] as const;
   const facets: ToolbarFacet[] = [
-    { id: "eligibility", label: "Show", type: "toggle", multiple: true, allLabel: "All", options: eligibilities.map(e => ({ value: e, label: eligibilityLabels[e] })) },
+    { id: "eligibility", label: "Show", type: "select", multiple: true, placeholder: "All models", options: eligibilities.map(e => ({ value: e, label: eligibilityLabels[e] })) },
     priceFacet,
   ];
   const facetCounts: FacetCounts | undefined = !known ? undefined : { eligibility: Object.fromEntries(eligibilities.map(e => [e, countBy(ofType(base), r => r.eligibility === e)])) };
@@ -327,7 +334,7 @@ export function WorkspaceModels({ session, workspace }: { session: Session; work
   return <Stack gap={6} className={s.page}>
     <Heading title="Models" description={workspace.kind === "personal" ? "Models you can call from your personal workspace." : "Models this workspace can call. Keys can be limited further."} actions={canSelect && <Button variant="secondary" disabled={!available.length} onClick={() => ask(addModelsAction(grantPath, available.map(r => ({ model_id: r.model_id, display_name: r.display_name, public_name: r.public_name }) as Grant)))}><Plus aria-hidden />Add models</Button>} />
     <TypeTabs label="Model type" items={typeTabItems(known ? counts : null, search.type, typeCounts(rows))} value={search.type ?? "all"} onChange={v => go({ type: v === "all" ? undefined : v as DashboardSearch["type"] })} end={resultCount(known, filtered.length, shown.length)} />
-    <FilterToolbar search={searchBox(search, go)} facets={facets} counts={facetCounts} values={facetValues(search)} onChange={v => { const next = facetSearch(v); go({ eligibility: next.eligibility, min_price: next.min_price, max_price: next.max_price }); }} note={priceNote(search)}
+    <FilterToolbar search={searchBox(search, go)} facets={facets} more={["price"]} counts={facetCounts} values={facetValues(search)} onChange={v => { const next = facetSearch(v); go({ eligibility: next.eligibility, min_price: next.min_price, max_price: next.max_price }); }} note={priceNote(search)}
       end={<CatalogActions search={search} go={go} sorts={catalogSorts} columns={chooserColumns(columns)} columnIds={workspaceColumnIds} />} />
     <CompareBar count={compare.picked.length} target={{ page: "model-compare", ws: workspace.id, ids: compare.picked.join(",") }} onClear={compare.clear} />
     <div className={m.results}>
@@ -346,17 +353,19 @@ function WorkspaceListRow({ model, ws, actions, select }: { model: WorkspaceRow;
   return <li className={m.row}>
     <span className={m.rowName}>{select ? select(model.model_id, model.display_name || model.public_name, name) : name}</span>
     <span className={m.rowType}><BitopBadge size="sm" variant="outline">{workloadLabels[model.workload] ?? model.workload}</BitopBadge></span>
-    <span className={m.rowStatus}>{off ? <NotServingBadge hint={notServingNote} /> : <HintBadge tone="success">{readinessText.ready}</HintBadge>}</span>
+    <span className={m.rowStatus}>{off ? <NotServingBadge hint={notServingNote} /> : <span className={s.muted}>{readinessText.ready}</span>}</span>
     <span className={m.rowPrice}><PriceSummary input={model.min_input_microusd_per_million} output={model.min_output_microusd_per_million} workload={model.workload} from={Number(model.routes) > 1} noRoutes={off} pricedRoutes={pricedCount(model.priced_routes)} /></span>
     <span className={m.rowSource}><EligibilityBadge eligibility={model.eligibility} hint={model.reason} /></span>
     <span className={m.rowActions}>{actions}</span>
   </li>;
 }
 function WorkspacePrices({ model }: { model: WorkspaceRow }) {
-  const output = formatDecimalMicroUsd(model.min_output_microusd_per_million);
-  // Not serving and no price: nothing can be priced yet, so "—" (as Admin's list), not "unknown · not free".
-  if (notServing(model) && !formatDecimalMicroUsd(model.min_input_microusd_per_million)) return <TooltipText content="No enabled route, so no price yet" className={s.muted}>—</TooltipText>;
-  return <><InputPriceSummary value={model.min_input_microusd_per_million} workload={model.workload} from={Number(model.routes) > 1} pricedRoutes={pricedCount(model.priced_routes)} />{output && model.workload !== "embeddings" && <span> · {output}<span className={s.muted}> / M output tokens</span></span>}</>;
+  const showToken = !!formatDecimalMicroUsd(model.min_input_microusd_per_million) && (tokenInput.has(model.workload) || isPositiveRate(model.min_input_microusd_per_million));
+  const showOutput = model.workload === "generation" || (model.workload !== "embeddings" && isPositiveRate(model.min_output_microusd_per_million));
+  const output = showOutput ? formatDecimalMicroUsd(model.min_output_microusd_per_million) : null;
+  // Not serving and no token price: nothing can be priced yet, so "—" (as List view), not "unknown · not free".
+  if (notServing(model) && !showToken) return <TooltipText content="No enabled route, so no price yet" className={s.muted}>—</TooltipText>;
+  return <><InputPriceSummary value={model.min_input_microusd_per_million} workload={model.workload} from={Number(model.routes) > 1} pricedRoutes={pricedCount(model.priced_routes)} />{output && <span> · {output}<span className={s.muted}> / M output tokens</span></span>}</>;
 }
 const workspaceColumnIds = ["type", "price", "protocols", "eligibility", "created"];
 function workspaceColumns(ws: string, select?: Select): DataTableColumn<WorkspaceRow>[] {

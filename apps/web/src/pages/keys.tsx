@@ -18,6 +18,7 @@ import { useId, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { useQueryClient } from "@tanstack/react-query";
 import { KeyRound, Plus, X } from "lucide-react";
 import { InferenceBaseField } from "../components/inference-base-url";
+import { QuickstartSnippet } from "../components/quickstart-snippet";
 import { api, wsPath, type Grant, type OneTimeToken, type ServiceAccount } from "../lib/api";
 import { invalidateApiPaths, invalidationForWritePath } from "../lib/query-invalidation";
 import { copyGuardedSecret } from "../lib/clipboard";
@@ -29,7 +30,7 @@ import { issuanceBlock, issuanceRefusal, issuanceUsageText, type KeyIssuance } f
 import { keyModelOptions, keyModelRestrictionHelp, keyModelSummary, keyRotationDescription, selectedModelIds } from "../lib/key-models";
 import { canDisable, canEnable, canRevoke, canRotate, expiryError, expiryPresets, filterKeys, issuedTo, keyListStatus, keyPill, keyStatus, type KeyRow } from "../lib/keys";
 import { draftErrors, draftLimits, hasErrors, limitsBody, limitsOf, limitsSaveError, limitsSummary, mergeErrors, newBudgetKey, periodName, rateRows, rejectionErrors, resetText, stackPeriods, type BudgetDraft, type DraftErrors, type LimitsDraft, type Parent, type RateKey } from "../lib/limits";
-import { Alert, Button, ErrorNotice, FormField, Heading, Input, NativeSelect, Stack, Textarea, useAction, useApi, useChoices, type Action } from "../components/ui";
+import { Alert, Button, ErrorNotice, FormField, Heading, Input, NativeSelect, Stack, Textarea, useAction, useApi, useChoices, useInferenceBaseUrl, type Action } from "../components/ui";
 import { ResourceLink, useDashboardNavigation } from "../components/navigation-link";
 import { NavigationGuard } from "../components/navigation-guard";
 import { ActionMenu, type ActionItem } from "../components/templates/action-menu";
@@ -93,6 +94,7 @@ const statusFacet: Facet = { id: "status", label: "Status", type: "toggle", allL
 const riskFacet: Facet = { id: "risk", label: "Safety", type: "toggle", allLabel: "All", options: [{ value: "attention", label: "Needs attention" }] };
 
 export function Keys({ session, workspace }: Scope) {
+  const base = useInferenceBaseUrl();
   const ask = useAction(), nav = useDashboardNavigation(), search: DashboardSearch = nav?.search ?? { page: "keys", ws: workspace.id }, p = permissions(session, workspace);
   const go = (patch: Partial<DashboardSearch>) => nav?.navigate({ ...search, ...patch });
   const keys = useChoices<KeyRow>(`${wsPath(workspace.id)}/keys`);
@@ -141,7 +143,6 @@ export function Keys({ session, workspace }: Scope) {
   return <Stack gap={6} className={s.page}>
     <Heading title="API keys" description={workspace.capabilities.view_all_activity && workspace.kind !== "personal" ? "Keys for calling this workspace's models from code." : "Your keys for calling this workspace's models from code."}
       actions={<Button ref={createTrigger} disabled={!ready || !canIssue || noModels || !!failure || !!refused} onClick={() => setCreating(true)}>Create key</Button>} />
-    {budget && <p role="status" className={s.note} data-testid="key-issuance-usage">{issuanceUsageText(budget.holder)}{budget.workspace ? ` · This workspace: ${issuanceUsageText(budget.workspace)}` : ""}</p>}
     {spent && <Alert tone="warning" title="Key issuance limit reached">{spent.message}{refused ? "" : " Service-account keys count separately."}</Alert>}
     {noModels && <Alert tone="info" title="Add a model first">This workspace has no models yet, so a new key couldn't call anything. {p.manageGrants ? <ResourceLink search={{ page: "grants", ws: workspace.id }}>Add models</ResourceLink> : "Ask a workspace admin to add models."}</Alert>}
     {!p.createUserKey && <Alert tone="info">{ownKeyHelp(workspace)}</Alert>}
@@ -161,6 +162,17 @@ export function Keys({ session, workspace }: Scope) {
       empty={<EmptyState size="compact" icon={<KeyRound />} title={keys.data?.length ? status === "active" && !search.q && !search.risk ? "No active keys" : search.risk && !search.q ? "No keys need attention" : "No keys match these filters" : "No API keys yet"} description={keys.data?.length ? status === "active" && !search.q && !search.risk ? "Disabled, expired and revoked keys are hidden." : undefined : "Create a key to call this workspace's models from your code."}
         action={keys.data?.length ? status === "active" && !search.q && !search.risk ? <Button size="sm" variant="secondary" onClick={() => go({ status: "all" })}>Show all keys ({keys.data.length})</Button> : <Button size="sm" variant="ghost" onClick={() => go({ status: undefined, q: undefined, risk: undefined })}>Clear filters</Button> : undefined} />} />
     </div>}
+    {!noModels && (() => {
+      const enabledGrants = (grants.data ?? []).filter(g => g.enabled);
+      const sample = enabledGrants.find(g => g.supported_protocols?.includes("chat_completions")) ?? enabledGrants[0] ?? grants.data?.[0];
+      return <Disclosure title="Quickstart: connect your SDK" summary={base}>
+        <Stack gap={4}>
+          <InferenceBaseField />
+          <QuickstartSnippet model={sample?.public_name ?? "model-name"} protocols={sample?.supported_protocols} />
+        </Stack>
+      </Disclosure>;
+    })()}
+    {budget && <p role="status" className={s.note} data-testid="key-issuance-usage">{issuanceUsageText(budget.holder)}{budget.workspace ? ` · This workspace: ${issuanceUsageText(budget.workspace)}` : ""}</p>}
     {creating && <CreateKeyDialog session={session} workspace={workspace} options={options} accounts={activeAccounts} onClose={closeCreate} />}
   </Stack>;
 }
