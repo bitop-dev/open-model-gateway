@@ -14,10 +14,11 @@
  * Members see their own keys; workspace admins every key (the server decides).
  * Disabled keys can be enabled again; revoked keys never.
  */
-import { useId, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { useQueryClient } from "@tanstack/react-query";
 import { KeyRound, Plus, X } from "lucide-react";
 import { InferenceBaseField } from "../components/inference-base-url";
+import { QuickstartSnippet } from "../components/quickstart-snippet";
 import { api, wsPath, type Grant, type OneTimeToken, type ServiceAccount } from "../lib/api";
 import { invalidateApiPaths, invalidationForWritePath } from "../lib/query-invalidation";
 import { copyGuardedSecret } from "../lib/clipboard";
@@ -29,11 +30,12 @@ import { issuanceBlock, issuanceRefusal, issuanceUsageText, type KeyIssuance } f
 import { keyModelOptions, keyModelRestrictionHelp, keyModelSummary, keyRotationDescription, selectedModelIds } from "../lib/key-models";
 import { canDisable, canEnable, canRevoke, canRotate, expiryError, expiryPresets, filterKeys, issuedTo, keyListStatus, keyPill, keyStatus, type KeyRow } from "../lib/keys";
 import { draftErrors, draftLimits, hasErrors, limitsBody, limitsOf, limitsSaveError, limitsSummary, mergeErrors, newBudgetKey, periodName, rateRows, rejectionErrors, resetText, stackPeriods, type BudgetDraft, type DraftErrors, type LimitsDraft, type Parent, type RateKey } from "../lib/limits";
-import { Alert, Button, ErrorNotice, FormField, Heading, Input, NativeSelect, Stack, Textarea, useAction, useApi, useChoices, type Action } from "../components/ui";
+import { Alert, Button, ErrorNotice, FormField, Heading, Input, NativeSelect, Stack, Textarea, useAction, useApi, useChoices, useInferenceBaseUrl, type Action } from "../components/ui";
 import { ResourceLink, useDashboardNavigation } from "../components/navigation-link";
 import { NavigationGuard } from "../components/navigation-guard";
 import { ActionMenu, type ActionItem } from "../components/templates/action-menu";
 import { CopyId } from "../components/templates/copy-id";
+import { DetailTime } from "../components/templates/when";
 import { PeriodBadge, PeriodPills } from "../components/templates/period-pills";
 import { PresetChoice, presetChoiceText, type PresetValue } from "../components/templates/preset-choice";
 import { StatusPill } from "../components/templates/status-pill";
@@ -46,15 +48,17 @@ import { IconButton } from "../components/ui/button/button";
 import { Checkbox, CheckboxGroup } from "../components/ui/checkbox/checkbox";
 import { CellText, DataTable, type DataTableColumn } from "../components/ui/data-table/data-table";
 import { NARROW_QUERY, useMediaQuery } from "../lib/bitop-utils";
+import { DescriptionList } from "../components/ui/description-list/description-list";
 import { Dialog } from "../components/ui/dialog/dialog";
 import { Disclosure } from "../components/ui/disclosure/disclosure";
 import { EmptyState } from "../components/ui/empty-state/empty-state";
 import { RadioGroup } from "../components/ui/radio-group/radio-group";
+import { Sheet, SheetClose } from "../components/ui/sheet/sheet";
 import { Time } from "../components/ui/time/time";
 import { toast } from "../components/ui/toast/toast";
 import type { Scope } from "./workspace";
 import { KeyRiskBadge, useKeySafety } from "./key-safety";
-import { findingsByKey } from "../lib/key-safety";
+import { findingsByKey, type SafetyRow } from "../lib/key-safety";
 import s from "./shared.module.css";
 import k from "./keys.module.css";
 
@@ -75,9 +79,10 @@ export function bulkDisableAction(ws: string, keys: KeyRow[]): Action {
       if (failed.length) throw new Error(`Disabled ${keys.length - failed.length} of ${keys.length}. Not disabled: ${failed.join("; ")}.`);
     } };
 }
-export function keyMenu(session: Scope["session"], workspace: Scope["workspace"], key: KeyRow, ask: (a: Action) => void, search?: DashboardSearch): ActionItem[] {
+export function keyMenu(session: Scope["session"], workspace: Scope["workspace"], key: KeyRow, ask: (a: Action) => void, search?: DashboardSearch, onQuickView?: (trigger: HTMLButtonElement) => void): ActionItem[] {
   return [
     { label: "Open key", render: <ResourceLink search={{ ...search, page: "key-detail", ws: workspace.id, record: key.id }} /> },
+    ...(onQuickView ? [{ label: "Quick view", onSelectWithTrigger: onQuickView }] : []),
     copyIdAction(key.id, "Copy key ID"),
     { label: "Rotate key…", hidden: !canRotate(session, workspace, key), onSelect: () => ask(keyActions.rotate(workspace.id, key)) },
     { label: "Enable key…", hidden: !canEnable(session, workspace, key), onSelect: () => ask(keyActions.enable(workspace.id, key)) },
@@ -93,11 +98,15 @@ const statusFacet: Facet = { id: "status", label: "Status", type: "toggle", allL
 const riskFacet: Facet = { id: "risk", label: "Safety", type: "toggle", allLabel: "All", options: [{ value: "attention", label: "Needs attention" }] };
 
 export function Keys({ session, workspace }: Scope) {
+  const base = useInferenceBaseUrl();
   const ask = useAction(), nav = useDashboardNavigation(), search: DashboardSearch = nav?.search ?? { page: "keys", ws: workspace.id }, p = permissions(session, workspace);
   const go = (patch: Partial<DashboardSearch>) => nav?.navigate({ ...search, ...patch });
   const keys = useChoices<KeyRow>(`${wsPath(workspace.id)}/keys`);
   const accounts = useChoices<ServiceAccount>(`${wsPath(workspace.id)}/service-accounts`, p.manageServiceAccounts), grants = useChoices<Grant>(`${wsPath(workspace.id)}/models`), options = keyModelOptions(grants.data ?? []);
-  const [creating, setCreating] = useState(false), [selected, setSelected] = useState<string[]>([]), createTrigger = useRef<HTMLButtonElement>(null);
+  const [creating, setCreating] = useState(false), [selected, setSelected] = useState<string[]>([]), [preview, setPreview] = useState<{ id: string; trigger: HTMLButtonElement | null }>(), createTrigger = useRef<HTMLButtonElement>(null);
+  // Clear quick-view state whenever the workspace changes so a previous workspace's key never lingers.
+  useEffect(() => { setPreview(undefined); }, [workspace.id]);
+  const previewKey = preview ? (keys.data ?? []).find(x => x.id === preview.id) : undefined;
   // The dialog unmounts on close, so focus is put back on its trigger explicitly (Escape, Cancel, "I have saved it").
   const closeCreate = (navigated = false) => { setCreating(false); if (!navigated) requestAnimationFrame(() => createTrigger.current?.focus()); };
   // One failure, one error: the list, models and service accounts load together.
@@ -141,7 +150,6 @@ export function Keys({ session, workspace }: Scope) {
   return <Stack gap={6} className={s.page}>
     <Heading title="API keys" description={workspace.capabilities.view_all_activity && workspace.kind !== "personal" ? "Keys for calling this workspace's models from code." : "Your keys for calling this workspace's models from code."}
       actions={<Button ref={createTrigger} disabled={!ready || !canIssue || noModels || !!failure || !!refused} onClick={() => setCreating(true)}>Create key</Button>} />
-    {budget && <p role="status" className={s.note} data-testid="key-issuance-usage">{issuanceUsageText(budget.holder)}{budget.workspace ? ` · This workspace: ${issuanceUsageText(budget.workspace)}` : ""}</p>}
     {spent && <Alert tone="warning" title="Key issuance limit reached">{spent.message}{refused ? "" : " Service-account keys count separately."}</Alert>}
     {noModels && <Alert tone="info" title="Add a model first">This workspace has no models yet, so a new key couldn't call anything. {p.manageGrants ? <ResourceLink search={{ page: "grants", ws: workspace.id }}>Add models</ResourceLink> : "Ask a workspace admin to add models."}</Alert>}
     {!p.createUserKey && <Alert tone="info">{ownKeyHelp(workspace)}</Alert>}
@@ -156,13 +164,55 @@ export function Keys({ session, workspace }: Scope) {
       <Button size="sm" variant="ghost" className={k.bulkClear} onClick={clear}>Clear selection</Button>
     </div>; })()}
     <DataTable<KeyRow> caption="API keys" stack columns={columns} data={rows} getRowId={x => x.id} rowLabel={x => x.name} hiddenColumns={cols.hidden} onHiddenColumnsChange={cols.setHidden} manual
-      rowActions={key => <ActionMenu label={`Actions for ${key.name}`} actions={keyMenu(session, workspace, key, ask, rowSearch)} />}
+      rowActions={key => <ActionMenu label={`Actions for ${key.name}`} actions={keyMenu(session, workspace, key, ask, rowSearch, trigger => setPreview({ id: key.id, trigger }))} />}
       loading={keys.isFetching}
       empty={<EmptyState size="compact" icon={<KeyRound />} title={keys.data?.length ? status === "active" && !search.q && !search.risk ? "No active keys" : search.risk && !search.q ? "No keys need attention" : "No keys match these filters" : "No API keys yet"} description={keys.data?.length ? status === "active" && !search.q && !search.risk ? "Disabled, expired and revoked keys are hidden." : undefined : "Create a key to call this workspace's models from your code."}
         action={keys.data?.length ? status === "active" && !search.q && !search.risk ? <Button size="sm" variant="secondary" onClick={() => go({ status: "all" })}>Show all keys ({keys.data.length})</Button> : <Button size="sm" variant="ghost" onClick={() => go({ status: undefined, q: undefined, risk: undefined })}>Clear filters</Button> : undefined} />} />
     </div>}
+    {!noModels && (() => {
+      const enabledGrants = (grants.data ?? []).filter(g => g.enabled);
+      const sample = enabledGrants.find(g => g.supported_protocols?.includes("chat_completions")) ?? enabledGrants[0] ?? grants.data?.[0];
+      return <Disclosure title="Quickstart: connect your SDK" summary={base}>
+        <Stack gap={4}>
+          <InferenceBaseField />
+          <QuickstartSnippet model={sample?.public_name ?? "model-name"} protocols={sample?.supported_protocols} />
+        </Stack>
+      </Disclosure>;
+    })()}
+    {budget && <p role="status" className={s.note} data-testid="key-issuance-usage">{issuanceUsageText(budget.holder)}{budget.workspace ? ` · This workspace: ${issuanceUsageText(budget.workspace)}` : ""}</p>}
     {creating && <CreateKeyDialog session={session} workspace={workspace} options={options} accounts={activeAccounts} onClose={closeCreate} />}
+    <KeyQuickViewSheet keyRow={previewKey} returnFocus={preview?.trigger ?? null} session={session} workspace={workspace} accounts={accounts.data} options={options} risk={previewKey ? risks.get(previewKey.id) : undefined} rowSearch={rowSearch} onClose={() => setPreview(undefined)} />
   </Stack>;
+}
+
+/** Side-sheet summary for one API key so users can inspect status, budget, and restrictions without leaving the list. */
+function KeyQuickViewSheet({ keyRow, returnFocus, session, workspace, accounts, options, risk, rowSearch, onClose }: { keyRow?: KeyRow; returnFocus: HTMLButtonElement | null; session: Scope["session"]; workspace: Scope["workspace"]; accounts?: ServiceAccount[]; options: { value: string; label: string }[]; risk?: SafetyRow; rowSearch: Partial<DashboardSearch>; onClose: () => void }) {
+  const navigated = useRef(false);
+  useEffect(() => { if (keyRow) navigated.current = false; }, [keyRow?.id]);
+  const models = keyRow ? keyModelSummary(keyRow, options) : undefined;
+  return <Sheet open={!!keyRow} onOpenChange={open => { if (!open) onClose(); }} side="right" size="md" initialFocus="title"
+    finalFocus={() => navigated.current ? false : returnFocus?.isConnected ? returnFocus : true}
+    title={keyRow?.name ?? "API key"}
+    description={keyRow ? `API key · ${issuedTo(keyRow, session, accounts)}` : ""}
+    footer={keyRow ? <><SheetClose>Close</SheetClose><Button render={<ResourceLink search={{ ...rowSearch, page: "key-detail", ws: workspace.id, record: keyRow.id }} />} onClick={() => { navigated.current = true; onClose(); }}>Open full key page</Button></> : undefined}>
+    {keyRow && <Stack gap={4}>
+      <span className={s.badges}>
+        <StatusPill {...keyPill(keyStatus(keyRow))} explain />
+        <KeyRiskBadge row={risk} />
+      </span>
+      {keyRow.usage && <span className={k.usage}><UsageBar label={`${keyRow.name} budget`} size="sm" used={keyRow.usage.used_microusd} limit={keyRow.usage.limit_microusd} />{keyRow.usage.limit_microusd !== null && <PeriodBadge period={keyRow.usage.period} />}</span>}
+      <DescriptionList dividers items={[
+        { label: "Key ID", value: <CopyId value={keyRow.id} label="key ID" /> },
+        { label: "Owner", value: issuedTo(keyRow, session, accounts) },
+        { label: "Models", value: models?.models.length ? `${models.label} (${models.models.join(", ")})` : models?.label ?? "All workspace models" },
+        { label: "Budget", value: keyRow.usage?.limit_microusd ? `${formatMicroUsd(keyRow.usage.used_microusd)} of ${formatMicroUsd(keyRow.usage.limit_microusd)}` : keyRow.usage ? `${formatMicroUsd(keyRow.usage.used_microusd)} spent · No key budget` : "Unknown" },
+        { label: "Last used", value: keyRow.last_used_at ? <DetailTime value={keyRow.last_used_at} fallback="Unknown" /> : keyRow.last_used_at === null ? "Never" : "Unknown" },
+        { label: "Expires", value: <DetailTime value={keyRow.expires_at} fallback="Never" /> },
+        { label: "Created", value: <DetailTime value={keyRow.created_at} fallback="—" /> },
+      ]} />
+      <p className={s.note}>Key secrets are shown once at creation and never stored. Open the full key page for stacked budgets, effective access, or rotation.</p>
+    </Stack>}
+  </Sheet>;
 }
 
 const limitPresets = ["10", "50", "100"];

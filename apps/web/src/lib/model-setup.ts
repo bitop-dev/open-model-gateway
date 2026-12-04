@@ -1,6 +1,6 @@
 import type { Model, ModelProtocol, ModelReadiness, ModelSetupBody, PlatformOverviewData, ServerPolicy } from "./api";
 import { checkboxValues, parseCheckboxValues, type Field, type Values } from "./forms";
-import type { WorkloadKind } from "./governance";
+import type { Meter, WorkloadKind } from "./governance";
 import { compareDecimal, workloadLabels, workloadOf, type PriceBody } from "./pricing";
 import type { CatalogType } from "./permissions";
 
@@ -226,11 +226,13 @@ export const selectedIds = (value: string) => { try { return parseCheckboxValues
 // Models catalog (ux-api-contract §10). Filters stay in the URL; rows come from
 // GET /platform/models (admin) or /workspaces/{ws}/catalog (workspace).
 // ---------------------------------------------------------------------------
+/** Headline unit-meter price of a non-token workload's cheapest route (exact integer micro-USD string per batch). */
+export type HeadlineUnitPrice = { meter: Meter; microusd_per_batch: string; batch: number };
 /** Catalog row: a model plus the list-only fields (absent from older gateways: unknown, never zero). */
-export type CatalogModel = Model & { workload?: WorkloadKind; created_at?: string; min_input_microusd_per_million?: string | null };
+export type CatalogModel = Model & { workload?: WorkloadKind; created_at?: string; min_input_microusd_per_million?: string | null; min_unit_price?: HeadlineUnitPrice | null };
 export type Eligibility = "selected" | "direct" | "available_from_catalog";
 /** Workspace catalog row (contract §10). */
-export type WorkspaceCatalogModel = { model_id: string; public_name: string; display_name: string; description: string | null; protocols: ModelProtocol[]; workload: WorkloadKind; eligibility: Eligibility; reason: string; min_input_microusd_per_million: string | null; min_output_microusd_per_million: string | null; routes: number | string; /** Enabled routes with a published price (absent from older gateways). */ priced_routes?: number | string; /** When the model was added (absent from older gateways). */ created_at?: string };
+export type WorkspaceCatalogModel = { model_id: string; public_name: string; display_name: string; description: string | null; protocols: ModelProtocol[]; workload: WorkloadKind; eligibility: Eligibility; reason: string; min_input_microusd_per_million: string | null; min_output_microusd_per_million: string | null; min_unit_price?: HeadlineUnitPrice | null; routes: number | string; /** Enabled routes with a published price (absent from older gateways). */ priced_routes?: number | string; /** When the model was added (absent from older gateways). */ created_at?: string };
 export const catalogTypeTabs: { value: CatalogType | "all"; label: string }[] = [{ value: "all", label: "All" }, { value: "generation", label: "Text" }, { value: "embeddings", label: "Embeddings" }, { value: "images", label: "Images" }, { value: "audio_transcriptions", label: "Speech to text" }, { value: "audio_speech", label: "Text to speech" }, { value: "rerank", label: "Rerank" }, { value: "systemone", label: "System One" }, { value: "realtime", label: "Realtime" }, { value: "videos", label: "Video" }, { value: "batches", label: "Batch" }];
 /** Input → output modalities of a workload, for cards and header tiles. */
 export const workloadModalities: Record<WorkloadKind, string> = { generation: "Text → Text", embeddings: "Text → Vectors", images: "Text → Image", audio_transcriptions: "Audio → Text", audio_speech: "Text → Audio", rerank: "Text → Scores", systemone: "Text → Decisions", realtime: "Audio ⇄ Audio", videos: "Text → Video (async)", batches: "JSONL → JSONL (async)" };

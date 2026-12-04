@@ -39443,6 +39443,43 @@
               }
             ]
           },
+          "min_unit_price": {
+            "anyOf": [
+              {
+                "additionalProperties": false,
+                "properties": {
+                  "batch": {
+                    "minimum": 1,
+                    "type": "integer"
+                  },
+                  "meter": {
+                    "enum": [
+                      "output_images",
+                      "input_audio_seconds_ms",
+                      "input_characters",
+                      "search_units",
+                      "output_video_seconds_ms"
+                    ],
+                    "type": "string"
+                  },
+                  "microusd_per_batch": {
+                    "description": "Exact nonnegative integer decimal string. Monetary fields are micro-USD, never floating-point JSON numbers.",
+                    "pattern": "^[0-9]+$",
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "meter",
+                  "microusd_per_batch",
+                  "batch"
+                ],
+                "type": "object"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
           "public_name": {
             "type": "string"
           },
@@ -46285,6 +46322,43 @@
                 "description": "Exact nonnegative integer decimal string. Monetary fields are micro-USD, never floating-point JSON numbers.",
                 "pattern": "^[0-9]+$",
                 "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "min_unit_price": {
+            "anyOf": [
+              {
+                "additionalProperties": false,
+                "properties": {
+                  "batch": {
+                    "minimum": 1,
+                    "type": "integer"
+                  },
+                  "meter": {
+                    "enum": [
+                      "output_images",
+                      "input_audio_seconds_ms",
+                      "input_characters",
+                      "search_units",
+                      "output_video_seconds_ms"
+                    ],
+                    "type": "string"
+                  },
+                  "microusd_per_batch": {
+                    "description": "Exact nonnegative integer decimal string. Monetary fields are micro-USD, never floating-point JSON numbers.",
+                    "pattern": "^[0-9]+$",
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "meter",
+                  "microusd_per_batch",
+                  "batch"
+                ],
+                "type": "object"
               },
               {
                 "type": "null"

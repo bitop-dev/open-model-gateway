@@ -100,12 +100,12 @@ const isLimitLayer = (l: AccessLayer): l is AccessLayer & { layer: Exclude<Acces
 /** "3 available · 1 partly available · 2 unavailable"; a zero "partly" or "unavailable" count is left out (available always shows). */
 export const countsText = (c: AccessResponse["summary"]) => [`${c.available} available`, ...(Number(c.partial) ? [`${c.partial} partly available`] : []), ...(Number(c.unavailable) ? [`${c.unavailable} unavailable`] : [])].join(" · ");
 
-/** Workspace Overview card: model availability counts with a link to the reasons. */
+/** Workspace Overview card: model availability counts with a link to models or blocking reasons. */
 export function AccessCard({ workspace }: { workspace: Workspace }) {
   const q = useApi<AccessResponse>(`${wsPath(workspace.id)}/access`);
-  // One link button in the card header: "See why" when some models are limited, else "Limits".
+  // One link button in the card header: "See why" when some models are limited, else "Models".
   const limited = !!q.data && q.data.summary.unavailable + q.data.summary.partial > 0;
-  const link = <Button variant="secondary" size="sm" render={<ResourceLink search={{ page: "workspace-settings", ws: workspace.id, tab: limited ? "access" : "limits" }} />}>{limited ? "See why" : "Limits"} <ArrowRight aria-hidden /></Button>;
+  const link = <Button variant="secondary" size="sm" render={<ResourceLink search={limited ? { page: "workspace-settings", ws: workspace.id, tab: "access" } : { page: "grants", ws: workspace.id }} />}>{limited ? "See why" : "Models"} <ArrowRight aria-hidden /></Button>;
   return <Card title="Access" description="Models your keys can use here." actions={link}>
     {q.isPending ? <p role="status">Loading access…</p> : q.isError ? <ErrorNotice error={q.error} retry={() => void q.refetch()} /> : <p className={`${s.note} ${s.iconLine}`}><ShieldCheck aria-hidden size={14} /><span>{countsText(q.data.summary)}</span></p>}
   </Card>;

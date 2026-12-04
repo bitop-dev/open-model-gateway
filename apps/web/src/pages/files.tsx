@@ -15,7 +15,7 @@ import { invalidateApiPaths } from "../lib/query-invalidation";
 import { fileContentPath, filePath, filePurposes, filesQuery, isFilePurpose, purposeLabel, uploadErrorText, uploadFile, uploadPurposes, type FilePurpose, type FilesResponse, type GatewayFile } from "../lib/files";
 import type { DashboardSearch } from "../lib/permissions";
 import { Alert, Badge, Button, ErrorNotice, Heading, NativeSelect, Stack, useAction, useApi, useInferenceBaseUrl } from "../components/ui";
-import { useDashboardNavigation } from "../components/navigation-link";
+import { ResourceLink, useDashboardNavigation } from "../components/navigation-link";
 import { FilterToolbar } from "../components/templates/filter-toolbar";
 import { ActionMenu } from "../components/templates/action-menu";
 import { CopyId } from "../components/templates/copy-id";
@@ -31,7 +31,7 @@ import fc from "./files.module.css";
 
 type Scope = { session: Session; workspace: Workspace };
 
-export function FilesPage({ workspace }: Scope) {
+export function FilesPage({ session, workspace }: Scope) {
   const base = useInferenceBaseUrl();
   const nav = useDashboardNavigation(), search: DashboardSearch = nav?.search ?? { page: "files", ws: workspace.id }, ask = useAction();
   const go = (patch: Partial<DashboardSearch>) => { setCursors([]); nav?.navigate({ ...search, ...patch }); };
@@ -40,6 +40,10 @@ export function FilesPage({ workspace }: Scope) {
   const data = query.data, rows = data?.data ?? [], allowed = uploadPurposes(data?.store);
   const [uploading, setUploading] = useState(false), trigger = useRef<HTMLButtonElement>(null);
   const filtered = !!search.q || !!search.purpose;
+  const storageOffEmpty = !!data && !data.store.configured && rows.length === 0 && !filtered;
+  const settingsLink = session.capabilities.platform_read
+    ? <ResourceLink search={{ page: "settings-privacy" }}>Admin › Settings › Data &amp; privacy</ResourceLink>
+    : "Admin › Settings › Data & privacy";
   const columns: DataTableColumn<GatewayFile>[] = [
     { id: "name", header: "Name", rowHeader: true, hideable: false, cell: x => <span className={fc.name}><span className={s.primary}>{x.filename}</span><CopyId value={x.id} label="file ID" /></span> },
     { id: "purpose", header: "Purpose", cell: f => <Badge>{purposeLabel(f.purpose)}</Badge> },
@@ -54,9 +58,12 @@ export function FilesPage({ workspace }: Scope) {
   return <Stack gap={6} className={s.page}>
     <Heading title="Files" description={data?.scope === "own" ? "Files you uploaded to this workspace." : "Files kept for batches and model requests."}
       actions={<Button ref={trigger} disabled={!allowed.length} title={data && !allowed.length ? data.store.configured ? "Uploads are turned off in Settings" : "File storage isn't set up" : undefined} onClick={() => setUploading(true)}><Upload aria-hidden /> Upload</Button>} />
-    {data && !data.store.configured && <Alert tone="info" title="File storage is off">A platform admin can set it up in Admin › Settings › Data &amp; privacy.</Alert>}
-    {data && data.storage.used_bytes !== null && <StorageBar used={data.storage.used_bytes} quota={data.storage.quota_bytes} size="sm" />}
-    {query.error && !data ? <ErrorNotice error={query.error} retry={() => void query.refetch()} /> : <div className={s.list}>
+    {data && !data.store.configured && !storageOffEmpty && <Alert tone="info" title="File storage is off">A platform admin can set it up in {settingsLink}.</Alert>}
+    {data && !storageOffEmpty && data.storage.used_bytes !== null && <StorageBar used={data.storage.used_bytes} quota={data.storage.quota_bytes} size="sm" />}
+    {query.error && !data ? <ErrorNotice error={query.error} retry={() => void query.refetch()} />
+      : storageOffEmpty ? <EmptyState icon={<FileText />} title="File storage is off" description="A platform admin can set it up in Admin › Settings › Data & privacy to store files for batches and model requests."
+        action={session.capabilities.platform_read ? <Button variant="secondary" render={<ResourceLink search={{ page: "settings-privacy" }} />}>Open Data &amp; privacy</Button> : undefined} />
+      : <div className={s.list}>
       <FilterToolbar search={{ label: "Search files", placeholder: "File name", value: search.q ?? "", onChange: next => go({ q: next || undefined }), debounceMs: 250 }}
         facets={[{ id: "purpose", label: "Purpose", type: "select", placeholder: "All purposes", options: filePurposes.map(p => ({ value: p.value, label: p.label })) }]}
         values={{ purpose: search.purpose ? [search.purpose] : [] }} onChange={next => { const picked = Array.isArray(next.purpose) ? next.purpose[0] : undefined; go({ purpose: isFilePurpose(picked) ? picked : undefined }); }} />

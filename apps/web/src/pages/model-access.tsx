@@ -12,7 +12,7 @@ import { Badge, Button, Empty, ErrorNotice, Heading, Panel, Stack, Status, Alert
 import { Badge as BitopBadge } from "../components/ui/badge/badge";
 import { FactsLine } from "../components/ui/description-list/description-list";
 import { FilterToolbar } from "../components/templates/filter-toolbar";
-import { IconCell, LabIcon } from "../components/provider-icon";
+import { IconCell, LabIcon, inferLabFrom } from "../components/provider-icon";
 import { WorkspaceStatusBadge } from "../components/people";
 import { NavigationGuard } from "../components/navigation-guard";
 import { Card } from "../components/ui/card/card";
@@ -56,12 +56,19 @@ export function WhoGetsIt({ catalog }: { catalog: CatalogSummary }) {
   if (!catalog.default_for.length && !own) return <span className={s.muted}>No one yet</span>;
   return <span className={s.badges}>{catalog.default_for.map(k => <BitopBadge key={k} size="sm" tone="info">{kindLabels[k]} default</BitopBadge>)}{own > 0 && <BitopBadge size="sm" variant="outline">{plural(own, "workspace")} by own choice</BitopBadge>}</span>;
 }
-/** Model count with the first few models' icons. */
+/** Model count with distinct model-lab icons (up to 5) so single-provider catalogs don't repeat one logo. */
 export function CatalogModelIcons({ catalog }: { catalog: CatalogSummary }) {
   const models = catalog.models ?? [], count = catalog.model_count;
   if (count === undefined) return <span className={s.muted}>Unknown</span>;
   if (!count) return <span className={s.muted}>No models yet</span>;
-  return <span className={s.badges} title={models.map(m => m.display_name).join(", ")}>{models.slice(0, 5).map(m => <LabIcon key={m.id} model={[m.public_name, m.display_name]} size="sm" />)}<span>{plural(count, "model")}</span></span>;
+  const seen = new Set<string>();
+  const distinct = models.filter(m => {
+    const key = inferLabFrom([m.public_name, m.display_name])?.icon ?? "__fallback__";
+    if (seen.has(key)) return false;
+    seen.add(key);
+    return true;
+  });
+  return <span className={s.badges} title={models.map(m => m.display_name).join(", ")}>{distinct.slice(0, 5).map(m => <LabIcon key={m.id} model={[m.public_name, m.display_name]} size="sm" />)}<span>{plural(count, "model")}</span></span>;
 }
 export function Catalogs({ session }: { session: Session }) {
   const ask = useAction(), nav = useDashboardNavigation(), [localTab, setLocalTab] = useState("overview");

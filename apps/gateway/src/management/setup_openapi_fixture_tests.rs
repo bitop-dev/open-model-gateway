@@ -2476,7 +2476,70 @@ async fn slice3_fixtures(pool: PgPool, shard: usize) -> PositiveFixtures {
         )
         .await;
     assert_eq!(selected["data"].as_array().unwrap().len(), 1);
+    // Exercise non-null min_unit_price on both platform models and workspace catalog responses.
     j.actor = &admin;
+    let unit_img = id(&j
+        .request(
+            "POST",
+            "/api/v1/platform/models",
+            Some(json!({"public_name":"contract/unit-priced-image","display_name":"Contract unit image","enabled":true,"supported_protocols":["images"]})),
+        )
+        .await);
+    let unit_img_route = id(&j
+        .request(
+            "POST",
+            "/api/v1/platform/deployments",
+            Some(json!({"model_id":unit_img,"provider_connection_id":provider,"upstream_model":"contract/unit-priced-image","enabled":true})),
+        )
+        .await);
+    j.request(
+        "POST",
+        &format!("/api/v1/platform/deployments/{unit_img_route}/prices"),
+        Some(v3_with(
+            &[line("output_images", 1, 41_000)],
+            &[],
+            json!({"output_images":"1"}),
+        )),
+    )
+    .await;
+    j.request(
+        "POST",
+        &format!("/api/v1/platform/workspaces/{}/models", f.team),
+        Some(json!({"model_id":unit_img})),
+    )
+    .await;
+    let unit_plat = j
+        .request("GET", "/api/v1/platform/models?q=unit-priced-image", None)
+        .await;
+    assert_eq!(
+        unit_plat["data"][0]["min_unit_price"],
+        json!({"meter":"output_images","microusd_per_batch":"41000","batch":1})
+    );
+    j.actor = &owner;
+    let unit_ws = j
+        .request(
+            "GET",
+            &format!("/api/v1/workspaces/{}/catalog?q=unit-priced-image", f.team),
+            None,
+        )
+        .await;
+    assert_eq!(
+        unit_ws["data"][0]["min_unit_price"],
+        json!({"meter":"output_images","microusd_per_batch":"41000","batch":1})
+    );
+    j.actor = &admin;
+    j.request(
+        "DELETE",
+        &format!("/api/v1/platform/workspaces/{}/models/{unit_img}", f.team),
+        None,
+    )
+    .await;
+    j.request(
+        "DELETE",
+        &format!("/api/v1/platform/models/{unit_img}"),
+        None,
+    )
+    .await;
     // Existing refusal assertions remain independent of contract validation.
     for actor in [&admin, &auditor] {
         let r = send(

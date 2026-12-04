@@ -16,11 +16,26 @@ export const navigation = [
   // Deployments are a model's routes and routing policy lives on the model page. Their old
   // pages stay reachable by deep link (see hiddenPages) but leave the sidebar and jump search.
   { page: "providers", label: "Connections", icon: Plug, group: "Models" }, { page: "models", label: "Models", icon: Cpu, group: "Models" }, { page: "catalogs", label: "Catalogs", icon: Library, group: "Models" },
-  { page: "platform-costs", label: "Usage & costs", icon: ChartColumn, group: "Usage & spend" }, { page: "platform-logs", label: "Logs", icon: ListTree, group: "Usage & spend" }, { page: "cost-centers", label: "Cost centers", icon: Building2, group: "Usage & spend" }, { page: "platform-audit", label: "Audit log", icon: FileClock, group: "Records" }, { page: "legal-holds", label: "Legal holds", icon: Scale, group: "Records" }, { page: "key-safety", label: "Key safety", icon: ShieldAlert, group: "Records" }, { page: "platform-access-requests", label: "Access requests", icon: UserPlus, group: "Records" }, { page: "workspace-templates", label: "Workspace templates", icon: LayoutTemplate, group: "People" }, { page: "platform-access-reviews", label: "Access reviews", icon: ClipboardCheck, group: "People" },
+  { page: "platform-costs", label: "Usage & costs", icon: ChartColumn, group: "Usage & spend" }, { page: "platform-logs", label: "Logs", icon: ListTree, group: "Usage & spend" }, { page: "cost-centers", label: "Cost centers", icon: Building2, group: "Usage & spend" }, { page: "platform-audit", label: "Audit log", icon: FileClock, group: "Records" }, { page: "legal-holds", label: "Legal holds", icon: Scale, group: "Records" }, { page: "key-safety", label: "Key safety", icon: ShieldAlert, group: "Records" }, { page: "workspace-templates", label: "Workspace templates", icon: LayoutTemplate, group: "People" }, { page: "platform-access-requests", label: "Access requests", icon: UserPlus, group: "People" }, { page: "platform-access-reviews", label: "Access reviews", icon: ClipboardCheck, group: "People" },
   // Admin › Settings (docs/settings.md): installation-wide settings; Limits moved here as "Defaults & limits".
   { page: "settings-general", label: "General", icon: SlidersHorizontal, group: "Settings" }, { page: "policies", label: "Defaults & limits", icon: Gauge, group: "Settings" }, { page: "settings-privacy", label: "Data & privacy", icon: ShieldCheck, group: "Settings" }, { page: "guardrails", label: "Guardrails", icon: Shield, group: "Settings" }, { page: "settings-email", label: "Email", icon: Mail, group: "Settings" }, { page: "settings-alerts", label: "Alerts", icon: BellRing, group: "Settings" }, { page: "settings-audit-export", label: "Audit export", icon: ScrollText, group: "Settings" }, { page: "settings-sign-in", label: "Sign-in", icon: LogIn, group: "Settings" }, { page: "admin-tokens", label: "Admin API tokens", icon: KeySquare, group: "Settings" },
 ] satisfies { page: Page; label: string; icon: typeof Settings; group: string }[];
 export type NavItem = typeof navigation[number];
+/**
+ * Admin › Settings hubs: the 9 canonical settings pages group into 4 sidebar hubs.
+ * All 9 pages stay in `navigation` for JumpSearch, breadcrumbs and capability checks;
+ * the sidebar shows one entry per hub and each settings page renders its sibling hub links.
+ */
+export const settingsHubs: { page: Page; label: string; icon: typeof Settings; pages: Page[] }[] = [
+  { page: "settings-general", label: "General", icon: SlidersHorizontal, pages: ["settings-general", "settings-sign-in", "admin-tokens"] },
+  { page: "policies", label: "Limits & guardrails", icon: Gauge, pages: ["policies", "guardrails"] },
+  { page: "settings-privacy", label: "Data & audit", icon: ShieldCheck, pages: ["settings-privacy", "settings-audit-export"] },
+  { page: "settings-alerts", label: "Alerts & email", icon: BellRing, pages: ["settings-alerts", "settings-email"] },
+];
+export function settingsHubFor(page: Page) {
+  const target = navParents[page] ?? page;
+  return settingsHubs.find(hub => hub.pages.includes(target));
+}
 export function pageScope(page: Page): "platform" | "workspace" { return platformPages.has(page) ? "platform" : "workspace"; }
 export const isAdminPage = (page: Page) => platformPages.has(page);
 export function adminGroups(_page: Page) { return ["", "People", "Models", "Usage & spend", "Records", "Settings"]; }
@@ -29,7 +44,7 @@ export function adminGroups(_page: Page) { return ["", "People", "Models", "Usag
  * one titled with its name. Items are filtered by live /me capabilities.
  */
 export function workspaceSections(session: Session, active?: Workspace): { id: string; label: string; items: NavItem[] }[] {
-  const sections = [{ id: "user", label: "Workspace", items: navigation.filter(n => n.group === "Workspace") }];
+  const sections = [{ id: "user", label: "Account", items: navigation.filter(n => n.group === "Workspace") }];
   if (active && inWorkspacePortal(session, active)) sections.push({ id: "selected", label: active.name, items: navigation.filter(n => n.group === SELECTED && canView(n.page, session, active)) });
   return sections;
 }

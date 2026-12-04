@@ -48,13 +48,15 @@ async function mount(href: string) {
 const puts = (fetch: ReturnType<typeof vi.fn>) => fetch.mock.calls.filter(c => (c[1] as RequestInit | undefined)?.method === "PUT").map(c => [String(c[0]), JSON.parse(String((c[1] as RequestInit).body))]);
 
 describe("Admin › Settings", () => {
-  it("adds a Settings sidebar group with its five pages, Limits moved into it", async () => {
+  it("groups Admin Settings into four hubs in the sidebar with sibling sub-navigation", async () => {
     serve();
     const { client } = await mount("/admin/settings/general");
     await screen.findByRole("heading", { name: "General", level: 1 });
     const nav = screen.getByRole("navigation", { name: "Main" });
-    for (const [label, href] of [["General", "/admin/settings/general"], ["Defaults & limits", "/admin/settings/limits"], ["Data & privacy", "/admin/settings/privacy"], ["Email", "/admin/settings/email"], ["Sign-in", "/admin/settings/sign-in"]]) expect(within(nav).getByRole("link", { name: label }).getAttribute("href")).toBe(href);
+    for (const [label, href] of [["General", "/admin/settings/general"], ["Limits & guardrails", "/admin/settings/limits"], ["Data & audit", "/admin/settings/privacy"], ["Alerts & email", "/admin/settings/alerts"]]) expect(within(nav).getByRole("link", { name: label }).getAttribute("href")).toBe(href);
     expect(within(nav).queryByRole("link", { name: "Limits" })).toBeNull();
+    const subnav = screen.getByRole("navigation", { name: "Settings section" });
+    for (const [label, href] of [["General", "/admin/settings/general"], ["Sign-in", "/admin/settings/sign-in"], ["Admin API tokens", "/admin/settings/admin-tokens"]]) expect(within(subnav).getByRole("link", { name: label }).getAttribute("href")).toBe(href);
     client.clear();
   });
   it("validates and saves General, refreshing the session", async () => {
@@ -139,7 +141,7 @@ describe("Admin › Settings", () => {
     expect(await screen.findByText("https://login.example.com")).toBeTruthy();
     expect(document.querySelector("main")!.innerHTML).toContain("https://gateway.example.com/api/v1/auth/callback");
     expect(document.querySelector("main")!.textContent).not.toMatch(/secret value/i);
-    expect(screen.getByRole("link", { name: /SSO groups/ }).getAttribute("href")).toBe("/admin/sso-groups");
+    expect(within(screen.getByRole("main")).getByRole("link", { name: /SSO groups/ }).getAttribute("href")).toBe("/admin/sso-groups");
     expect(screen.getByText("3")).toBeTruthy();
     // Older servers without SCIM/JWKS fields: provisioning shows as off.
     expect(screen.getByRole("heading", { name: "Provisioning (SCIM)" })).toBeTruthy();
@@ -255,5 +257,42 @@ describe("settings validation", () => {
     for (const badPort of ["", "0", "0587", "00001", "65536", "99999", "100000", "+587", "-587", " 587", "587 ", "587.0", "587.5", "1e3", "abc"]) {
       expect(emailErrors({ ...draft, port: badPort }).port, badPort).toBe("Enter a port from 1 to 65535.");
     }
+  });
+});
+
+describe("Settings hubs and defaults comparison", () => {
+  it("hides Admin API tokens from Auditors in the Settings section subnav", async () => {
+    serve(auditor);
+    const { client } = await mount("/admin/settings/general");
+    await screen.findByRole("heading", { name: "General", level: 1 });
+    const subnav = screen.getByRole("navigation", { name: "Settings section" });
+    expect(within(subnav).getAllByRole("link").map(a => a.textContent)).toEqual(["General", "Sign-in"]);
+    expect(within(subnav).queryByRole("link", { name: "Admin API tokens" })).toBeNull();
+    client.clear();
+  });
+  it("compares Personal, Team, and Project defaults side by side on ?tab=compare", async () => {
+    const user = userEvent.setup();
+    const policyFor = (rpm: number | null, budget: string | null) => ({
+      policy: {
+        requests_per_minute: rpm, tokens_per_minute: null, concurrent_requests: null, concurrent_jobs: null, storage_bytes: null,
+        budgets: budget ? [{ period: "month", amount_microusd: budget }] : [],
+      },
+    });
+    serve(admin, path => {
+      if (path.endsWith("/workspace-types/personal/policy")) return policyFor(60, "25000000");
+      if (path.endsWith("/workspace-types/team/policy")) return policyFor(300, "500000000");
+      if (path.endsWith("/workspace-types/project/policy")) return policyFor(null, null);
+      return undefined;
+    });
+    const { router, client } = await mount("/admin/settings/limits?tab=compare");
+    await screen.findByText("All workspace defaults");
+    expect(screen.getByText("60")).toBeTruthy();
+    expect(screen.getByText("$25.00")).toBeTruthy();
+    expect(screen.getByText("300")).toBeTruthy();
+    expect(screen.getByText("$500.00")).toBeTruthy();
+    const editTeam = screen.getByRole("button", { name: "Edit team default" });
+    await user.click(editTeam);
+    await waitFor(() => expect(router.state.location.searchStr).toContain("tab=team"));
+    client.clear();
   });
 });

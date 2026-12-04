@@ -62,7 +62,10 @@ describe("Files API store in the workspace", () => {
     const html = markup(<FilesPage session={session} workspace={member} />, [[path, { ...off, scope: "own", storage: { quota_bytes: GB, used_bytes: null } }]]);
     expect(html).toContain("File storage is off"); expect(html).toContain("Files you uploaded");
     expect(html).toMatch(/<button[^>]*disabled[^>]*>(?:<[^>]+>)*[^<]*Upload/);
-    expect(html).toContain("No files yet");
+    expect(html).not.toContain("Upload a file here");
+    expect(html).not.toContain("Open Data &amp; privacy");
+    const adminHtml = markup(<FilesPage session={{ ...session, capabilities: { ...session.capabilities, platform_read: true } }} workspace={team} />, [[path, off]]);
+    expect(adminHtml).toContain("Open Data &amp; privacy");
   });
   it("aborts an in-flight upload on unmount or sign-out and omits stale user-file copy", async () => {
     const userFilesList: FilesResponse = { ...list, store: { configured: true, batch: true, user_files: true } };

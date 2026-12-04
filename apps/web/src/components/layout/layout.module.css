@@ -68,13 +68,14 @@
   white-space: normal;
 }
 
-/* Admin mode: static context block where the team switcher sits in workspace mode. */
+/* Admin mode: compact non-interactive context caption under the portal switch (distinct from the workspace switcher button). */
 .adminHeader {
   display: flex;
   align-items: center;
   gap: var(--space-2);
-  min-height: 2.5rem;
   padding: var(--space-1) var(--space-2);
+  border-top: 1px solid var(--color-border-muted);
+  margin-top: var(--space-1);
 }
 
 .adminHeaderIcon {
@@ -82,12 +83,9 @@
   flex: none;
   align-items: center;
   justify-content: center;
-  width: 1.5rem;
-  height: 1.5rem;
-  border-radius: var(--radius-2);
-  background-color: var(--color-primary-subtle);
-  /* The tint's own text colour: --color-primary is under 3:1 on it in dark. */
-  color: var(--color-primary-subtle-text);
+  width: 1.25rem;
+  height: 1.25rem;
+  color: var(--color-text-muted);
 
   & svg {
     width: 0.875rem;
@@ -103,14 +101,13 @@
 }
 
 .adminHeaderName {
-  color: var(--color-text);
-  font-size: var(--font-size-md);
+  color: var(--color-text-muted);
+  font-size: var(--font-size-xs);
   font-weight: var(--font-weight-medium);
 }
 
 .adminHeaderDescription {
-  color: var(--color-text-muted);
-  font-size: var(--font-size-xs);
+  display: none;
 }
 
 /* An instance logo (UI_LOGO_URL) keeps its aspect ratio inside the brand tile. */
@@ -155,4 +152,64 @@
 .customLogo {
   display: block;
   object-fit: contain;
+}
+
+/* Horizontal sibling navigation strip shown at the top of grouped Admin › Settings hubs. */
+.settingsSubnav {
+  margin-bottom: var(--space-5);
+  border-bottom: 1px solid var(--color-border-muted);
+}
+
+.settingsSubnavList {
+  display: flex;
+  flex-wrap: nowrap;
+  gap: var(--space-1);
+  overflow-x: auto;
+  scrollbar-width: none;
+  margin: 0;
+  margin-inline: calc(var(--space-1) * -1);
+  padding: var(--space-1) var(--space-1) var(--space-2);
+  list-style: none;
+}
+
+.settingsSubnavLink {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-2);
+  min-height: var(--control-height-sm);
+  padding: 0 var(--space-3);
+  border-radius: var(--radius-control);
+  font-size: var(--font-size-sm);
+  font-weight: var(--font-weight-medium);
+  color: var(--color-text-muted);
+  text-decoration: none;
+  white-space: nowrap;
+  transition: background-color var(--motion-duration-fast) ease, color var(--motion-duration-fast) ease;
+
+  & svg {
+    width: 0.9375rem;
+    height: 0.9375rem;
+    flex: none;
+  }
+
+  &:hover {
+    background-color: var(--color-surface-hover);
+    color: var(--color-text);
+  }
+
+  &:focus-visible {
+    outline: none;
+    box-shadow: var(--shadow-focus);
+  }
+
+  &[aria-current="page"] {
+    background-color: var(--color-primary-subtle);
+    color: var(--color-primary-subtle-text);
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .settingsSubnavLink {
+    transition: none;
+  }
 }

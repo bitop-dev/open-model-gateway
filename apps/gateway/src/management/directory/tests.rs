@@ -665,4 +665,19 @@ async fn directory_display_fields_and_filters_stay_shared_only(pool: PgPool) {
         .0,
         StatusCode::BAD_REQUEST
     );
+    // Disabled shared workspaces stay visible in user detail memberships, but are excluded from active shared_workspace_count.
+    sqlx::query("UPDATE workspaces SET disabled_at=now() WHERE id=$1")
+        .bind(f.project)
+        .execute(&pool)
+        .await
+        .unwrap();
+    let (status, after) = call(&f.s, &f.auditor, "GET", "/api/v1/platform/users", json!({})).await;
+    assert_eq!(status, StatusCode::OK, "{after}");
+    let owner_after = after["data"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|u| u["id"] == f.owner.user_id.to_string())
+        .unwrap();
+    assert_eq!(owner_after["shared_workspace_count"], 1);
 }

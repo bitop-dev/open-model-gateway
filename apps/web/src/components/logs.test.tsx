@@ -64,7 +64,7 @@ describe("Logs page", () => {
     for (const text of ["12", "10%", "850 ms", "Median · p95 3.2 s", "140 ms", "41.2 tok/s"]) expect(html).toContain(text);
     const table = doc.querySelector("table")!;
     // Streaming telemetry (TTFT, speed) is under Columns by default so rows stay short; the tiles summarize it.
-    expect([...table.tHead!.rows[0]!.cells].map(c => c.textContent)).toEqual(["Started", "Model", "Key / app", "Tokens", "Cost", "Latency", "Finish", "Status"]);
+    expect([...table.tHead!.rows[0]!.cells].map(c => c.textContent)).toEqual(["Started", "Model", "Key / app", "Tokens", "Cost", "Latency", "Finish", "Status", "Actions"]);
     const cells = [...table.tBodies[0]!.rows[0]!.cells].map(c => c.textContent);
     expect(cells).toContain("Length limit"); expect(cells).toContain("CI runnerAgent");
     const all = new DOMParser().parseFromString(markup(nav({ ...search, cols: "none" }, <LogsPage scope={{ kind: "workspace", workspace: team }} />), [[`${ws}/logs/metrics?finish_reason=length&streamed=true`, metrics], [`${ws}/requests?finish_reason=length&streamed=true&limit=50`, { data: [row], next_cursor: null }]]), "text/html");
@@ -294,5 +294,27 @@ describe("Sessions empty state hints at Requests (#232)", () => {
   it("has no Requests hint when sessions are found (nothing to explain away)", () => {
     const html = markup(nav({ page: "requests", ws: "team", tab: "sessions" }, <LogsPage scope={{ kind: "workspace", workspace: team }} />), [[`${ws}/sessions?limit=50`, { data: [sessionRow], next_cursor: null }]]);
     expect(html).not.toContain("listed under Requests");
+  });
+});
+
+describe("Requests quick-view sheet", () => {
+  afterEach(() => { cleanup(); vi.unstubAllGlobals(); });
+  it("opens a side sheet with request metadata and a link to the full request page", async () => {
+    const user = userEvent.setup();
+    vi.stubGlobal("fetch", vi.fn(() => Promise.resolve(Response.json({ data: [], has_more: false }))));
+    const client = testClient();
+    client.setQueryData(["api", undefined, `${ws}/logs/metrics`], metrics);
+    client.setQueryData(["api", undefined, `${ws}/requests?limit=50`], { data: [row], next_cursor: null });
+    client.setQueryData(["api", undefined, `${ws}/models`, "choices"], []);
+    client.setQueryData(["api", undefined, `${ws}/keys?limit=20`], { data: [], has_more: false });
+    render(<QueryClientProvider client={client}><ActionProvider><DashboardNavigationProvider search={{ page: "requests", ws: "team" }} navigate={() => {}}><LogsPage scope={{ kind: "workspace", workspace: team }} /></DashboardNavigationProvider></ActionProvider></QueryClientProvider>);
+    const quickView = await screen.findByRole("button", { name: "Quick view request 1a2b3c4d" });
+    await user.click(quickView);
+    const dialog = await screen.findByRole("dialog", { name: "company/smart" });
+    expect(dialog.textContent).toContain("CI runner · Agent");
+    expect(dialog.textContent).toContain("10 in · 5 out");
+    expect(within(dialog).getByRole("link", { name: "Open full page" }).getAttribute("href")).toBe("/workspaces/team/requests/1a2b3c4d-0000-0000-0000-000000000001");
+    await user.click(within(dialog).getAllByRole("button", { name: "Close" })[0]!);
+    await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
   });
 });

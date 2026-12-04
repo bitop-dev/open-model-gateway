@@ -247,9 +247,10 @@ export function NotificationsPage({ session }: { session: Session }) {
   const whereOf = (n: Notification) => isRequestNotification(n) ? n.workspace_name_at_request : isReviewNotification(n) ? `Due ${utcDay(n.due_at)}` : whereText(n);
   // #90: a reminder opens the reviewer's list.
   const reviewLink = (n: Notification): DashboardSearch | undefined => isReviewNotification(n) ? { page: "access-reviews" } : undefined;
+  const primaryLink = (n: Notification) => requestLink(n) ?? reviewLink(n) ?? keysLink(n) ?? holdsLink(n) ?? ruleLink(n);
   const title = (n: Notification) => isRequestNotification(n) ? requestNotificationText(n) : isReviewNotification(n) ? reviewNotificationText(n) : n.summary;
   const columns: DataTableColumn<Notification>[] = [
-    { id: "alert", header: "Alert", accessor: title, rowHeader: true, hideable: false, cell: n => <CellText primary={n.read ? title(n) : <strong>{title(n)}</strong>} secondary={isRequestNotification(n) ? "Access request" : isReviewNotification(n) ? "Access review" : eventSecondary(n)} title={isAlertNotification(n) ? unknownCostNote(n) : undefined} /> },
+    { id: "alert", header: "Alert", accessor: title, rowHeader: true, hideable: false, cell: n => { const target = primaryLink(n), text = n.read ? title(n) : <strong>{title(n)}</strong>; return <CellText primary={target ? <ResourceLink search={target}>{text}</ResourceLink> : text} secondary={isRequestNotification(n) ? "Access request" : isReviewNotification(n) ? "Access review" : eventSecondary(n)} title={isAlertNotification(n) ? unknownCostNote(n) : undefined} />; } },
     { id: "where", header: "Where", accessor: n => whereOf(n), cell: n => whereOf(n) },
     { id: "state", header: "State", accessor: n => n.state, cell: n => isRequestNotification(n) ? <StatusBadge tone={accessRequestStatusTone[n.state]}>{accessRequestStatusLabels[n.state]}</StatusBadge> : isReviewNotification(n) ? <StatusBadge tone={reviewStateTone[n.state]}>{reviewStateLabels[n.state]}</StatusBadge> : <EventState event={n} /> },
     { id: "when", header: "When", accessor: n => isAlertNotification(n) ? n.fired_at : n.at, cell: n => <TableTime value={isAlertNotification(n) ? n.fired_at : n.at} /> },

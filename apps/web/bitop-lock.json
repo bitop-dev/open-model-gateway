@@ -1,6 +1,6 @@
 {
   "version": 1,
-  "registry": "../../../../typescript/bitop-ui-a11y",
+  "registry": "../../../../typescript/bitop-ui",
   "items": {
     "alert": {
       "files": {
@@ -66,6 +66,12 @@
       "files": {
         "src/components/ui/checkbox/checkbox.module.css": "2b399d49f7a00ad8e815c0445fb3e9de8d8ee7762390404b360828e54781a9c6",
         "src/components/ui/checkbox/checkbox.tsx": "f3befff3af64867d542c4fd182d4f8beae8ff073c11803c3f56be1d19a980e8c"
+      }
+    },
+    "code-block": {
+      "files": {
+        "src/components/ui/code-block/code-block.module.css": "c65ad95a7b174be412fd0d8e93e3d468d3813ddd25b3231b18980be988e7e6ae",
+        "src/components/ui/code-block/code-block.tsx": "1a21b49e0eec6d50c7f6fed026363c0b78f118dc8fd52d00a1df90dd6b00bde4"
       }
     },
     "color-mode": {
@@ -230,6 +236,12 @@
       "files": {
         "src/components/ui/select/select.module.css": "af8e34132cc5bb942dce92b9a67fa27677686ce9f12f8686837bcb20c7761b3a",
         "src/components/ui/select/select.tsx": "cbed92f84715c61d25c6a9e630c08fe6af95651c81c36b6286efa805552ee0e1"
+      }
+    },
+    "sheet": {
+      "files": {
+        "src/components/ui/sheet/sheet.module.css": "1cb53d0bb35c5c42fa606ed6a55b371de70255b33fbbe3597151350dd4199c55",
+        "src/components/ui/sheet/sheet.tsx": "6891a323d3c0a329a6f2c4e71404c014a1b60c9081dacf4033a523670f42f2b9"
       }
     },
     "skeleton": {

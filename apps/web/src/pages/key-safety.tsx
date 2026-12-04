@@ -40,10 +40,11 @@ export function FindingBadges({ row, thresholds, max = 3 }: { row: SafetyRow; th
   const rest = row.findings.slice(max);
   return <span className={s.badges}>{row.findings.slice(0, max).map(f => <FindingBadge key={f.code} finding={f} thresholds={thresholds} />)}{rest.length > 0 && <HintBadge dot={false} variant="outline" hint={rest.map(f => findingLabels[f.code]).join(" · ")}>+{rest.length}</HintBadge>}</span>;
 }
-/** The API keys list's small badge: worst severity, findings as its tooltip. */
+/** The API keys list's small badge: worst severity, findings as its tooltip. Low risk stays understated. */
 export function KeyRiskBadge({ row }: { row?: SafetyRow }) {
   if (!row) return null;
-  return <HintBadge tone={severityTone[row.severity]} hint={row.findings.map(f => findingLabels[f.code]).join(" · ")}>{severityLabels[row.severity]} risk</HintBadge>;
+  const low = row.severity === "low";
+  return <HintBadge tone={severityTone[row.severity]} variant={low ? "outline" : "soft"} dot={!low} hint={row.findings.map(f => findingLabels[f.code]).join(" · ")}>{severityLabels[row.severity]} risk</HintBadge>;
 }
 
 /** Whether a fix is available to this viewer on this key (same rules as the key page). */

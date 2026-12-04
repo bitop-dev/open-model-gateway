@@ -62,8 +62,8 @@ export function Overview({ session, workspace }: Scope) {
     <section aria-label="This month (UTC)">
       {q.isPending ? <p role="status">Loading this month's totals…</p> : q.isError ? <ErrorNotice error={q.error} retry={() => void q.refetch()} /> : <StatTileGrid columns={3} label="This month (UTC)">
         <StatTile label="Spent this month" value={<Money value={q.data.totals.known_cost_microusd} />} hint="Estimated from configured prices" render={<ResourceLink search={{ page: "costs", ws: workspace.id }} />} />
-        <StatTile label="On hold" value={<Money value={q.data.totals.held_microusd} />} hint={q.data.totals.unresolved_attempts !== "0" ? `${formatCount(q.data.totals.unresolved_attempts)} cost unknown` : undefined} />
-        <StatTile label="Requests" value={formatCount(q.data.totals.root_requests)} hint={q.data.totals.attempts !== q.data.totals.root_requests ? `${formatCount(q.data.totals.attempts)} attempts including retries` : undefined} />
+        <StatTile label="On hold" value={<Money value={q.data.totals.held_microusd} />} hint={q.data.totals.unresolved_attempts !== "0" ? `${formatCount(q.data.totals.unresolved_attempts)} cost unknown` : "Reserved for active or unresolved calls"} />
+        <StatTile label="Requests" value={formatCount(q.data.totals.root_requests)} hint={q.data.totals.attempts !== q.data.totals.root_requests ? `${formatCount(q.data.totals.attempts)} attempts including retries` : "This month"} />
       </StatTileGrid>}
     </section>
     {canDetails && <AccessCard workspace={workspace} />}

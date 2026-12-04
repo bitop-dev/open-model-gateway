@@ -94,13 +94,13 @@ export type ListEmpty = { icon?: ReactNode; title: ReactNode; description?: Reac
  * A segmented (toggle) filter. Its id is the URL key and the query parameter sent to the server; `allLabel`
  * (default "All") is the unfiltered choice.
  */
-export type ListFacet = { id: string; label: string; options: { value: string; label: string }[]; allLabel?: string };
+export type ListFacet = { id: string; label: string; options: { value: string; label: string }[]; allLabel?: string; type?: "toggle" | "select"; placeholder?: string };
 /** Facet values the caller keeps itself (e.g. a default other than "All"), instead of the URL. */
 export type FacetState = { values: FilterValues; onChange: (next: FilterValues) => void };
 /** Audit lists: sign-in side effects (group sync, identity rebinds) shown or hidden; the server's `hide_sign_ins`. */
 export const signInFacet: ListFacet = { id: "hide_sign_ins", label: "Sign-in events", allLabel: "Show", options: [{ value: "true", label: "Hide" }] };
 type ListProps<T> = { label: string; storageKey: string; columns: DataTableColumn<T>[]; rowKey: (row: T) => string; rowLabel: (row: T) => string; rowActions?: (row: T) => ActionItem[]; empty: ListEmpty; search?: { placeholder: string } };
-const toggles = <T,>(facets: (ListFacet & { accessor?: (row: T) => string | null | undefined })[]): Facet<T>[] => facets.map(f => ({ id: f.id, label: f.label, type: "toggle", allLabel: f.allLabel ?? "All", options: f.options, accessor: f.accessor }));
+const toggles = <T,>(facets: (ListFacet & { accessor?: (row: T) => string | null | undefined })[]): Facet<T>[] => facets.map(f => f.type === "select" ? { id: f.id, label: f.label, type: "select", placeholder: f.placeholder ?? f.allLabel ?? "All", options: f.options, accessor: f.accessor } : { id: f.id, label: f.label, type: "toggle", allLabel: f.allLabel ?? "All", options: f.options, accessor: f.accessor });
 const one = (values: FilterValues, id: string) => { const v = values[id]; return Array.isArray(v) ? v[0] : undefined; };
 const actionsFor = <T,>(rowActions: ListProps<T>["rowActions"], rowLabel: ListProps<T>["rowLabel"]) => rowActions ? (row: T) => <ActionMenu actions={rowActions(row)} label={`Actions for ${rowLabel(row)}`} /> : undefined;
 /** The page header already holds the create action as its one primary button: the empty state repeats it as secondary. */
@@ -133,10 +133,12 @@ export function DirectoryTable<T>({ path, label, storageKey, columns, rowKey, ro
   // Caller-held facet values are defaults (e.g. sign-ins hidden), not a user's filter: the empty state says so itself.
   const filtered = !!q || (!facetState && facets.some(f => one(values, f.id)));
   const storage = `omg.enterprise.columns.${storageKey}`, cols = useStoredColumns(columns, storage), filters = !!search || facets.length > 0;
+  const plainEmpty = offset === 0 && !filters && !filtered && !toolbar && query.isSuccess && rows.length === 0 && !query.isFetching && !query.error;
+  if (plainEmpty) return <div className={s.list}>{emptyState(empty, false)}</div>;
   return <div className={s.list}>
     {filters && <FilterToolbar<T> search={search ? { label: `Search ${label.toLowerCase()}`, placeholder: search.placeholder, value: q, onChange: next => change({ q: next || undefined, offset: undefined }) } : undefined}
       facets={toolbarFacets} values={values} onChange={setValues} end={(toolbar || cols.menu) && <>{toolbar}{cols.menu}</>} />}
-    <DataTable<T> caption={label} stack columns={columns} data={rows} getRowId={rowKey} rowLabel={rowLabel} manual {...filters ? { hiddenColumns: cols.hidden, onHiddenColumnsChange: cols.setHidden } : { columnsMenu: true, columnsStorageKey: storage, toolbar }}
+    <DataTable<T> caption={label} stack columns={columns} data={rows} getRowId={rowKey} rowLabel={rowLabel} manual {...filters ? { hiddenColumns: cols.hidden, onHiddenColumnsChange: cols.setHidden } : { columnsMenu: rows.length > 0, columnsStorageKey: storage, toolbar }}
       rowActions={actionsFor(rowActions, rowLabel)} loading={query.isFetching} error={query.error} onRetry={() => void query.refetch()} empty={emptyState(empty, filtered)}
       cursor={{ hasPrevious: offset > 0, hasNext: hasMore, onPrevious: () => change({ offset: Math.max(0, offset - pageSize) }), onNext: () => change({ offset: offset + pageSize }), label: rows.length ? `Rows ${offset + 1}\u2013${offset + rows.length}${hasMore ? "" : ` of ${offset + rows.length}`}` : undefined }} />
   </div>;
