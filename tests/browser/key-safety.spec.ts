@@ -51,6 +51,8 @@ async function open(page: Page, flow: Flow) {
     const result = await api(page, "POST", `${workspacePath()}/keys`, { name: keyName, expires_in_days: 30, model_ids: null });
     expect(result.status()).toBe(200);
     await page.reload();
+    // Wait for the route loader and keys view to mount <main> before installing the fiber probe.
+    await expect(page.getByRole("button", { name: "Create key", exact: true })).toBeEnabled();
     await installKeyProbe(page);
     await page.getByRole("button", { name: `Actions for ${keyName}`, exact: true }).click();
     await page.getByRole("menuitem", { name: "Rotate key…", exact: true }).click();
