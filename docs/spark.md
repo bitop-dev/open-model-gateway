@@ -59,9 +59,11 @@ Rules of the tool:
 
 ## Release candidate gates
 
-Before a release is tagged (AGENTS.md, "Execution cadence"), the candidate runs on Spark, never on the production cluster, beside at most one test slot and never beside the demo environment:
+Before a release is tagged (AGENTS.md, "Execution cadence"), run the full candidate rehearsal procedure in [`docs/verification.md#release-candidate-spark-environment-and-journeys-592`](verification.md#release-candidate-spark-environment-and-journeys-592) on Spark, never on the production cluster, beside at most one test slot and never beside the demo environment:
 
-1. `python3 -I scripts/spark-env.py up <name> --ref <candidate>`, forward it, and run the journey suite: `python3 -I scripts/journeys run --base http://127.0.0.1:3000 --label <tag> --summary .local/journeys/summary.json` (docs/journeys.md, docs/verification.md "Release candidate"). Attach the summary to the release PR. Then `python3 -I scripts/spark-env.py down <name>`.
-2. Rehearse the chart's multi-replica deployment: `python3 -I scripts/spark-env.py up <name> --ref <candidate> --mode replicas`, `python3 -I scripts/spark-env.py check <name> --summary .local/spark-check/<tag>.json`, `python3 -I scripts/spark-env.py down <name>`. Attach that summary too (docs/verification.md "Multi-replica rehearsal on Spark").
+1. `python3 -I scripts/spark-env.py up <name> --ref <candidate>`, forward it, create `.local/journeys`, and run the journey suite **twice consecutively plus once with `--shuffle` or `--only`** (all must exit 0):
+   `mkdir -p .local/journeys && python3 -I scripts/journeys run --base http://127.0.0.1:3000 --label <tag> --summary .local/journeys/summary.json` ([`docs/journeys.md`](journeys.md)). Attach the summary to the release PR, stop the forward, then run `python3 -I scripts/spark-env.py down <name>`.
+2. Rehearse the chart's multi-replica deployment ([`docs/verification.md#multi-replica-rehearsal-on-spark-601`](verification.md#multi-replica-rehearsal-on-spark-601)):
+   `python3 -I scripts/spark-env.py up <name> --ref <candidate> --mode replicas`, then `mkdir -p .local/spark-check && python3 -I scripts/spark-env.py check <name> --summary .local/spark-check/<tag>.json`, then `python3 -I scripts/spark-env.py down <name>`. Attach that summary to the release PR too.
 
 A `FAIL` blocks the release. Read every `SKIP` (today: NetworkPolicy and pod eviction, which the platform refuses).
