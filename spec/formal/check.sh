@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Reproduces the TLC runs of spec/formal (issue #594, an experiment: not wired into CI).
+# Reproduces the TLC runs of spec/formal.
 #
 #   spec/formal/check.sh [all|safety|wide|live|lease|diag|assumptions|mutations|witnesses]
 #
@@ -13,7 +13,7 @@
 # checksum checked before the file is moved into place).
 set -euo pipefail
 
-IMAGE='eclipse-temurin@sha256:18bb4a91a3dea3f03ee31d3755af34dfb40f904fc77ab56cdc2f092e32fff9c2'
+IMAGE='mirror.gcr.io/library/eclipse-temurin@sha256:18bb4a91a3dea3f03ee31d3755af34dfb40f904fc77ab56cdc2f092e32fff9c2'
 JAR_URL='https://github.com/tlaplus/tlaplus/releases/download/v1.7.4/tla2tools.jar'
 JAR_SHA256='936a262061c914694dfd669a543be24573c45d5aa0ff20a8b96b23d01e050e88'
 JAR_SHA1='bee4a54f3ee3d4afc347c3240ec2d9e93b075104'
@@ -23,11 +23,20 @@ repo="$(cd "$here/../.." && pwd -P)"
 work="${TLA_WORK:-${XDG_CACHE_HOME:-$HOME/.cache}/omg-formal}"
 fail() { echo "check.sh: $*" >&2; exit 1; }
 [[ "$work" == /* ]] || fail "TLA_WORK must be an absolute path"
-[[ "$work" != *:* ]] || fail "TLA_WORK must not contain ':' (it is used in docker -v)"
-case "$work/" in "$repo"/*) fail "TLA_WORK must be outside the repository ($repo)" ;; esac
-mkdir -p "$work/tools" "$work/state"
-work="$(cd "$work" && pwd -P)"
-case "$work/" in "$repo"/*) fail "TLA_WORK must be outside the repository ($repo)" ;; esac
+validate_work() {
+  [[ "$work" != *:* ]] || fail "TLA_WORK must not contain ':' (it is used in docker -v)"
+  case "$work/" in "$repo"/*) fail "TLA_WORK must be outside the repository ($repo)" ;; esac
+}
+
+# Resolve existing symlinks and parent traversals before creating any path.
+validate_work
+work="$(realpath -m -- "$work")"
+validate_work
+mkdir -p -- "$work"
+work="$(cd -- "$work" && pwd -P)"
+validate_work
+[[ ! -L "$work/tools" && ! -L "$work/state" ]] || fail "tools and state must not be symlinks"
+mkdir -p -- "$work/tools" "$work/state"
 # TLC looks for the .cfg next to the .tla, so generated configs go in a staging copy.
 rm -rf "$work/stage"; mkdir "$work/stage"
 cp "$here"/*.tla "$here"/*.cfg "$work/stage/"
@@ -57,7 +66,7 @@ run_tlc() {
   rm -rf "$meta"
   local started=$SECONDS
   timeout -k 20 "${TLC_TIMEOUT:-1200}" docker run --rm --init --network none -m 3g --pids-limit 256 \
-    --read-only --tmpfs /tmp:rw,size=256m --cap-drop ALL --security-opt no-new-privileges \
+    --read-only --tmpfs /tmp:rw,size=256m,noexec,nosuid,nodev --cap-drop ALL --security-opt no-new-privileges \
     --user "$(id -u):$(id -g)" \
     -v "$work/stage:/spec:ro" -v "$work/tools:/tools:ro" -v "$work/state:/state" \
     "$IMAGE" java -XX:MaxRAMPercentage=70 -XX:+UseParallelGC -cp /tools/tla2tools.jar tlc2.TLC \
