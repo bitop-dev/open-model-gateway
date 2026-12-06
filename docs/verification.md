@@ -359,18 +359,16 @@ To lower an allowance after shrinking a file, set its number in `files` to the n
 
 **Splitting a listed file.** A listed file cannot be renamed while it is still over 800 lines: rule 3 refuses the old path and rule 1 refuses the new one. Keep the file at its path and move code out into child modules (`x.rs` plus `x/part.rs`). Lower its ceiling as it shrinks.
 
-**Why the remaining files are still listed.** None of these has a reason to be large beyond not having been split yet (#499 goes file by file, and each move is a pure move of whole items into child modules, with no caller changed). This is what each holds and where the cut would go:
+**Why the remaining files are still listed.** Eight files remain in `files` (and 19 function markers in `markers`). None of these has a reason to be large beyond not having been split yet (#499 goes file by file, and each move is a pure move of whole items into child modules, with no caller changed). This is what each holds and where the cut would go:
 
 - `audit_export.rs`: the SIEM exporter (webhook, syslog over TLS and OTLP transports, the delivery loop and the nested `pki` module) in one file. Not yet done; one module per transport is the obvious cut.
 - `filestore/files.rs`: file metadata, the storage-quota SQL and the `FileStorage` upload/read/delete path (about 400 lines of one `impl`). Not yet done; the quota and policy SQL and the upload path are separable.
-- `jobs/schedule.rs`: the batch-line scheduler (route settings and time windows, the metrics gate and the `Scheduler` claim logic). Already split once (`schedule/visibility.rs`); the settings types and the metrics parser are the next cut, not yet done.
 - `management/alerts.rs`: alert rule and notification handlers; the webhook part is already in `alerts/webhooks.rs`. Not yet done.
 - `management/catalogs.rs`: catalogs, workspace-type defaults, overrides and per-workspace model selection handlers. Not yet done.
 - `management/directory.rs`: workspace, user, group-mapping and cost-centre handlers. Not yet done; one module per resource is the cut.
 - `management/governance/policies.rs`: limit and budget types, layered policy storage and the policy handlers. Not yet done.
 - `management/resources.rs`: the transaction helpers every management module calls (`platform_write`, `platform_read_tx`, workspace access) together with provider, deployment and model handlers. Not yet done; the shared helpers have the most callers, so that cut touches the most paths.
-- `providers/openai.rs`: the OpenAI adapter with the chat wire decoder and the SSE stream decoder, 66 lines over the limit. Not yet done.
-- `telemetry.rs`: the OTLP trace recorder, alias registry, exporter and worker, 90 lines over. Not yet done.
+- `telemetry.rs`: the OTLP trace recorder, alias registry, exporter and worker. Not yet done.
 
 The test also reads the raw text of the list and fails when a key is written twice in one section. `JSON.parse` would keep the last one and say nothing.
 
@@ -522,7 +520,7 @@ Commands, from the repository root: `LIB` is `cargo test -p open-model-gateway -
 | Real OIDC and provider acceptance is opt-in; no paid requests, example credentials or production privilege relaxation in automated tests | Partial | `LIB source_rules::live_tests` checks gateway `tests/*_live.rs` test attributes with `syn`, including cfg-disabled declarations and test attributes nested in `cfg_attr`. Explicit named imports, renamed module prefixes, and chains of named re-exports of `test` supply additional attribute names for the same ignore check. A value alias named `ignore` leaves the built-in ignore attribute available. An ignore may be unconditional or guarded by matching predicates. Before executing a shard, `.github/scripts/rust-shards.mjs` requires every libtest entry discovered in a Cargo integration target sourced from `tests/*_live.rs` to appear in its ignored listing. The GitHub special job first checks both dedicated integration targets against their exact repository source paths in Cargo metadata. The Spark integration runner checks Cargo source paths and ignored listings before executing each live target and checks the dedicated runtime-privilege target’s source before its ignored run. Both ordinary runtime-privilege runs check the ignored inventory before executing any runtime-privilege tests. Spark also checks the two dedicated library probes before ordinary or filtered library execution. GitHub and Spark select the five ACL probes and two dedicated library probes individually by exact name, verify ignored-test inventory before execution and require one passing result per invocation. Both runners have synthetic refusal fixtures. `npm run test:supply-chain` checks credential inputs to Cargo jobs, including test shards, as described in [Cargo workflow inputs](#cargo-workflow-inputs). [Secret scanning](#secret-scanning) | Macro-generated cases are covered only for harness configurations inventoried by CI or Spark. Conditional ignore matching and recognition of imported attribute names are syntactic. Review live calls outside these targets, runtime credential sources, operator opt-in gates, real OIDC and production privileges |
 | Comments state invariants, not review history (AGENTS.md, Execution cadence step 5) | Partial | `LIB source_rules::review_history` scans Rust files in `apps/gateway/src`, and `npm run test:web` runs `apps/web/src/lib/review-history.test.ts` over JavaScript and TypeScript sources in `apps/web/src`. Both include test sources (#647) and reject comments matching the shared patterns below. | Review history outside the listed patterns or source directories, and whether comments explain the behavior clearly |
 
-Candidates not yet checks (each could be one): a new column storing a secret (a migration scan for secret-looking column names); the ignore entries for `.local/` as a test.
+Candidates not yet checks: none remain from the earlier list. The migration scan for secret-looking column names and the `.local/` ignore and build-context test are now the "Never store plaintext upstream credentials" and `deploy/staging` rows above.
 
 #### Governance lock SQL
 
@@ -635,177 +633,15 @@ The journey signs in each persona through real signed OIDC: the unentitled user 
 
 `OMG_BROWSER_SKIP_BUILD=1` reuses existing builds; `OMG_BROWSER_GATEWAY_BIN` / `OMG_BROWSER_WEB_DIR` select other builds. Failures leave traces and screenshots of the disposable stack in `target/browser-tests/` and the gateway log in `target/browser-tests/gateway.log`.
 
-## Single-enterprise rebuild — current evidence
-
-The organization-free rebuild uses fresh enterprise migrations. Existing installations and the legacy demo were not reset, migrated or reseeded. The current local demo is `gateway_enterprise_demo` on loopback PostgreSQL 54349, served by an explicitly verified restricted runtime role; 54339 is the separate disposable regression cluster.
-
-Current integrated validation passed formatting, strict workspace/all-target/all-feature Clippy, Rust build, **291 Rust checks including the separately invoked runtime ACL rollback probe**, frontend typecheck, **477 frontend tests**, isolated SPA build, container/staging helpers and the guarded runtime-provisioning tests. The served SPA is that verified 477-test build, promoted only after the gateway was stopped; prior builds are preserved privately.
-
-Fresh signed-OIDC browser passes exercised Admin, Auditor, Alex, Blair and unentitled accounts. Checks covered actual versus global membership, private credential boundaries, direct user details, own key rotation/revocation, service-account disable/non-resurrection, six-decimal policy values, zero-data CSV and desktop/390px navigation. Browser review found and drove fixes for pristine empty replacement creation, corrected-input validation retries, and unentitled callback UX. Parent retests confirmed price retry/publication with immutable prior versions, direct empty catalog replacement, readable deployment labels and friendly denied login with `/me` remaining 401. Pristine settings now refresh after a server-side reset without overwriting edited drafts (confirmed in the browser). A freshly issued inherited key returned 200 from `/v1/models`, 401 against `/api/v1/me`, and 401 after revocation; a browser session alone returned 401 for inference. The test-only Acceptance Project was disabled afterwards; its configuration endpoints then return 404. The all-blank replacement-policy path is covered by component and governance tests; its browser attempt was inconclusive because automation did not clear the numeric inputs.
-
-No paid/provider inference, production IdP changes, fabricated usage/ledger data, remote CI, container deployment, accessibility certification or production-readiness claim is implied. Browser evidence remains private under `.local/enterprise-rebuild/`.
-
-## Multimodal increment and OpenRouter (2026-10-08)
-
-Added Grounded-style model setup (Connections \u2192 Models with routes, readiness and pill-tab record pages), People/Records restyle, OpenRouter provider, OpenRouter-style v3 price lines with public-catalog import, and new workloads: `/v1/images/generations`, `/v1/audio/transcriptions`, `/v1/audio/speech`, `/v1/rerank`, `/v1/systemone`. Migrations 0002 and 0003 were applied explicitly to the fresh demo database only; runtime grants were reapplied and verified.
-
-Integrated gates: fmt, strict Clippy, **458 Rust checks** (disposable PostgreSQL, including the runtime ACL rollback probe), **572 frontend tests**, typecheck and isolated SPA build. Live, user-authorized, capped tests used cheap models through real adapters and the running gateway: OpenAI `gpt-6-luna` (Chat, Responses incl. opaque reasoning items), `gpt-image-1-mini`, `whisper-1`, `tts-1`; Anthropic `claude-haiku-5-5`; OpenRouter GLM 5.3 Flash, Nemotron embed/rerank, Clef Flash (System One), MAI-Voice-2-Flash. Recorded costs matched usage \u00d7 configured rates exactly; total live spend across runs was well under $0.05. Reports: `.local/enterprise-rebuild/{live-acceptance,openrouter-live,images-live,audio-live,multimodal-acceptance}-report*.md`.
-
-Known limits: OpenRouter images and transcription are mock-verified only (account has no purchased credit, upstream 402); OpenRouter `:free` models are blocked while the server data-collection policy is `deny`; provider-reported cost is stored as evidence, never the charge; video, realtime audio and asynchronous jobs remain unimplemented.
-
-## Archived pre-rebuild verification
-
-**Everything below describes the superseded multi-organization implementation and historical test runs. It is not current rebuild acceptance, and its old demo/migration reproduction commands must not be used as enterprise upgrade instructions.**
-
-## Organization-settings sidebar regression
-
-Fixed Organization settings dropping the workspace navigation. Sidebar links and jump search now retain the selected workspace within the same organization; the main settings route, breadcrumbs, permissions, and data remain organization-scoped. Workspace context is revalidated against fresh session inventory, isolated by user/organization, and cleared on logout. Missing explicit scopes still do not fall back.
-
-Frontend typecheck, **295 tests**, and the production build passed. Read-only browser checks as the existing demo Organization Admin verified Product → Organization settings retains all six sidebar links, reload preserves Product, Members tab navigation retains focus/sidebar links, and API keys returns to Product. No demo configuration, membership, keys, or provider traffic was changed.
-
-## Grounded-inspired dashboard refresh
-
-Passed formatting, strict all-target/all-feature Clippy, **239 Rust tests** with disposable SQLx databases, and the separately invoked **runtime ACL rollback probe**. Frontend typecheck, **287 unit/source-render tests**, the production Vite build, Rust build, demo issuer tests, container-entrypoint tests, staging/helper tests, and diff checks passed. Catalog tests include redacted direct lookups, live operator revocation, literal search beyond the first 200 records, and filtering before pagination. Session tests cover actual versus inherited membership, human-key eligibility, personal privacy, and existing policy authority. No new runtime grants or migrations were necessary; explicit catalog/session read probes exercise the existing ACLs. Bitop component sources and the CLI lock file are unchanged.
-
-Browser acceptance used the compiled SPA, actual PostgreSQL/session middleware, the opt-in signed test OIDC issuer, and a disposable copy of the demo database. One fixture identity was exercised through controlled platform-operator, organization-admin, shared-workspace-admin, and member role changes. Checks covered:
-
-- Platform-only Admin and contextual organization/workspace settings; inherited authority versus direct membership; service-only issuance for an operator without membership, and successful human-key issuance for a direct shared member.
-- Model/provider/deployment detail links, direct missing-record handling without writable child panels, catalog search/status URLs, model/provider-prefilled deployment forms, and disabled-by-default creation.
-- URL-backed resource and nested policy tabs, selected-tab focus, read-only member limits, legacy scoped-admin bookmarks, unauthorized Admin, and unknown paths.
-- Dirty-form Keep editing/Discard behavior. The browser pass found and fixed asynchronous deployment creation losing its opener; dismissing now returns focus to Create deployment.
-- One-time key display without printing/copying the token, followed by browser Back removing the dialog and secret. The disposable key selected No models; no inference was sent.
-- Owner-personal creation/visibility and absence of sharing controls; search Escape focus restoration; 390px settings/catalog layouts without horizontal document overflow.
-
-The browser session, issuer, gateway, and disposable database were removed. The original demo retained **4 users, 6 workspaces, 8 keys, 0 revoked keys, 4 price versions, 0 executions, and 0 ledger rows**. A private local backup remains outside the build context. No provider calls, staging deployment, enterprise-SSO acceptance, or new axe scan were performed. These manual browser checks are not a committed automated end-to-end gate; full paginated session inventory and on-demand selectors remain separate roadmap work.
-
-## Prior Bitop source refresh
-
-Refreshed the changed Button and CommandPalette sources and preserved the checked search-contrast composition patch. The source now supplies an MIT notice; it is copied verbatim and recorded with the component hashes. Verified all **45** source/copied manifest entries (44 component/support files plus LICENSE). TypeScript, **135 frontend tests**, and the production build passed.
-
-Signed-OIDC browser checks verified that a search navigation focuses the destination heading despite the scope-keyed shell remount, while Escape restores the search opener. Scope-keyed action-dialog teardown remains intact. Governance still uses pill tabs and opens the demo budget as `5.00` USD with a decimal keyboard hint. Sampled axe WCAG2 A/AA checks reported zero violations and the existing keyboard-glyph manual contrast flag. No policy, price, or provider configuration was changed during verification.
-
-## Prior pill tabs and US-dollar inputs
-
-Passed TypeScript, **131 frontend tests**, and the production Vite build. Governance now uses the vendored Bitop pill tabs for scope and detail selection instead of stacked policy panels. Budget and price forms accept USD decimal strings, convert exactly with BigInt, and preserve the existing micro-USD API contract. Tests cover prefills, exact roundtrips, ceiling comparisons, int64 input/reservation boundaries, meaningful subcent precision, and read-only aggregate totals beyond one int64 ledger entry. Verified all **44** vendored file hashes against the provenance manifest.
-
-Signed-OIDC browser checks confirmed workspace-first governance, arrow-key focus plus Enter activation, one visible policy panel, organization/platform/local detail switching, and API-key policy selection. Organization Admin's budget opens as `50.00`; `50.000001` was rejected against the $50 inherited ceiling and seven-plus decimal places were rejected without rounding or saving. Platform pricing forms show USD per million tokens. Alex sees only Workspace/API keys scope tabs, not organization administration. At 390px there was no horizontal document overflow or browser local/session storage. Sampled axe WCAG2 A/AA checks reported zero violations and the existing keyboard-glyph manual contrast flag. No budgets or prices were changed/published during this browser pass.
-
-## Prior admin selector and organization-limit clarity
-
-Passed TypeScript, **123 frontend tests**, production Vite build, **12 governance API database tests**, and the HTTP inference regression enforcing one platform ceiling across team/project/personal traffic. No backend behavior or persisted limits changed in this UI refinement.
-
-Signed-OIDC browser checks verified Platform → organization → Platform round trips with child URL parameters cleared, and returning to Platform from Workspace mode. Alex's Admin entry now opens Product directly; the Admin selector contains only managed Product/Research scopes, and the sidebar no longer presents an Organization administration section. Switching to Research opens project administration. Organization Admin sees the renamed Organization limits screen with platform maximums, additional local limits, and effective caps; no workspace-selection prompt. A local 121-attempt/minute value was rejected against the platform's 120 maximum without saving. At 390px there was no document overflow or local/session storage; sampled axe WCAG2 A/AA checks had zero violations and the existing keyboard-glyph manual contrast flag. No demo records were changed by this browser run.
-
-## Prior platform-owned catalog, delegated limits, and Projects
-
-Passed: **219 Rust tests** (196 library, 2 CLI, 9 database, 8 inference, 3 catalog-migration integration, 1 SDK), strict all-target/all-feature Clippy, formatting and Rust build; **115 frontend tests**, TypeScript and production Vite build; **4 demo issuer tests**. New tests cover shared global deployments with distinct organization aliases/entitlements, preservation of immutable history during migration, live grant/credential revalidation, aggregate platform ceilings across team/project/personal scopes, separate platform/local policy authority, project parity, and legacy infrastructure-route rejection.
-
-A separate read-only review found that a delegated admin could erase an explicit local cap when a tighter parent temporarily masked it. The corrected check compares durable local values, not current effective values. A regression exercises workspace/key caps across parent lowering and later raising. Personal model-grant listings now include owner-only individual grants, identify their source, and never imply that deleting a workspace grant also deletes an individual grant.
-
-The existing `gateway_demo` was backed up before applying migrations 0007/0008. Migration retained its four users, eight keys, five original workspaces, four price versions and accounting history. No reseeding/reset was performed. Browser verification then created the new **Research** project through the Organization Admin UI, added Alex as project admin and Blair as member, delegated the existing `demo/fast` entitlement, and saved a 10-attempt/minute cap which Alex tightened to 8. Existing Product/personal memberships, permissions and limits were not changed.
-
-Real signed OIDC browser checks verified:
-
-- Platform model/provider/deployment configuration and pricing/routing navigation are available without an organization URL/context; organization assignment/ceiling management uses an explicit consumer selection. Providers omit credential references. Platform sidebar remains flat, without a separate Organization section.
-- Organization Admin sees assigned models, Teams/Projects, memberships and local policy controls, not infrastructure setup. Global catalog/project/ceiling endpoints and old organization provider endpoints return 403; assigned catalog returns 200.
-- A new project's unset limits display shared parent allowance and inherited platform/org ceilings. A 121-attempt limit was rejected against the 120 parent; saving 10 worked. Alex could read project membership and tighten to 8, but could not clear the explicit cap (403), read org members, or use global project administration.
-- Blair has project membership, read-only governance and granted-model visibility, but no Admin link, policy-edit control or project-member administration. Only Blair's own personal workspace appears in the session.
-- Local/session storage remained empty; no real provider traffic or fabricated usage was generated. The sidebar now collapses when resizing into a narrow viewport; both fresh mobile load and desktop-to-390px resize had no document overflow. Sampled 390px project governance axe WCAG2 A/AA scan had zero violations, with a keyboard glyph flagged for manual contrast review. These are bounded checks, not accessibility certification.
-
-The demo remains on http://127.0.0.1:3000 with disabled upstream connections/deployments. Production cloud/IdP acceptance, load testing and financial invoicing remain outside this verification.
-
-## Prior demo personas, platform navigation, and jump search
-
-Passed: **191 Rust tests** (172 library, 2 CLI, 9 database, 7 inference, 1 SDK), strict all-target/all-feature Clippy, formatting, Rust build, **100 frontend tests**, typecheck/production Vite build, and **4 demo issuer tests**. The Bitop refresh tracks 42 files, including a reproducible popup className composition hook for scoped search contrast.
-
-The existing local `gateway_demo` was upgraded with `bootstrap-demo --add-missing-personas`, adding only the missing Organization Admin identity/memberships and its new fixtures. Existing account privileges, edits, revoked keys, catalog and history were not reset. The issuer and gateway were restarted together. Tests cover fresh four-persona roles, guarded additive upgrades, existing-email collisions, concurrency, rollback, and no revival/adoption of existing users.
-
-Browser verification used real signed OIDC login/logout for all four personas. Platform Admin sees Organizations / Teams / Users under Platform with no separate Organization section. The cross-organization Teams directory, organization filter and creation form's parent-organization selection worked; no extra live demo team was created. Organization Admin could read organization/team membership but received 403 for both platform directories. Alex could read team membership but received 403 for organization membership and both platform directories. Blair had no Admin portal and received 403 for all four administrative endpoints. Each non-platform persona's session contained only one personal workspace.
-
-Header search was checked by click and ⌘K, filtering, Enter navigation to Users/Product, an unauthorized Users search with no results as Alex, Escape, focus trapping and return to the trigger. ARIA controls/active-descendant IDs resolved to real elements. The full-width footer was absent, storage remained empty, and the 390px layout had no document overflow. Overflowing mobile tables became labelled, keyboard-focusable scroll regions. Settled-dialog axe WCAG2 A/AA checks had zero violations after contrast correction; remaining manual-review flags concerned Base UI focus guards/ARIA relationships, keyboard glyphs and clipped/off-screen table content. This is sampled verification, not comprehensive accessibility certification.
-
-## Prior hierarchy administration checks
-
-Formatting, strict all-target/all-feature Clippy, Rust build, **181 Rust tests**, frontend typecheck, **92 frontend tests**, and the production Vite build passed.
-
-New coverage includes platform-user directory authorization/projections, scoped organization/team pagination, personal-workspace exclusion, audited renames, concurrent privilege changes, and rechecking organization/team creation authority. Frontend coverage verifies hierarchy pages, permission-specific creation actions, an existing-resources-only selector, platform views without implicit organization context, and upward navigation clearing lower scopes.
-
-A real signed-OIDC browser run against disposable `gateway_hierarchy_smoke` verified an operator with no organizations entering Admin → Organizations, creating an organization and team from page buttons, reaching team members, renaming both resources, opening the invitation entry point, and viewing platform users. The selector showed only existing organization/personal/team entries. Both smoke processes were stopped and that database was removed; no demo/user data was modified by those creation tests.
-
-The live demo was separately checked as Alex: Admin opened the scoped Teams page, team creation and platform Users controls were absent, and the Users API returned 403. A final Operator check verified platform navigation lists Organizations/Users only until entering an organization. Desktop Teams/Users axe WCAG2 A/AA checks had zero violations/incomplete checks at the sampled full viewport. Mobile Users had zero violations, with off-screen table timestamp columns flagged for manual contrast review; horizontal table scrolling remains intentional. The sampled 390px layout had no document overflow, and local/session storage were empty.
-
-## Prior governance, Bitop dashboard, and local-demo checks
-
-The integrated checkout passed formatting, strict all-target/all-feature Clippy, Rust build, and **170 Rust tests** (152 library, 1 CLI guard, 9 database, 7 inference integration, 1 official-client SDK integration). Frontend typecheck, **80 frontend tests**, production Vite build, and **4 local-demo issuer tests** passed. All **38 vendored Bitop file hashes** match their provenance manifest. Vite reports a non-fatal approximately 582 kB JavaScript chunk-size warning.
-
-New regression coverage includes distributed quota races, hierarchical limits, pinned prices, unknown/partial usage holds, legacy unpriced history, UTC cycles, reconciliation authorization under lock, retention preserving accounting, key-rotation policy/consumption lineage, cached-target drift at admission, per-attempt failover accounting, required-residency filtering, and deadline cancellation/capacity release without poisoning passive health.
-
-Fresh browser checks used the compiled SPA and actual PostgreSQL/session middleware:
-
-- An isolated `gateway_governance_smoke` database exercised signed OIDC login, organization creation, and saving a workspace quota/budget policy. Its gateway/issuer were stopped and its database removed.
-- The explicitly requested local demo on **127.0.0.1:3000** uses the separate **gateway_demo** database. The account picker, Operator → Alex → Blair sign-ins and logout transitions were exercised through real PKCE/nonce-bound signed OIDC callbacks.
-- Operator pricing versions and price form, model/deployment routing controls, saving a default routing policy, unknown passive health, and empty cost summaries were inspected. Alex could select Product and see team administration, without the organization Admin portal; Blair likewise had no Admin portal.
-- Sampled picker, governance page, price dialog, desktop Costs and mobile overview returned **zero axe WCAG2 A/AA violations**. Mobile document width matched the 390px viewport. Local/session storage and lingering secret-field counts were zero at the sampled signed-in state.
-- Demo provider connections/deployments remain disabled. No provider requests, fabricated usage/costs, or real enterprise credentials were used. The demo is deliberately left running for exploration; see [local-demo.md](local-demo.md).
-
-These are bounded smoke checks, not exhaustive browser coverage. The demo issuer's browser flow additionally checks its cross-origin callback CSP allowance and Origin-preserving referrer policy; unit tests cover host/redirect/origin/account rejection, signatures, PKCE, and code reuse.
-
-## Prior milestones 1–3 baseline
-
-### Automated checks
-
-The integrated checkout passed:
-
-- `cargo fmt --all -- --check`
-- `cargo clippy --workspace --all-targets --all-features -- -D warnings`
-- `cargo test --workspace --all-features` with PostgreSQL: **114 tests** (99 library, 9 database, 5 inference integration, 1 official-client SDK integration).
-- `npm run typecheck:web`, `npm run test:web`: **56 tests**, and `npm run build:web`.
-- `cargo build -p open-model-gateway`.
-
-The SDK test runs current locked OpenAI/Anthropic JavaScript clients against an actual gateway HTTP server and a deterministic fixture adapter. It checks Chat, Responses, and Messages JSON responses and streaming helpers (`finalResponse`, `finalMessage`). It does not contact providers.
-
-Database tests exercise real migrations, tenant-scoped constraints, session/CSRF rules, invitations, owner protections, human/service-account keys, and concurrent lifecycle changes. Regression tests cover key-creation/removal races, concurrent ownership changes and invitation acceptance, stale ownership insertion, and personal model policy across existing/future workspaces.
-
-A separate read-only code review found the stale workspace-owner insertion race; ownership insertion now uses the same parent-lock ordering and authority recheck as role updates.
-
-## Browser smoke
-
-A separate gateway used an isolated `gateway_browser_smoke` PostgreSQL database and the compiled SPA on loopback port 18081. The test-only issuer at 18082 generated an RSA key, signed nonce-bound ID tokens, and validated PKCE. The smoke exercised the real callback/session middleware, not an injected browser session or mocked management API.
-
-Verified through browser interactions:
-
-1. OIDC login as an explicitly CLI-provisioned fixture operator.
-2. Create organization and team workspace; navigate between management screens.
-3. Create model alias and enable organization-wide personal access.
-4. Create, rotate and revoke a key; dismiss one-time disclosures without logging/copying their values.
-5. Create a team service account.
-6. Missing CSRF returns 403; no session plus an inference-style Bearer header returns 401.
-7. Sign out; the next `/me` request returns 401.
-8. No local/session storage entries; no token field remains after disclosure closes.
-9. Desktop/mobile rendering; document width equals the 390px mobile viewport. Sampled signed-in and signed-out pages had zero axe WCAG2 A/AA violations.
-
-This is a smoke test, not exhaustive browser coverage. The fixture processes were stopped and the isolated database removed. No live SSO, cloud credential chain, paid inference, or production data was used.
-
-### Reproduce the local fixture
-
-`tests/oidc-smoke-issuer.mjs` is deliberately insecure **test-only** authentication for a single synthetic user. It refuses to run without `OMG_ENABLE_TEST_ISSUER=1`, binds only loopback, and accepts only client `gateway-browser-smoke` with callback `http://127.0.0.1:18081/api/v1/auth/callback`. Never register this issuer against a real deployment.
-
-Use an isolated disposable database. Build the SPA/gateway, migrate that database, and run `provision-user --email browser-smoke@example.invalid --platform-admin` against it. Start the issuer with its opt-in flag. Configure the separate gateway with:
-
-```text
-GATEWAY_ENV=development
-GATEWAY_LISTEN=127.0.0.1:18081
-GATEWAY_WEB_DIR=apps/web/dist
-GATEWAY_PUBLIC_URL=http://127.0.0.1:18081
-GATEWAY_OIDC_ISSUER=http://127.0.0.1:18082
-GATEWAY_OIDC_CLIENT_ID=gateway-browser-smoke
-```
-
-Do not set a client secret. Start the gateway, browse to port 18081, and use the sign-in link. Stop both fixtures and remove only their disposable database afterward.
+## Historical verification logs
+
+Superseded pre-rebuild (multi-organization) verification, the milestone and browser-smoke run logs, and their reproduction steps were removed from this page.
+They remain in git history; none of them is current acceptance evidence or an upgrade path.
+Current evidence lives in CI, the pull requests and the issues.
 
 ## Tests on the Spark platform (#653)
 
-`scripts/spark-test.py` runs the Rust and web suites for a **pushed** commit as a job on the Spark test platform (AGENTS.md, "Running the test suites on the cluster"). It provides additional branch verification, extra concurrency and targeted reruns without queueing behind the local build slot; the commit must be pushed before the job can fetch it. By default it is an arm64 run on 1.8 CPUs: it finds failures early and proves the suites on a second architecture. For a branch that is already pushed, GitHub CI gives the full library result fastest (four parallel shards, about 7 to 13 minutes) and is the merge gate; a Spark run never replaces green CI.
+`scripts/spark-test.py` runs the Rust and web suites for a **pushed** commit as a job on the Spark test platform (docs/spark.md, "Running the test suites on the cluster"). It provides additional branch verification, extra concurrency and targeted reruns without queueing behind the local build slot; the commit must be pushed before the job can fetch it. By default it is an arm64 run on 1.8 CPUs: it finds failures early and proves the suites on a second architecture. For a branch that is already pushed, GitHub CI gives the full library result fastest (four parallel shards, about 7 to 13 minutes) and is the merge gate; a Spark run never replaces green CI.
 
 ```sh
 python3 -I scripts/spark-test.py run <name> --ref <branch|commit|tag> --suite lib|integration|web|checks|all [--test-args "<filter>"] [--fresh] [--fast] [--summary PATH] [--log PATH] [--timeout MINUTES] [--keep] [--detach]
