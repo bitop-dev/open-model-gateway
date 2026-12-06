@@ -42,6 +42,9 @@ use crate::governance::BudgetPeriod;
 use gateway_datetime_compat::UtcInstant;
 use std::collections::BTreeMap;
 
+mod composition;
+pub(crate) use composition::{compose, platform_layers};
+
 /// One budget per period; every entry is enforced over its own window.
 pub(crate) type Budgets = BTreeMap<BudgetPeriod, i64>;
 
@@ -503,36 +506,6 @@ pub(crate) fn json_limits(l: &Limits) -> Value {
     let legacy = l.legacy();
     json!({"requests_per_minute":l.requests_per_minute,"tokens_per_minute":l.tokens_per_minute,"concurrent_requests":l.concurrent_requests,"concurrent_jobs":l.concurrent_jobs,"storage_bytes":l.storage_bytes,"key_issuances_per_holder":l.key_issuances_per_holder,"key_issuances_per_workspace":l.key_issuances_per_workspace,"monthly_budget_microusd":legacy.map(|(_,a)|a.to_string()),"budget_period":legacy.map_or("month",|(p,_)|p.as_str()),"budgets":json_budgets(&l.budgets)})
 }
-/// Rate limits and same-period budgets take the minimum. Budgets of different
-/// periods are all enforced independently.
-pub(crate) fn compose(a: &Limits, b: &Limits) -> Limits {
-    fn min(a: Option<i64>, b: Option<i64>) -> Option<i64> {
-        match (a, b) {
-            (Some(a), Some(b)) => Some(a.min(b)),
-            (a, b) => a.or(b),
-        }
-    }
-    let mut budgets = a.budgets.clone();
-    for (p, amount) in &b.budgets {
-        budgets
-            .entry(*p)
-            .and_modify(|v| *v = (*v).min(*amount))
-            .or_insert(*amount);
-    }
-    Limits {
-        requests_per_minute: min(a.requests_per_minute, b.requests_per_minute),
-        tokens_per_minute: min(a.tokens_per_minute, b.tokens_per_minute),
-        concurrent_requests: min(a.concurrent_requests, b.concurrent_requests),
-        concurrent_jobs: min(a.concurrent_jobs, b.concurrent_jobs),
-        storage_bytes: min(a.storage_bytes, b.storage_bytes),
-        key_issuances_per_holder: min(a.key_issuances_per_holder, b.key_issuances_per_holder),
-        key_issuances_per_workspace: min(
-            a.key_issuances_per_workspace,
-            b.key_issuances_per_workspace,
-        ),
-        budgets,
-    }
-}
 /// Tighten-only validation for local/key layers.
 ///
 /// Parents (`invalid`): a rate cap may not exceed any parent cap, and a budget
@@ -545,7 +518,11 @@ pub(crate) fn compose(a: &Limits, b: &Limits) -> Limits {
 ///
 /// Rejections carry a stable `error.reason` and the period/limit name, never
 /// an amount (see `POLICY_REASONS`).
-fn validate_tighten(new: &Limits, parents: &[&Limits], old: &Limits) -> Result<(), ApiError> {
+pub(crate) fn validate_tighten(
+    new: &Limits,
+    parents: &[&Limits],
+    old: &Limits,
+) -> Result<(), ApiError> {
     const RATE_NAMES: [&str; 7] = [
         "requests_per_minute",
         "tokens_per_minute",
@@ -849,7 +826,7 @@ async fn platform_tx<'a>(
 pub(crate) struct Layers {
     /// The platform layer as it applies: the override if the workspace has one,
     /// else the type default; an override's empty key issuance fields inherit the
-    /// type default (see [`inherit_issuance`]).
+    /// type default (see [`platform_layers`]).
     pub(crate) platform: Limits,
     /// The platform layer as stored: the override's own fields (empty key issuance
     /// fields stay empty), or, with no override, the type default with empty
@@ -890,22 +867,15 @@ pub(crate) async fn layers_with(
     .fetch_one(&mut **tx)
     .await?;
     let type_default = get_layer(tx, &Scope::Type(kind.clone())).await?;
-    let (platform_own, source) = if over {
+    let (override_layer, source) = if over {
         (
-            get_layer(tx, &Scope::Override(ws)).await?,
+            Some(get_layer(tx, &Scope::Override(ws)).await?),
             "workspace_override",
         )
     } else {
-        (
-            Limits {
-                key_issuances_per_holder: None,
-                key_issuances_per_workspace: None,
-                ..type_default.clone()
-            },
-            "type_default",
-        )
+        (None, "type_default")
     };
-    let platform = inherit_issuance(platform_own.clone(), &type_default);
+    let (platform, platform_own) = platform_layers(&type_default, override_layer);
     Ok(Layers {
         platform,
         platform_own,
@@ -917,20 +887,7 @@ pub(crate) async fn layers_with(
         created_at,
     })
 }
-/// A platform override's key issuance fields that are empty inherit the type
-/// default; a field it sets replaces it. (Every other limit's empty override
-/// field means no limit.) This makes a row written without the columns, by a
-/// replica that predates migration 0053, harmless: the workspace keeps its type
-/// default instead of being loosened to the 10,000 ceiling.
-fn inherit_issuance(mut platform: Limits, type_default: &Limits) -> Limits {
-    platform.key_issuances_per_holder = platform
-        .key_issuances_per_holder
-        .or(type_default.key_issuances_per_holder);
-    platform.key_issuances_per_workspace = platform
-        .key_issuances_per_workspace
-        .or(type_default.key_issuances_per_workspace);
-    platform
-}
+
 pub(crate) async fn key_limits(
     tx: &mut Transaction<'_, Postgres>,
     ws: Uuid,

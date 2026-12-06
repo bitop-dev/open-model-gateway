@@ -1,6 +1,6 @@
 //! The binary's own startup (the former container entrypoint) and its
 //! `healthcheck` subcommand, run as a process with a clean environment.
-//! No database, network or secrets beyond loopback fixtures.
+//! Database and network access are limited to disposable test fixtures.
 use std::{
     ffi::OsStr,
     io::{Read, Write},
@@ -29,21 +29,40 @@ impl Fixture {
     }
 
     /// Never inherit the developer's environment or load the repository `.env`.
+    fn command(&self, args: &[&str]) -> Command {
+        let mut command = Command::new(BINARY);
+        command
+            .args(args)
+            .env_clear()
+            .env("GATEWAY_ENV_FILE", self.secret("empty.env", ""))
+            .current_dir(self.dir.path());
+        command
+    }
+
     fn run<I, K, V>(&self, args: &[&str], env: I) -> Output
     where
         I: IntoIterator<Item = (K, V)>,
         K: AsRef<OsStr>,
         V: AsRef<OsStr>,
     {
-        let empty_env_file = self.secret("empty.env", "");
-        Command::new(BINARY)
-            .args(args)
-            .env_clear()
-            .env("GATEWAY_ENV_FILE", empty_env_file)
-            .envs(env)
-            .current_dir(self.dir.path())
-            .output()
-            .unwrap()
+        self.command(args).envs(env).output().unwrap()
+    }
+
+    #[cfg(feature = "integration-tests")]
+    fn serve(&self, pool: &sqlx::PgPool) -> tokio::process::Command {
+        use sqlx::ConnectOptions;
+
+        let mut command = tokio::process::Command::from(self.command(&["serve"]));
+        command
+            .env(
+                "DATABASE_URL",
+                pool.connect_options().to_url_lossy().as_str(),
+            )
+            .env("GATEWAY_DATABASE_MAX_CONNECTIONS", "4")
+            .env("GATEWAY_ENV", "development")
+            .env("GATEWAY_LISTEN", "127.0.0.1:0")
+            .kill_on_drop(true);
+        command
     }
 }
 
@@ -264,6 +283,107 @@ fn imports_a_file_secret_into_configuration() {
     );
     assert!(!stderr.contains("DATABASE_URL is required"));
     assert!(!stderr.contains("password-sensitive"));
+}
+
+#[cfg(feature = "integration-tests")]
+#[sqlx::test(migrations = "./enterprise_migrations")]
+async fn serve_refuses_an_invalid_web_distribution(pool: sqlx::PgPool) {
+    use std::time::Duration;
+
+    let f = Fixture::new();
+    let missing = f.dir.path().join("missing");
+    let file = f.secret("regular-file", "");
+    for (path, error) in [
+        (missing.as_path(), "GATEWAY_WEB_DIR does not exist"),
+        (file.as_path(), "GATEWAY_WEB_DIR must be a directory"),
+        (f.dir.path(), "GATEWAY_WEB_DIR must contain index.html"),
+    ] {
+        let mut command = f.serve(&pool);
+        command.env("GATEWAY_WEB_DIR", path);
+        let output = tokio::time::timeout(Duration::from_secs(60), command.output())
+            .await
+            .expect("serve must refuse the configured distribution")
+            .unwrap();
+        assert_eq!(output.status.code(), Some(1), "{path:?}");
+        let stderr = text(&output.stderr);
+        assert!(stderr.contains(error), "{path:?}: {stderr}");
+        assert!(!stderr.contains("gateway listening"), "{path:?}: {stderr}");
+    }
+}
+
+#[cfg(feature = "integration-tests")]
+#[sqlx::test(migrations = "./enterprise_migrations")]
+async fn serve_with_web_dir_unset_returns_only_api_responses(pool: sqlx::PgPool) {
+    use std::{net::SocketAddr, process::Stdio, time::Duration};
+    use tokio::{
+        io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
+        net::TcpStream,
+    };
+
+    let f = Fixture::new();
+    let mut child = f
+        .serve(&pool)
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut lines = BufReader::new(child.stderr.take().unwrap()).lines();
+    let address = tokio::time::timeout(Duration::from_secs(60), async {
+        let mut last = String::new();
+        while let Some(line) = lines.next_line().await.unwrap() {
+            if let Ok(event) = serde_json::from_str::<serde_json::Value>(&line)
+                && event["fields"]["message"] == "gateway listening"
+            {
+                return event["fields"]["address"]
+                    .as_str()
+                    .unwrap()
+                    .parse::<SocketAddr>()
+                    .unwrap();
+            }
+            last = line;
+        }
+        panic!("serve exited before listening: {last}");
+    })
+    .await
+    .expect("serve must start in API-only mode");
+    assert!(address.ip().is_loopback(), "{address}");
+
+    for (path, expected) in [
+        ("/", "404"),
+        ("/workspaces/example", "404"),
+        ("/v1/models", "401"),
+        ("/health/live", "200"),
+    ] {
+        let response = tokio::time::timeout(Duration::from_secs(15), async {
+            #[expect(
+                clippy::disallowed_methods,
+                reason = "the test connects to its own verified loopback listener"
+            )]
+            let mut stream = TcpStream::connect(address).await.unwrap();
+            let request = format!(
+                "GET {path} HTTP/1.1\r\nHost: {address}\r\nAccept: text/html\r\nConnection: close\r\n\r\n",
+            );
+            stream.write_all(request.as_bytes()).await.unwrap();
+            let mut response = String::new();
+            stream.read_to_string(&mut response).await.unwrap();
+            response
+        })
+        .await
+        .unwrap();
+        let (headers, _) = response.split_once("\r\n\r\n").unwrap();
+        assert_eq!(
+            headers.split_ascii_whitespace().nth(1),
+            Some(expected),
+            "{path}"
+        );
+        assert!(
+            headers
+                .lines()
+                .any(|line| line.eq_ignore_ascii_case("content-type: application/json")),
+            "{path}: {headers}"
+        );
+    }
+    child.kill().await.unwrap();
 }
 
 #[test]

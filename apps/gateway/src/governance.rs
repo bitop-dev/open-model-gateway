@@ -267,6 +267,8 @@ pub mod jobs;
 pub mod locks;
 /// Budget periods and the applicable policy and budget rows.
 mod policy;
+#[cfg(test)]
+mod policy_property_tests;
 pub mod pressure;
 /// Price versions, bounds and cost arithmetic.
 mod pricing;

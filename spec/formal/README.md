@@ -11,8 +11,11 @@ spec/formal/check.sh            # everything (about 9 minutes); or: safety wide 
 TLA_WORK=/path spec/formal/check.sh safety   # where the jar and TLC state live (default ~/.cache/omg-formal)
 ```
 
+The Formal model workflow runs `safety`, `lease`, `mutations` and `witnesses`
+on relevant pull requests and main pushes. Run `wide` locally for the larger state space.
+
 Needs `docker`, `curl` and `timeout`. TLC runs in
-`eclipse-temurin@sha256:18bb4a91a3dea3f03ee31d3755af34dfb40f904fc77ab56cdc2f092e32fff9c2` with
+`mirror.gcr.io/library/eclipse-temurin@sha256:18bb4a91a3dea3f03ee31d3755af34dfb40f904fc77ab56cdc2f092e32fff9c2` with
 `--network none`, `-m 3g`, `--pids-limit`, `--read-only`, `--cap-drop ALL`,
 `no-new-privileges`, a wall-clock `timeout` (`TLC_TIMEOUT`, default 20 minutes per run) and
 read-only mounts for specs and tools. TLC writes its state under `$TLA_WORK/state` and has a
@@ -302,7 +305,8 @@ money.
 
 ## 7. CI decision
 
-**Run the citation check in the existing CI rules suite. Keep full TLC runs for design review (#642).**
+The CI rules suite checks citations. The path-filtered Formal model workflow checks a focused
+set of TLC scenarios. Run the full suite for changes to the model's design.
 
 * Value: it states invariants 1 to 5 precisely, ties each to a guard, shows which layers hold
   `settled` final (several independent ones; no single one is needed in the model), shows the
@@ -317,8 +321,6 @@ money.
   alone explored 4,633,130 priced states in 169 seconds and 4,552,502 free-price states in
   210 seconds on the #642 amd64 run. All 44 checks gave their expected result in 8 min 43 s
   including setup. The pinned image occupies 116 MB on that host.
-* If the models start changing frequently, a dedicated CI job would need `contents: read`,
-  no write credentials, and a digest-pinned image. Setup needs network access to pull that
-  image and fetch the versioned jar through `.github/scripts/fetch-verified.sh`, with the URL
-  and SHA-256 literals in the workflow. Run TLC itself with `--network none`, read-only inputs
-  and the resource limits in `check.sh`.
+* The workflow uses `contents: read` and leaves checkout credentials out of the workspace.
+  Setup pulls the digest-pinned mirror image and fetches the versioned, checksum-pinned jar.
+  TLC runs with networking disabled, read-only inputs and the resource limits in `check.sh`.
