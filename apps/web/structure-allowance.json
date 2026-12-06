@@ -1,0 +1,9 @@
+{
+  "limit": 500,
+  "files": {
+    "src/lib/pricing.ts": 539
+  },
+  "baseline": {
+    "src/lib/pricing.ts": 539
+  }
+}

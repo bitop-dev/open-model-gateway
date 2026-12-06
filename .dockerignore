@@ -50,6 +50,8 @@
 !apps/web/src/**
 !apps/web/public/
 !apps/web/public/**
+!apps/web/test-support/
+!apps/web/test-support/**
 
 # Defense in depth inside allowed source trees. No environment files (including
 # examples) are needed to build or run this image.
