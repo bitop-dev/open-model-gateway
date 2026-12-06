@@ -6,8 +6,8 @@ the Spark kubeconfig explicitly to every kubectl call, refuses to run unless tha
 and names the Spark server (the checks of scripts/spark-env.py, which it loads), runs every
 tool with a scrubbed environment, and only ever touches the two namespaces
 <base>-omg-test-s1 and <base>-omg-test-s2, and only when they carry the label
-app.kubernetes.io/managed-by=omg-spark-test that this tool puts on them. See AGENTS.md
-"Running a branch on the cluster".
+app.kubernetes.io/managed-by=omg-spark-test that this tool puts on them. See docs/spark.md
+"Running the test suites on the cluster".
 
   run <name> --ref <branch|commit|tag> --suite lib|integration|web|checks|all
                                               start a run, wait for it, print the result
@@ -609,7 +609,7 @@ class SparkTest:
             try:
                 return self.runner(command, stdin=stdin, capture=capture)
             except SparkError as error:
-                # After namespaces were deleted, creating objects fails for about two minutes (AGENTS.md); it is not an error.
+                # After namespaces were deleted, creating objects fails for about two minutes (docs/spark.md); it is not an error.
                 if "QuantityLedger" not in str(error) or "not initialized" not in str(error) or attempt == LEDGER_RETRIES:
                     raise
                 self.sleep(LEDGER_WAIT_SECONDS)

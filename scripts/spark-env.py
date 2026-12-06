@@ -5,7 +5,7 @@ TEST ONLY. Plain kubectl on a developer machine may target production, so this s
 passes the Spark kubeconfig explicitly to every kubectl and helm call, refuses to run
 unless that file exists and names the Spark server, runs every tool with a scrubbed
 environment, and only ever creates, targets or deletes namespaces named
-<base>-omg-<name>. See AGENTS.md "Running a branch on the cluster".
+<base>-omg-<name>. See docs/spark.md "Running a branch on the cluster".
 
   up <name> --ref <branch|commit|release tag> [--mode demo|replicas]
                                                 create the environment (demo: about a minute)
