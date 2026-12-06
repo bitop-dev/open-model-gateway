@@ -9,14 +9,20 @@ mod free_price;
 mod holds;
 mod policies;
 mod usage_batch;
+#[cfg(test)]
+pub(crate) use policies::Limits;
+#[cfg(not(test))]
+pub(super) use policies::Limits;
 #[cfg(all(test, feature = "integration-tests"))]
 pub(crate) use policies::budgets_parse;
 pub(super) use policies::{
-    BudgetInput, Limits, MAX_KEY_ISSUANCES, check_initial_key_limits, initial_key_limits,
-    json_budgets, json_limits, key_limits, layers_with, lineage, lineage_budget_windows,
+    BudgetInput, MAX_KEY_ISSUANCES, check_initial_key_limits, initial_key_limits, json_budgets,
+    json_limits, key_limits, layers_with, lineage, lineage_budget_windows,
     store_initial_key_limits,
 };
 pub(crate) use policies::{apply_template_limits, template_limits_valid};
+#[cfg(test)]
+pub(crate) use policies::{compose, platform_layers, validate_tighten};
 #[cfg(all(test, feature = "integration-tests"))]
 pub(crate) use prices::batch_meters_refused;
 pub(super) use usage_batch::{key_usage_batch, workspace_budget_windows_batch};

@@ -171,6 +171,32 @@ mod tests {
         assert!(WebAssets::load(&directory.path().join("file")).is_err());
     }
 
+    #[tokio::test]
+    async fn router_without_web_assets_serves_only_api_routes() {
+        let pool = PgPoolOptions::new()
+            .connect_lazy("postgres://unused:unused@127.0.0.1:1/unused")
+            .unwrap();
+        let app = router_with_web(Store::new(pool), None);
+        for (path, expected) in [
+            ("/", StatusCode::NOT_FOUND),
+            ("/workspaces/example", StatusCode::NOT_FOUND),
+            ("/v1/models", StatusCode::UNAUTHORIZED),
+            ("/health/live", StatusCode::OK),
+        ] {
+            let response = app
+                .clone()
+                .oneshot(request(path, Method::GET, "text/html"))
+                .await
+                .unwrap();
+            assert_eq!(response.status(), expected, "{path}");
+            assert_eq!(
+                response.headers()[header::CONTENT_TYPE],
+                "application/json",
+                "{path}"
+            );
+        }
+    }
+
     /// #142: a strict Content-Security-Policy on the SPA, a locked-down one on
     /// everything else, and no framing, sniffing or referrers anywhere.
     #[tokio::test]

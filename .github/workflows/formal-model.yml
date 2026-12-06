@@ -1,0 +1,35 @@
+name: Formal model
+
+on:
+  pull_request:
+    paths:
+      - 'spec/formal/**'
+      - '.github/workflows/formal-model.yml'
+      - '.github/scripts/fetch-verified.sh'
+  push:
+    branches: [main]
+    paths:
+      - 'spec/formal/**'
+      - '.github/workflows/formal-model.yml'
+      - '.github/scripts/fetch-verified.sh'
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event_name == 'pull_request' && format('pr-{0}', github.event.pull_request.number) || format('run-{0}', github.run_id) }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: spec/formal/check.sh safety
+      - run: spec/formal/check.sh lease
+      - run: spec/formal/check.sh mutations
+      - run: spec/formal/check.sh witnesses
