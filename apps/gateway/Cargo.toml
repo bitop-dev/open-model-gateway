@@ -49,7 +49,7 @@ dotenvy = "0.15"
 hex = "0.4"
 # Batch scheduling time windows (IANA zones, DST): the bundled tz database, so
 # window evaluation never depends on the host's zoneinfo.
-jiff = { version = "=1.0.2", default-features = false, features = ["std", "tzdb-bundle-always"] }
+jiff = { version = "=1.1.1", default-features = false, features = ["std", "tzdb-bundle-always"] }
 # Share Jiff's bundled data version with the report scheduler.
 jiff-tzdb = "1"
 # SMTP delivery (invitations, alerts): rustls, async, one connection per message (no pool).
@@ -59,11 +59,11 @@ lettre = { version = "=0.11.26", default-features = false, features = ["builder"
 mime = "=0.3.18"
 # Linear-time SIMD substring search for streaming multipart boundaries
 # (filestore/multipart.rs); the version regex already locks.
-memchr = "=2.8.3"
+memchr = "=2.8.4"
 percent-encoding = "2"
 # The already-locked reqwest transport's typed EOF/closed-connection errors;
 # never classify webhook retryability by attacker-controlled error text.
-hyper = { version = "=1.13.0", default-features = false }
+hyper = { version = "=1.13.1", default-features = false }
 # Prometheus/OpenMetrics exposition on the optional GATEWAY_METRICS_ADDR listener.
 prometheus-client = "=0.26.0"
 # Secrets come only from the OS CSPRNG (rand::rngs::SysRng, fallible; src/entropy.rs).
@@ -83,7 +83,7 @@ tokio = { version = "1", features = ["macros", "rt-multi-thread", "net", "signal
 # Realtime upstream WebSocket (independent of Axum's browser parser); TLS uses an
 # explicit ring-backed rustls config with webpki roots; no proxies, redirects or retries.
 tokio-tungstenite = { version = "=0.30.0", default-features = false, features = ["connect", "handshake", "rustls-tls-webpki-roots"] }
-rustls = { version = "=0.23.46", default-features = false, features = ["ring", "std", "tls12"] }
+rustls = { version = "=0.23.48", default-features = false, features = ["ring", "std", "tls12"] }
 webpki-roots = "=1.0.12"
 # Audit export over syslog/TLS (#107): the same ring-backed rustls, no new TLS stack.
 tokio-rustls = { version = "=0.26.6", default-features = false, features = ["ring", "tls12"] }
@@ -94,7 +94,7 @@ regex = "=1.13.1"
 # The engine `regex` wraps (same locked version and feature subset): custom
 # guardrail patterns search bounded `Input::span` windows without inventing
 # `$`/`\z`/`\b` anchors at slice ends (guardrails/secrets.rs).
-regex-automata = { version = "=0.4.18", default-features = false, features = ["std", "syntax", "meta"] }
+regex-automata = { version = "=0.4.19", default-features = false, features = ["std", "syntax", "meta"] }
 # The parser `regex` itself uses (same locked version): guardrails/patterns.rs
 # refuses a custom pattern whose minimum match length is 0. Tests also use it
 # to tokenize literal SQL for the UUID binding policy.
