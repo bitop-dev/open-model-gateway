@@ -13,7 +13,7 @@ import { AddModel } from "../pages/model-setup";
 import { ModelDetail } from "../pages/catalog-details";
 import { meterSummary, meterUsageText, tokenUsageText } from "../pages/governance";
 import { AccountingReport } from "../pages/usage/accounting";
-import { admin, auditor, member, model, provider, report, session, markup, testClient } from "../lib/test-fixtures";
+import { admin, auditor, model, provider, report, markup, testClient } from "../lib/test-fixtures";
 
 const route: Deployment = { id: "d1", model_id: model.id, provider_connection_id: "or", provider_name: "OpenRouter", upstream_model: "openai/gpt-6-luna", enabled: true };
 const pricesPath = `${platformPath}/deployments/d1/prices`, suggestionPath = `${platformPath}/deployments/d1/price-suggestion`;

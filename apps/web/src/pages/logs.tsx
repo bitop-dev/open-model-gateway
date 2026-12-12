@@ -35,7 +35,7 @@ import { InfoBanner } from "../components/templates/notices";
 import { FilterToolbar, ToolbarField, type ToolbarChip, type ToolbarFacet } from "../components/templates/filter-toolbar";
 import { StatTile, StatTileGrid } from "../components/templates/stat-tile";
 import { TypeTabs } from "../components/templates/type-tabs";
-import type { Facet, FilterValues } from "../components/ui/filter-bar/filter-bar";
+import type { FilterValues } from "../components/ui/filter-bar/filter-bar";
 import { ColumnChooser, DensityToggle, ViewDataTable, chooserColumns, tableViewFromSearch, tableViewToSearch, type TableView } from "../components/templates/table-view";
 import { StatusBadge } from "../components/ui/badge/badge";
 import { IconButton } from "../components/ui/button/button";

@@ -6,7 +6,7 @@ import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { createMemoryHistory, createRouter, RouterProvider } from "@tanstack/react-router";
 import { dashboardRouteTree } from "../router";
 import { abortRequests } from "../lib/api";
-import { admin, auditor, member, personal, project, report, session, testClient } from "../lib/test-fixtures";
+import { admin, auditor, member, personal, report, session, testClient } from "../lib/test-fixtures";
 import type { HoldRow, HoldsPage } from "../lib/holds";
 
 const ROOT = "11111111-1111-4111-8111-111111111111", EXEC = "22222222-2222-4222-8222-222222222222";

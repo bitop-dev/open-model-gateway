@@ -41,7 +41,6 @@ import { Card } from "../components/ui/card/card";
 import { Table, Td, Tr } from "../components/ui/table/table";
 import { DescriptionList } from "../components/ui/description-list/description-list";
 import { PageHeader } from "../components/templates/page-header";
-import { Time } from "../components/ui/time/time";
 import type { Scope } from "./workspace";
 import s from "./shared.module.css";
 

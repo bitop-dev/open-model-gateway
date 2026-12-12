@@ -9,7 +9,6 @@ import { type Field, type Values, validateFields } from "../../lib/forms";
 import { Button, CheckboxesField, ErrorNotice, FormField, Input, NativeSelect, Textarea, Stack } from "../ui";
 import { Form } from "../ui/field/field";
 import { StickySaveBar } from "./sticky-save-bar";
-import { AlertDialog } from "../ui/dialog/dialog";
 import { useDashboardNavigation } from "../navigation-link";
 import { DescriptionList } from "../ui/description-list/description-list";
 import { Switch } from "../ui/switch/switch";

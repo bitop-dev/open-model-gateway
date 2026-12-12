@@ -30,7 +30,7 @@ function ModelChart({ workspace, metric, period, workspaceFilter, filters }: { w
   if (q.isError) return <ErrorNotice error={q.error} retry={() => void q.refetch()} />;
   const res = q.data, stats = groupStats(res, metric, period.days);
   if (!stats.length) return <Card><EmptyState title={`No ${info.label.toLowerCase()} in this period`} titleAs="h2" description={periodLabel(period)} /></Card>;
-  const charted = res.rows.slice(0, MAX_SERIES), series = charted.map((r, i) => ({ key: `g${i}`, label: stats[i]!.name }));
+  const charted = res.rows.slice(0, MAX_SERIES), series = charted.map((_r, i) => ({ key: `g${i}`, label: stats[i]!.name }));
   const data = res.series.map(d => ({ label: shortDate(d.date), values: Object.fromEntries(charted.map((r, i) => [`g${i}`, chartNumber(metric, seriesValue(d, r.group.id))])) }));
   const format = chartLabeler(metric, res.series.flatMap(d => d.values.map(v => v.value)));
   const summary = `Daily ${info.label.toLowerCase()} by model, ${shortDate(period.start_date)} to ${longDate(period.last_date)}. Total ${formatMetric(metric, res.total.value)}.`;

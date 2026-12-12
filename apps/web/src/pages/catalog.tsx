@@ -4,14 +4,14 @@ import { ActionMenu } from "../components/templates/action-menu";
 import { DeploymentStatusActions } from "../components/deployment-preview";
 import { Inline } from "../components/ui/layout/layout";
 import { Badge as BitopBadge } from "../components/ui/badge/badge";
-import { ResourceLink, useDashboardNavigation } from "../components/navigation-link";
+import { ResourceLink } from "../components/navigation-link";
 import { IconCell, LabIcon, ProviderIcon, WithIcon } from "../components/provider-icon";
 import { api, platformPath, type Collection, type Session, type Model, type Provider, type Deployment, type ModelProtocol, type ServerPolicy } from "../lib/api";
 import { enabledField, nameField, checkboxValues, parseCheckboxValues, type Field, type Values } from "../lib/forms";
 import { modelPickField } from "../lib/model-options";
 import { awsAccessBody, awsAccessFields, bedrockUpstreamError, regionFields, regionValue } from "../lib/bedrock";
-import { modelReadiness, protocolOptions, protocolLabel, protocolSetError, readinessLabels, readinessText } from "../lib/model-setup";
-import { ActionProvider, Button, CollectionTable, ErrorNotice, FormField, Heading, Id, NativeSelect, Status, Stack, Panel, useAction, useApi, useChoices, type Action } from "../components/ui";
+import { modelReadiness, protocolOptions, protocolSetError, readinessLabels, readinessText } from "../lib/model-setup";
+import { ActionProvider, Button, CollectionTable, ErrorNotice, Heading, Id, Status, Stack, Panel, useAction, useApi, useChoices, type Action } from "../components/ui";
 import s from "./shared.module.css";
 export { protocolOptions };
 export function modelFields(model?: Model): Field[] { return [{ name: "public_name", label: "API model name", required: true, value: model?.public_name ?? "", maxLength: 200, validate: v => /^[A-Za-z0-9/_.:-]+$/.test(v) ? undefined : "Use letters, digits, slash, hyphen, underscore, dot or colon." }, { name: "display_name", label: "Display name", value: model?.display_name ?? "", required: true, maxLength: 120 }, { name: "description", label: "Description", type: "textarea", value: model?.description ?? "", maxLength: 2000 }, { name: "supported_protocols", label: "Supported client protocols", type: "checkboxes", required: true, maxSelections: 3, value: JSON.stringify(model?.supported_protocols ?? ["chat_completions"]), options: protocolOptions, validate: protocolSetError, help: "Select the model's certified protocols. Serving also requires the route's connection profile to support the protocol; embeddings are input-only workloads." }, { ...enabledField, value: String(model?.enabled ?? false) }]; }

@@ -1,25 +1,23 @@
 import { useState } from "react";
 import { detailTime } from "../lib/format";
-import { api, wsPath, platformPath, platformWorkspacePath, type Session, type Workspace, type Key, type Deployment, type Model, type Provider } from "../lib/api";
-import { nameField, type Field } from "../lib/forms";
+import { api, wsPath, platformPath, platformWorkspacePath, type Session, type Deployment, type Model, type Provider } from "../lib/api";
+import type { Field } from "../lib/forms";
 import { permissions } from "../lib/permissions";
-import { integerField, routeHealth, useHealthRefresh, residencyError, modelRoutingBody, deploymentRoutingBody, type PolicyResponse, type ModelRouting, type DeploymentRouting, type Price } from "../lib/governance";
+import { integerField, routeHealth, useHealthRefresh, residencyError, modelRoutingBody, deploymentRoutingBody, type ModelRouting, type DeploymentRouting, type Price } from "../lib/governance";
 import { formatCount } from "../lib/reports";
 import { CopyId } from "../components/templates/copy-id";
 import { Combobox, type ComboboxOption } from "../components/ui/combobox/combobox";
 import { useServerOptions, withSelected } from "../components/server-options";
-import { Badge, Button, CollectionTable, DateTime, Empty, ErrorNotice, FormField, Heading, Panel, StatCard, Stack, Inline, Alert, Table, useAction, useApi, useCollection } from "../components/ui";
-import { PriceEditorDialog, PriceLinesView } from "../components/price-editor";
+import { Button, CollectionTable, DateTime, ErrorNotice, FormField, Heading, Panel, Stack, Inline, Alert, useApi, useCollection } from "../components/ui";
+import { PriceEditorDialog } from "../components/price-editor";
 import { priceDisplayLines, priceTokenCeilings, workloadOf } from "../lib/pricing";
-import { Tabs, TabsList, Tab, TabsPanel } from "../components/ui/tabs/tabs";
-import { useDashboardNavigation, ResourceLink } from "../components/navigation-link";
+import { ResourceLink } from "../components/navigation-link";
 import { SettingsForm } from "../components/templates/settings-form";
 import type { Scope } from "./workspace";
 import { PlatformLimits } from "./settings/limits";
 import { ScopeLimits } from "../components/scope-limits";
 import { EffectiveAccess } from "../components/effective-access";
 import s from "./shared.module.css";
-import t from "../components/resource-page.module.css";
 const id = encodeURIComponent;
 export function Governance({ session, workspace }: Scope) {
   // Settings › Limits (Team/Project admins): tighten-only workspace caps. Effective access is the separate Access tab.

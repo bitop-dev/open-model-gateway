@@ -1,6 +1,6 @@
 import { placeHold } from "./legal-holds";
 import { useEffect, type ReactNode } from "react";
-import { BellRing, Bot, Boxes, Gauge, Inbox, LayoutDashboard, Library, ScrollText, Settings2, Shield, ShieldCheck, UsersRound, UserPlus } from "lucide-react";
+import { BellRing, Bot, Boxes, Gauge, Inbox, LayoutDashboard, Library, ScrollText, Settings2, Shield, ShieldCheck, UsersRound } from "lucide-react";
 import { WorkspaceGuardrailsAdmin, WorkspaceGuardrailsTab } from "./guardrails";
 import { api, wsPath, platformWorkspacePath, type Session, type Workspace, type CostCenter, type CatalogAvailability, type Grant, type ObjectVisibility } from "../lib/api";
 import { ResourcePage } from "../components/resource-page";

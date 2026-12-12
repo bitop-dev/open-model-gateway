@@ -23,7 +23,7 @@ import type { DashboardSearch } from "../../lib/permissions";
 import { exploreQuery, recordStatuses, usageFilters, usageStatuses, type Dimension, type ExploreResponse, type RecordStatus, type UsageContext, type UsagePeriod } from "../../lib/usage";
 import { useApi, useChoices } from "../../components/ui";
 import type { ReactNode } from "react";
-import type { Facet, FacetOption, FilterValues } from "../../components/ui/filter-bar/filter-bar";
+import type { FacetOption, FilterValues } from "../../components/ui/filter-bar/filter-bar";
 import { FilterToolbar, type ToolbarChip, type ToolbarFacet } from "../../components/templates/filter-toolbar";
 import type { UsageNav } from "./shared";
 

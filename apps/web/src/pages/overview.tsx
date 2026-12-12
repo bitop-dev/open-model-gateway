@@ -16,7 +16,7 @@ import { type CostReport } from "../lib/governance";
 import { Money } from "../components/templates/money";
 import { formatCount, reportQuery } from "../lib/reports";
 import { latencyText, requestStatusLabel, requestStatusTone, tokensText, type RequestPage } from "../lib/requests";
-import { canView, inWorkspacePortal, type Page } from "../lib/permissions";
+import { canView, inWorkspacePortal } from "../lib/permissions";
 import { authorityLabel } from "../lib/access";
 import { kindLabels, platformRoleLabels } from "../lib/people";
 import { useRef, useState } from "react";

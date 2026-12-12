@@ -4,7 +4,7 @@ import type { Grant, Key, Workspace } from "../lib/api";
 import { keyModelFields } from "../lib/key-models";
 import { CheckboxesField, StatCard } from "./ui";
 import { Keys } from "../pages/workspace";
-import { admin, session, member, team, none, grant, markup, testClient } from "../lib/test-fixtures";
+import { admin, member, team, none, grant, markup, testClient } from "../lib/test-fixtures";
 const key: Key = { id: "key", name: "My key", issued_to_user_id: "me", service_account_id: null, created_at: "2026-01-01T00:00:00Z", expires_at: "2099-01-01T00:00:00Z", revoked_at: null };
 function renderKeys({ grants, error, fetching = false, keys = [], ws = member, accounts = [] }: { grants?: Grant[]; error?: Error; fetching?: boolean; keys?: Key[]; ws?: Workspace; accounts?: unknown[] } = {}) {
   const client = testClient(), path = "/api/v1/workspaces/team"; client.setQueryData(["api", undefined, `${path}/keys`, "choices"], keys);

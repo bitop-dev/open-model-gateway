@@ -72,7 +72,7 @@ export function AdminTokensPage({ session }: { session: Session }) {
         { label: "Revoke token…", danger: true, hidden: !canRevokeAdminToken(adminTokenStatus(t)), onSelect: () => revoke(t) },
       ]} /> },
     ]} />
-    {creating && <CreateAdminTokenDialog session={session} onClose={closeCreate} />}
+    {creating && <CreateAdminTokenDialog onClose={closeCreate} />}
   </Stack>;
 }
 
@@ -84,7 +84,7 @@ type CreateResult = { id: string; token: string; scopes: AdminTokenScope[]; crea
  * (parseCidrAllowlist does no network validation itself; the server is authoritative). Plaintext
  * is shown once and never cached, persisted or auto-retried.
  */
-export function CreateAdminTokenDialog({ session, onClose }: { session: Session; onClose: (navigated?: boolean) => void }) {
+export function CreateAdminTokenDialog({ onClose }: { onClose: (navigated?: boolean) => void }) {
   const client = useQueryClient(), formId = useId();
   const [name, setName] = useState(""), [scopes, setScopes] = useState<string[]>(["platform:read"]);
   const [expiry, setExpiry] = useState(String(adminTokenExpiryDefault)), [cidr, setCidr] = useState("");

@@ -7,7 +7,7 @@ import { QueryClientProvider } from "@tanstack/react-query";
 import type { ReactNode } from "react";
 import { ApiError } from "../lib/api";
 import type { DashboardSearch } from "../lib/permissions";
-import { auditor, grant, markup, member, personal, session, team, testClient } from "../lib/test-fixtures";
+import { auditor, grant, markup, member, session, team, testClient } from "../lib/test-fixtures";
 import { reasonText } from "../lib/effective-access";
 import { formatRateMicroUsd, resetsAt, usageContext, usagePeriod, utcBoundary, type ExploreResponse, type UsageOverview } from "../lib/usage";
 import { draftErrors, draftLimitsValid, draftOf, rateError, type Limits } from "../lib/limits";

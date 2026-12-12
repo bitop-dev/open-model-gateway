@@ -333,6 +333,12 @@ This exists because CI and local development can otherwise drift onto different 
 
 An optional non-blocking scheduled job on the floating `stable` channel would give early warning of an upcoming deprecation, but it would need its own job with a read-only token and no secrets, distinct from the pinned jobs above; none exists yet (#354 leaves it for a follow-up rather than adding a job that is not yet verified to run safely).
 
+### Dashboard dependencies
+
+`npm run typecheck:web` rejects unused locals, imports and parameters in the dashboard and its tests. TypeScript allows unused parameters prefixed with `_` for positional callbacks. It does not detect unused exports.
+
+`npm run test:web` runs [import-boundaries.test.ts](../apps/web/src/lib/import-boundaries.test.ts). Value imports may stay in a layer or go down from `main` through `router`, `pages`, `components` and `lib`. Put shared logic in a lower layer. The check rejects imports of tests, test fixtures and test support, and asks for a layer when a new source directory appears. It parses static imports, re-exports and literal dynamic imports using relative paths, `@/` and root paths. It skips explicit type-only dependencies, CSS, the test fixture module as a caller and the files excluded by the [production source inventory](../apps/web/test-support/source-tree.ts). It does not resolve package aliases, computed imports or cycles within a layer.
+
 ### Structure ratchet
 
 The gateway crate has files and functions that are too large (#499). Two checks stop them growing while they are being split. Neither changes what the gateway does.
