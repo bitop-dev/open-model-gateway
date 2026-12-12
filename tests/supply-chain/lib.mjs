@@ -47,7 +47,7 @@ export const actionName = ref => String(ref).split("@")[0].toLowerCase();
 
 
 export const RUNTIME_DOCKERFILES = ["Dockerfile", "deploy/loadtest/Dockerfile"];
-export const APPROVED_RUNTIME = "gcr.io/distroless/cc-debian13:nonroot@sha256:29ee70762214fe8190cea04ef1c0a84a8365879e047ce8f911ae5a5ab2355fa2";
+export const APPROVED_RUNTIME = "gcr.io/distroless/cc-debian13:nonroot@sha256:147226966a55b5d45e282d5c504872f2b0abcc2ef2a3a7eba44f8e175f872bdd";
 
 
 // Every Dockerfile anywhere in the repository (not a fixed list): a file named
