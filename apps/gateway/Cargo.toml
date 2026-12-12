@@ -53,7 +53,7 @@ jiff = { version = "=1.0.2", default-features = false, features = ["std", "tzdb-
 # Share Jiff's bundled data version with the report scheduler.
 jiff-tzdb = "1"
 # SMTP delivery (invitations, alerts): rustls, async, one connection per message (no pool).
-lettre = { version = "=0.11.24", default-features = false, features = ["builder", "smtp-transport", "tokio1-rustls-tls"] }
+lettre = { version = "=0.11.26", default-features = false, features = ["builder", "smtp-transport", "tokio1-rustls-tls"] }
 # The large image input body check reads Content-Type as Axum's Json
 # extractor does; the version Axum already locks.
 mime = "=0.3.18"
