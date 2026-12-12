@@ -13,13 +13,13 @@
  */
 import { useMemo, useState, type ReactNode } from "react";
 import { Activity as ActivityIcon, FileClock } from "lucide-react";
-import { platformPath, type Audit, type PlatformUser, type Workspace } from "../lib/api";
+import { platformPath, type Audit, type PlatformUser } from "../lib/api";
 import type { CostReport, Totals } from "../lib/governance";
 import { Money } from "./templates/money";
 import { auditTarget, auditWorkspace, type AuditTarget } from "../lib/audit-names";
 import { formatCount } from "../lib/reports";
-import { auditEventLabel, kindLabels, last30Days, resourceTypeLabel, splitUsage, type DirectoryWorkspace } from "../lib/people";
-import { DateTime, ErrorNotice, Stack, StatCard, useApi, useChoices } from "./ui";
+import { auditEventLabel, kindLabels, last30Days, resourceTypeLabel, splitUsage } from "../lib/people";
+import { DateTime, ErrorNotice, Stack, StatCard, useApi } from "./ui";
 import { DirectoryTable, PersonCell, copyIdAction, signInFacet } from "./people";
 import { ResourceLink } from "./navigation-link";
 import { Badge } from "./ui/badge/badge";

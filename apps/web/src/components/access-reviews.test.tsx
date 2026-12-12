@@ -84,7 +84,7 @@ describe("Review access (#90)", () => {
     expect(await screen.findByRole("menuitem", { name: "Remove…" })).toBeTruthy();
   });
   it("shows the server's refusal and keeps the dialog open", async () => {
-    vi.stubGlobal("fetch", vi.fn().mockImplementation((path: string, init?: RequestInit) => init?.method === "POST"
+    vi.stubGlobal("fetch", vi.fn().mockImplementation((_path: string, init?: RequestInit) => init?.method === "POST"
       ? Promise.resolve(Response.json({ error: { code: "409", message: "Cannot remove the last workspace owner", reason: "access_review_removal_refused" } }, { status: 409 }))
       : Promise.resolve(Response.json({ data: [inbox({})] }))));
     const user = mount(<AccessReviewInbox session={admin} />);

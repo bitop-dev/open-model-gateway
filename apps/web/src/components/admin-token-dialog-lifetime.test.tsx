@@ -6,7 +6,7 @@ import { QueryClientProvider } from "@tanstack/react-query";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { ActionProvider } from "./ui";
 import { CreateAdminTokenDialog, adminTokensPath } from "../pages/admin-tokens";
-import { session, testClient } from "../lib/test-fixtures";
+import { testClient } from "../lib/test-fixtures";
 import { abortRequests } from "../lib/api";
 
 const listQuery = ["api", undefined, `${adminTokensPath}?limit=100&offset=0`];
@@ -17,7 +17,7 @@ let consoleMessages: string[] = [];
 
 function CreateFlow() {
   const [open, setOpen] = useState(true);
-  return open ? <CreateAdminTokenDialog session={session} onClose={() => setOpen(false)} /> : <button type="button" onClick={() => setOpen(true)}>Create again</button>;
+  return open ? <CreateAdminTokenDialog onClose={() => setOpen(false)} /> : <button type="button" onClick={() => setOpen(true)}>Create again</button>;
 }
 
 function deferred<T>() {

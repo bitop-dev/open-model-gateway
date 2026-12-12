@@ -9,7 +9,7 @@ import { ActionProvider, Button, useAction, ApiScopeProvider, useApi, type Actio
 import { DashboardNavigationProvider, ResourceLink } from "./navigation-link";
 import { SettingsForm } from "./templates/settings-form";
 import { Keys, MembersTable } from "../pages/workspace";
-import { session, admin, auditor, team, grant, model, testClient } from "../lib/test-fixtures";
+import { session, admin, auditor, team, grant, testClient } from "../lib/test-fixtures";
 import { nameField } from "../lib/forms";
 import { abortRequests } from "../lib/api";
 function Open({ action }: { action: Action }) { const ask = useAction(); return <Button onClick={() => ask(action)}>Open action</Button>; }
