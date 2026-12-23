@@ -81,8 +81,7 @@ NPM_AREAS = (
      ("test:supply-chain", "test:ci")),
     (("deploy/helm/",), ("test:helm",)),
     (("deploy/monitoring/",), ("test:monitoring",)),
-    (("deploy/spark/", "scripts/spark-", "scripts/journeys/", "scripts/demo-", "tests/spark-", "tests/journeys",
-      "tests/demo-"), ("test:demo",)),
+    (("scripts/journeys/", "scripts/demo-", "tests/journeys", "tests/demo-"), ("test:demo",)),
     (("apps/gateway/src/", "tests/structure"), ("test:structure",)),
 )
 

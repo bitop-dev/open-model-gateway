@@ -8,13 +8,13 @@ Speed never outranks verification (since the 2026-10-21 LiteLLM incidents). One 
 
 1. Branch from current `main`. Write a failing test showing the problem (or the missing feature behaviour).
 2. Make the smallest change that passes it.
-3. Run the [Checks](#checks) for the touched areas (browser tests for UI flows, real PostgreSQL for SQL/authorization changes). A Spark run counts as running the checks, never as replacing green CI.
-4. **Prove it on the real path**, not only unit tests and mocks: run the changed flow end to end on a running gateway (local stack, or Spark for chart, CloudNativePG and migrations), refusal cases included.
+3. Run the [Checks](#checks) for the touched areas (browser tests for UI flows, real PostgreSQL for SQL/authorization changes).
+4. **Prove it on the real path**, not only unit tests and mocks: run the changed flow end to end on a running gateway (local stack; say so when a chart or CloudNativePG change could only be rendered, not deployed), refusal cases included.
 5. **Review.** Every change gets a code review. A security-relevant change (authentication, authorization, egress, secrets/credentials, SQL and runtime grants, migrations, crypto, CI/supply chain, untrusted-input parsing) gets two independent, separately briefed reviews, one adversarial (it tries to break the change), on different models when permitted, else in independent contexts; neither substitutes for the other. Fix actionable findings. Comments state the invariant and why it holds, never review history (rounds, items, findings, who asked): `source_rules::review_history` and `apps/web/src/lib/review-history.test.ts` refuse the usual phrasings.
 6. **The coordinator reads every diff before it merges**, agent-written code included, and re-runs whatever it doubts.
 7. Open a PR. `main` is protected: merge only through a PR with every required check green, then close the issue.
 
-- **Releases.** The coordinator decides minor/patch releases, the user v1.0.0. Before tagging: full local gates, the staging rehearsal, release notes checked against the tag (versions, migration ranges, breaking changes) and the Spark candidate gates (`docs/spark.md`; summaries go on the release PR; a `FAIL` blocks, read every `SKIP`). After tagging: homelab deploy, end-to-end journeys (sign-in, keys, inference per configured provider, admin flows, new features), UI/UX findings filed as issues.
+- **Releases.** The coordinator decides minor/patch releases, the user v1.0.0. Before tagging: full local gates, the staging rehearsal, release notes checked against the tag (versions, migration ranges, breaking changes) and the [release-candidate journeys](docs/verification.md#release-candidate-journeys-592) (the summary goes on the release PR; a failed check blocks). After tagging: homelab deploy, end-to-end journeys (sign-in, keys, inference per configured provider, admin flows, new features), UI/UX findings filed as issues.
 - **v1.0.0 requires a clean authorization matrix** (#195). No external security review is planned (#61): step 5's two reviews are the project's review.
 - No bespoke evidence files, source hashing or copied candidate trees: CI, the PR and the issue are the record.
 - No scope expansion or side investigations in an issue: file a new one. Never port from `backup/held-issue-work-b7f1d10` (read-only archive).
@@ -67,9 +67,9 @@ Each rule's check, or review-only status, is in `docs/verification.md#agentsmd-r
 - Schema changes or new SQL operations must update and test `deploy/staging/runtime-grants.sql`; runtime has explicit table/column ACLs, never owner credentials. Preserve append-only price/ledger/audit access and protected platform-user columns.
 - Real OIDC/provider acceptance is opt-in; no paid smoke requests, example credentials, or production privilege relaxation in automated tests.
 
-## Spark test platform
+## Kubernetes
 
-Kubernetes tests run on the Spark test platform (dedicated arm64 k3s) via `scripts/spark-env.py` (environments) and `scripts/spark-test.py` (suites for a pushed commit). **Plain `kubectl` and `helm` on the coordinator's machine target the production cluster with admin rights: never use them for a test.** `down` what you start; a `Forbidden` is a boundary. Manual: `docs/spark.md`; before direct cluster use read `~/.agents/skills/spark-k3s/SKILL.md`.
+There is no Kubernetes test cluster: the Spark k3s platform was retired on 2026-12-23. **Plain `kubectl` and `helm` on the coordinator's machine target the production cluster with admin rights: never use them for a test**, and never as a stand-in for the retired platform. Test chart changes with `npm run test:helm`; name what was not deployed.
 
 ## Checks
 

@@ -1,7 +1,7 @@
 //! #132: two bounded PostgreSQL 17 regression measurements of scoped
 //! admission and settlement under load, on the real HTTP path, engine and a
 //! production-shaped `gateway_runtime` pool of 10 (dedicated, ignored probes:
-//! they run alone, `node deploy/spark/test-integration.mjs lock-stall`).
+//! they run alone, `node .github/scripts/test-integration.mjs lock-stall`).
 //!
 //! - [`cold_bucket_admission_contention`]: bursts of concurrent requests on
 //!   one workspace and key whose `budget_totals`, minute and in-flight rows do
