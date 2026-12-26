@@ -206,22 +206,22 @@ jobs:
           FILESTORE_REQUIRE_DOCKER: "1"
         run: cargo test -p open-model-gateway --all-features --test filestore_s3
       - name: Ordinary runtime privilege tests on disposable PostgreSQL
-        run: node deploy/spark/test-integration.mjs runtime
+        run: node .github/scripts/test-integration.mjs runtime
       - name: Verify enterprise runtime ACLs on disposable PostgreSQL
-        run: node deploy/spark/test-integration.mjs runtime-ignored
+        run: node .github/scripts/test-integration.mjs runtime-ignored
       - name: Measure key issuance contention on dedicated runtime-role PostgreSQL
         # Changes maintenance ACLs; serialize after runtime_privileges, not an ignored sweep.
         env:
           RUST_TEST_NOCAPTURE: "1"
-        run: node deploy/spark/test-integration.mjs key-contention
+        run: node .github/scripts/test-integration.mjs key-contention
       - name: Measure admission lock stalls (#132) on dedicated runtime-role PostgreSQL
         # Load measurements on the shared rows of one scope: each runs alone (--exact, one thread).
         env:
           RUST_TEST_NOCAPTURE: "1"
-        run: node deploy/spark/test-integration.mjs lock-stall
+        run: node .github/scripts/test-integration.mjs lock-stall
       - name: Verify Anthropic terminal SDK and accounting contract on disposable PostgreSQL
         # Changes maintenance-database ACLs: run sequentially, never as a generic ignored-test sweep.
-        run: node deploy/spark/test-integration.mjs terminal
+        run: node .github/scripts/test-integration.mjs terminal
       - name: Install age for the encrypted backup tests (pinned release, SHA-256 verified)
         run: |
           set -euo pipefail

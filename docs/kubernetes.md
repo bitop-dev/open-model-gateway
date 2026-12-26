@@ -9,11 +9,11 @@ the acceptance in [verification](verification.md) and your own cluster hardening
 
 > **Deployment status.** CI continuously validates this chart with `helm lint` across four profiles,
 > `helm template` + `kubeconform` against Kubernetes 1.36 schemas across three profiles
-> (`external-db`, `cnpg`, `loadtest`), and `npm run test:helm` (`tests/helm-chart.test.mjs`). Before
-> releases and on chart changes, live-cluster rehearsals additionally cover server-side dry runs
-> against CloudNativePG 1.30.1, `kind` smoke tests, and multi-replica rehearsals on the Spark test
-> platform (`scripts/spark-env.py up … --mode replicas` and `check`: two gateway replicas, PgBouncer
-> Pooler, PDB, rolling restart, and CloudNativePG 17.6). It has not been run under sustained
+> (`external-db`, `cnpg`, `loadtest`), and `npm run test:helm` (`tests/helm-chart.test.mjs`). Until
+> 2026-12-23, live-cluster rehearsals also covered server-side dry runs against CloudNativePG 1.30.1,
+> `kind` smoke tests, and multi-replica rehearsals (two gateway replicas, PgBouncer Pooler, PDB,
+> rolling restart, and CloudNativePG 17.6) on a k3s test platform that has since been retired, so
+> later chart changes are rendered and validated but not deployed by the project. It has not been run under sustained
 > production load or on a non-homelab cluster. Treat field names as stable, and review every
 > rendered manifest before a real rollout.
 
@@ -383,8 +383,8 @@ durability safeguard; use the [explicit policy](#production-durability-policy-39
 - **Resources:** `cnpg.pooler.resources` applies to the `pgbouncer` container and to the operator's
   `bootstrap-controller` init container, which CloudNativePG keeps when the Pooler template sets it.
   A pod counts the larger of its init and main containers against a quota, and an init container
-  without resources takes the namespace's LimitRange defaults (1 CPU and 1 Gi on the Spark test
-  platform), so without this each Pooler pod would count that much whatever the pooler's own limits.
+  without resources takes the namespace's LimitRange defaults (often 1 CPU
+  and 1 Gi), so without this each Pooler pod would count that much whatever the pooler's own limits.
 - **Prepared statements:** `max_prepared_statements: 200` is required in `cnpg.pooler.parameters`
   for sqlx's named prepared statement cache under transaction-mode pooling (PgBouncer ≥ 1.21,
   which CNPG 1.30's bundled image satisfies). Without it, every admission/settlement query fails.
@@ -444,7 +444,7 @@ the gateway sends none), so the default window covers it. HTTP/1.0 keep-alive re
 marked. Make the window longer than your clients' idle keep-alive timeout, and retry
 non-idempotent requests only where they are safe to repeat.
 
-Measured on the Spark multi-replica rehearsal (two replicas, four Node 22 `fetch` clients, one
+Measured on the former k3s multi-replica rehearsal (two replicas, four Node 22 `fetch` clients, one
 rolling restart per check, about 2,300 requests each): before the window existed, 3 of 18 checks
 lost one request each, about 1 in 14,000 requests. With the default window, 0 of 64,940 requests
 failed in 28 checks.
@@ -487,7 +487,7 @@ The chart sets the four settings in `gateway.env`. Streams, slow uploads and Web
   surge pod is refused (`exceeded quota`), the Deployment reports `ReplicaFailure`, and the rollout
   waits until its deadline with the old pods still serving. With the chart's default limits (each
   gateway at 2 CPU, the database instance at 2 CPU) two replicas and their surge pod did not fit an
-  8-CPU limits quota in the multi-replica rehearsal on Spark (#601), whose values lower them.
+  8-CPU limits quota in the former multi-replica rehearsal (#601), whose values lowered them.
 - **A rollout needs database connections for its new pods while the old ones hold theirs.** Each
   new pod opens its whole pool (`GATEWAY_DATABASE_MAX_CONNECTIONS`) before it is ready (#132), so
   size PostgreSQL's `max_connections` (direct) or the Pooler's `max_client_conn` for

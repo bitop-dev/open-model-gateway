@@ -45,7 +45,7 @@ def origin_of(url):
 
 
 def build_parser():
-    parser = argparse.ArgumentParser(prog="journeys", description="Real-path journeys against a forwarded demo environment (Spark or the local demo).")
+    parser = argparse.ArgumentParser(prog="journeys", description="Real-path journeys against a forwarded demo environment (the local demo).")
     sub = parser.add_subparsers(dest="command", required=True)
     run = sub.add_parser("run", help="run journeys (one run per environment at a time)")
     run.add_argument("--base", required=True, help="the gateway's public origin, e.g. http://127.0.0.1:3000")

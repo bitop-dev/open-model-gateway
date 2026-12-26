@@ -18,7 +18,7 @@ Write the claim first, naming the workload, metric, and baseline. Inspect the ha
 ## Select a harness
 
 - For gateway capacity, use the disposable Compose stack in `scripts/loadtest.py`. Run `python3 scripts/loadtest.py --help` and follow the documented setup, seed, `run`, `report`, and teardown. Record the offered rate, resulting goodput, topology, and history size. See [capacity baseline](../../../docs/operations.md#capacity-baseline).
-- For admission stalls, `governance::lock_stall_tests` uses real HTTP, PostgreSQL, a restricted runtime role, and a mock upstream. With a dedicated `DATABASE_URL`, run `node deploy/spark/test-integration.mjs lock-stall` for the ignored probes. Read [lock-stall measurements](../../../docs/verification.md#ci-scheduling-and-rust-shards) for the probe's assertions and measurement knobs.
+- For admission stalls, `governance::lock_stall_tests` uses real HTTP, PostgreSQL, a restricted runtime role, and a mock upstream. With a dedicated `DATABASE_URL`, run `node .github/scripts/test-integration.mjs lock-stall` for the ignored probes. Read [lock-stall measurements](../../../docs/verification.md#ci-scheduling-and-rust-shards) for the probe's assertions and measurement knobs.
 - For edit-loop timing, run `python3 -I scripts/test-fast.py --plan` on each side. Compare equivalent selections and report cold build time and warm test time separately.
 
 Checklist inspired by [pstack's benchmark skill](https://github.com/cursor/plugins/blob/main/pstack/skills/benchmark-checklist/SKILL.md).

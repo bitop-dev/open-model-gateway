@@ -2,11 +2,10 @@
 
 Needs **Python 3.12 or newer** (standard library only; `python3 -I scripts/journeys …` refuses an older Python with one line and exit 2).
 
-`scripts/journeys` runs user-facing flows against a forwarded demo environment: an environment on the Spark test platform (`scripts/spark-env.py`, [docs/spark.md](spark.md)) or the local demo ([local demo](local-demo.md)). Both are the same passwordless demo, so the suite signs in as the five demo personas through the real OIDC redirect flow. It complements the unit, integration and browser suites with the one thing they cannot show: the changed build, deployed, answering real requests, including the refusals.
+`scripts/journeys` runs user-facing flows against the passwordless [local demo](local-demo.md). The suite signs in as the five demo personas through the real OIDC redirect flow. It complements the unit, integration and browser suites with the one thing they cannot show: the changed build, deployed, answering real requests, including the refusals.
 
 ```sh
-python3 -I scripts/spark-env.py up my-name --ref <tag or candidate commit>
-python3 -I scripts/spark-env.py forward my-name &       # gateway on 127.0.0.1:3000, demo issuer on 127.0.0.1:18084
+# start the local demo first: gateway on 127.0.0.1:3000, demo issuer on 127.0.0.1:18084
 mkdir -p .local/journeys                                # .local/ is git-ignored; summaries stay out of commits
 python3 -I scripts/journeys run --base http://127.0.0.1:3000 --label rc1 --summary .local/journeys/summary.json
 python3 -I scripts/journeys run --base http://127.0.0.1:3000 --only keys signin   # chosen journeys, in this order
@@ -27,7 +26,7 @@ python3 -I scripts/journeys list
 
 ## What each journey leaves behind
 
-Nothing the API can delete is left. These objects have no delete route, so they stay until `spark-env.py down` (the local demo keeps them; they are named `journeys-<run>-…` and are harmless):
+Nothing the API can delete is left. These objects have no delete route, so they stay in the local demo (they are named `journeys-<run>-…` and are harmless):
 
 | Journey | Left behind |
 | --- | --- |
@@ -120,4 +119,4 @@ Every journey is named in this table, every check named here exists in that jour
 | Workspace and onboarding templates (create, review, publish, apply), provider cost imports, mappings and reconciliations | not covered | Templates and imports have no delete route and would stay in the environment, and cost imports need provider invoice data; the template list is read. | `platform/workspace-templates`, `platform/provider-cost-imports`, `platform/provider-cost-mappings`, `platform/provider-reconciliations` |
 | SCIM provisioning, the Prometheus metrics listener, installation-wide held records | not covered | SCIM and the separate metrics listener are not enabled in the demo; they are covered by Rust tests, docs/identity.md acceptance and the staging rehearsal. | `scim`, `scim/v2`, `metrics` |
 | Browser UI flows, responsive layout, accessibility | not covered | These are not API journeys: `npm run test:browser` (Playwright and axe) covers them. The routes the UI calls are covered above. | `health/live` |
-| Multi-replica behaviour, the Pooler, NetworkPolicy and ingress | not covered | The journeys run on the one-pod demo environment ([docs/spark.md](spark.md)). The chart's replicas, PDB, Pooler and NetworkPolicy are rehearsed by `spark-env.py up --mode replicas` and `check` instead ([verification](verification.md#multi-replica-rehearsal-on-spark-601)); ingress is covered by the staging and Helm tests only. | `health/ready` |
+| Multi-replica behaviour, the Pooler, NetworkPolicy and ingress | not covered | The journeys run on the local demo, one gateway process. The chart's replicas, PDB, Pooler and NetworkPolicy are only rendered, by `npm run test:helm`; no cluster rehearsal exists since the Spark test platform was retired. Ingress is covered by the staging and Helm tests only. | `health/ready` |

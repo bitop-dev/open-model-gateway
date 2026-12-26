@@ -3,7 +3,7 @@
 # Each architecture is built on its own native runner and published under its own tag:
 # dev-<SHA12> is the linux/amd64 image (unchanged: image.yml's acceptance probe resolves
 # exactly this tag and requires a single amd64 child) and dev-<SHA12>-arm64 is the
-# linux/arm64 image the Spark k3s test platform runs (scripts/spark-env.py). Never latest
+# linux/arm64 image. Never latest
 # or a version tag. SPDX/SLSA data now accompanies each build for the validated OCI
 # handoff; it does not certify a development image.
 # Release and main sha-<short> images are published separately by image.yml.

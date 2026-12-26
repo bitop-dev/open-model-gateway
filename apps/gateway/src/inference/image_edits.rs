@@ -463,7 +463,7 @@ mod tests {
         assert_eq!(key_share_bytes(&small), 20 * MIB);
         assert!(read(None, &small).is_ok());
         // Smaller than the default cap: unset follows the share, set above
-        // it stops startup (the Spark demo's 12 MiB buffer, for one).
+        // it stops startup (a 12 MiB buffer, for one).
         let demo = ImageInputLimits {
             buffer_bytes: 12 * MIB,
             ..input
