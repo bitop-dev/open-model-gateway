@@ -21,7 +21,7 @@ aws-config = "1"
 aws-sdk-bedrockruntime = { version = "1", default-features = false, features = ["rt-tokio", "default-https-client"] }
 aws-smithy-types = { version = "1", features = ["http-body-1-x"] }
 aws-smithy-runtime-api = { version = "1", features = ["client"] }
-aws-smithy-eventstream = "=0.61.6"
+aws-smithy-eventstream = "=0.61.7"
 aws-smithy-async = "1"
 # File store (docs/file-storage.md): S3-compatible backend. Same SDK generation as
 # Bedrock (shared smithy/runtime crates); request checksums "when_required" for MinIO/RustFS.
